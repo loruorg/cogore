@@ -1,0 +1,221 @@
+id: direct-preference-optimization
+track: post-training
+title: Direct preference optimization
+minutes: 17
+depth: advanced
+summary: Train a policy on preference pairs without a reward model or sampling, and know its bias toward length and off-policy pairs.
+requires: [rlhf-with-ppo]
+outcomes:
+  - Derive the DPO loss from the best policy under a KL penalty.
+  - Compute the loss and the gradient weight of a pair, and read the logs of a run.
+  - Decide between DPO, a variant, a refresh with new samples and full reinforcement learning.
+sections:
+  - title: From the best policy to a loss
+    text: |
+      With a KL penalty $\beta$ the best policy is $\pi^* = \pi_{ref}\, e^{r/\beta}/Z(x)$. Solve this for the reward:
+
+      $$r(x, y) = \beta \ln \frac{\pi^*(y \mid x)}{\pi_{ref}(y \mid x)} + \beta \ln Z(x)$$
+
+      So each policy has an implicit reward. The constant $Z$ is a sum over all possible answers, and is usually too large to evaluate. A preference pair needs only a difference of two rewards for the same prompt, and there $Z$ cancels. Put it into the logistic loss of a reward model:
+
+      $$\mathcal{L} = -\ln \sigma\big(\beta\,(s_w - s_l)\big), \qquad s = \ln \pi_\theta(y \mid x) - \ln \pi_{ref}(y \mid x)$$
+
+      The policy is its own reward model. You need no sampling, no critic and no reward network. $s$ is a sum over the tokens of the answer.
+  - title: What one step does
+    text: |
+      The gradient is $-\beta\,(1 - p)\,(\nabla \ln \pi(y_w) - \nabla \ln \pi(y_l))$ with $p = \sigma(\beta(s_w - s_l))$. The log probabilities get opposite coefficients of equal magnitude. Shared weights mean that both probabilities can fall. The weight falls to zero when the pair is well separated.
+
+      At the start policy and reference are equal, so $s_w = s_l = 0$, the loss is 0.693 and $p = 0.5$. A common $\beta$ is 0.1. To reach $p = 0.9$ the pair needs $s_w - s_l = \ln 9/0.1 = 22$ nats. That is a large move, a factor of $3.5 \cdot 10^9$ in the odds ratio relative to the reference. A small $\beta$ asks for large moves, a large $\beta$ is content with small ones.
+
+      Example trial settings are $\beta$ of 0.05 to 0.5, a learning rate of $5 \cdot 10^{-7}$ to $5 \cdot 10^{-6}$ for full tuning, and 1 to 3 epochs. Tune the rate separately from SFT. The scores of the reference never change, so compute them once and store two numbers per pair. Then one model is in memory.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def dpo(policy_w, policy_l, ref_w, ref_l, beta=0.1):
+            margin = beta * ((policy_w - ref_w) - (policy_l - ref_l))
+            p = 1 / (1 + exp(-margin))
+            return round(-log(p), 3), round(beta * (1 - p), 3)
+
+        print(dpo(-120, -95, -120, -95))  # start: policy equals reference
+        print(dpo(-124, -119, -120, -95))  # both fell, the rejected one more
+        print(dpo(-110, -85, -120, -95))  # both rose by the same amount
+      output: |
+        (0.693, 0.05)
+        (0.127, 0.012)
+        (0.693, 0.05)
+      caption: Loss and gradient weight for summed log probabilities.
+  - title: Read the logs
+    text: |
+      In the second output line, the chosen answer lost 4 nats and the rejected one lost 24. The margin improves because the rejected answer falls further. Probability moves to other answers that the pair does not score.
+
+      Log four curves: the log probability of chosen and of rejected answers, the pair accuracy on held-out pairs, and the mean length of fresh samples. Compare per-token changes within length bands. A drop of 10 nats means 0.5 nat per token over 20 tokens and 0.01 over 1,000. A training accuracy of 95 percent against 65 percent held out warrants a check for overfitting or distribution shift.
+
+      The loss does not say how good the model is. Sample from it every few hundred steps and judge the samples. The best checkpoint is often in the first epoch.
+  - title: Length and other known problems
+    text: |
+      $s$ is a sum over tokens, so a long chosen answer has more room to raise it. If chosen answers are 20 percent longer, compare sample lengths before and after training. A 30 percent increase without a gain at matched length suggests a length effect. Test the same prompts with a common budget.
+
+      The variants repair single faults:
+
+      - IPO replaces the logistic loss by a squared one with a target margin. It penalizes margins above the target as well as below it.
+      - KTO uses single answers with good or bad labels, for data without pairs.
+      - SimPO uses the mean log probability per token and drops the reference. It needs less memory and loses the anchor.
+      - ORPO joins SFT and the preference term in one stage, also without a reference.
+      - DPO-Positive adds a penalty when the chosen answer falls below its reference value.
+
+      Reports on which one is best disagree, and the gaps are often smaller than the gain from better pairs. Try the data first.
+
+      Two faults of the setup look like faults of the method. Check the template first. If chosen answers have low probability even after you adjust for length, try a short SFT phase. Check for truncated pairs too. A missing end token removes the training signal for that stop.
+  - title: Refresh the pairs, or change the method
+    text: |
+      DPO learns from stored pairs. If they come from another model, the loss moves probabilities of answers that your policy never writes. The faults that it does write are not in the set. Compare a refresh on current samples with additional stored pairs at equal cost.
+
+      To refresh the pairs, sample 4 to 8 answers per prompt from the current policy. Rank them with a reward model, a judge or a test. Take the best and the worst as a pair, train for a short time and repeat 2 to 5 times. Each round uses the last policy as the new reference, so the total distance can grow. Keep an evaluation against the first model.
+
+      At that point you own a sampler, a judge and a loop. For style or format, test whether another round improves the held-out score. If a check can score new solutions, compare a policy gradient on fresh samples at equal cost.
+worked:
+  problem: |
+    A chosen answer has a log probability of -80 under the policy and -84 under the reference. The rejected one has -61 and -59. With $\beta = 0.1$, compute the margin, the loss and the gradient weight. How large must $s_w - s_l$ be for a win rate of 0.8?
+  steps:
+    - "$s_w = -80 + 84 = 4$ and $s_l = -61 + 59 = -2$."
+    - "Margin: $0.1 \\cdot (4 - (-2)) = 0.6$, so $p = \\sigma(0.6) = 0.646$."
+    - "Loss: $-\\ln 0.646 = 0.437$. Weight: $0.1 \\cdot (1 - 0.646) = 0.035$."
+    - "For 0.8 the margin must be $\\ln(0.8/0.2) = 1.386$, so $s_w - s_l = 13.9$ nats."
+  answer: The loss is 0.437 at a predicted win rate of 0.646. The pair needs 13.9 nats for 0.8 and has 6. The rejected answer is still far more likely in total, -61 against -80, and DPO does not mind, because only the change against the reference counts.
+exercise:
+  prompt: |
+    After DPO on 80,000 public pairs the model wins 57 percent against the SFT model in a judge test. Its answers are 45 percent longer. On prompts where both answers have a similar length, it wins 50 percent. The chosen answers fell by 60 nats. What did the run learn, and what is your next run?
+  hint: Which part of the win rate is left when length is equal?
+  solution: |
+    The result suggests a length effect. The matched subset may contain easier prompts. A drop of 60 nats for chosen answers says nothing about rejected probabilities. Check both and compare samples at fixed budgets on the same prompts.
+
+    Next run: sample 4 answers per prompt from the SFT model itself. Rank them with a rubric that puts correctness first and counts padding as a fault. Drop pairs in which the length differs by more than 30 percent, or balance the set so that the longer one wins half of the time.
+
+    Raise $\beta$ from 0.1 to 0.3, for example, so that small moves satisfy the loss, and use one epoch. Stop by samples, with the win rate at equal length as the score. If 20,000 such pairs do not show a gain, check judge agreement and uncertainty before collecting more.
+questions:
+  - id: dpo-start
+    kind: number
+    prompt: What is the DPO loss on each pair before the first step, when policy and reference are equal?
+    answer: 0.693
+    unit: nats
+    tolerance: 0.005
+    check: ln(2)
+    difficulty: 1
+    why: Both scores are 0, so the win rate is 0.5 and the loss is ln 2. Another value means that the stored reference scores come from another template, mask or precision.
+  - id: dpo-margin
+    kind: number
+    prompt: With beta 0.2 the policy raised the chosen answer by 3 nats and lowered the rejected one by 5 nats against the reference. What win rate does the implicit reward give?
+    answer: 0.832
+    tolerance: 0.005
+    check: 1 / (1 + exp(-0.2 * (3 + 5)))
+    difficulty: 2
+    why: The margin is 0.2 times 8 = 1.6. If you subtract 5 from 3 you get a negative margin, which forgets that a lower rejected answer helps.
+  - id: nats-needed
+    kind: number
+    prompt: With beta 0.05, how many nats must separate chosen and rejected (against the reference) for a win rate of 0.75?
+    answer: 21.97
+    unit: nats
+    tolerance: 0.01
+    check: ln(0.75 / 0.25) / 0.05
+    difficulty: 2
+    why: The margin must be ln 3 = 1.099. A smaller beta asks for a larger move of the policy. At beta 0.2 it is 5.5 nats.
+  - id: why-z-cancels
+    kind: choice
+    prompt: Why does DPO not need the normalizer Z(x)?
+    choices:
+      - Because Z is close to 1 when the policy is near the reference
+      - Because the reference model already contains it
+      - Because beta absorbs it during training
+      - Because both answers of a pair share the same prompt
+    answer: 3
+    difficulty: 1
+    why: The loss uses a difference of two rewards with the same additive term. This also means that pairs across different prompts would not work.
+  - id: both-fall
+    kind: choice
+    prompt: In a DPO run the log probability of chosen answers falls by 80 nats and that of rejected ones by 130. Pair accuracy is 92 percent. Samples have become strange. What is happening?
+    choices:
+      - The learning rate is too low to raise the chosen answers
+      - The loss rewards only the gap, so mass left both answers
+      - The reference scores are wrong, because the chosen answers must rise
+      - The set is too small, since accuracy is not yet 100 percent
+    answer: 1
+    difficulty: 2
+    why: The average gap grew by 50 nats, even though both log probabilities fell. Pair accuracy does not check new samples. Inspect generated text before changing the rate.
+  - id: precompute
+    kind: choice
+    prompt: DPO on a 70B model does not fit, because policy and reference are both in memory. Which change keeps the result the same?
+    choices:
+      - Use the current policy as the reference in each step
+      - Drop the reference term from the loss, as SimPO does
+      - Compute the reference scores once and store them
+      - Keep the reference in 4 bits, since it has no gradient
+    answer: 2
+    difficulty: 2
+    why: The reference is frozen and the pairs are fixed, so its scores are constants. A 4-bit reference is close but changes the scores. Changing the reference each step or removing it changes the objective.
+  - id: dpo-or-rl
+    kind: choice
+    prompt: A code model passes 38 percent of the hidden tests on your tasks. Two rounds of DPO with pairs from its own samples gave 41 and 42 percent. Separate training tests score fresh samples. Which trial updates directly from those rewards after every batch?
+    choices:
+      - A policy gradient on fresh samples, with tests as reward
+      - A third round with four times more pairs per prompt
+      - A third round with a lower beta, so that the policy moves further
+      - IPO or KTO, because the logistic loss has saturated
+    answer: 0
+    difficulty: 3
+    why: The infrastructure for reinforcement learning already exists, and the pairs give a shrinking gain. A pair holds one comparison and stays fixed while the policy moves. Fresh samples follow the policy at each step. Variants change the loss and not the source of the signal.
+  - id: length-check
+    kind: choice
+    prompt: "After DPO a judge prefers the new model in 60 percent of pairs. Answers are 35 percent longer. Which test best checks for a gain at a fixed length budget?"
+    choices:
+      - "Rejudge the same prompts with matched budgets"
+      - "Compare accuracy on held-out preference pairs"
+      - "Collect more pairs under the original decoding settings"
+      - "Compare perplexity on the chosen training answers"
+    answer: 0
+    difficulty: 3
+    why: "A common budget limits the advantage of longer answers. Check actual lengths and truncation too. More pairs under the old settings reduce sampling error but keep the length difference."
+cards:
+  - id: dpo-loss
+    kind: basic
+    front: "Write the DPO loss."
+    back: "$-\\ln \\sigma(\\beta(s_w - s_l))$ with $s = \\ln \\pi_\\theta(y|x) - \\ln \\pi_{ref}(y|x)$, summed over tokens."
+  - id: implicit-reward
+    kind: basic
+    front: "What is the implicit reward of a policy?"
+    back: "$\\beta \\ln(\\pi/\\pi_{ref})$ plus a constant per prompt."
+  - id: beta-small
+    kind: cloze
+    front: "In DPO a smaller $\\beta$ asks for a {{larger}} move away from the reference."
+  - id: chosen-falls
+    kind: basic
+    front: "Why can the chosen answer lose probability in DPO?"
+    back: "The loss sees only the gap. If the rejected answer falls faster, the loss still improves."
+  - id: dpo-memory
+    kind: basic
+    front: "How do you avoid the reference model in memory during DPO?"
+    back: "Compute its log probabilities for all pairs once and store two numbers per pair."
+  - id: length-bias
+    kind: basic
+    front: "How do you test a DPO model for length bias?"
+    back: "Compare the mean length with the start model, and the win rate among pairs of similar length."
+  - id: dpo-use
+    kind: basic
+    front: "When is DPO the right tool, and when not?"
+    back: "For tone, format, refusals and taste with good pairs. Not for tasks with a check where the policy must find new solutions."
+interview:
+  - id: dpo-versus-ppo
+    level: senior
+    prompt: Explain how DPO relates to RLHF with PPO, and tell me what you lose when you switch.
+    strong:
+      - Derives the implicit reward from the best policy and shows how the normalizer cancels.
+      - Says that DPO has no fresh samples, so it cannot see new faults of the policy.
+      - Knows that both log probabilities can fall and that length is a common side effect.
+      - Gives a case for each method, with the infrastructure cost.
+    weak:
+      - Calls DPO a simpler PPO with the same result.
+      - Has no idea what beta controls.
+    followUps:
+      - Your pairs come from another model family. Does it matter?
+      - How many rounds of refresh would you do before you change the method?

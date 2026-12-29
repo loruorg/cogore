@@ -1,0 +1,252 @@
+id: bandits-and-exploration
+track: rl
+title: Bandits and exploration
+minutes: 17
+depth: core
+summary: Spend trials on uncertain options with a known cost, using epsilon-greedy, UCB, Thompson sampling and contextual bandits.
+requires: [bayes-and-likelihood, variance-and-intervals]
+outcomes:
+  - Compute the regret of an exploration rule and the number of trials that separate two options.
+  - Choose an arm with UCB and Thompson sampling by hand.
+  - Log a contextual bandit so that you can test a new policy offline.
+sections:
+  - title: The problem and its price
+    text: |
+      A bandit is a decision problem with one state. You have $K$ options, called arms. Each pull gives a random reward with an unknown mean $\mu_k$. Pulling a weak arm costs you reward, while skipping a pull costs you information.
+
+      Regret measures the total loss against the best arm $\mu^*$ over $T$ pulls:
+
+      $$R_T = \sum_k (\mu^* - \mu_k)\, \mathbb{E}[N_k]$$
+
+      $N_k$ is the number of pulls of arm $k$. So you only have to count the pulls of weak arms and multiply by their gap. An even split over 4 arms with one arm better by 0.05 loses $0.75 \cdot 0.05 = 0.0375$ per pull, for ever.
+
+      For a fixed Bernoulli bandit with distinct means strictly between 0 and 1, uniformly efficient policies face a logarithmic lower bound on expected regret. For each weak arm the asymptotic benchmark is $\ln T / \mathrm{KL}(\mu_k, \mu^*)$ pulls. This is not a finite-sample guarantee. For pass rates 0.5 and 0.6 the KL is 0.0204 nats, so at $T = 10000$ this is about 450 pulls and 45 lost successes. Close arms are expensive to separate and cheap to confuse.
+  - title: Epsilon-greedy
+    text: |
+      With probability $\epsilon$ pick a random arm. If not, pick the arm with the highest mean so far. Use it as a baseline and record how often the random choice changes the action.
+
+      A constant $\epsilon$ gives regret that grows linearly. With $\epsilon = 0.1$, 10 arms and a gap of 0.2 for all weak arms, the random pulls lose $0.1 \cdot 0.9 \cdot 0.2 = 0.018$ per pull, or 1,800 per 100,000 pulls. If you let $\epsilon$ fall as $1/t$ the cost of random pulls grows with the log. Mistakes on the other pulls can cost more. The right constant depends on the gap that you do not know.
+
+      Its second weakness is blind exploration. It tries an arm that is clearly bad as often as one that is almost the best.
+  - title: UCB, optimism with a count
+    text: |
+      An upper confidence bound adds a bonus to the mean that shrinks with the count:
+
+      $$\text{score}_k = \hat\mu_k + c \sqrt{\frac{2 \ln t}{n_k}}$$
+
+      Try each arm once, then pick the highest score. The arm wins for one of two reasons: it is good, or you know little about it. Either way the pull is useful. The formula with $c = 1$ holds for rewards between 0 and 1. If rewards go from 0 to 100, scale the bonus by 100, or the bonus is too small to cause any exploration.
+
+      With fixed tie breaking, 1,000 parallel requests that use the same scores all pick the same arm. That is a real problem in a service, and the reason that many teams prefer the next method.
+  - title: Thompson sampling, a draw from belief
+    text: |
+      Keep a posterior for each arm. Draw one sample from each posterior, pick the arm with the highest draw, then update. For 0-or-1 rewards the posterior is a Beta distribution: start with Beta(1, 1), add 1 to the first number for a success and to the second for a failure.
+
+      An arm with 8 passes of 10 is Beta(9, 3), with a mean of 0.75 and a standard deviation of 0.12. An arm with 70 of 100 is Beta(71, 31), with 0.70 and 0.045. For example, with draws of 0.66 and 0.72, choose the second arm despite its lower posterior mean. Its chance of selection equals its posterior probability of being best.
+
+      In the test below UCB loses more than plain epsilon-greedy, because $c = 1$ covers the worst case and tries uncertain arms too often over 10,000 pulls. Tune $c$ on a replay before you trust it.
+
+      Independent draws can spread parallel requests across arms. A long delay still leaves the posterior out of date. The weak point is the model: if the reward mean drifts, the posterior becomes too sure. Discount old counts by a factor such as 0.99 per day, so that the effective memory is 100 days.
+    code:
+      lang: python
+      text: |
+        import math
+        import random
+
+        MEANS = [0.50, 0.55, 0.60, 0.45]
+
+        def regret(rule, pulls=10_000, seeds=20):
+            total = 0.0
+            for seed in range(seeds):
+                rng = random.Random(seed)
+                n, wins = [0] * 4, [0] * 4
+                for t in range(1, pulls + 1):
+                    arm = rule(rng, n, wins, t)
+                    n[arm] += 1
+                    wins[arm] += rng.random() < MEANS[arm]
+                    total += max(MEANS) - MEANS[arm]
+            return round(total / seeds, -1)
+
+        def best(scores):
+            return max(range(4), key=scores.__getitem__)
+
+        def greedy(rng, n, wins, t):
+            if rng.random() < 0.1 or 0 in n:
+                return rng.randrange(4)
+            return best([w / k for w, k in zip(wins, n)])
+
+        def ucb(rng, n, wins, t):
+            if 0 in n:
+                return n.index(0)
+            return best([w / k + math.sqrt(2 * math.log(t) / k) for w, k in zip(wins, n)])
+
+        def thompson(rng, n, wins, t):
+            return best([rng.betavariate(w + 1, k - w + 1) for w, k in zip(wins, n)])
+
+        for rule in (greedy, ucb, thompson):
+            print(rule.__name__, regret(rule))
+      output: |
+        greedy 100.0
+        ucb 230.0
+        thompson 80.0
+      caption: Mean regret of 20 runs with 10,000 pulls each.
+  - title: Context, propensities and offline tests
+    text: |
+      In a contextual bandit you see features $x$ before you choose, for example the prompt that a router sends to one of 5 models. A linear or neural model predicts the reward of each arm. Exploration sits on top of the prediction.
+
+      Log four things for each decision: the context, the chosen arm, its probability $p$ under the policy at that time, and the reward. With $p$ you can score a new policy $\pi$ on old logs:
+
+      $$\hat V(\pi) = \frac{1}{n} \sum_i \frac{\pi(a_i \mid x_i)}{p_i}\, r_i$$
+
+      The estimate is unbiased only if $p_i > 0$ wherever $\pi$ acts. An arm that the old policy never tried has no data, and no formula can replace it. Keep a floor on the probabilities, for example 1 percent per arm. With 5 arms and a known winner, the floor sends 4 percent of traffic to the other arms, and it buys an offline test for every later policy. Many teams skip the floor to save this cost, then need weeks of live tests for each change.
+  - title: What it means for training models
+    text: |
+      The same trade appears in reinforcement learning on tasks. You can model task choice as a bandit with learning progress as reward. Training changes future rewards, so the stationary regret bound need not apply. A mix over tasks with a floor of a few percent each stops the trainer from dropping a skill that it may forget.
+
+      Inside the policy, exploration comes from the sampling temperature and the entropy of the model. With a deterministic grader, 8 identical samples give equal rewards. Subtracting the group mean then gives zero reward signal. Other loss terms can still update the policy. Entropy that falls from 0.5 to 0.05 nats per token early in a run is a sign that exploration ended before learning did.
+
+      Do not use a bandit in place of an experiment when you must know the size of an effect. A bandit sends few users to the weak arm, so its estimate of that arm is poor. The reward also drifts by day while the traffic split changes, which biases the plain means. For a launch decision use a fixed split. For a thousand small choices use the bandit.
+worked:
+  problem: |
+    After 1,000 pulls with rewards in [0, 1] you have three arms. For the count comparison, hold the time at 1,000 and keep the means and A count fixed. A has 800 pulls and a mean of 0.62. B has 150 pulls and 0.55. C has 50 pulls and 0.50. Which arm does UCB with $c = 1$ pick, and how many pulls does C need before its bonus is below 0.12 plus the bonus of A?
+  steps:
+    - "$2 \\ln 1000 = 13.82$."
+    - "A: bonus $\\sqrt{13.82/800} = 0.131$, score 0.751."
+    - "B: bonus $\\sqrt{13.82/150} = 0.303$, score 0.853."
+    - "C: bonus $\\sqrt{13.82/50} = 0.526$, score 1.026. UCB picks C."
+    - "C loses to A when its bonus is below $0.131 + 0.12 = 0.251$. That needs more than $2\\ln(1000)/(0.12+\\sqrt{2\\ln(1000)/800})^2 \\approx 218.57$ pulls, if its mean stays at 0.50."
+  answer: UCB picks C, the arm with the lowest mean, because 50 pulls say little. C falls behind A after about 219 pulls in total, 169 more than now.
+exercise:
+  prompt: |
+    You route 200,000 requests per day to one of 4 prompt versions. A thumbs-up arrives for 3 percent of requests, minutes to hours later. The rates differ by about 0.2 points (3.0 against 3.2 percent). Choose a method, say how long it needs, and name what you log.
+  hint: First compute how many requests separate 3.0 from 3.2 percent.
+  solution: |
+    The variance of one request is $0.03 \cdot 0.97 = 0.029$. For a two-sided test at 5 percent with 80 percent power you need about $16 \cdot 0.03/0.002^2 = 120000$ requests per arm. For one planned pairwise comparison in an even four-arm split, collect 480,000 requests, about 2.4 days. Adjust for multiple tests if you compare all pairs.
+
+    Thompson sampling with Beta posteriors fits, because feedback is late and requests are parallel. Update the posteriors in batches, every 10 minutes for example. Put a floor of 5 percent on each arm. At the floor, an arm gets only 10,000 requests per day. Allow 12 days to reach 120,000, plus the feedback delay. This volume alone does not validate a fixed-split test on adaptive data.
+
+    Log the context, the arm, its probability at decision time, the version of the policy, and the reward with its delay. Treat a missing thumbs-up as 0 only after a fixed wait, such as 24 hours. If the team wants a reliable estimate of the gain, use an even split of two versions for that question.
+questions:
+  - id: epsilon-regret
+    kind: number
+    prompt: Epsilon-greedy uses epsilon 0.05 with 5 arms. Each weak arm is 0.1 worse than the best. The best arm is already known to the rule. How much reward does exploration cost over 50,000 pulls?
+    answer: 200
+    tolerance: 0.01
+    check: 50000 * 0.05 * 4 / 5 * 0.1
+    difficulty: 2
+    why: 5 percent of pulls are random and 4 of 5 random pulls hit a weak arm. That is 2,000 weak pulls with a loss of 0.1. If you forget that a random pull can hit the best arm you get 250.
+  - id: ucb-score
+    kind: number
+    prompt: At t = 400 an arm has 25 pulls and a mean of 0.40. What is its UCB score with the bonus sqrt(2 ln t / n)?
+    answer: 1.092
+    tolerance: 0.01
+    check: 0.40 + sqrt(2 * ln(400) / 25)
+    difficulty: 2
+    why: $2 \ln 400 = 11.98$, divided by 25 is 0.479, and the root is 0.692. A score above 1 is normal for an arm with few pulls. It only means that nothing is ruled out.
+  - id: parallel-traffic
+    kind: choice
+    prompt: A service sends 2,000 requests per second, and rewards arrive after 10 minutes. All requests use the same UCB scores between updates. Traffic jumps from one arm to another in waves. What is the cause and the fix?
+    choices:
+      - The bonus is too small, so raise c until the waves stop
+      - Rewards are noisy, so average them over a longer window
+      - The rule is deterministic, so use Thompson sampling
+      - The arms drift, so discount the old counts faster
+    answer: 2
+    difficulty: 2
+    why: Between two updates nothing changes, so all requests get the same winner. A random draw from the posterior spreads them. A larger bonus can change which arm wins, but that arm still gets every request.
+  - id: beta-update
+    kind: number
+    figure:
+      kind: share
+    prompt: An arm starts with a Beta(1, 1) belief and then has 12 successes and 6 failures. What is the posterior mean?
+    answer: 0.65
+    tolerance: 0.005
+    check: 13 / 20
+    difficulty: 2
+    why: The posterior is Beta(13, 7), so the mean is 13/20. The plain rate is 0.667. The start belief pulls it a little toward 0.5.
+  - id: no-overlap
+    kind: choice
+    prompt: The old router always sent code questions to model A. You want to know from the logs how model B would do on code. What is true?
+    choices:
+      - The logs cannot answer it, because B has probability 0 on code
+      - Inverse propensity weighting gives an unbiased but noisy answer
+      - The result of B on other questions gives an unbiased answer
+      - A doubly robust estimate answers it, because it does not need propensities
+    answer: 0
+    difficulty: 2
+    why: With no support there is no data to weigh. A doubly robust estimate falls back on its reward model there, which is a guess for B on code. You need a small amount of live exploration.
+  - id: bandit-or-test
+    kind: choice
+    prompt: The company must decide if a new model, which costs 30 percent more, goes to all users. The board wants the size of the quality gain. How do you run it?
+    choices:
+      - Thompson sampling, because it loses the least quality during the test
+      - Epsilon-greedy with 10 percent, because it keeps a control group of 5 percent
+      - UCB, because it gives a confidence bound for each arm
+      - A fixed even split with a sample size computed before the start
+    answer: 3
+    difficulty: 3
+    why: The decision needs an estimate of a difference with an error, and a fixed even split is efficient for similar arm variances and costs. A bandit starves one arm, and its shifting split mixes with changes over time. The bound inside UCB is a tool for choosing and not a valid interval for a report.
+  - id: propensity-floor
+    kind: choice
+    prompt: A contextual router has 8 arms. The product owner wants to remove the 1 percent floor per arm, because it costs about 0.3 percent of successes. Without the floor some proposed actions get zero probability. Four new policies per month need offline evaluation. What do you advise?
+    choices:
+      - Remove it, because the model already predicts the reward of each arm
+      - Keep it, because it pays for offline tests of new policies
+      - Remove it, and run one large exploration week each year
+      - Raise it to 12.5 percent, because uniform data gives the best estimates
+    answer: 1
+    difficulty: 3
+    why: A zero probability prevents an unbiased comparison for policies that use that action. A yearly sample can miss drift. Uniform traffic costs more and can increase variance for a policy close to the current router.
+  - id: collapsed-samples
+    kind: choice
+    prompt: In a run that subtracts the group mean from each reward, with 8 samples per prompt, entropy falls to 0.03 nats per token after 200 steps, and 70 percent of prompts give 8 equal rewards. What does the exploration view say?
+    choices:
+      - The policy is optimal on 70 percent of the prompts
+      - The reward function is broken on 70 percent of the prompts
+      - Equal rewards carry no signal, so change tasks or variety
+      - More samples per prompt always fix this at the same total cost
+    answer: 2
+    difficulty: 3
+    why: Without different outcomes no action is preferred over another. Equal rewards can be all 0 or all 1, so optimality does not follow. More samples of an almost deterministic policy repeat the same answer.
+cards:
+  - id: regret
+    kind: basic
+    front: "Define regret for a bandit."
+    back: "The sum over weak arms of the gap to the best arm times the expected number of pulls."
+  - id: ucb
+    kind: cloze
+    front: "UCB picks the arm with the highest {{mean plus the square root of 2 ln t / n}} for rewards between 0 and 1."
+  - id: thompson
+    kind: basic
+    front: "One step of Thompson sampling?"
+    back: "Draw one value from the posterior of each arm. Pull the arm with the highest draw. Update its posterior."
+  - id: delayed
+    kind: basic
+    front: "How can Thompson sampling help with delayed feedback?"
+    back: "Its choice is random, so parallel requests spread over arms. With fixed scores and tie breaking, UCB sends them to one arm until the next update."
+  - id: log-four
+    kind: cloze
+    front: "For offline tests of a policy log the context, the action, {{the probability of the action at decision time}} and the reward."
+  - id: constant-epsilon
+    kind: basic
+    front: "How does regret grow with constant epsilon and a fixed positive gap?"
+    back: "Linearly in T: $\\epsilon \\cdot$ mean gap per random pull. For fixed, separated Bernoulli arms, UCB regret can grow with $\\ln T$."
+  - id: bandit-not-test
+    kind: basic
+    front: "When do you use a fixed split and not a bandit?"
+    back: "When you need the size of the effect with a valid interval, for example for a launch or a price."
+interview:
+  - id: model-router
+    level: staff
+    prompt: Design the exploration for a router that sends each request to one of 6 models with different prices.
+    strong:
+      - Defines a reward that joins quality and price, and says how quality is measured and how late it arrives.
+      - Starts with a contextual model plus a randomized rule and a probability floor, and states what the floor costs.
+      - Logs propensities and uses them to test new routers offline before live traffic.
+      - Handles drift when a provider changes a model, for example with discounted counts and an alarm.
+      - Keeps a fixed holdout that measures the gain of the router itself.
+    weak:
+      - Picks an algorithm before the reward is defined.
+      - Has no answer for a new model with no data.
+    followUps:
+      - Quality labels exist for only 2 percent of requests. What changes?
+      - One model becomes 5 percent worse overnight. How long until you see it?

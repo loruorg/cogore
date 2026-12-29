@@ -1,0 +1,270 @@
+id: sliding-window-cache-reuse
+track: inference
+title: Prefix reuse with sliding windows
+minutes: 19
+depth: frontier
+summary: Reuse prefixes in models that mix global and windowed layers, with saved window states, exact replay or a bounded replay that needs an error test.
+requires: [paged-and-prefix-caches]
+outcomes:
+  - Compute the size of global blocks and of a window state, and the cut points that are worth saving.
+  - Compute the replay length that rebuilds a window state exactly.
+  - Choose between snapshot, exact replay and bounded replay, and test the error of the last one.
+sections:
+  - title: Blocks that grow and states that slide
+    text: |
+      Many models give most layers a window: a token attends only to itself and the $W-1$ tokens before it. A few global layers see everything. For example, put a global layer after every 5 windowed layers and use a window of 1,024.
+
+      Take 48 layers, 8 global and 40 windowed, with $W = 1{,}024$ and 4,096 bytes per layer and token. The two kinds behave differently in memory.
+
+      | Part | Size | At 100,000 tokens |
+      |---|---|---|
+      | Global layers | 32,768 bytes per token | 3.28 GB |
+      | Windowed layers | 168 MB per sequence | 168 MB |
+      | The same model with 48 global layers | 196,608 bytes per token | 19.7 GB |
+
+      Only the windowed part stops growing. At 100,000 tokens, a single read of all active KV data costs about 3.45 GB instead of 19.66 GB. The ratio is 5.7. The time also depends on the kernel.
+
+      A hit can end at any full block in the global list. The windowed layers keep only the current state as the window slides. After token 100,000 the server has the window from 98,977 to 100,000. The window that ended at token 60,000 is overwritten.
+  - title: What a hit needs
+    text: |
+      To continue after token $C$, the next token needs two things: the global blocks from 1 through $C$, and for each windowed layer the last $W-1$ entries before the cut. Entries before the window are not needed, so a hit with holes in the old part of the windowed layers is still a full hit.
+
+      For a policy that uses saved states only, search in two steps. First find the longest match $C_1$ in the global blocks. Then find the largest cut $C \le C_1$ with a complete window state. The hit is $C$. If the global part matches 90,000 tokens and the only window state ends at 30,000, the server computes 60,000 tokens again.
+
+      If you keep every block of the windowed layers, you pay $40 \times 4{,}096 = 163{,}840$ bytes per token. That is 5 times the global part, and the memory gain of the window is gone for stored prefixes.
+
+      Snapshots at chosen cuts are cheaper. Save $W$ entries per layer for a full ring, even though the next query needs only $W-1$. One snapshot has 168 MB, as much as 5,120 tokens of global blocks. For a session of 100,000 tokens that is 5 percent more. For a prompt of 2,000 tokens it is 2.56 times the global part. So save snapshots where the next request will really cut:
+
+      - At the end of each finished turn, because the next turn continues there. Keep the last one or two per session.
+      - At the end of a shared system prompt with tools, because many requests fork there.
+      - For edits, measure the cuts first. At one snapshot per 256 tokens, each snapshot costs as much as 20 global blocks.
+  - title: Replay that is exact
+    text: |
+      Consider a causal decoder with only windowed and global attention. All other operations act on one position at a time. Replay $R$ tokens ending at the cut, at their original positions. At every global layer, compute each query from the replay and read the original keys and values with the original causal mask. This requires support for read-only access during replay.
+
+      Follow the dependence from the top. The last windowed layer needs correct inputs at $W-1$ positions. Each lower windowed layer extends this range by $W-1$ positions. A global layer with saved keys and values needs only the query at the current position. With $n$ windowed layers, this many tokens suffice to rebuild the entries needed for continuation, apart from numerical rounding
+
+      $$R \ge n\,(W-1)$$
+
+      | Model | Exact replay | Time at 45,000 tokens/s |
+      |---|---|---|
+      | 12 windowed layers, window 128 | 1,524 tokens | 34 ms |
+      | 40 windowed layers, window 1,024 | 40,920 tokens | 0.91 s |
+      | 30 windowed layers, window 4,096 | 122,850 tokens | 2.7 s |
+
+      The table assumes a constant effective rate including global reads. Measure that rate at the actual depth. If the cut is before token $R$, start at the first token.
+
+      During the replay do not write the global blocks again. The replayed tokens can have wrong values in the first positions, and the stored blocks are correct.
+  - title: Bounded replay
+    text: |
+      A bounded replay runs only the last $W$ tokens before the cut. A windowed layer sees only the replayed tokens. Global layers still read the full causal prefix. At 45,000 tokens/s, replay of 1,024 tokens takes about 23 ms. The token count stays fixed. Time can rise with depth because the global reads grow.
+
+      For a deep cut, the first replayed token lacks 1,023 earlier positions. The last token sees its full window, but some inputs can already be wrong. The first windowed layer computes exact keys under the assumptions above. Higher layers can have errors. After $W-1$ new tokens, none of the replayed entries is needed directly. New entries can still carry the error.
+
+      The code measures the error in a small random model with 6 windowed layers and a window of 16. Each row is a replay length, each column a layer. Each error is the norm of the key difference divided by the norm of the full-run keys. In the last layer it falls from 0.49 at 16 tokens to 0.013 at 48, and the error rounds to zero in all layers at 90. The numbers belong to this toy. A trained model can be better or worse, so measure yours.
+
+      The approximation can also leak into the store. The new tokens after the cut run on an approximate state, so their global blocks are not exact either. If you save them under the normal key, the next turn builds on them, and the error can add up over 50 turns. Mark such blocks, or save them only after a run with an exact state.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        LAYERS, WINDOW, WIDTH = 6, 16, 32
+        rng = np.random.RandomState(0)
+        maps = rng.randn(LAYERS, 4, WIDTH, WIDTH) / np.sqrt(WIDTH)
+        text = rng.randn(400, WIDTH)
+
+        def window_state(x):
+            """Keys of each layer at the last WINDOW - 1 positions."""
+            spot, state = np.arange(len(x)), []
+            hidden = (spot[:, None] - spot >= WINDOW) | (spot[:, None] < spot)
+            for q, k, v, out in maps:
+                keys = x @ k
+                state.append(keys[1 - WINDOW:])
+                score = np.where(hidden, -np.inf, x @ q @ keys.T / np.sqrt(WIDTH))
+                share = np.exp(score - score.max(1, keepdims=True))
+                share /= share.sum(1, keepdims=True)
+                x = x + 0.5 * share @ (x @ v) @ out
+            return state
+
+        exact = window_state(text)
+        for replay in (16, 32, 48, 64, 90):
+            rough = window_state(text[-replay:])
+            error = [np.linalg.norm(a - b) / np.linalg.norm(b) for a, b in zip(rough, exact)]
+            print(replay, *(f"{e:.3f}" for e in error))
+      output: |
+        16 0.000 0.170 0.281 0.404 0.512 0.489
+        32 0.000 0.000 0.015 0.042 0.086 0.204
+        48 0.000 0.000 0.000 0.003 0.004 0.013
+        64 0.000 0.000 0.000 0.000 0.000 0.002
+        90 0.000 0.000 0.000 0.000 0.000 0.000
+      caption: Relative error of the window state per layer, for replays of 16 to 90 tokens
+  - title: Test the error and choose
+    text: |
+      For example, take 1,000 representative cuts. Feed the same continuation to the exact and replayed states. Use the same positions and masks.
+
+      1. Compare the next-token distributions with KL divergence at the positions 1, 10, 100 and $W$ after the cut. Check if the error persists or grows.
+      2. Compare with the noise that the server has anyway, for example the same prompt in two batch sizes. Set acceptance limits for quality and tail errors before the test. Small mean divergence alone cannot establish quality.
+      3. Test tasks that depend on exact near text: copy a long number, continue indented code, close brackets. Also test many turns with free generation.
+      4. If the error is too large, double the replay length and test again. Measure the extra latency at each depth.
+
+      Repeat the tests for each model and cache format. A test on 1,000 cuts cannot rule out rare errors.
+
+      Compare all available options. A snapshot of 168 MB at 25 GB/s takes 7 ms. If none exists and $n(W-1)$ is below a few thousand tokens, replay exactly. If the exact replay is too long, use a bounded one that passed the test. If your product forbids any error, fall back to an earlier exact cut and pay for the tokens after it.
+
+      A ring buffer with exactly $W$ places loses old entries when draft tokens are written and then rejected. Give it room for the longest draft too. If the hit covers the whole prompt and you did not save the last logits, leave the last prompt token for the model to compute.
+worked:
+  problem: |
+    A model has 36 layers: 6 global, 30 windowed with $W = 512$. Each layer stores 3,072 bytes per token. A session of 80,000 tokens returns. The global blocks are all present, but no window state exists. The next turn adds new tokens. Assume 60,000 tokens/s for all prefill and replay work, including global reads. Host reads run at 25 GB/s. Save 512 entries per layer. The budget for exact recovery is 50 ms on most returns and 300 ms on rare misses. Compare four ways to continue: a full prefill, an exact replay, a bounded replay of one window, and a snapshot if one had been saved. Is a snapshot per session worth its memory?
+  steps:
+    - "Full prefill: $80{,}000 / 60{,}000 = 1.33$ s."
+    - "Exact replay: $30 \\times 511 = 15{,}330$ tokens, or 256 ms."
+    - "Bounded replay: 512 tokens, or 8.5 ms, with an error to test."
+    - "Snapshot: $30 \\times 512 \\times 3{,}072 = 47.2$ MB. At 25 GB/s it loads in 1.9 ms and is exact."
+    - "Global blocks of the session: $80{,}000 \\times 6 \\times 3{,}072 = 1.47$ GB. The snapshot adds 3.2 percent."
+  answer: Replace the last snapshot at each turn. One snapshot adds 3.2 percent to the global KV bytes and saves about 254 ms over exact replay. Exact replay fits the 300 ms limit on rare misses. The 8.5 ms approximation does not meet the exactness requirement.
+exercise:
+  prompt: |
+    An agent service runs a model with 54 layers, of which 9 are global and 45 have a window of 1,024. The engine reports a hit ratio of about 98 percent in the global blocks. Yet the prefill load is about 6 times higher than planned. The trace shows that agents append 1,500 tokens per call to a context of 70,000, and that every tenth call hits 0 usable tokens. Other calls reuse all 70,000. The engine requires a saved window state. All layers have equal bytes per token. Between calls, a tool runs for up to 10 minutes. Global blocks go to host memory. Window states stay on the GPU until their memory is needed. Explain the numbers and fix it. The prefill rate is 45,000 tokens/s.
+  hint: What does the server compute when the global match is long and the window state is gone?
+  solution: |
+    In the current engine, the hit is the largest cut where both parts exist. After a long tool call the window state was evicted, so the hit is 0, although all global blocks match. The reported ratio counts only the global part.
+
+    The mean work per call is $0.9 \times 1{,}500 + 0.1 \times 71{,}500 = 8{,}500$ tokens. The plan was 1,500. That is 5.7 times the plan. The global match is $70{,}000/71{,}500 = 97.9$ percent. Actual reuse is only $1-8{,}500/71{,}500 = 88.1$ percent.
+
+    First fix: copy the window state to host memory at the end of each call, together with the last global blocks. Its size is $45 \times 1{,}024$ entries per sequence, the same as $45 \times 1{,}024 / 9 = 5{,}120$ tokens of global blocks, or 7 percent of the session. Evict both parts together.
+
+    Second: add a fallback. The exact replay needs $45 \times 1{,}023 = 46{,}035$ tokens, about 1 s, compared with 1.6 s for the full prompt. At the assumed rate, a bounded replay of 1,024 tokens costs 23 ms. Use it only after the test of the error, and mark the blocks that follow.
+
+    Third: report the hit that the engine really uses, tokens not computed over prompt tokens. The global match alone is not a hit ratio.
+questions:
+  - id: exact-length
+    kind: number
+    prompt: A model has 20 layers with a window of 256 tokens and 10 global layers. The engine reads exact global keys and values at the original positions. Other operations act on single positions. For a long prefix, what replay length does the dependency bound give for exact continuation?
+    answer: 5100
+    unit: tokens
+    tolerance: 0.0001
+    check: 20 * (256 - 1)
+    difficulty: 2
+    why: "Each windowed layer needs $W-1 = 255$ more positions below it. The global layers read exact stored keys and values. A replay of only 256 tokens can leave errors in higher layers."
+  - id: snapshot-size
+    kind: number
+    prompt: A model has 32 windowed layers with a window of 2,048 tokens and 2,048 bytes per layer and token. How many decimal MB does a snapshot with all 2,048 entries per layer use?
+    answer: 134.2
+    unit: MB
+    tolerance: 0.01
+    check: 32 * 2048 * 2048 / 1e6
+    difficulty: 1
+    why: The state has one entry per layer for each token of the window. It does not depend on the length of the context.
+  - id: combined-hit
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "A 66,000-token prompt matches 64,000 cached global tokens. Window states exist at 12,000, 48,000 and 65,500. Which plan recomputes the fewest tokens without a missing state?"
+    choices:
+      - "A · 2000 tokens"
+      - "B · 500 tokens"
+      - "C · 54000 tokens"
+      - "D · 18000 tokens"
+    answer: 3
+    difficulty: 2
+    why: "The latest usable state is at 48,000. The one at 65,500 exceeds the global match. Subtract 48,000 from 66,000 to get 18,000."
+  - id: replay-writes
+    kind: choice
+    prompt: A bounded replay recomputes the last 1,024 tokens before the cut. A global layer follows several windowed layers. The engine writes the new global keys and values of these tokens over the stored blocks. What goes wrong?
+    choices:
+      - Nothing, because the replay computes the same tokens at the same positions
+      - Approximate values can replace exact global entries
+      - The blocks are written twice, so their reference counts are wrong
+      - The hash of the blocks changes, so the prefix is never found again
+    answer: 1
+    difficulty: 2
+    why: "The first replayed tokens lack most of their window, so their hidden states are off, and the global layers would store the error. The token IDs and cache settings have not changed, so the lookup key cannot detect this error."
+  - id: where-to-save
+    kind: choice
+    prompt: A chat service has contexts of 30,000 tokens. A window state is as large as 5,000 tokens of global blocks. Users continue at the end of the last answer in 96 percent of the cases and edit an older message in 4 percent. The budget is 20 percent extra memory. No replay is available. Which policy covers the most returns within budget?
+    choices:
+      - A state at each block, because an edit can cut anywhere
+      - A state at the end of each turn, all kept for the life of the chat
+      - A state at the end of the last turn, and recompute for edits
+      - No state, because the global blocks cover most of the memory
+    answer: 2
+    difficulty: 3
+    why: "The last turn covers 96 percent of the returns for 17 percent more memory. Even two states cost 33 percent. Older states can help at most 4 percent of returns. With no state, every return computes the full context."
+  - id: choose-replay
+    kind: choice
+    prompt: A code assistant uses a model with 14 windowed layers and a window of 128. Its window state is missing in 5 percent of the returns. A bounded replay of 128 tokens takes 3 ms and shows small errors in the test. The prefix has 30,000 tokens. Exact global KV is available. Replay and prefill run at 45,000 tokens/s. Recovery must be exact and take less than 50 ms. What do you use?
+    choices:
+      - An exact replay of 1,778 tokens, which takes 40 ms
+      - The bounded replay, because it is 13 times faster
+      - A full prefill, because code allows no error
+      - A replay of 256 tokens, because it halves the error
+    answer: 0
+    difficulty: 3
+    why: "The exact replay needs $14 \\times 127 = 1{,}778$ tokens. That fits in 50 ms. A full prefill takes 667 ms. Doubling an approximate replay gives no guarantee of exactness."
+  - id: error-fades
+    kind: choice
+    prompt: After a bounded replay, the KL divergence against the exact state is 0.02 nats at the first new token and near the normal noise after one window of new tokens. The team saves all new global blocks under the normal keys. After 40 turns with a replay each, answers get worse. Why?
+    choices:
+      - The window state gets larger with each turn
+      - The replay runs over more tokens in each turn
+      - The noise of the server adds up over 40 turns in every model
+      - Later turns can reuse errors in global blocks
+    answer: 3
+    difficulty: 3
+    why: "The windowed entries leave the window, but the global blocks of the first new tokens can remain in the prefix and carry the error. Each replay adds more such blocks. Rebuild from a verified prefix and isolate approximate writes. A later exact window alone cannot repair old global entries."
+  - id: ring-size
+    kind: choice
+    prompt: A windowed layer keeps its last 1,024 entries in a ring of 1,024 places. The engine writes 4 draft tokens to the ring before it verifies them. It has no backup. When drafts are rejected, the next tokens are sometimes wrong. What is the fault?
+    choices:
+      - The rejected tokens count toward the length limit of the request
+      - The engine used different draft and target windows
+      - Draft writes replaced entries needed after rejection
+      - The verification must run the global layers a second time
+    answer: 2
+    difficulty: 2
+    why: "Four writes replace the four oldest entries. After a rejection the window moves back, and these entries are gone. Reserve 4 extra places or stage the drafts separately. The number of updates to the sequence length cannot restore overwritten entries."
+cards:
+  - id: exact-replay
+    kind: cloze
+    front: "With $n$ causal windowed layers of width $W$ and read-only exact global KV, replay of {{$n(W-1)$}} tokens suffices for exact continuation at the original positions."
+  - id: hit-rule
+    kind: basic
+    front: "What is the prefix hit in a model with global and windowed layers?"
+    back: "The largest cut where all global blocks before it and the window state at it exist, or can be rebuilt."
+  - id: bounded-replay
+    kind: basic
+    front: "What does a bounded replay do, and what does it cost?"
+    back: "Replay the last window with exact global KV. The number of queries is fixed. Global reads can grow with depth. Higher layers can have errors."
+  - id: save-cuts
+    kind: basic
+    front: "Where do you save window states?"
+    back: "At the end of the last turn and at the end of shared system prompts. Compare the cost of more snapshots with the frequency of edits."
+  - id: no-overwrite
+    kind: basic
+    front: "Name two rules for the global blocks around a bounded replay."
+    back: "Never write the replayed tokens over stored blocks. Mark the new blocks after the cut, because they were computed from an approximate state."
+  - id: ring-room
+    kind: cloze
+    front: "A ring buffer for a windowed layer can reserve {{the window plus the longest draft}} places to keep unverified writes from overwriting old entries."
+  - id: replay-test
+    kind: basic
+    front: "How do you accept a bounded replay?"
+    back: "KL against the exact state at several distances after 1,000 real cuts, compared with normal batch noise, plus tasks that copy or continue near text."
+interview:
+  - id: window-model-hit-ratio
+    level: staff
+    prompt: We move from a model with only global attention to one with 80 percent windowed layers. What happens to our prefix cache?
+    strong:
+      - Says that running memory falls and that a hit now needs a window state at the cut.
+      - Computes the state size and compares it with the global blocks per session.
+      - Places snapshots at the ends of turns and at shared prompts, and accounts for cuts where only global blocks remain.
+      - Derives the replay bound and states its assumptions. Tests approximation over many turns and separates approximate writes.
+      - Warns that a hit ratio of global blocks alone is misleading.
+    weak:
+      - Expects the same hit ratio because the hashes are the same.
+      - Accepts an approximate state with no test.
+    followUps:
+      - Users can edit any old message. How does your design change?
+      - Half of the windowed layers become recurrent layers with a fixed state. What is different?

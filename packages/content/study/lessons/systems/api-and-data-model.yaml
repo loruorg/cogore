@@ -1,0 +1,230 @@
+id: api-and-data-model
+track: systems
+title: Design an API and its data model
+minutes: 21
+depth: core
+summary: Give a repair crew an API that can recover a lost reply, page through new reports and detect conflicting edits.
+requires: [requirements-to-numbers]
+outcomes:
+  - Derive keys and indexes from the calls a client makes.
+  - Define which requests a phone can repeat after a timeout.
+  - Use a cursor for a live list and a version check for an edit.
+sections:
+  - title: Follow a report from the phone to the crew
+    text: |
+      A technician reports a broken lift. The phone sends `POST /v1/reports`. The server inserts report 81 and sends the new ID. The phone enters a tunnel before the reply arrives. It repeats the call and gets report 82. Two crews now have the same job. A unique row ID prevented a duplicate ID. It allowed two rows for one action.
+
+      Suppose a fleet imports 100 fault reports/s from offline devices for an hour. The first reply goes missing after 2% of commits. One blind retry per lost reply adds 2 reports/s, or 7,200 that hour. Checking for matching text can suppress a second real fault on the same lift.
+
+      Define the four operations before choosing tables. Use the same report ID in all responses.
+
+      | Request | Input | Success |
+      |---|---|---|
+      | `POST /v1/reports` | Asset ID, fault, fault time, submission key | 201 and a report ID |
+      | `GET /v1/reports/81` | Report ID | 200, current report and entity tag |
+      | `GET /v1/depots/5/reports` | Optional cursor | 200, up to 25 summaries and a next cursor if more exist |
+      | `PATCH /v1/reports/81` | Crew ID and expected tag | 200, updated report and new tag |
+  - title: Put the access rules in the keys
+    text: |
+      A workspace owns depots, assets and crews. Give each report a permanent ID. The numeric IDs in the requests stand for full IDs. Use `(workspace_id, report_id)` as its primary key. Derive the workspace from the signed-in membership on every call. Check that the caller can use the depot. A composite foreign key to `(workspace_id, asset_id)` keeps a report from pointing to another workspace's asset. Apply the same rule to crew IDs.
+
+      Record the depot responsible at the time of the fault. A different depot can take over maintenance. A join to the current depot would move old reports between lists. Use the asset history to check the depot for a late report. Set `created_at` at the server. Require a non-null value and keep it fixed. Store the fault time separately. An offline phone can report yesterday's fault today.
+
+      Index the list by `(workspace_id, depot_id, created_at DESC, report_id DESC)`. The first two fields select a range. The next two put that range in display order. At 400 list calls/s, a 25-row page with 320 bytes per summary sends 3.2 MB/s. Putting a 2 MB photo on each row would add 20 GB/s. Return a photo ID and check access again on download.
+  - title: Resume after the last row the user saw
+    text: |
+      Suppose the first page shows IDs 90, 89 and 88, newest first. A new row 91 arrives. A query that skips three rows now starts at 88. Deleting 90 instead would skip 87. Offset also costs time on deep pages. With 25 rows per page, page 4,001 can require a walk past 100,000 entries before the first result.
+
+      Give the phone an opaque cursor built from the last displayed pair of time and ID. Preserve the database precision. If the last row has time 12.345600 s, rounding down to 12.345 s skips a row at 12.345200 s. Bind the cursor to the workspace, depot, filters and order. Check that scope on the next call. For descending order, seek strictly below the pair. A test on time alone loses other reports at the same time.
+
+      Fetch 26 rows. Show 25 and use row 26 only to decide whether another page exists. The cursor for the next call comes from row 25. This is a live list. A later commit that sorts above the cursor waits for a refresh. For an exact export, freeze a snapshot or materialize its rows with their versions.
+
+      In the board exercise "Page 5,000", compare the number of index entries each plan visits to return 50 rows. Check the result against the 100 ms target.
+    code:
+      lang: sql
+      caption: Bind the last two parameters from the checked cursor. Omit the pair comparison on the first page.
+      text: |
+        SELECT report_id, created_at, status, asset_id
+        FROM reports
+        WHERE workspace_id = $1 AND depot_id = $2
+          AND (created_at, report_id) < ($3, $4)
+        ORDER BY created_at DESC, report_id DESC
+        LIMIT 26
+  - title: Give each submission an identity
+    text: |
+      Before the first send, save the request and a new idempotency key on the phone. Keep both through restarts. Reuse the key for that submission only. On the server, make the key unique within the workspace, caller and operation. Store a fingerprint of the validated input, including the asset and the API version.
+
+      In one transaction, claim the unique key, insert the report and store its ID and response status with the key. Commit before returning 201. For example, use `INSERT ... ON CONFLICT DO NOTHING RETURNING 1` for the claim in PostgreSQL at Read Committed. If another transaction holds the key, the insert can wait. Set a lock timeout within the request deadline. Roll back on timeout and retry with the same key.
+
+      If the first transaction rolls back, the second can claim the key. If the first commits, the competing insert returns no row. Use a separate `SELECT` in that transaction. Its new snapshot can see the winning commit even if the insert's snapshot could not. Check access before returning the result. Reject different input under the same key with a conflict.
+
+      For example, allow 40 ms for a create, including the phone's network delay. If the service commits but loses the reply, the phone retries at 250 ms. A 30 ms round trip to recover the result gives 280 ms in all. Test a timeout before commit too. Count the reports and compare the IDs from simultaneous sends.
+
+      Retry a GET after a temporary failure within its deadline. A retry can return newer data. For a create, repeat the same key and body after a lost reply or a temporary failure. For example, allow two retries with a random delay and respect the server's retry interval. Correct invalid data before a new submission. After the key expires, look up the original submission by a retained client ID. If no record can settle the outcome, ask the dispatcher to check before submitting again.
+  - title: Keep edits separate from retries
+    text: |
+      Two dispatchers fetch report 81 at revision 7. Return a strong entity tag for that representation. Require `If-Match` on assignment. Update the row only where its workspace, ID and revision match and its state permits assignment. Increment the revision in that update. The first assignment returns revision 8. The other caller gets 412 for a stale tag and must read again. If the first reply vanished, read the current assignment before deciding to act again.
+
+      Version the public format separately. Adding an optional photo count can stay in v1 if readers ignore unknown fields. Changing seconds to milliseconds under the same name makes an old client wrong by a factor of 1,000. Add a field with units or introduce v2. Keep retry records readable for the full retry window across a release.
+
+      Size the retry window from the time between the first send and the last possible retry. Suppose imports sustain 100 creates/s. At 200 bytes per key, 48 hours need 3.456 GB before indexes. At an example USD 0.20 per GB per month, that costs about USD 0.69 per month. Seven days cost about USD 2.42. A retry exactly seven days later can already miss that record.
+
+      For a fixed offline limit, keep keys past the limit and allow time for the retry queue to drain. If phones can stay offline for months, consider a permanent unique submission ID on each report. It reduces the need for a separate replay table if the API can rebuild the result. Deleting the report then removes the guard. Reserve deleted IDs through the last permitted retry or require manual reconciliation.
+worked:
+  problem: |
+    A depot has 2,000,000 reports. A phone has the cursor from page 2,000 and wants the next 40 rows. Assume a database with 4 vCPUs, 16 GiB of RAM and network SSD storage. A scan spends 2 microseconds per qualifying entry on cached pages. The cursor seek costs 3 ms for an uncached leaf. Both plans need 18 ms more to fetch and send the rows. Ignore lookahead. Which plan fits a 100 ms limit?
+  steps:
+    - The offset skips 2,000 times 40 = 80,000 rows.
+    - The scan visits 80,040 entries. At 2 microseconds each that takes 160.08 ms.
+    - Add 18 ms for a total of 178.08 ms, even without a separate seek charge.
+    - With a cursor, 40 visits take 0.08 ms. Add 3 ms and 18 ms for 21.08 ms.
+  answer: The cursor fits if the phone already has the previous boundary. For a direct jump to page 2,001, supply a saved boundary or change the navigation.
+exercise:
+  prompt: |
+    Your test sends the same create twice at once. The first transaction commits, then the process stops before sending the reply. The second call reaches a new process. Specify what must be on disk. Add tests for a changed asset ID and for a caller whose depot access was revoked.
+  hint: A process can lose its in-memory map after the report exists.
+  solution: |
+    Persist one report and one scoped key with the input fingerprint, response status and report ID in the same commit. The second process looks up the committed key. With the same input and current access, it returns the saved ID. Assert that there is one report.
+
+    Change the asset to another permitted asset. The key now has a different fingerprint. Expect a conflict and no insert. Revoke access and repeat the original call. Expect an access error without the saved report details. A replay must pass the current permission check.
+questions:
+  - id: missing-reply
+    kind: choice
+    prompt: A phone loses a create reply and restarts five minutes later. The server keeps idempotency keys for a day. What should the phone send to recover the result?
+    choices:
+      - A new key with the same asset and description
+      - A search for reports created in the last five minutes
+      - The saved submission key with the original request body
+      - The same key with the current time added to the input
+    answer: 2
+    difficulty: 2
+    why: The saved pair identifies the submission. A search by time can match another fault. Changed input can conflict with the saved fingerprint.
+  - id: retained
+    kind: number
+    prompt: A service accepts 250 distinct creates/s for 72 hours. Each key record takes 160 bytes. How many decimal GB of records accumulate before cleanup, with one copy and no indexes?
+    answer: 10.368
+    unit: GB
+    tolerance: 0.001
+    check: 250 * 72 * 3600 * 160 / 1e9
+    difficulty: 2
+    why: Multiply 64.8 million distinct creates by 160 bytes. Repeated attempts with the same key do not need additional records.
+  - id: same-time
+    kind: choice
+    prompt: Sort by time then ID, both descending. Page one ends at time 17 and ID 42. The next three pairs are (17,41), (17,40), (16,99). Which condition resumes without a gap or repeat?
+    choices:
+      - Time below 17, or time 17 and ID below 42
+      - Time at most 17 and ID strictly below 42
+      - Time strictly below 17, with any report ID
+      - Time below 17, or time 17 and ID at most 42
+    answer: 0
+    difficulty: 3
+    why: Compare IDs only when times tie. Applying the ID limit to every older row loses (16,99). An inclusive pair returns (17,42) twice.
+  - id: page-boundary
+    kind: number
+    prompt: A query skips to page 801 at 30 rows per page, counting from page 1. It also fetches one lookahead row. How many index entries does a sequential walk visit through that row if all entries qualify?
+    answer: 24031
+    unit: entries
+    tolerance: 0
+    check: (801 - 1) * 30 + 30 + 1
+    difficulty: 2
+    why: Skip 24,000 and fetch 31. The lookahead costs a visit even though the user sees only 30.
+  - id: checks
+    kind: multi
+    prompt: A retry matches the saved key. Which checks must pass before the service returns a saved report ID?
+    choices:
+      - The report still has its initial revision
+      - The caller still has access to the report
+      - The retry reaches the same API process
+      - The authenticated caller and operation match the scope
+      - The validated input matches the saved fingerprint
+    answers: [1, 3, 4]
+    difficulty: 3
+    why: The result belongs to one operation and remains subject to access checks. A later crew assignment can change the row revision without changing the create result.
+  - id: first-submit
+    kind: order
+    prompt: Order the first successful create. The transaction claims the key before it generates the report ID.
+    items:
+      - Save the key and body on the phone
+      - Send that saved submission
+      - Claim the key inside a new transaction
+      - Insert the report and record its ID against the claim
+      - Commit the transaction
+      - Send the success response
+    difficulty: 2
+    why: A reply before commit can promise a report that later rolls back. A separate commit for the key can leave a claim without a result.
+  - id: race
+    kind: choice
+    prompt: Two authorized dispatchers send different assignments for revision 6. Both read revision 6 before either writes. Which implementation rejects the stale edit?
+    choices:
+      - Give each dispatcher a distinct idempotency key
+      - Check and advance revision 6 in one update
+      - Check revision 6 on both reads, then write by ID
+      - Sort both assignments by the time on each phone
+    answer: 1
+    difficulty: 3
+    why: The update must still find revision 6 when it writes. A separate read can pass twice before either update runs. Distinct retry keys identify two valid actions.
+  - id: summary-rate
+    kind: number
+    prompt: A depot serves 600 pages/s. Each page has 20 summaries of 500 bytes. How many decimal MB/s do the summary fields use, excluding headers?
+    answer: 6
+    unit: MB/s
+    tolerance: 0.001
+    check: 600 * 20 * 500 / 1e6
+    difficulty: 1
+    why: Each page sends 10,000 bytes. Multiply by pages per second, excluding any lookahead row kept at the server.
+  - id: stale-client
+    kind: choice
+    prompt: A v1 client reads duration as seconds and ignores unknown fields. It will stay offline during a release. The server needs millisecond precision. Which change lets the old client read the next response correctly?
+    choices:
+      - Return milliseconds in duration and add a new units field
+      - Change duration to a string with the unit after the number
+      - Replace duration with duration_ms on every response
+      - Keep duration in seconds and add the field duration_ms
+    answer: 3
+    difficulty: 3
+    why: Old clients keep reading the promised unit and new clients can use the precise field. A units field cannot change the behavior of a reader that ignores it.
+cards:
+  - id: scope
+    kind: basic
+    front: What identifies one submission across attempts and phone restarts?
+    back: A saved idempotency key scoped to the caller, workspace and operation.
+  - id: atomic
+    kind: basic
+    front: What must commit with a new report for safe retries?
+    back: Its scoped key, input fingerprint and recoverable result.
+  - id: tie
+    kind: basic
+    front: What makes a time cursor complete when timestamps tie?
+    back: A stable unique tie breaker in both the order and the cursor.
+  - id: extra
+    kind: cloze
+    front: When you fetch 26 rows to show 25, build the next cursor from row {{25}}.
+  - id: conflict
+    kind: basic
+    front: Which edit does an If-Match precondition reject?
+    back: An edit whose strong tag no longer matches the current representation.
+  - id: snapshot
+    kind: basic
+    front: Why can a live cursor miss a new row?
+    back: The new row can sort before the boundary the reader already passed.
+  - id: expired
+    kind: basic
+    front: What must a client do when the server may have expired its retry key?
+    back: Reconcile the outcome before it submits the action again.
+interview:
+  - id: week-offline
+    level: staff
+    prompt: Design a repair API for phones that can stay offline for a week. A dispatcher can edit the same report while a phone is offline.
+    strong:
+      - Separates the identity of a submission from the current row revision and the wire format.
+      - Races two creates on different processes. Loses the winning reply and checks for one report and one recoverable result.
+      - Compares the last possible retry with key expiry. Tests a late retry after deletion.
+      - Rejects a stale assignment in the write itself. Checks the current assignment before retrying a lost edit.
+    weak:
+      - Uses a server ID that the phone receives only in the lost reply.
+      - Assumes a retry key also prevents two valid edits from racing.
+    followUps:
+      - The server deleted the report before the retry. What survives?
+      - How do you export exactly the rows that existed at noon?
+related:
+  levels: [store-11, queue-04]

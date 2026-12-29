@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Restore and restore drill (docs/runbooks/backup-restore.md). The age identity must be
+# mounted at BACKUP_AGE_IDENTITY_FILE (default /run/secrets/backup-age-identity).
+#
+#   cogore-restore list
+#   cogore-restore dump OBJECT|latest DATABASE_URL     restore a dump into an empty database
+#   cogore-restore pitr OBJECT|latest PGDATA [TIME]    prepare a data folder for point-in-time recovery
+#   cogore-restore drill                               restore the latest dump into a temporary
+#                                                      server, check it, report the time
+source "$(dirname "$0")/cogore-backup-lib"
+
+latest() { rclone lsf --files-only "$REMOTE/$1/" | sort | tail -n 1; }
+
+resolve() {
+  local folder="$1" object="$2"
+  if [ "$object" = latest ]; then
+    object="$(latest "$folder")"
+    [ -n "$object" ] || { echo "No object in $folder/" >&2; return 1; }
+    printf '%s/%s\n' "$folder" "$object"
+  else
+    case "$object" in "$folder"/*) printf '%s\n' "$object" ;; *) printf '%s/%s\n' "$folder" "$object" ;; esac
+  fi
+}
+
+fetch() { get "$1" | decrypt | zstd -q -d -c; }
+
+restore_dump() {
+  local object="$1" url="$2" file list
+  file="$(mktemp -d)/restore.dump"
+  list="$(dirname "$file")/restore.list"
+  fetch "$object" >"$file"
+  # The comment of an extension needs the extension owner (the administrator that made it,
+  # cogore-db-bootstrap), so the owner role skips it. The extension itself stays.
+  pg_restore --list "$file" | grep -v ' COMMENT - EXTENSION ' >"$list"
+  # The owner role restores. Object ownership follows the role that runs pg_restore.
+  pg_restore --dbname="$url" --use-list="$list" --no-owner --no-privileges --exit-on-error --jobs=4 "$file"
+  rm -rf "$(dirname "$file")"
+}
+
+case "${1:-}" in
+  list)
+    for folder in dump base; do
+      echo "== $folder"
+      rclone lsl "$REMOTE/$folder/" | sort -k2,3 | tail -n 40
+    done
+    echo "== wal: $(rclone lsf --files-only "$REMOTE/wal/" | wc -l) files, newest $(latest wal)"
+    ;;
+  dump)
+    [ $# -eq 3 ] || { echo "Usage: cogore-restore dump OBJECT|latest DATABASE_URL" >&2; exit 2; }
+    object="$(resolve dump "$2")"
+    log INFO restore.dump "restoring $object"
+    restore_dump "$object" "$3"
+    log INFO restore.dump "restored $object"
+    ;;
+  pitr)
+    [ $# -ge 3 ] || { echo "Usage: cogore-restore pitr OBJECT|latest PGDATA [TIME]" >&2; exit 2; }
+    object="$(resolve base "$2")"
+    pgdata="$3"
+    target="${4:-}"
+    if [ -e "$pgdata" ] && [ -n "$(ls -A "$pgdata" 2>/dev/null)" ]; then
+      echo "PGDATA must be empty: $pgdata" >&2
+      exit 2
+    fi
+    mkdir -p "$pgdata"
+    chmod 700 "$pgdata"
+    log INFO restore.pitr "extracting $object"
+    fetch "$object" | tar -x -C "$pgdata"
+    touch "$pgdata/recovery.signal"
+    {
+      echo "restore_command = '$(dirname "$0")/cogore-wal-fetch %f %p'"
+      echo "recovery_target_action = 'promote'"
+      # A restored server must not archive into the live WAL folder.
+      echo "archive_mode = 'off'"
+      if [ -n "$target" ]; then echo "recovery_target_time = '$target'"; fi
+    } >>"$pgdata/postgresql.auto.conf"
+    log INFO restore.pitr "ready: start postgres with -D $pgdata (BACKUP_PREFIX and the identity must stay set)"
+    ;;
+  drill)
+    started="$(date +%s)"
+    work="$(mktemp -d)"
+    trap 'pg_ctl -D "$work/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+    object="$(resolve dump latest)"
+    initdb --pgdata="$work/data" --username=postgres --auth=trust >/dev/null
+    pg_ctl -D "$work/data" -o "-c listen_addresses='' -k $work" -w start >/dev/null
+    url="postgresql:///postgres?host=$work&user=postgres"
+    psql "$url" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE cogore"
+    restore_dump "$object" "postgresql:///cogore?host=$work&user=postgres"
+    check="postgresql:///cogore?host=$work&user=postgres"
+    migrations="$(psql "$check" -At -c "SELECT count(*) FROM _sqlx_migrations WHERE success")"
+    tables="$(psql "$check" -At -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")"
+    users="$(psql "$check" -At -c "SELECT count(*) FROM users")"
+    seconds=$(( $(date +%s) - started ))
+    failed=0
+    if [ "$migrations" -eq 0 ] || [ "$tables" -eq 0 ]; then failed=1; fi
+    log INFO restore.drill "object $object, $tables tables, $migrations migrations, $users users, $seconds s (RTO target 7200 s)"
+    if [ "$failed" -ne 0 ]; then
+      alert drill "The restore drill found an empty or broken dump: $object"
+      exit 1
+    fi
+    echo "Drill passed: $object restored in $seconds s."
+    ;;
+  *)
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

@@ -1,0 +1,222 @@
+id: code-and-math-data
+track: data
+title: Code and math data for pretraining
+minutes: 20
+depth: advanced
+summary: Build examples from repository snapshots and mathematical proofs, preserve their structure and check which answers you can trust.
+requires: [attention-masks, exact-and-near-duplicates]
+outcomes:
+  - Select files from a fixed revision and order them for a causal decoder.
+  - Construct a fill-in-the-middle sequence and check that the suffix affects the answer.
+  - Separate a successful build, a tested solution and a verified proof.
+sections:
+  - title: Start with a repository snapshot
+    text: |
+      A source file can depend on a type in another file and on a library version in a lockfile. Freeze the repository at a commit. Store the repository ID, revision, relative path and content hash for each file. Keep the license evidence at that revision. Check file headers and nested packages against the approved license policy. Set aside missing or conflicting evidence for review. A public address alone gives no license decision.
+
+      For example, a snapshot has 12,000 files. The first pass excludes 2,000 binary files. Another 3,000 of the rest contain generated copies of tables. A further 500 have unresolved license status. That leaves 6,500 files before checks for secrets and duplicates. Record each count against the same snapshot. Check counts before and after you join files to license records. An inner join can hide a missing license. Several paths can also refer to the same bytes. Count paths and distinct file contents separately.
+
+      Screen source and comments for credentials and personal data before use. Exclude build output and inspect third-party copies. A blanket minimum of 1,000 bytes would also remove a short module that exports the public interface. Measure lost definitions at a proposed size cutoff. Group forks and revisions before the split. Check copied functions across unrelated repositories too.
+  - title: Put definitions where the decoder can read them
+    text: |
+      A causal decoder predicts the next token from the visible prefix. Suppose `types.py` defines a record, `parse.py` constructs it and `report.py` calls the parser. For cross-file completion, try that order. Draw an edge from each definition file to its user. A topological order puts each dependency before the files that use it. Combine files in a cycle into a group and use a fixed order inside it. Some references in a cycle must point forward.
+
+      Mark the start of the repository, then put a file marker and path before each file body. Let attention cross file boundaries inside this example. A mask that resets at every file hides the definitions even in dependency order. Check that a round trip through the tokenizer preserves whitespace and newlines inside code. Treat marker text inside a string as ordinary file content.
+
+      If the three files take 700, 1,600 and 900 tokens, they need 3,200 positions before markers. A 2,048-token window cannot hold them all. For a completion in the last file, keep the needed definitions and measure how often they fit. Compare dependency order with shuffled files at equal tokens. Test on unseen repositories. In a task that predicts a change, later revisions can contain the answer even when the path is unchanged.
+  - title: Move the missing span to the end
+    text: |
+      In an editor, the user can have code on both sides of the cursor. A fill-in-the-middle example starts from a complete file. Choose two cuts inside the file. Call the three parts prefix $P$, middle $M$ and suffix $S$. One training order is
+
+      `<prefix> P <suffix> S <middle> M <end>`
+
+      By the time the model predicts the first token of $M$, both visible parts lie to its left. The ordinary causal mask works. At inference, stop the input at the middle marker. Generate up to the end marker and restore $P,M,S$ in file order.
+
+      Suppose the prefix, middle and suffix take 80, 20 and 40 tokens when encoded separately. With four single-token markers the sequence needs 144 positions. The visible parts and first three markers use 123 positions. Trimming on the right at 128 leaves only five middle tokens and no end marker. Choose a smaller example or shorten the visible context before assembly. State whether the loss covers the whole sequence or only the middle and its stop token. On the full record, the second choice gives 21 targets.
+
+      Test two suffixes with one prefix. In the first suffix, specify that the function counts all blocks of size 8 in use. Add `assert blocks(9) == 2`. In the second, specify full blocks only and change the expected result to 1. Test the restored functions on a hidden input of 17. They should return 3 and 2. One assertion alone would accept a constant. Track ordinary left-to-right completion too when you change the fraction of infill examples.
+    code:
+      lang: python
+      text: |
+        prefix = "def blocks(n):\n    return "
+        middle = "(n + 7) // 8"
+        suffix = "\n\n# A partial block still occupies a slot.\nassert blocks(9) == 2\n"
+        sequence = ["<prefix>", prefix, "<suffix>", suffix, "<middle>", middle, "<end>"]
+        print("".join(sequence))
+        print(sequence[1] + sequence[5] + sequence[3] == prefix + middle + suffix)
+      output: |
+        <prefix>def blocks(n):
+            return <suffix>
+
+        # A partial block still occupies a slot.
+        assert blocks(9) == 2
+        <middle>(n + 7) // 8<end>
+        True
+      caption: This checks the order of the strings. The program still needs tests.
+  - title: Keep the assumptions with the proof
+    text: |
+      In mathematical text, a minus sign or the scope of a fraction can change the claim. Preserve LaTeX groups and the definitions of local macros. For example, `\frac{a+b}{c}` at $a=2,b=4,c=2$ gives 3. If extraction leaves $a+b/c$, the result is 4. Test the conversion on nested fractions, subscripts, inequalities and aligned equations. Count expressions that fail to parse separately from expressions that change meaning. Check how the tokenizer splits numbers too. For example, test `999 + 1` and `998 + 1`. Only the first sum adds a digit. Measure accuracy by digit count and carry position.
+
+      Keep each theorem with its domain, hypotheses and proof. The step from $xy=xz$ to $y=z$ over the reals needs $x \ne 0$. At $x=0,y=1,z=2$ the premise holds and the conclusion fails. A chunk that starts after the assumption teaches an invalid rule. Resolve references to earlier lemmas or include their statements when the proof needs them.
+
+      A numeric counterexample can reject a universal claim. On an infinite domain a thousand successful substitutions still leave untested cases. For formal proofs, pin the checker and libraries. Check the exact intended statement and inspect the axioms on which the proof depends. Exclude placeholders and unapproved assumptions. A checker can accept a valid proof of a weaker statement if the translator changed the goal.
+  - title: Measure what the execution filter selects
+    text: |
+      Run untrusted code in an isolated, disposable environment without credentials or network access. Pin the test suite and dependencies to the source revision. Start each candidate with a fresh writable directory. A test that passes only after another candidate ran can depend on a stale output file. Limit time, memory and output. Record setup failures, failed builds, timeouts and wrong results separately. A missing library can exclude a whole domain before its first test runs.
+
+      Use independent tests for the stated behavior. For a function that packs nonnegative counts into blocks of 8, test 0, 7, 8 and 9. A rule that always adds one block after integer division fails on 0 and 8. Tests from the generator can share its mistake. For a repair, require the target test to fail for the expected reason before the change and pass after it. Run the previous passing tests again. Check the test setup with an unchanged file and a known repair. If both pass, the target test may never have run.
+
+      Suppose 50 problems get 3 attempts each. Of 150 candidates, 45 pass every test. They cover 32 distinct problems. The usable candidate fraction is 30 percent. The share solved within 3 attempts, or observed pass@3, is 64 percent. One candidate must pass every test for its problem. Report both rates by language. If only small self-contained functions run, keep a separate count of larger modules that lack a test environment.
+worked:
+  problem: You prepare 240 candidate repairs. Setup fails for 40. Of the 200 that start, 30 pass the target test before the repair. The other 170 fail as expected. After the repair, 120 of those 170 pass the target test. Of those, 12 break an earlier test. Each accepted repair has 600 source tokens and 4 single-token markers. Find the yield, the conditional success rate on the 170 and the token count for one pass.
+  steps:
+    - Remove the 40 setup failures. Of the 200 runnable cases, 30 cannot demonstrate the repair. This leaves 170.
+    - Of the 120 that fix the target, 120 - 12 = 108 also preserve the earlier tests.
+    - Overall yield is 108 / 240 = 45 percent.
+    - Conditional success is 108 / 170 = 63.53 percent.
+    - Each example takes 604 tokens with markers. Multiply 108 by 604 to get 65,232 tokens.
+  answer: Keep 108 repairs for 65,232 tokens. The 63.53 percent rate describes the cases with a reproducible failure. Budget for a 45 percent yield from the original pool.
+exercise:
+  prompt: Each bench seats two people. A generator gives $n/2$ rounded down as the minimum number of benches for $n$ people. The tests use 2, 4 and 10 people. Give a distinguishing test, the correct integer expression for nonnegative $n$ and a proof for both cases.
+  hint: Write $n$ as $2k$ or $2k+1$.
+  solution: |
+    With 3 people, rounding down gives 1 bench. You need 2. Use `(n + 1) // 2`. For $n=2k$, integer division of $2k+1$ by 2 gives $k$. For $n=2k+1$, division of $2k+2$ gives $k+1$. Each result seats everyone. One fewer bench has too few seats whenever $n>0$. Zero people need zero benches.
+
+    Keep at least one odd case and the zero case in the independent tests. A suite of even inputs accepts both formulas.
+questions:
+  - id: nested-license
+    kind: choice
+    prompt: The repository root has an approved license. A copied directory has a conflicting notice. Which action preserves the evidence needed for a decision?
+    choices:
+      - Apply the root decision to all files after duplicate removal
+      - Use the root license of the oldest fork with the same files
+      - Hold the directory and record its notice, revision and paths
+      - Use the license on the newest revision of the original project
+    answer: 2
+    difficulty: 3
+    why: The conflict concerns files at the selected revision. A later license or the root notice alone does not resolve it.
+  - id: dependencies
+    kind: order
+    prompt: A parser imports a type. A renderer imports the parser. A command imports the renderer. Order the four files so each import follows its definition.
+    items:
+      - Type definitions
+      - Parser
+      - Renderer
+      - Command
+    difficulty: 2
+    why: The decoder can read earlier definitions in the same context. Reversing the order places each dependency after its first use.
+  - id: capacity
+    kind: number
+    prompt: An infill record has a 310-token prefix, a 90-token middle and a 160-token suffix. Four markers each take one token. How many positions does the full record need?
+    answer: 564
+    unit: positions
+    tolerance: 0
+    check: 310 + 90 + 160 + 4
+    difficulty: 2
+    why: Reordering preserves all three lengths. Counting only the visible prefix and suffix omits the target and markers.
+  - id: suffix
+    kind: choice
+    prompt: You want an ordinary causal decoder to condition on both sides when it predicts the missing span. Which order works with distinct markers for each part?
+    choices:
+      - Prefix, suffix, middle
+      - Prefix, middle, suffix
+      - Middle, suffix, prefix
+      - Suffix, middle, prefix
+    answer: 0
+    difficulty: 1
+    why: Both visible parts must precede the first missing token. In normal file order the suffix is still in the future.
+  - id: candidate-rate
+    kind: number
+    prompt: You generate 5 candidates for each of 80 tasks. There are 100 candidates that pass all tests across 55 tasks. What percentage of generated candidates can you retain on that criterion?
+    answer: 25
+    unit: percent
+    tolerance: 0
+    check: 100 * 100 / (5 * 80)
+    difficulty: 2
+    why: The denominator is 400 candidates. The ratio 55/80 measures the share of tasks with a passing candidate.
+  - id: weak-goal
+    kind: choice
+    prompt: A proof checker accepts a theorem for positive integers. The original claim covers all integers. Which action closes the gap in the proof?
+    choices:
+      - Recheck the proof for positive integers with no added axioms
+      - Check zero and the first million negative inputs by substitution
+      - Prove the claim for all nonnegative integers with the same checker
+      - Prove the remaining cases for zero and all negative integers
+    answer: 3
+    difficulty: 3
+    why: Every integer is positive, negative or zero. A proof for nonnegative integers adds zero but still omits the negative cases. A finite sample cannot cover them.
+  - id: paired-tests
+    kind: choice
+    prompt: Candidate A passes only the empty-input test. Candidate B passes only the large-input test. Both tests are mandatory. How do you label the two candidates?
+    choices:
+      - Accept both because the task has full test coverage
+      - Reject both because each fails a required test
+      - Accept B because the large input exercises more code
+      - Accept A if it runs faster than the reference program
+    answer: 1
+    difficulty: 2
+    why: Each retained program must pass the whole suite alone. Combining results across candidates invents a solution.
+  - id: pass-two
+    kind: number
+    prompt: Of six candidate programs, two pass every test. You draw two uniformly without replacement. What is the probability that at least one passes? Give a fraction.
+    answer: 0.6
+    tolerance: 0.001
+    check: 1 - (4 / 6) * (3 / 5)
+    difficulty: 2
+    why: Both draws fail with probability (4/6) times (3/5) = 0.4. The second draw has five options left. Using 4/6 twice would allow a repeat.
+  - id: environment
+    kind: choice
+    prompt: After a runtime image update, pass rates fall only for one language. Most failures occur before a test starts. Which comparison best isolates the cause?
+    choices:
+      - Compare the error counts for each language in the new image
+      - Generate extra candidates for the affected language
+      - Test new candidates against the previous test suite
+      - Run the same known solutions in both images
+    answer: 3
+    difficulty: 3
+    why: The same solution and tests leave the image as the changed input. Changing both the suite and the candidates can hide a missing dependency.
+cards:
+  - id: revision
+    kind: basic
+    front: What identifies the source of a file at one point in time?
+    back: The repository ID, revision and path. A content hash checks the bytes.
+  - id: ordering
+    kind: basic
+    front: Which file comes first in dependency order for causal completion?
+    back: The file that defines a symbol comes before the file that uses it when the graph permits.
+  - id: infill
+    kind: basic
+    front: How can a causal decoder see both sides of a missing span?
+    back: Place both visible parts before the missing span with markers for their roles.
+  - id: math
+    kind: basic
+    front: What assumption permits cancellation of a common real factor?
+    back: The factor must be nonzero.
+  - id: formal
+    kind: basic
+    front: What must you compare with the original claim after a formal proof passes?
+    back: The checked statement, including its domain and assumptions.
+  - id: repair
+    kind: basic
+    front: What change in a target test gives evidence for a repair?
+    back: It fails for the intended reason before the change and passes afterward.
+  - id: yield
+    kind: basic
+    front: What denominator gives the yield of an execution filter on generated programs?
+    back: All candidate programs submitted to the filter, including ones that could not run.
+interview:
+  - id: selection-bias
+    level: staff
+    prompt: A team wants to keep only programs that run and proofs a formal checker accepts. How would you estimate what the model will lose?
+    strong:
+      - Counts tokens by source and language at setup, build and verification.
+      - Separates incorrect results from missing dependencies and unavailable formal statements.
+      - Runs the original code and a known repair in clean environments. Confirms that the target test distinguishes them.
+      - Compares the formal goal with the original domain and checks which axioms the proof uses.
+      - Trains on equal token budgets with and without the filter. Counts repeat exposures and compares results on unseen repositories and informal problems.
+    weak:
+      - Calls every setup failure incorrect code.
+      - Treats a proof of a changed statement as sufficient.
+    followUps:
+      - How do you prevent a fork from entering a later evaluation split?
+      - How would you test whether the model uses the suffix?

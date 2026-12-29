@@ -1,0 +1,219 @@
+id: low-communication-training
+track: distributed
+title: Training with less communication
+minutes: 24
+depth: frontier
+summary: Combine local updates across sites, calculate the cost of compressed gradients and test whether fewer exchanges shorten time to a target loss.
+requires: [gradient-descent-dynamics, ring-and-tree-all-reduce, data-parallelism]
+outcomes:
+  - Apply an outer optimizer to changes from a common starting model.
+  - Show when local steps give a different result from synchronized steps.
+  - Calculate traffic with compression, metadata and many senders.
+  - Choose a synchronization interval for sites with different speeds and data.
+sections:
+  - title: Choose what crosses the slow link
+    text: |
+      Suppose eight sites each have a fast local network. A full model fits across the GPUs at each site. Keep the tensor and pipeline groups inside a site. With synchronous data parallelism across sites, the sites must agree on a gradient at every update. For example, a 1.6 GB gradient in an eight-site ring requires each site to send $2 \cdot 7/8 \cdot 1.6=2.8$ GB. At 200 MB/s per site this takes at least 14 s plus startup time.
+
+      To reduce the number of exchanges, start each site from the same weights and run $K$ local optimizer steps. Then exchange the changes to the weights. If a change uses the same format and size as a gradient, $K=40$ spreads those 14 s over 40 steps. The lower bound falls to 0.35 s of link time per local step. The sites still pay for a full exchange at the end of the round.
+
+      Gradient accumulation can still trigger a reduction on every backward pass. To get one exchange, suppress the first 39 reductions per bucket. Check the count in a trace. All 40 passes use one version of the weights and the optimizer runs once. With local training the optimizer runs 40 times. Even with the same tokens, later gradients can differ.
+  - title: Compute an outer update
+    text: |
+      Let $w$ be the shared weight at the start of a round. Site $i$ finishes with $w_i$. Define its pseudo-gradient as $d_i=w-w_i$. A positive value means the site reduced the weight. Combine the changes with weights $a_i$ that sum to one. The outer optimizer uses $d=\sum_i a_i d_i$ once per round.
+
+      Suppose $w=4$ and two sites finish at 3.6 and 4.2. Give the first site weight 0.75 and the second 0.25. Then $d=0.75(0.4)+0.25(-0.2)=0.25$. Plain outer SGD with learning rate 1 gives $4-0.25=3.75$. This equals the weighted mean of the two final models.
+
+      For ordinary outer momentum, take $v'=\mu v+d$ and $w'=w-\eta v'$. With $v=-0.1$, $\mu=0.8$ and $\eta=0.5$, the new velocity is 0.17 and the weight is 3.915.
+
+      A DiLoCo configuration can use AdamW inside a site and Nesterov momentum outside. One Nesterov rule uses the same $v'$ and updates $w'=w-\eta(d+\mu v')$. It gives $4-0.5(0.25+0.8 \cdot 0.17)=3.807$. Specify the rule and save the outer velocity. Record whether each site keeps or resets its inner moments when it loads the shared weights.
+  - title: Measure drift between sites
+    text: |
+      Suppose the loss is a mean over valid targets. All sites start at the same weights and take one plain SGD step at the same rate. Each site uses its local mean gradient. Weight each final model by its share of valid targets. This gives the pooled update if each target has the same gradient it would have in the pooled batch. Local clipping before averaging can break this equality. For two steps the sites can evaluate their second gradient at different weights. A final weighted mean cannot in general recover the missing common evaluation.
+
+      Take two equal sites with scalar gradients $g_A(w)=w$ and $g_B(w)=3(w-2)$. Start at zero and use learning rate 0.25. Site A stays at zero while site B moves to 1.5, then to 1.875. The mean after two local steps is 0.9375. With synchronization after each step, the first mean gradient is -3. Both sites move to 0.75. The next mean gradient is $(0.75-3.75)/2=-1.5$. Both finish at 1.125.
+
+      Different languages or domains at each site can increase disagreement. Measure the spread $\sum_i a_i \lVert d_i-d\rVert^2$ at each exchange. In the two-step example, each site ends 0.9375 from the mean. The spread is $0.9375^2$, about 0.879. Check validation loss per domain on the shared model. A small mean change can hide two large opposing moves. Shorten $K$ or mix the data across sites in a test before increasing the outer learning rate.
+    code:
+      lang: python
+      text: |
+        def gradients(a, b):
+            return a, 3 * (b - 2)
+
+        a = b = shared = 0.0
+        for _ in range(2):
+            ga, gb = gradients(a, b)
+            a -= 0.25 * ga
+            b -= 0.25 * gb
+            shared -= 0.25 * sum(gradients(shared, shared)) / 2
+            print((a + b) / 2, shared)
+      output: |
+        0.75 0.75
+        0.9375 1.125
+  - title: Count the encoded bytes and the merge
+    text: |
+      Compression can apply to gradients in a synchronous run or to changes after local steps. Suppose a gradient has 8 million FP32 entries. The dense array takes 32 MB. Quantize to one byte per entry and send one FP32 scale per 256 entries. The scales take $31250 \cdot 4=125000$ bytes. The total is 8.125 MB. If sites choose different scales, decode each contribution before adding it. With one shared scale and zero offset, use a wide enough accumulator. For example, 16 codes of 100 sum to 1,600. A signed byte cannot hold that sum.
+
+      A sparse method can send the largest 100,000 entries by magnitude. With a four-byte index and a four-byte value per entry, each list costs 0.8 MB. Each sender can choose different indices. With 16 sites and an all-gather, each site receives 15 lists, or 12 MB. It must merge repeated indices and account for missing entries as zeros. A dense ring all-reduce of 32 MB receives 60 MB per site. For $n>1$ sites and list size $s$ MB, compare $(n-1)s$ with $2(n-1)\cdot32/n$ MB. To receive fewer bytes, each list must stay below $64/n$ MB. At 80 sites the 0.8 MB list ties the dense ring.
+
+      Time selection, packing and the merge. If the old exposed wait was 6 ms, removing it cannot repay 8 ms of extra serial work unless other work speeds up too.
+  - title: Carry the error into the next message
+    text: |
+      If a compressor repeatedly drops a small component, that component may never move the model. With error feedback, add the previous local residual $e$ to the next vector $g$. Compress and reconstruct the result as $q$. Keep $e'=g+e-q$ for the next exchange. Include the residual in the site's checkpoint.
+
+      For example, round to the nearest integer and send three consecutive values of 0.4. Starting with zero residual, the first message is 0 and leaves 0.4. The second rounds 0.8 to 1 and leaves -0.2. The third rounds 0.2 to 0 and leaves 0.2. The messages total 1, with the remaining 0.2 in the residual. A later correction can reach the optimizer after a learning rate change. The sum of messages alone cannot predict the final weights.
+
+      A dense FP32 residual for 8 million entries takes another 32 MB per sender. Check that it fits alongside the original vector. On a retry, resend the same bytes. Commit the new residual with the accepted round. If the round fails, restore its starting residual before recomputing.
+  - title: Budget a round on unequal sites
+    text: |
+      Suppose the fastest site takes 0.6 s per step and the slowest takes 1 s. With $K=40$ and a 14 s exchange after all finish, the round takes 54 s. The fast site waits 16 s before the exchange. Giving that site more rows per step can reduce the wait. Recalculate the data weights. Equal site weights and equal token weights represent different objectives when counts differ.
+
+      Tag each contribution with its site, round and parent model version. Accept it once. A late change from round 8 cannot enter a synchronous round 9. If a slow site supplies all examples of one language, skipping it changes the data mix.
+
+      Compare runs at a fixed validation target. Suppose $K=40$ reaches it in 100 rounds of 54 s. At $K=80$, 60 rounds of 94 s cost 5,640 s against 5,400 s. The longer interval costs four minutes more. It can beat 5,400 s only if it reaches the target in at most 57 rounds. Track loss against both elapsed time and valid targets. Here each site takes 4,800 local steps instead of 4,000.
+worked:
+  problem: |
+    Three sites start a round at weight 2. They finish at 1.8, 2.4 and 1.6 after 20 local steps. They process 4, 2 and 4 million valid targets. Weight their pseudo-gradients by target count. Use ordinary outer momentum with old velocity 0.2, coefficient 0.9 and learning rate 0.5. The sites take 0.5, 0.8 and 0.6 s per step. A blocking exchange takes 4 s. Find the next weight and useful targets per second.
+  steps:
+    - The total is 10 million targets. The shares are 0.4, 0.2 and 0.4.
+    - Subtract each final weight from 2. The changes are 0.2, -0.4 and 0.4.
+    - The weighted pseudo-gradient is $0.4(0.2)+0.2(-0.4)+0.4(0.4)=0.16$.
+    - The new velocity is $0.9 \cdot 0.2+0.16=0.34$. The new weight is $2-0.5 \cdot 0.34=1.83$.
+    - The slowest site needs $20 \cdot 0.8=16$ s. Add 4 s to get 20 s per round.
+    - Divide 10 million targets by 20 s to get 500,000 targets/s.
+  answer: Start the next round at 1.83 with outer velocity 0.34. The group processes 500,000 targets/s. A direct weighted average would give 1.84.
+exercise:
+  prompt: |
+    A 12-site job compares a dense ring all-reduce of 48 MB with an all-gather of sparse lists. Each list has 500,000 entries at 8 bytes each. Receives sustain 2 GB/s in decimal units. Both plans can hide the first 30 ms of transfer. Encoding and merging add 16 ms outside the overlap window. Ignore startup. Choose a plan at equal convergence.
+  hint: Compare bytes received per site. Subtract the overlap from each transfer separately.
+  solution: |
+    Dense receives total $2 \cdot 11/12 \cdot 48=88$ MB per site. They take 44 ms and expose 14 ms. A sparse list takes 4 MB. Eleven incoming lists cost 44 MB or 22 ms. They fit inside the overlap window.
+
+    The sparse plan adds 16 ms of serial work. Keep the dense plan. It wins by 2 ms even though it moves twice the bytes. Retest if the link slows down or the merge can overlap computation.
+questions:
+  - id: outer
+    kind: number
+    prompt: Two sites start at 5 and finish at 4 and 5.5. The first gets weight 0.6 and the second 0.4. Use starting weight minus final weight as the pseudo-gradient. With plain outer SGD at rate 0.25, what is the next shared weight?
+    answer: 4.9
+    tolerance: 0.0001
+    check: 5 - 0.25 * (0.6 * (5 - 4) + 0.4 * (5 - 5.5))
+    difficulty: 2
+    why: The combined change is 0.4. Subtract a quarter of it. A direct weighted mean of 4.6 assumes a rate of 1.
+  - id: sparse
+    kind: number
+    prompt: Each of 24 sites contributes a list of 50,000 entries to an all-gather. Each entry has a 4-byte index and a 2-byte value. How many decimal MB of other sites' lists must one site receive?
+    answer: 6.9
+    unit: MB
+    tolerance: 0.001
+    check: (24 - 1) * 50000 * (4 + 2) / 1000000
+    difficulty: 2
+    why: Each list takes 0.3 MB. The site already has its own list and needs the other 23.
+  - id: residual
+    kind: number
+    prompt: The previous residual is -0.3. A new component is 1.1. Add the residual, then round to the nearest integer. What signed residual remains?
+    answer: -0.2
+    tolerance: 0.001
+    check: 1.1 - 0.3 - 1
+    difficulty: 2
+    why: The corrected value is 0.8 and the message is 1. The residual is the corrected value minus the message.
+  - id: accumulation
+    kind: choice
+    prompt: Two sites each run six local SGD updates between exchanges. Which difference from six gradient accumulation passes can change the result even with identical data order?
+    choices:
+      - Later local gradients use updated weights
+      - Each site sends six full gradient arrays
+      - All six gradients use the shared starting model
+      - Each site resets the weights after every step
+    answer: 0
+    difficulty: 1
+    why: Accumulation keeps weights fixed until the update. Delaying the exchange alone does not determine how often weights change.
+  - id: drift
+    kind: choice
+    prompt: Increasing local steps from 10 to 100 cuts network time. The sites train on different domains. Their final changes now point in opposite directions and shared validation loss rises. Which test best isolates drift?
+    choices:
+      - Increase the outer rate and reshuffle the data
+      - Drop the slower site and compare local losses
+      - Repeat at 10 steps with the same data and token budget
+      - Keep 100 steps and change the compression level
+    answer: 2
+    difficulty: 3
+    why: A shorter interval limits divergence before each exchange. Changing the learning rate and the data together leaves the cause unclear.
+  - id: scales
+    kind: choice
+    prompt: Site A sends code 6 with scale 0.1. Site B sends code -2 with scale 1. The decoded value is code times scale. What gives the correct sum?
+    choices:
+      - Sum raw codes at the mean scale to get 2.2
+      - Sum raw codes at the smaller scale to get 0.4
+      - Sum raw codes at the larger scale to get 4
+      - Sum the two decoded contributions to get -1.4
+    answer: 3
+    difficulty: 2
+    why: The values are 0.6 and -2. A sum of codes assumes a shared unit and even gives the wrong sign here.
+  - id: lag
+    kind: choice
+    prompt: A synchronous round accepts one change per site from parent version 41. Site B sends a retry from version 40. It has the largest token count. What should the coordinator do?
+    choices:
+      - Weight the older contribution by its age
+      - Reject it and request the version 41 change
+      - Apply it to the next round for the same site
+      - Accept it if the tensor shapes still match
+    answer: 1
+    difficulty: 3
+    why: The change uses a different starting point. Reweighting by age would introduce a new rule for stale updates.
+  - id: elapsed
+    kind: number
+    prompt: Four sites run 30 local steps per round at 0.4, 0.6, 0.7 and 0.5 s per step. A 5 s exchange starts when all finish. How many seconds do 60 rounds take without overlap between rounds?
+    answer: 1560
+    unit: s
+    tolerance: 0
+    check: 60 * (30 * 0.7 + 5)
+    difficulty: 2
+    why: The slowest site needs 21 s. The round takes 26 s. The average site time misses the wait for the last contribution.
+cards:
+  - id: local
+    kind: basic
+    front: What changes between local optimizer steps that stays fixed during gradient accumulation?
+    back: The weights used to evaluate the next gradient.
+  - id: direction
+    kind: basic
+    front: What pseudo-gradient gives model averaging with plain outer SGD at rate 1?
+    back: Starting weights minus the weighted mean of the local final weights.
+  - id: moment
+    kind: basic
+    front: How often does outer momentum advance in a synchronous local training run?
+    back: Once per accepted round of changes.
+  - id: drift
+    kind: basic
+    front: Why can two local SGD steps differ from two synchronized ones?
+    back: The second gradients can use different local weights.
+  - id: scales
+    kind: basic
+    front: When can you directly add quantized codes with zero offset and sufficient accumulator range?
+    back: When the codes for each coordinate use the same scale.
+  - id: residual
+    kind: basic
+    front: What residual do you keep after compressing $g+e$ to a reconstructed value $q$?
+    back: $g+e-q$.
+  - id: site-count
+    kind: basic
+    front: How many bytes of peer lists does one site receive in an all-gather of $n$ sites with $s$ bytes per list?
+    back: $(n-1)s$ bytes before protocol overhead.
+  - id: target
+    kind: basic
+    front: What timing comparison includes a possible loss of convergence from fewer exchanges?
+    back: Elapsed time to the same validation loss on a fixed set.
+interview:
+  - id: sites
+    level: staff
+    prompt: You can add three remote sites to a training run. One is half as fast as the others and owns most of the math data. How would you choose the exchange interval and message format?
+    strong:
+      - Sizes the transfer per site and compares exposed time with the slowest local training time and compression costs.
+      - Defines the parent version, site weights, inner state and outer update. Checks one plain SGD step against a pooled reference with compression off.
+      - Measures drift and validation loss by domain across intervals. Checks that late sites do not lose their intended weight.
+      - Compares elapsed time to the same target loss. Tests a retry and a restart with residuals and both optimizers.
+    weak:
+      - Treats local optimizer steps as accumulation with fewer collective calls.
+      - Selects a compressor by message size alone or drops the slow site's data.
+    followUps:
+      - When can a sparse all-gather cost more than a dense reduction?
+      - How do you handle a retry after the next round starts?

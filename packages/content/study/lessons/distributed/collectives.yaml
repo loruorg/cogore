@@ -1,0 +1,236 @@
+id: collectives
+track: distributed
+title: Collective operations
+minutes: 17
+depth: core
+summary: Identify what each collective moves, estimate its cost from latency and bandwidth and find the call that stalls a job.
+requires: [interconnects]
+outcomes:
+  - State the input, the output and the minimum traffic per rank of six collectives.
+  - Estimate the time of a collective from its latency and bandwidth terms.
+  - Name the backward operation of each collective and the usual cause of a hang.
+sections:
+  - title: Six operations
+    text: |
+      A collective is a data exchange in which every rank of a group takes part. Let $N$ be the number of ranks and $S$ the size of the full buffer.
+
+      | Operation | Each rank starts with | Each rank ends with | Minimum bytes in or out per rank |
+      |---|---|---|---|
+      | Broadcast | the root holds $S$ | $S$ | $S$ |
+      | Reduce | its own $S$ | the root holds the sum | $S$ |
+      | All-gather | its own $S/N$ | all pieces, $S$ | $S(N-1)/N$ |
+      | Reduce-scatter | its own $S$ | $S/N$ of the sum | $S(N-1)/N$ |
+      | All-reduce | its own $S$ | the full sum, $S$ | $2S(N-1)/N$ |
+      | All-to-all | $N$ pieces, $S$ in total | one piece from each rank | $S(N-1)/N$ |
+
+      An all-reduce is a reduce-scatter and then an all-gather. That identity explains the factor 2. It also explains sharded optimizers: they stop after the reduce-scatter, update their own piece, and gather the new weights later.
+
+      The bound of $2S(N-1)/N$ holds when the ranks do the sums. A switch that adds packets in the network lets each rank send $S$ once and receive $S$ once, about half the traffic.
+
+      Watch the meaning of $S$. For all-gather, some libraries take the size of the input piece and others report the size of the output. A mistake here is a factor of $N$.
+  - title: Two terms give the time
+    text: |
+      A message of $n$ bytes costs $\alpha + n/\beta$. The latency $\alpha$ covers software, the network card and the switches. The bandwidth $\beta$ is the rate in one direction.
+
+      Vendors often print the sum of both directions. An H100 has 900 GB/s of NVLink, which is 450 GB/s each way. Its 400 Gb/s network card gives 50 GB/s each way. The step from inside the server to outside is a factor of 9.
+
+      Take $\alpha$ = 5 µs between servers as an example, with software included. At 50 GB/s the two terms are equal at $\alpha\beta$ = 250 KB. A 1 KB message spends 99.6 percent of its time on latency. A 100 MB message spends 0.25 percent.
+
+      A collective has several rounds, so the latency term is a number of rounds times $\alpha$. With 4,096 ranks, a tree needs 12 rounds, or 60 µs, before any bandwidth counts. Forty scalar metrics with one all-reduce each cost 2.4 ms per step. Packed in one buffer of 160 bytes they cost 60 µs. Pack small tensors first, and only then tune an algorithm.
+  - title: All-to-all is the hard one
+    text: |
+      In an all-gather, the same bytes go to everyone. A ring passes them from neighbour to neighbour, and each link carries each byte once. In an all-to-all, every pair of ranks has private data. No rank can combine or reuse what it forwards.
+
+      Cut the cluster into two halves. Each of the $N/2$ ranks on the left sends half of its buffer to the right. The cut carries $NS/4$ bytes in each direction. With $N$ = 1,024 and $S$ = 1 GB that is 256 GB each way. At a full 50 GB/s per rank, the cut offers 25.6 TB/s and this takes 10 ms. If the upper switch layer has one third of the needed links, the same call needs 30 ms.
+
+      A ring all-reduce of the same buffer crosses that cut on two links only, one in each direction. This is why data-parallel training can live with an oversubscribed network and expert-parallel training often cannot. Before you accept a network design, ask which all-to-all groups must cross its upper layer.
+  - title: Each collective has a backward twin
+    text: |
+      When a collective sits inside the model, the backward pass needs its transpose:
+
+      - All-gather goes back as reduce-scatter, and the reverse.
+      - Broadcast goes back as reduce, and the reverse.
+      - All-to-all goes back as all-to-all.
+      - A sum over ranks goes back as a copy, or as a sum, and this depends on where the loss lives.
+
+      Suppose every rank holds the same summed output and computes the same loss. The gradient of that one loss for each input is a plain copy. A generic autograd rule treats the $N$ losses as separate and sums them, so the gradient is $N$ times too large. AdamW hides a constant factor because it divides by the gradient size, and only clipping and epsilon behave in a strange way. Test the parallel layer against a one-rank version and compare both outputs and gradients.
+    code:
+      lang: python
+      text: |
+        def reduce_scatter(data):
+            n = len(data)
+            return [sum(rank[i] for rank in data) for i in range(n)]
+
+        def all_gather(pieces):
+            return [list(pieces) for _ in pieces]
+
+        def all_to_all(data):
+            return [list(row) for row in zip(*data)]
+
+        data = [[1, 2, 3], [10, 20, 30], [100, 200, 300]]
+        print(reduce_scatter(data))
+        print(all_gather(reduce_scatter(data))[0])
+        print(all_to_all(data))
+      output: |
+        [111, 222, 333]
+        [111, 222, 333]
+        [[1, 10, 100], [2, 20, 200], [3, 30, 300]]
+      caption: One element stands for one piece of S/N bytes.
+  - title: Order is a contract
+    text: |
+      A collective has no name on the wire. The library matches the first call of one rank with the first call of the others. Every rank of the group must call the same operations, in the same order, with the same sizes.
+
+      Three bugs break this contract. One rank takes a branch, for example it skips a step because it saw a NaN. One rank runs out of data. Two threads use one group and their calls swap order on some ranks. In each case the job stops with every GPU at 100 percent utilization, because waiting kernels spin. The default timeout of the NCCL backend in PyTorch is 10 minutes, so you lose 10 minutes before you see an error.
+
+      To find the cause, print the last collective of each rank with its sequence number, operation and size. The rank that is one behind is the suspect. Turn on the flight recorder before the run so it captures the first hang. It keeps this list in a ring buffer at little cost.
+
+      A decision to skip must be a collective decision: all-reduce the flag with a maximum, and then every rank skips or none does. The price is one small call per step. Pay it, or pack the flag with the metrics that you reduce already.
+worked:
+  problem: |
+    A group of 64 ranks is spread over 64 servers, one rank per server, at 50 GB/s each way and $\alpha$ = 5 µs. Each rank holds 2 GB. Find the bandwidth time of a reduce-scatter, an all-reduce and an all-to-all. Then find the latency share of a ring all-reduce, which has $2(N-1)$ rounds. Last, compare with 8 ranks inside one server at 450 GB/s.
+  steps:
+    - "The fraction of the buffer that must leave a rank is $63/64 = 0.984$. That is 1.969 GB."
+    - "Reduce-scatter: $1.969 / 50 = 39.4$ ms. All-to-all moves the same bytes per rank, so it also needs 39.4 ms, if the network has full bandwidth across every cut."
+    - "All-reduce moves this twice: 78.8 ms."
+    - "Ring latency: $2 \\cdot 63 = 126$ rounds of 5 µs give 0.63 ms, less than 1 percent of the total. At 2 GB the choice of a tree or a ring for latency does not matter."
+    - "Inside one server the fraction is $7/8$. All-reduce: $2 \\cdot 0.875 \\cdot 2 / 450 = 7.8$ ms."
+  answer: 39.4 ms, 78.8 ms and 39.4 ms between servers, with a ring latency of 0.63 ms. The same all-reduce inside a server takes 7.8 ms, about ten times less.
+exercise:
+  prompt: |
+    A training loop calls `all_reduce` 291 times per step, once per tensor. The tensors have 16 GB in total. Of these, 160 are small tensors of 8 KB and the rest hold nearly all bytes. The group has 256 ranks, 50 GB/s each way and $\alpha$ = 5 µs. The library uses a ring for every call. How much time per step do the small tensors cost, and what is the cheapest fix?
+  hint: Compute the latency of one ring call first. Then compare with the bandwidth time of the 16 GB.
+  solution: |
+    One ring call has $2 \cdot 255 = 510$ rounds, so its latency is 2.55 ms. The 160 small calls cost at least $160 \cdot 2.55 = 408$ ms if they run one after another. Their bytes are only 1.3 MB and need 0.05 ms.
+
+    The 131 large calls carry the rest: $2 \cdot 0.996 \cdot 16 / 50 = 0.64$ s of bandwidth time and $131 \cdot 2.55 = 334$ ms of latency.
+
+    Fix: flatten the gradients in a few buffers. With 16 buckets of 1 GB the latency falls to 41 ms in total and the bandwidth time stays at 0.64 s. A real library also changes to a tree for small messages, with $2 \log_2 256 = 16$ rounds or 80 µs, but 160 such calls still cost 13 ms. Packing is a code change of a few lines and works with every library.
+questions:
+  - id: split-all-reduce
+    kind: choice
+    prompt: Which two operations, one after the other, give the same result as an all-reduce and reach its minimum traffic of about 2S per rank?
+    choices:
+      - All-gather of the full buffers, then a local sum
+      - Reduce-scatter, then all-gather
+      - All-to-all, then broadcast
+      - Reduce-scatter, then all-to-all
+    answer: 1
+    difficulty: 1
+    why: Reduce-scatter leaves each rank with S/N of the sum and all-gather collects the pieces. Each part moves about S per rank. To gather all full buffers and add them locally also gives the sum, but each rank receives (N-1) times S.
+  - id: gather-time
+    kind: number
+    prompt: Each of 32 ranks holds a piece of 125 MB. Every rank needs all pieces. Each rank has 50 GB/s in each direction. What is the bandwidth time of the all-gather in milliseconds?
+    answer: 77.5
+    unit: ms
+    tolerance: 0.02
+    check: 31 * 0.125 / 50 * 1000
+    difficulty: 2
+    why: Each rank receives 31 pieces, 3.875 GB in total, at 50 GB/s. The common mistake is to treat 125 MB as the full buffer, which gives 2.4 ms.
+  - id: equal-terms
+    kind: number
+    prompt: A link has a latency of 4 µs and a bandwidth of 100 GB/s. At what message size, in KB, are the latency time and the transfer time equal? Use 1 KB = 1,000 bytes.
+    answer: 400
+    unit: KB
+    tolerance: 0.02
+    check: 4e-6 * 100e9 / 1000
+    difficulty: 1
+    why: The size is latency times bandwidth, 400,000 bytes. Below it, more bandwidth buys almost nothing and fewer messages buy a lot.
+  - id: bisection
+    kind: number
+    prompt: 512 ranks run an all-to-all. Each rank holds 0.8 GB, split evenly over all ranks. How many GB cross the middle of the network in one direction?
+    answer: 102.4
+    unit: GB
+    tolerance: 0.02
+    check: 512 / 2 * 0.8 / 2
+    difficulty: 2
+    why: Each of the 256 ranks on one side sends half of its 0.8 GB to the other side. The total of 409.6 GB is the sum of all buffers, and only a quarter of it crosses in each direction.
+  - id: hang-diagnosis
+    kind: choice
+    prompt: "A 512-GPU job stops. All GPUs show 100 percent utilization and there is no error. The flight recorder shows 511 ranks in collective 88,214 (all-reduce, 1.1 GB). Rank 37 last finished 88,213 and did not start another call. What do you do first?"
+    choices:
+      - Test the network links of the server of rank 37, because its packets are lost
+      - Restart with a longer collective timeout, because the all-reduce is slow
+      - Dump the Python and native stacks of rank 37, because it never entered the call
+      - Lower the bucket size, because the 1.1 GB buffer blocks the queue
+    answer: 2
+    difficulty: 3
+    why: Rank 37 did not enter the operation, so the other 511 wait for it. Its stack shows where it is, for example in a data loader or in a branch that skips the step. A link fault is the best wrong answer, but then rank 37 would be inside call 88,214 too.
+  - id: network-choice
+    kind: choice
+    prompt: You can buy a network with full bandwidth between all servers, or save 25 percent of the network price with a 3 to 1 oversubscribed upper layer. The upper layer connects blocks of 1,024 GPUs. Which workload is hurt most by the cheaper network?
+    choices:
+      - Data parallelism over all blocks with a hierarchical all-reduce once per step
+      - Tensor parallelism in groups of 8 GPUs inside one server
+      - Pipeline parallelism with neighbour stages placed in the same block
+      - Expert parallelism with groups of 2,048 GPUs that span two blocks
+    answer: 3
+    difficulty: 3
+    why: An all-to-all over two blocks sends half of its bytes across the upper layer in every expert layer. A hierarchical all-reduce also crosses that layer, but it reduces the data inside the block first and runs once per step. The other two never cross it.
+  - id: backward-twin
+    kind: choice
+    prompt: A model layer runs an all-gather along the sequence in its forward pass. What does the backward pass run at that point?
+    choices:
+      - An all-gather of the gradient pieces
+      - A reduce-scatter of the gradient
+      - An all-reduce of the gradient
+      - A broadcast of the gradient from rank 0
+    answer: 1
+    difficulty: 2
+    why: Each rank used the full gathered tensor, so each holds a gradient for all of it. The contributions must be summed, and each rank needs only its own piece. An all-reduce gives a correct sum too, but moves twice the bytes and returns pieces that nobody needs.
+  - id: contract
+    kind: multi
+    prompt: Which events can make a collective hang or fail on a healthy network?
+    choices:
+      - One rank skips the optimizer step because it alone found a NaN
+      - One rank has one batch less than the others
+      - The ranks hold different values in buffers of the same shape
+      - Two threads issue calls on one group in a different order on some ranks
+      - All ranks reduce 40 scalars in 40 separate calls
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: The contract covers the order, the operation and the size. Different values are normal, since the sum exists to combine them. Forty small calls are slow but legal.
+cards:
+  - id: all-reduce-parts
+    kind: cloze
+    front: "All-reduce = {{reduce-scatter}} then {{all-gather}}. It moves at least {{$2S(N-1)/N$}} bytes per rank."
+  - id: h100-links
+    kind: basic
+    front: Bandwidth of an H100 in one direction, inside the server and through its 400 Gb/s network card?
+    back: 450 GB/s on NVLink and 50 GB/s on the network. A factor of 9.
+  - id: break-even-size
+    kind: basic
+    front: At what message size do latency and bandwidth cost the same time?
+    back: "$\\alpha\\beta$. For 5 µs and 50 GB/s it is 250 KB."
+  - id: twins
+    kind: cloze
+    front: "In the backward pass an all-gather becomes a {{reduce-scatter}}, a broadcast becomes a {{reduce}}, and an all-to-all becomes an {{all-to-all}}."
+  - id: bisection-load
+    kind: basic
+    front: How many bytes does an all-to-all push across the middle of the network in each direction?
+    back: "$NS/4$ for $N$ ranks with $S$ bytes each. A ring all-reduce crosses the same cut on one link each way."
+  - id: hang-sign
+    kind: basic
+    front: All GPUs show 100 percent utilization and the step does not end. What do you compare across ranks?
+    back: The sequence number of the last collective. The rank that is behind did not enter the call.
+  - id: joint-skip
+    kind: basic
+    front: One rank finds a NaN. How does the job skip the step without a hang?
+    back: All-reduce the flag with a maximum. Then all ranks skip together.
+interview:
+  - id: price-a-collective
+    level: senior
+    prompt: Your training step sends a 1 GB buffer to all ranks of a 1,024-GPU job. A colleague wants to replace the all-reduce with an all-gather to save time. When is that right, and how much does it save?
+    strong:
+      - Asks what each rank starts with and what it needs. The two calls answer different needs.
+      - States that all-reduce is reduce-scatter plus all-gather, so the all-gather is half of the traffic.
+      - Says the saving is real only if each rank already owns its piece of the result, as in a sharded optimizer.
+      - Gives a time with a stated bandwidth, for example 2 GB at 50 GB/s is 40 ms against 20 ms.
+      - Checks message size and round count before a bandwidth formula is used.
+    weak:
+      - Treats the two calls as interchangeable versions of one operation.
+      - Uses the vendor bandwidth of both directions for a one-way transfer.
+    followUps:
+      - The buffer is now 4 KB. What changes in your answer?
+      - The group spans two blocks with a 3 to 1 oversubscribed link. Which collective suffers most?
+related:
+  levels: [fabric-04]

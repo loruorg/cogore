@@ -1,0 +1,231 @@
+id: roofline-model
+track: hardware
+title: The roofline model
+minutes: 17
+depth: core
+summary: Compute the arithmetic intensity of a kernel, find out if compute or memory limits it, and choose the change that pays.
+requires: [gpu-memory-hierarchy, attention-math]
+outcomes:
+  - Compute arithmetic intensity from FLOPs and bytes of a kernel.
+  - Place prefill, decode and normalization on the roofline of a given part.
+  - Choose between more bandwidth, more reuse and lower precision from the position of the dot.
+sections:
+  - title: Two limits and one ratio
+    text: |
+      A kernel needs $F$ FLOPs and moves $B$ bytes between the chip and its memory. It cannot run faster than either limit allows:
+
+      $$t \ge \max\left(\frac{F}{P}, \frac{B}{W}\right)$$
+
+      $P$ is the peak FLOP rate and $W$ is the memory bandwidth. The ratio $I = F / B$ is the arithmetic intensity, in FLOP per byte. The upper limit on the rate is then
+
+      $$R(I) = \min(P,\, I \times W)$$
+
+      On log axes this is a slope that meets a flat roof. They meet at the balance point $I^* = P / W$. For an H100 with dense BF16 it is $989 / 3.35 = 295$ FLOP per byte. In this model a kernel to the left is memory bound: more FLOP/s do not help. A kernel to the right is compute bound: more bandwidth does not help.
+    lab: roofline
+  - title: Intensity of common kernels
+    text: |
+      Count the FLOPs, count the bytes that cross the HBM pins, and divide. The count of bytes includes writes.
+
+      | Kernel, BF16 | FLOP per byte | Rate on an H100 |
+      |---|---|---|
+      | Add two vectors | 1 FLOP / 6 bytes = 0.17 | 0.56 TFLOP/s |
+      | Normalize a row, read and write | 4 / 4 = 1 | 3.4 TFLOP/s |
+      | Weights times one vector | 2 / 2 = 1 | 3.4 TFLOP/s |
+      | Weights times 64 vectors | near 64 | 214 TFLOP/s |
+      | 4,096 x 4,096 matrix product | 1,365 | 989, the roof |
+
+      For a square product of size $n$ with 2 bytes per element, the FLOPs are $2n^3$ and the bytes are $3 \times 2n^2$, so $I = n/3$. It crosses the H100 balance point at $n = 886$. Below this size even a perfect matrix product cannot reach the peak from cold HBM.
+
+      The first two rows show why fusion helps. The FLOPs are almost free, and each pass over the data costs its bytes.
+  - title: How batch size and context change the limit
+    text: |
+      Take an 8B model in BF16: 16 GB of weights and 16 GFLOP per token. For the weight products in prefill with 2,048 prompt tokens, one read of the weights serves all tokens. The intensity is about $2048 \times 16 / 16 = 2{,}048$ FLOP per byte, seven times over the balance point.
+
+      In decode each sequence brings one token per step. Without a KV cache term the intensity equals the batch size, and you need at least 296 sequences. The cache makes it worse. This model has 32 layers, 32 query heads, 8 KV heads of size 128 and 2 bytes per value, so it stores 131 KB per token. At a context of 8,192 tokens each sequence reads 1.07 GB per step, and nobody shares this read.
+
+      Attention over the cache adds 4.3 GFLOP per token. For a batch $b$:
+
+      $$I(b) = \frac{b \,(16 + 4.3)}{16 + 1.07\, b}$$
+
+      As $b$ grows, this goes to $20.3 / 1.07 = 19$ FLOP per byte and no higher. Decode at this context never gets near 295, for any batch. A higher peak alone does not raise this limit.
+    code:
+      lang: python
+      text: |
+        peak, wide = 989e12, 3.35e12  # H100, dense BF16 and HBM
+
+        def decode(batch, context):
+            flops = batch * (2 * 8e9 + 4 * 4096 * 32 * context)
+            data = 16e9 + batch * context * 2 * 32 * 8 * 128 * 2
+            time = max(flops / peak, data / wide)
+            return flops / data, time * 1e3, batch / time
+
+        for batch in (1, 8, 64):
+            ratio, ms, rate = decode(batch, 8192)
+            print(f"{batch:<3} {ratio:5.1f} FLOP/B {ms:5.1f} ms {rate:6.0f} tokens/s")
+      output: |
+        1     1.2 FLOP/B   5.1 ms    196 tokens/s
+        8     6.6 FLOP/B   7.3 ms   1090 tokens/s
+        64   15.3 FLOP/B  25.3 ms   2531 tokens/s
+      caption: Bandwidth limits only. Batch 64 needs 84.7 GB and exceeds one 80 GB H100.
+  - title: Lower the roof to what you can reach
+    text: |
+      Measure the ceilings that apply to your kernel. For example, use 80 percent of the tensor peak and 90 percent of HBM if your tests support those rates. If the work runs on FP32 lanes on H100 SXM, the roof is 67 TFLOP/s and not 989. If it has no fused multiply-add, the roof is half of that.
+
+      The model also has a slope for each memory level. A kernel whose data fits in L2 has a steeper slope than one that streams from HBM. Always say which level the bytes cross.
+
+      Lower precision can move the point and the compute limit. If FP8 doubles the peak and halves the number of bytes, the same product has the same position relative to the balance point. If only the arithmetic goes to FP8 and the KV cache stays in 16 bits, the kernel gets no gain when memory limits it.
+
+      The model ignores latency, launch cost, network time and imbalance. If a kernel sits far below both lines, look there: too few bytes in flight, idle lanes, or a kernel that runs for only 2 µs.
+  - title: Use it to decide
+    text: |
+      Measure two numbers per kernel, FLOPs per second and bytes per second, and compare each with its limit.
+
+      - Bytes at 85 percent of the limit, FLOPs at 5 percent: memory bound. Fuse passes, quantize the data, raise the batch, tile for reuse.
+      - FLOPs at 80 percent of the limit: compute bound. Lower the precision or remove work. A smarter layout can cut at most 20 percent of the time at fixed work.
+      - Both below 40 percent: check latency, instruction mix and scheduling. The roofline has no more to say.
+
+      Compare the byte count from the formula with the hardware counters on the memory controller. The formula gives the bytes the kernel needs, while the counters measure what it moves. If they differ by a factor of two, for example through a bad stride or a cache that is too small, fix that before you call the kernel memory bound.
+
+      Then multiply by the share of the step. A normalization at 1 FLOP per byte runs at 0.3 percent of the peak, and that is correct for this kernel. If it takes 2 percent of the step, leave it alone. A team that reports FLOP utilization per kernel often attacks the wrong one. Report the distance to the roof at the intensity of the kernel, weighted by time.
+worked:
+  problem: |
+    A B200 has 2.25 PFLOP/s of dense BF16 and 8 TB/s. You multiply a weight matrix of 4,096 x 16,384 in BF16 by a batch of token vectors: input $b \times 4096$, output $b \times 16384$. Find the balance point, the intensity for $b = 128$, the rate limit with one read of each input and one output write, and the smallest $b$ that is compute bound.
+  steps:
+    - "Balance point: $2250 / 8 = 281$ FLOP per byte."
+    - "FLOPs: $2 \\times 128 \\times 4096 \\times 16384 = 17.2$ GFLOP."
+    - "Bytes: weights $4096 \\times 16384 \\times 2 = 134.2$ MB, input 1.05 MB, output 4.19 MB, together 139.5 MB."
+    - "Intensity is about $17.18 \\times 10^9 / (139.5 \\times 10^6) = 123$ FLOP per byte. With unrounded counts the limit is $123.188 \\times 8 = 985.5$ TFLOP/s, 44 percent of peak."
+    - "Divide bytes by FLOPs to get $1/I = 1/b + 1/4096 + 1/16384$. For $I = 281.25$, the result is $b = 307.66$."
+  answer: The balance point is 281 FLOP per byte. With 128 tokens the product has 123 and has a limit of 985.5 TFLOP/s. It becomes compute bound at 308 tokens. If the input and output stay in L2 the number is 282, so the weights decide.
+exercise:
+  prompt: |
+    A colleague shows a profile of decode with batch 32 on an H100. The matrix kernels run at 4 percent of the FLOP peak and the same kernels use 82 percent of HBM bandwidth. The colleague wants a week to write a better matrix kernel. Give your view with numbers, and propose two changes that can give at least 1.5 times the throughput under stated conditions.
+  hint: Where is the dot, and how far is it from the roof above it?
+  solution: |
+    The dot is on the slope. At 82 percent of the bandwidth a perfect kernel gains at most $1 / 0.82 = 1.22$ times. The 4 percent is no sign of a bad kernel: the intensity is $0.04 \times 989/(0.82 \times 3.35) = 14.4$ FLOP per byte. The limit is 48.2 TFLOP/s, or 4.9 percent of peak.
+
+    To gain more, change the bytes per token.
+
+    Quantize the weights from 16 to 8 bits. If the weights are 16 GB and the KV reads are $32 \times 0.5 = 16$ GB, the step falls from 32 to 24 GB, 1.33 times. Quantize the KV cache to 8 bits as well and the step falls to 16 GB, 2 times.
+
+    Speculative decoding can reuse both weights and cache across several proposed tokens. Suppose one pass accepts 2.5 tokens on average and reads 32 GB. With 8 GB of draft traffic, that is 16 GB per accepted token. At the same bandwidth with no extra stalls, throughput doubles. Check draft time and cache reuse.
+
+    Check quality after the change of precision, and measure bytes per accepted token as the main metric.
+questions:
+  - id: balance-point
+    kind: number
+    prompt: A part has 4.5 PFLOP/s of dense FP8 and 8 TB/s of memory bandwidth. What is its balance point for FP8 kernels?
+    answer: 562.5
+    unit: FLOP/byte
+    tolerance: 0.01
+    check: 4.5e15 / 8e12
+    difficulty: 1
+    why: "$4500 / 8 = 562.5$ FLOP per byte. It is twice the BF16 value because the peak doubled and the bandwidth did not."
+  - id: reachable-rate
+    kind: number
+    prompt: "A kernel has 40 FLOP per byte. It runs on a part with 989 TFLOP/s and 3.35 TB/s. What rate can it reach at most, in TFLOP/s?"
+    answer: 134
+    unit: TFLOP/s
+    tolerance: 0.01
+    check: min(989, 40 * 3.35)
+    difficulty: 2
+    why: "The slope gives $40 \\times 3.35 = 134$ TFLOP/s, below the roof of 989. The kernel is memory bound and can use 14 percent of the peak."
+  - id: square-size
+    kind: number
+    prompt: "A square matrix product with FP8 inputs (1 byte per element) writes a BF16 output (2 bytes per element). Read each input once and write the result once to HBM. Ignore scale data. The part has 1,979 TFLOP/s of FP8 and 3.35 TB/s. From which size n is the product compute bound?"
+    answer: 1182
+    unit: rows
+    tolerance: 0
+    check: ceil(2 * 1979 / 3.35)
+    difficulty: 2
+    why: "FLOPs are $2n^3$ and bytes are $n^2(1 + 1 + 2) = 4n^2$, so $I = n / 2$. The balance point is 590.7, so round $1181.49$ up to 1182. If you count a 1-byte output you get 887."
+  - id: faster-part
+    kind: choice
+    prompt: Decode for long chats has 15 FLOP per byte. You can replace an H100 (989 TFLOP/s, 3.35 TB/s) with a part that has 2,250 TFLOP/s and 8 TB/s. What is the ratio of the two roofline limits, new over old?
+    choices:
+      - About 2.27 times, the ratio of the FLOP rates
+      - About 5.4 times, the product of both ratios
+      - About 2.39 times, the ratio of the bandwidths
+      - None, because decode does not depend on the hardware
+    answer: 2
+    difficulty: 2
+    why: At 15 FLOP per byte both parts are far left of their balance points, so only bandwidth counts, and 8 / 3.35 = 2.39. The FLOP ratio gives a similar value here by chance, but for the wrong reason. The two gains never multiply.
+  - id: far-below-both
+    kind: choice
+    prompt: A kernel reads 30 percent of the HBM bandwidth and runs at 6 percent of the FLOP peak. Its intensity is 60 FLOP per byte on a part with a balance point of 295. Where do you look first?
+    choices:
+      - At the memory bandwidth, because the kernel is left of the balance point
+      - At the format, because FP8 doubles the peak
+      - At the clock speed of the memory
+      - At warps in flight, idle lanes and the run time of the kernel
+    answer: 3
+    difficulty: 3
+    why: At 60 FLOP per byte the limit is 20 percent of the peak, and the kernel gets 6. It is far below its own roof, so neither bandwidth nor peak limits it. It needs more reads in flight, fuller warps or a larger launch.
+  - id: precision-move
+    kind: choice
+    prompt: You need a 20 percent cut in decode time. Each step reads 10 GB of weights and 30 GB of KV cache, all in 16 bits. Only the weights and matrix arithmetic move to FP8. Bandwidth stays the limit at the same rate. Ignore scales. Will the change meet the target?
+    choices:
+      - No. Time falls by 12.5 percent
+      - Yes. Time falls by 50 percent
+      - No. The time stays the same
+      - Yes. Time falls by 25 percent
+    answer: 0
+    difficulty: 3
+    why: "The bytes fall from 40 to 35 GB, 12.5 percent. The doubled FLOP peak has no effect on the slope. Only if the KV cache also went to 8 bits would the time fall by half."
+  - id: batch-limit
+    kind: number
+    prompt: "In a decode step each sequence costs 18 GFLOP and reads 0.6 GB of its own KV cache. All sequences share 14 GB of weights. What intensity does the step approach as the batch grows without limit?"
+    answer: 30
+    unit: FLOP/byte
+    tolerance: 0.01
+    check: 18 / 0.6
+    difficulty: 2
+    why: "The shared weights disappear from the ratio, and $18 / 0.6 = 30$ stays. The batch hides the weights but never the private cache."
+cards:
+  - id: intensity
+    kind: cloze
+    front: "Arithmetic intensity is {{FLOPs}} divided by {{bytes moved}}. The balance point is {{peak FLOP rate}} divided by {{memory bandwidth}}."
+  - id: h100-balance
+    kind: cloze
+    front: "The balance point of an H100 for dense BF16 is about {{295}} FLOP per byte."
+  - id: roof-formula
+    kind: basic
+    front: "What rate can a kernel with intensity I reach?"
+    back: "The smaller of the peak P and I times the bandwidth W."
+  - id: square-product
+    kind: basic
+    front: "What is the intensity of an n x n matrix product with 2-byte elements, cold in HBM?"
+    back: "n / 3 FLOP per byte, counting two reads and one write."
+  - id: decode-batch
+    kind: basic
+    front: "What is the intensity of decode at batch b in BF16 with a very small KV cache?"
+    back: "About b FLOP per byte: 2 FLOP and 2 bytes per weight, shared by b tokens."
+  - id: decode-ceiling
+    kind: basic
+    front: "Why does a larger batch not make long-context decode compute bound?"
+    back: "Each sequence reads its own KV cache. The intensity stops at FLOPs per token divided by cache bytes per token step."
+  - id: below-both
+    kind: basic
+    front: "A kernel is far below both the slope and the roof. What do you check?"
+    back: "Bytes in flight, idle lanes, launch cost and imbalance. The roofline does not model them."
+  - id: vector-add
+    kind: cloze
+    front: "Adding two BF16 vectors has {{1/6}} FLOP per byte, so on an H100 it runs below {{0.6}} TFLOP/s."
+interview:
+  - id: roofline-on-a-board
+    level: staff
+    prompt: Draw the roofline of a part you know. Place prefill, decode, the optimizer update and a layer norm on it, and tell me what you would optimize first.
+    strong:
+      - Gives peak, bandwidth and balance point from memory with units, and says dense or sparse.
+      - Derives each intensity from FLOPs and bytes and does not guess a position.
+      - Shows how batch and context move decode, and why it stops.
+      - Weights each kernel by its share of the step before choosing a target.
+      - Names what the picture leaves out, such as launch cost, network and latency.
+    weak:
+      - Puts all kernels near the peak.
+      - Calls a low FLOP rate a bug for a kernel with low intensity.
+    followUps:
+      - The part gets FP4 arithmetic at twice the FP8 rate. Which dots move?
+      - How do you measure the bytes on a real GPU?
+related:
+  concepts: [memory-hierarchy]

@@ -1,0 +1,223 @@
+id: off-policy-corrections
+track: rl
+title: Off-policy corrections
+minutes: 17
+depth: advanced
+summary: Weight samples from another policy, measure the effective sample size and decide when to cap the importance weights.
+requires: [trust-regions-and-ppo]
+outcomes:
+  - Correct an estimate with importance weights and compute its effective sample size.
+  - Predict how weights explode with the length of a trajectory.
+  - Choose between truncation, per-token weights and fresh data when the sampling policy is stale or different.
+sections:
+  - title: Weigh each sample by the ratio
+    text: |
+      You have samples from a behavior policy $\mu$ and want an expectation under the target policy $\pi$. Multiply each sample by $w = \pi(x)/\mu(x)$:
+
+      $$\mathbb{E}_{x \sim \pi}[f(x)] = \mathbb{E}_{x \sim \mu}\Big[\frac{\pi(x)}{\mu(x)} f(x)\Big]$$
+
+      This is exact when $\mu(x) > 0$ wherever $\pi(x) f(x) \ne 0$. For the mean weight to equal 1, the behavior policy must cover every action with positive target probability. A sample mean of 0.6 can indicate missing support, an error in the log probabilities or a rare large weight absent from this batch.
+
+      The self-normalized form divides by the sum of the weights and not by $n$. It can reduce variance, but it usually has finite-sample bias. If the weight sum is positive, the result stays in the range of the observed rewards. Compare both estimates. Inside a training loss the plain form is common, because the batch mean of the weights is near 1.
+  - title: Effective sample size
+    text: |
+      Uneven weights waste data. The weight-based effective sample size (ESS) measures concentration. It does not account for reward variance or dependence between samples:
+
+      $$\mathrm{ESS} = \frac{(\sum_i w_i)^2}{\sum_i w_i^2}$$
+
+      Four samples with weights 1, 1, 1 and 1 give 4. Weights 0.2, 0.3, 0.5 and 3 give $16/9.38 = 1.7$. One sample carries the answer, and you paid for four.
+
+      Report the ratio ESS/n for each batch. As a rule of thumb, a ratio above 0.9 means the weights are fairly even. Between 0.5 and 0.9, the loss in effective sample size is substantial. Below 0.3 the batch is mostly lost, and a fresh one is often cheaper. These thresholds have no formal guarantee. Check the largest weight too. If one sample of 1,000 holds more than 5 percent of the total, check how much its reward changes the estimate.
+
+      ESS accounts only for the samples you have. If the new policy prefers answers that the old one almost never gives, all sampled weights can be small and even, and the ESS looks perfect. A low mean weight can reveal the problem. Neither statistic proves that the behavior policy covers the target. Check sampling masks and the probability of each allowed action too.
+  - title: Length makes it explode
+    text: |
+      The weight of a trajectory is a product over its steps. Say each token has an independent ratio with mean 1 and variance $v$. Then
+
+      $$\mathbb{E}[w^2] = (1 + v)^T, \qquad \mathrm{ESS}/n \approx (1 + v)^{-T}$$
+
+      With $v = 0.001$, a tiny difference, 200 tokens keep 82 percent. 2,000 tokens keep 14 percent, and 10,000 tokens keep 0.005 percent. So the same gap between two policies is harmless for short answers and fatal for long ones.
+
+      Two ways reduce the product. Causality helps first: a reward at step $t$ needs only ratios through $t$. A final reward still needs the entire path. The second is a choice with a bias: use only the ratio of the token itself. This corrects the choice of the token and ignores that the prefix came from another policy. PPO uses this approximation in its surrogate. Check how much the distribution of prefixes changes.
+    code:
+      lang: python
+      text: |
+        import math
+        import random
+
+        def ess_ratio(tokens, spread, n=20_000):
+            rng = random.Random(0)
+            mean, dev = -tokens * spread**2 / 2, spread * math.sqrt(tokens)
+            weights = [math.exp(rng.gauss(mean, dev)) for _ in range(n)]
+            return sum(weights) ** 2 / sum(w * w for w in weights) / n
+
+        for tokens in (200, 1000, 2000):
+            print(tokens, round(ess_ratio(tokens, 0.0316), 1), round(1.001**-tokens, 2))
+      output: |
+        200 0.8 0.82
+        1000 0.4 0.37
+        2000 0.1 0.14
+      caption: Log ratios with a spread of 0.0316 per token give a variance of 0.001 per ratio.
+  - title: Truncate on purpose
+    text: |
+      Truncated importance sampling caps the weight: $\bar w = \min(w, c)$, with $c$ often between 1 and 10. With bounded rewards the weighted reward is now bounded. The price is a bias, because samples that the new policy likes much more than the old one are counted too low. The direction of the error depends on the rewards of the samples that lose weight.
+
+      The bias is easy to bound. The lost mass is $\mathbb{E}_\mu[(w - c)^+]$. Log it as the difference between the mean weight before and after the cap. For rewards in [0, 1] and ordinary importance sampling, the lost mass bounds the downward bias. A loss of 0.01 can hide a gain of 0.005. The sample estimate can itself miss rare weights.
+
+      For values the same idea gives corrected multi-step targets. One cap, on the ratio in the TD error, sets which policy the value belongs to. A second cap, on each ratio in the trace product, sets how far the information travels. In tabular V-trace with both caps at 1 and sufficient coverage, the target policy at each state is proportional to $\min(\mu,\pi)$. The trace cap affects variance and convergence speed.
+  - title: Where the gap comes from in a real system
+    text: |
+      Three sources give you off-policy data, even when nobody planned it.
+
+      1. Several optimizer steps on one batch. The gap starts at zero and grows with each step.
+      2. Late data. Asynchronous workers sample with weights that are 1 to 8 versions old.
+      3. Different numerics. The rollout engine uses other kernels, another precision or a quantized model, so the same weights give other log probabilities.
+
+      The third one is silent. Compute the log probabilities of the same tokens in the trainer and in the engine at equal weights. Compare the distribution of $|\Delta \ln p|$ at equal precision and after quantization. Report percentiles as well as the mean.
+
+      Decide in this order. Remove the numeric gap first if it is a bug: temperature, template, masks. Then measure the ESS per token and per sequence. Compare ESS/n with a fresh batch. If it is low for sequences but near 1 for tokens, test capped token weights against a fresh baseline. For low token ESS/n, test a shorter delay. Refresh the weights more often, or drop old samples. Dropping 10 percent of the batch costs 10 percent of the sampling budget, and that is often the cheapest item in the list.
+worked:
+  problem: |
+    Five samples from the old policy have weights 0.5, 0.8, 1.2, 4.0 and 0.5, and rewards 1, 0, 1, 1 and 0. Compute the plain estimate, the self-normalized estimate, the ESS, and the plain estimate with a cap of 2.
+  steps:
+    - "Weighted rewards: $0.5 + 0 + 1.2 + 4.0 + 0 = 5.7$. The plain estimate is $5.7/5 = 1.14$."
+    - "The sum of the weights is 7.0. The self-normalized estimate is $5.7/7.0 = 0.81$."
+    - "The sum of squares is $0.25 + 0.64 + 1.44 + 16 + 0.25 = 18.58$. ESS is $49/18.58 = 2.6$."
+    - "With a cap of 2 the weighted rewards are $0.5 + 1.2 + 2 = 3.7$, so the estimate is 0.74."
+    - "The cap removed $(4 - 2)/5 = 0.4$ of mean weight, from 1.4 to 1.0."
+  answer: The plain estimate is 1.14, which is impossible for a pass rate. The self-normalized one is 0.81 and the capped one is 0.74. With an ESS of 2.6 out of 5 none of them is precise.
+exercise:
+  prompt: |
+    A trainer gets samples from an engine that runs a quantized copy of the model. Assume independent token ratios with mean 1 and variance 0.002. Answers have 4,000 tokens. The team multiplies the loss of each answer by its full sequence weight, and training diverges. Explain with numbers and propose a fix.
+  hint: Estimate the large-sample ESS fraction for the whole sequence and for one token.
+  solution: |
+    For the sequence the large-sample ESS fraction is $1.002^{-4000} = 0.0003$. Multiplying by 1,024 gives about 0.35. A measured ESS cannot be below 1 for positive weights. This approximation warns of poor overlap. Measure the actual weight concentration and gradient norms before assigning a cause.
+
+    For one token the ESS ratio is $1/1.002 = 0.998$. Test a token cap of 2. It limits large corrections but introduces bias. Prefixes still come from the sampling model.
+
+    The better fix is at the source. Run the engine in the precision of the trainer, or quantize fewer layers, then measure again. If the variance per token falls to 0.0001, the sequence ratio is $1.0001^{-4000} = 0.67$. Compare the cost: a full-precision engine is perhaps 30 percent slower, for example, and a diverged run costs all of its budget.
+questions:
+  - id: ess-number
+    kind: number
+    prompt: Four samples have the weights 1, 1, 2 and 4. What is the effective sample size?
+    answer: 2.91
+    unit: samples
+    tolerance: 0.01
+    check: (1 + 1 + 2 + 4) ^ 2 / (1 + 1 + 4 + 16)
+    difficulty: 2
+    why: The square of the sum is 64 and the sum of the squares is 22. A count of 4 ignores the concentration. The last sample carries half the total weight.
+  - id: length-decay
+    kind: number
+    prompt: Each token has a ratio with mean 1 and variance 0.0005, independent of the others. What is the large-sample limit of ESS divided by n for full weights of 3,000-token answers?
+    answer: 0.223
+    tolerance: 0.02
+    check: 1.0005 ^ -3000
+    difficulty: 2
+    why: $\mathbb{E}[w^2] = 1.0005^{3000} = 4.48$, and its inverse is 0.223. For one token the loss is only 0.05 percent, so the length does the damage.
+  - id: capped-mean
+    kind: number
+    prompt: The weights of four samples are 0.4, 0.6, 1.0 and 6.0. You cap them at 3. By how much does the mean weight fall?
+    answer: 0.75
+    tolerance: 0.005
+    check: (6 - 3) / 4
+    difficulty: 2
+    why: The mean falls from 2.0 to 1.25. The total falls by 3, but the question asks for the change per sample. The change in the reward estimate also depends on the reward of the last sample. A drop of more than a few percent of the mean needs an explanation.
+  - id: mean-weight-low
+    kind: choice
+    prompt: In 50,000 samples the mean uncapped weight is 0.62. The sampling engine masks some tokens. The target assigns them positive probability. What explains the shortfall?
+    choices:
+      - The learning rate is too high, so all ratios fell
+      - The cap is too low, although the logged weights are taken before the cap
+      - The rewards are negative on average
+      - The sampling policy excludes part of the target support
+    answer: 3
+    difficulty: 2
+    why: The expected ratio equals the target mass on the allowed tokens. A mask can remove 38 percent of that mass. A cap applied after logging cannot change the logged mean. Rewards do not enter the weight.
+  - id: token-versus-sequence
+    kind: choice
+    prompt: What do you give up when you use the ratio of the token only and not the product over the prefix?
+    choices:
+      - The correction for prefixes that come from the old policy
+      - The correction of the token choice, because one ratio is too noisy
+      - Nothing, because the policy gradient has no state distribution
+      - The option to cap the weights, because token ratios are always near 1
+    answer: 0
+    difficulty: 2
+    why: The token ratio fixes how often this token is chosen after this prefix. How often the prefix itself appears stays wrong. This is a small error for close policies and a large one for distant ones.
+  - id: truncation-direction
+    kind: choice
+    prompt: You cap action weights at 1 and normalize them at a fixed state. With unlimited data, what is the resulting action distribution?
+    choices:
+      - Uniform over every action with positive behavior probability
+      - The original target, because normalization restores the lost mass
+      - Proportional to the smaller probability for each action
+      - An equal mixture of the target and the behavior distributions
+    answer: 2
+    difficulty: 2
+    why: Multiplying the behavior probability by the capped ratio gives the smaller probability. Normalization rescales these values. It cannot restore the original relative weights, as a mixture would require.
+  - id: stale-or-weights
+    kind: choice
+    prompt: In an asynchronous run the token ESS is 0.97 for samples up to 4 versions old and 0.71 for samples 5 to 12 versions old. The old group is 8 percent of the data. Its gradients spike. You can replace 10 percent with fresh samples from the same prompts. What do you test first?
+    choices:
+      - Correct all samples with full sequence weights, because this is unbiased
+      - Drop samples older than 4 versions and find the late workers
+      - Raise the cap to 50 for the old group, so that no mass is lost
+      - Treat all samples as fresh, because 8 percent is small
+    answer: 1
+    difficulty: 3
+    why: Dropping costs 8 percent of the samples, and the group has a token ESS fraction of only 0.71. Sequence weights explode with length, and a higher cap brings the variance back. A high cap leaves large ratios in the batch. Compare held-out progress after replacement to check the cost.
+  - id: offline-choice
+    kind: choice
+    prompt: You compare two new policies on 20,000 logged decisions. For policy A the ESS is 9,000 and the estimate is 0.31. For policy B the ESS is 60 and the estimate is 0.44. Which reading is right?
+    choices:
+      - B is better, because both estimates are unbiased and 0.44 is above 0.31
+      - A is better, because its ESS is higher
+      - B is better by 0.13, but only on the traffic in the logs
+      - Check uncertainty and get more coverage for B
+    answer: 3
+    difficulty: 3
+    why: At a rate near 0.4 the standard error with 60 samples is $\sqrt{0.24/60} = 0.063$, under an equal-weight Bernoulli approximation. Actual uncertainty depends on the rewards attached to large weights and on paired outcomes. ESS alone cannot settle the comparison.
+cards:
+  - id: importance-weight
+    kind: basic
+    front: "Importance weight for a sample from $\\mu$ when you want $\\pi$?"
+    back: "$w = \\pi(x)/\\mu(x)$. Its mean under $\\mu$ is 1 with full target coverage."
+  - id: ess
+    kind: basic
+    front: "Formula of the effective sample size?"
+    back: "$(\\sum w)^2 / \\sum w^2$."
+  - id: length
+    kind: basic
+    front: "A ratio has variance $v$ per token. What share of the samples is effective over $T$ tokens?"
+    back: "About $(1+v)^{-T}$, if the tokens are independent."
+  - id: two-thousand
+    kind: basic
+    front: "Ratio variance 0.001 per token, 2,000 tokens. What share of the samples is left?"
+    back: "About 14 percent."
+  - id: truncation
+    kind: cloze
+    front: "A cap can reduce {{variance}} but can introduce {{bias}} by reducing large weights."
+  - id: no-support
+    kind: basic
+    front: "When can no importance weight help?"
+    back: "When the behavior policy gives zero probability to actions that the target policy takes."
+  - id: gap-sources
+    kind: basic
+    front: "Three sources of off-policy data in a model training loop?"
+    back: "Several steps on one batch, rollouts from old weights, and different numerics between engine and trainer."
+interview:
+  - id: mismatch
+    level: staff
+    prompt: Your rollout engine and your trainer disagree on log probabilities by 0.01 per token on average. Is this a problem?
+    strong:
+      - Asks for the sign, the spread and the tail of the gap, and for the length of the answers.
+      - Uses logged ratios to measure token and sequence ESS. Checks dependence along the sequence.
+      - Separates a bug (template, temperature, mask) from normal numeric noise with a test at equal weights.
+      - Orders the fixes by cost, from the bug, to equal precision, to token weights with a cap.
+      - Ties the decision to a run result, for example stability with and without the correction.
+    weak:
+      - Says that 0.01 is small and moves on.
+      - Applies sequence weights to long answers because they are unbiased.
+    followUps:
+      - The gap is 0 for most tokens and 2 for one in a thousand. What now?
+      - How do you keep this from coming back after the next engine upgrade?

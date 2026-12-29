@@ -1,0 +1,215 @@
+id: distributed-checkpoints
+track: distributed
+title: Distributed training checkpoints
+minutes: 23
+depth: advanced
+summary: Save one consistent update across ranks, publish it atomically and restore the next training step on a different device mesh.
+requires: [sharded-optimizers, deterministic-data-loading]
+outcomes:
+  - Specify the state that determines the next update.
+  - Separate the time to freeze a snapshot from the time to publish it.
+  - Build a load plan from intersections of old and new tensor slices.
+  - Test a restart against an uninterrupted run and reject an incomplete save.
+sections:
+  - title: Define the instant that the checkpoint represents
+    text: |
+      Suppose the model has finished update 7,500. All ranks have applied the update, advanced the learning rate schedule and cleared their gradients. No rank has consumed a row for update 7,501. The loader can already have rows in its queue. A checkpoint at this boundary can omit gradients. A save after three of eight accumulation passes would also need the partial gradients, their scale and counts, and the position inside the update. Use the boundary if the run can wait for it.
+
+      Save the model parameters and persistent buffers. Include master weights if the optimizer uses them, both Adam moments, parameter group settings and step counters. Record the schedule, tokens processed and any dynamic loss scale. An overflow can skip an update after the loader supplies a batch. Record whether the run discarded that batch or will retry it. Keep the input position separate from the count of successful updates.
+
+      For example, a model has 32 billion parameters. Suppose the working weights come from a deterministic cast of the FP32 master weights. Saving the masters and two FP32 moments costs $32 \cdot 12=384$ GB. With 64 equal shards each rank writes 6 GB before metadata. Saving separate BF16 weights would add 64 GB. Omit them only if the loader can reconstruct the exact working values.
+  - title: Capture the next input and random draws
+    text: |
+      A loader has handed 960 packed rows to completed updates and read 48 more into a queue. The next global row index is 960, counting from zero. If the save records only the read position of 1,008, the next update misses 48 rows. Either save the queue with its producer state or discard it and rebuild it from the consumed position.
+
+      Record the data version, shuffle state and offsets inside partially used documents. A packer can have 320 tokens left over from a document even when the previous row is complete. Store that remainder or enough information to reproduce it. Check that the source data still exists for every retained checkpoint.
+
+      Capture the random number generator (RNG) states for the host, devices and any separate streams used by the model or loader. An initial seed cannot tell you how many draws a rank has used. With a new rank count, the same rank ID may process different rows. For replay across layouts, use a counter-based generator. For a dropout mask, key each draw by run seed, sample occurrence, layer, operation and logical element. Use the same key for each replay of that draw. Include a draw index if an operation draws twice for one element.
+  - title: Freeze the state before the next write
+    text: |
+      An asynchronous save has two completion points. First the writer gets a private, stable snapshot. Then storage confirms that it has the data. An optimizer can reuse a source buffer after the first point. A reader cannot rely on the new checkpoint until all the writes and the commit finish.
+
+      For example, a rank stages 6 GB into host memory at 24 GB/s. At that sustained rate, the copy takes 250 ms. The next forward may read unchanged weights during the copy. Suppose a single event protects all source arrays. An update ready to overwrite them at 180 ms must wait 70 ms or use separate storage. Order the copy after the last device write. Keep the host buffer until the storage writer finishes reading it.
+
+      A shallow copy of a state dictionary can still refer to live moment arrays. To test for this, delay the writer and change a known moment from 0.25 to 0.5 in the next update. The snapshot must still contain 0.25. Repeat the test for a nested loader counter.
+
+      If 384 GB must reach storage every 120 s, the writers need 3.2 GB/s in total. At 3 GB/s, the queue grows by 24 GB per interval. A fast return from a buffered write can hide this deficit until the operating system blocks a writer. Limit outstanding snapshots. Time the slowest rank through durable completion and track the age of the latest commit.
+  - title: Publish a complete set in one operation
+    text: |
+      Count each attempted update as a step, even after overflow. Give each save attempt a unique path under the run ID and step. Write immutable shards in parallel. For replicated tensors choose one writer per distinct slice. Keep rank-specific RNG state separate. Each writer reports its tensor names, ranges, data types, byte counts and checksums after storage confirms durability. Include the attempt ID and step in each report.
+
+      A coordinator accepts reports from one attempt at one step. If two writers both saved slice 12 and nobody saved slice 13, a count of 64 reports still passes. Check coverage and reject conflicting ranges. Write an immutable manifest with the complete list, global tensor shapes, format version, model configuration and parent checkpoint.
+
+      A single record holds the group generation and a pointer to the current manifest. Advance the generation before a new group starts. Keep the reference to the last valid manifest. To publish a save, change the pointer atomically. Require the expected record version, the active generation and a step later than the current one. A writer for step 7,500 that wakes up after step 7,600 commits must fail its update. Readers follow the committed pointer. They never select a directory by modification time. Keep the previous complete set until recovery tests pass and all its readers finish. A retry that finds its own manifest already current can report success.
+  - title: Reshard by tensor coordinates
+    text: |
+      A tensor has 24 rows and 1,024 columns. Four old ranks each wrote six consecutive rows. Three new ranks each need eight. New rank 1 wants rows $[8,16)$, where 16 is excluded. Read rows 8 through 11 from the second old shard and 12 through 15 from the third. Each part supplies $4 \cdot 1024 \cdot 4=16384$ bytes in FP32.
+
+      Allocate the new local tensors first. For each requested range, intersect it with the saved ranges of the same logical name. Copy each intersection at its offset in the new slice. Apply the mapping to the associated optimizer arrays too. A local parameter number can change when the model moves to another pipeline stage. Map by stable parameter identity and check tied weights.
+
+      A change from row to column splits may require a piece of every old shard. Plan reads by file to limit repeated work. Verify the checksum of each full shard or store checksums at the granularity of independent reads. A checksum for a whole file cannot verify a short range by itself.
+    code:
+      lang: python
+      text: |
+        old = [(i, i + 6) for i in range(0, 24, 6)]
+        start, stop = 8, 16
+        for rank, (lo, hi) in enumerate(old):
+            left, right = max(start, lo), min(stop, hi)
+            if left < right:
+                print(rank, left - lo, left - start, right - left)
+      output: |
+        1 2 0 4
+        2 0 4 4
+      caption: Each line gives the old rank, source offset, destination offset and row count.
+  - title: Prove that training resumes
+    text: |
+      At step 7,500, keep an uninterrupted run for two more updates. In a fresh process, restore the checkpoint and run the same updates. Compare sample IDs, masks and random draws first. Then compare loss, normalized gradients, learning rate, moments and updated weights. The first forward can match even when both moment arrays are empty.
+
+      On a deterministic run with the same layout, require exact agreement. Across layouts, check logical tensor values before the first update and set numerical tolerances for changes in reduction order. Compare the global batch even when rank ownership changes. Treat missing required fields as an error. Loading only compatible layers after a shape change starts a new run.
+
+      Stop one writer before its final upload. Restart from the previous commit. Repeat after commit with one damaged shard and verify that the loader detects the damage before any rank trains. Test each supported reader version with a real update after restore. Also save again with that reader. For example, an older writer can discard a new loader field on the next save. Verify the second checkpoint with the current reader.
+worked:
+  problem: |
+    A checkpoint holds a 60 by 2,048 FP32 weight matrix and two FP32 moments of the same shape. Five old ranks wrote equal row ranges. Four new ranks will read equal row ranges. Find the reads for new rank 2, counting from zero. Compute the useful bytes and the bytes read if storage returns only full old shards.
+  steps:
+    - Each old shard spans $60/5=12$ rows. Each new shard needs $60/4=15$ rows.
+    - New rank 2 wants $[30,45)$. Old rank 2 owns $[24,36)$ and old rank 3 owns $[36,48)$.
+    - Read 6 rows at offset 6 in old shard 2. Place them at offset 0. Read 9 rows at offset 0 in old shard 3 and place them at offset 6.
+    - Each row across the three arrays costs $3 \cdot 2048 \cdot 4=24576$ bytes.
+    - Useful bytes total $15 \cdot 24576=368640$. Full reads cost $24 \cdot 24576=589824$ bytes.
+  answer: Read 6 rows from shard 2 and 9 from shard 3 for each array. Whole shards transfer 1.6 times the useful bytes for this rank.
+exercise:
+  prompt: |
+    Step 900 is current. Save 920 has all 32 required shards. Save 940 has 31. A replacement coordinator commits 920 and a previous coordinator wakes up. It finds a 32nd file for 940 under a different attempt ID. Describe what the reader should see. Design a test for a late write.
+  hint: Distinguish a file count from a valid manifest and an authorized commit.
+  solution: |
+    Keep 920 current. The extra file may describe a different training state. Require one complete attempt with all expected ranges and verified checksums. The active generation must authorize the commit.
+
+    Pause the old coordinator after it reads the pointer to 900. Change the generation and publish 920. Resume the old coordinator. Its conditional update must fail even if its step number is larger. Repeat with a complete old attempt and let the old coordinator read the new pointer version. Its old generation alone must block publication. Start a fresh reader and verify that its first batch follows update 920.
+questions:
+  - id: per-rank
+    kind: number
+    prompt: A job saves an FP32 master and two FP32 moments for 48 billion weights. It can regenerate the working weights. How many decimal GB does each of 96 equal writers save before metadata?
+    answer: 6
+    unit: GB
+    tolerance: 0
+    check: 48 * 3 * 4 / 96
+    difficulty: 2
+    why: Three arrays cost 576 GB in total. Including a separate two-byte working copy would add another 1 GB per writer.
+  - id: backlog
+    kind: number
+    prompt: A job requests 720 GB saves every 90 s. Storage drains 7 GB/s and has work throughout each interval. Starting with the first request at time zero, how many GB remain immediately before the fourth request?
+    answer: 270
+    unit: GB
+    tolerance: 0
+    check: 3 * (720 - 90 * 7)
+    difficulty: 2
+    why: Each of three intervals adds 90 GB to the queue. The fourth request has yet to arrive.
+  - id: slice
+    kind: number
+    prompt: A new rank needs rows 20 through 34 inclusive. An old file holds rows 28 through 41 inclusive. Each row contains 512 FP32 entries of 4 bytes. How many bytes of this file belong to the new rank?
+    answer: 14336
+    unit: bytes
+    tolerance: 0
+    check: (34 - 28 + 1) * 512 * 4
+    difficulty: 2
+    why: The overlap contains seven rows, including both endpoints. Loading all 14 rows would double the useful bytes.
+  - id: snapshot
+    kind: choice
+    prompt: An asynchronous save has finished copying every mutable source into private host buffers. The storage writes are still active. Which action is safe now?
+    choices:
+      - Advertise the new step to recovery readers
+      - Fill the host buffers with the next snapshot
+      - Delete the last complete set from storage
+      - Let the optimizer modify its device arrays
+    answer: 3
+    difficulty: 2
+    why: The writer uses its private copy. Reusing the host buffers would change the bytes that it still needs.
+  - id: stale
+    kind: choice
+    prompt: Step 500 commits while an older save for 480 waits. Both have valid checksums. What keeps the old writer from moving the current pointer back?
+    choices:
+      - Use the wall clock of the host that finishes last
+      - Check generation, version and step atomically
+      - Count how many writers report a valid checksum
+      - Assign a new unique directory to each save attempt
+    answer: 1
+    difficulty: 3
+    why: A conditional update rejects a stale writer. Separate directories protect file contents but allow either writer to replace an unguarded pointer.
+  - id: cursor
+    kind: choice
+    prompt: A loader prefetched through row 999. The last successful update used rows through 939. An overflow then consumed rows 940 through 959. The run discards them and saves before the next pass. The queue is lost. Which row should the loader supply first?
+    choices:
+      - Row 960 after the discarded batch
+      - Row 1000 after the prefetched rows
+      - Row 940 after the successful update
+      - Row 959 at the end of the failed pass
+    answer: 0
+    difficulty: 2
+    why: The data cursor advanced through row 959 even though the optimizer skipped the update. Restarting at 940 repeats discarded data. Row 1000 skips 40 unused rows.
+  - id: proof
+    kind: choice
+    prompt: A loader restores weights and the same validation logits after a change of mesh. What test most directly detects a swap of two equal-shaped Adam moment shards?
+    choices:
+      - Compare the total size of the new checkpoint
+      - Run a second forward pass with dropout disabled
+      - Compare moments by global index and replay an update
+      - Check the sum of all moment entries across the new ranks
+    answer: 2
+    difficulty: 3
+    why: The swap changes the association between moments and weights. A global sum survives a permutation and an inference pass ignores the optimizer.
+  - id: publish-order
+    kind: order
+    prompt: Order the operations for a save that stages a private snapshot before any upload and publishes through a conditional pointer.
+    items:
+      - Finish the chosen update on all ranks
+      - Freeze the matching model, optimizer and loader state
+      - Write all shards and obtain durable completion reports
+      - Validate the complete set and store its manifest
+      - Publish a later step only if the version and generation match
+    difficulty: 3
+    why: The manifest must describe durable data. An earlier pointer change could expose a save that still depends on an active writer.
+cards:
+  - id: boundary
+    kind: basic
+    front: When can a training checkpoint omit accumulated gradients?
+    back: At an update boundary after the optimizer finishes and the run clears the gradients.
+  - id: input
+    kind: basic
+    front: What position should a loader restore if it discards prefetched rows?
+    back: The first unconsumed row, with enough packer and shuffle state to rebuild the stream.
+  - id: seed
+    kind: basic
+    front: Why can an initial seed fail to reproduce the next dropout mask?
+    back: It does not record how far each generator has advanced.
+  - id: immutable
+    kind: basic
+    front: When can training overwrite a tensor during an asynchronous save?
+    back: After the writer has finished reading it or has a complete private copy.
+  - id: commit
+    kind: basic
+    front: What makes a complete sharded save visible in a manifest and pointer protocol?
+    back: An atomic change of the current pointer to the verified manifest.
+  - id: overlap
+    kind: basic
+    front: How do you find the pieces a new shard needs from old shards?
+    back: Intersect the requested global tensor range with each saved range of the same tensor.
+  - id: validate
+    kind: basic
+    front: What restart error can matching logits miss?
+    back: Missing or misassigned optimizer state. Compare the next update.
+interview:
+  - id: reshard
+    level: staff
+    prompt: A job saves on 512 ranks and resumes on 384. The first loss matches and the second jumps. How would you test the checkpoint protocol?
+    strong:
+      - Checks that both layouts can process the same global batch. Compares the consumed data, next draws and schedule with an uninterrupted run.
+      - Checks the mapping of each master weight and moment by global range and measures the first update difference.
+      - Tests delayed writes to detect shared buffers and a missing shard to test atomic publication.
+      - Separates expected rounding from missing state by restoring once on the original mesh.
+    weak:
+      - Takes matching first logits as proof of an exact restart.
+      - Loads one old file per new rank without inspecting the stored ranges.
+    followUps:
+      - How would you detect a stale coordinator after replacement?
+      - Which state changes if you must save halfway through accumulation?

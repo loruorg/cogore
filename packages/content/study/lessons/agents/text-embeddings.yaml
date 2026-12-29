@@ -1,0 +1,233 @@
+id: text-embeddings
+track: agents
+title: Text embeddings
+minutes: 20
+depth: core
+summary: Train, choose and shrink an embedding model, and know which texts it cannot tell apart.
+requires: [vectors-and-similarity, entropy-and-kl]
+outcomes:
+  - Compute a contrastive loss for a small batch and say what the temperature does.
+  - Size an embedding index and choose dimension and precision from recall on your own data.
+  - Predict where a single vector per text fails and pick the fix.
+sections:
+  - title: One vector for one text
+    text: |
+      An embedding model maps a text to a vector of fixed length, often 256 to 4,096 numbers. Texts that answer the same need should land close to each other. Search then becomes a nearest-neighbor problem.
+
+      Most models are a transformer with a pooling step. Mean pooling averages the outputs of all real tokens. First-token pooling reads one special position. Last-token pooling reads the final position and suits decoders, because only that position has seen the whole text. Use the pooling that the model was trained with. Another one runs with no error and gives poor vectors.
+
+      If mean pooling includes padding tokens, the vector for a text changes with the batch. Another common error is to use a dot product index without normalizing the vectors. This favors long vectors. The test takes a minute: embed one text alone and in a batch with a long text. The cosine of the two results should be above 0.999.
+  - title: The contrastive loss
+    text: |
+      Training uses pairs of a query and a passage that belong together. In a batch of $B$ pairs each query has one right passage, and the other $B-1$ passages serve as wrong answers. With similarity $s_{ij}$ and temperature $\tau$:
+
+      $$\ell_i = -\ln \frac{e^{s_{ii}/\tau}}{\sum_{j=1}^{B} e^{s_{ij}/\tau}}$$
+
+      This is cross-entropy over $B$ classes. With nearly equal scaled scores the loss is near $\ln B$, which is 6.9 for a batch of 1,024.
+
+      The temperature sets how much the closest wrong answers count. A gap of 0.1 in cosine gives a ratio of $e^{0.1/0.05} = 7.4$ at $\tau = 0.05$ and only $e^{0.1} = 1.1$ at $\tau = 1$. Cosine lives between -1 and 1, so without a small temperature the loss can never get close to zero. Common values are 0.01 to 0.1.
+
+      Large batches give more wrong answers for free. The loss couples all pairs, so plain gradient accumulation does not give the effect of a large batch. You must embed the full batch first, compute the gradient for each vector, and then run the backward pass in pieces.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def info_nce(sims, temperature):
+            total = 0.0
+            for i, row in enumerate(sims):
+                logits = [s / temperature for s in row]
+                total += log(sum(exp(x) for x in logits)) - logits[i]
+            return total / len(sims)
+
+        sims = [[0.8, 0.6, 0.1], [0.5, 0.7, 0.2], [0.1, 0.3, 0.6]]
+        for t in (1.0, 0.1, 0.05):
+            print(t, round(info_nce(sims, t), 3))
+      output: |
+        1.0 0.86
+        0.1 0.105
+        0.05 0.013
+  - title: Hard negatives and false negatives
+    text: |
+      Random wrong passages become too easy after a short time. A hard negative is a passage that looks right and is wrong, for example the refund rule of another country. Mine it with keyword search or with the current model: take ranks 10 to 100 for the query and leave out the known answer.
+
+      The danger is the false negative. If the mined passage does answer the query, the loss pushes a right answer away. On collections with many near copies this can be a large share of the mined set. Let a stronger ranker score each mined pair and drop those with a high score, or train on the soft scores.
+
+      For example, compare 5,000 and 50,000 training pairs on the same held-out queries. If a model writes queries for your passages, check 100 by hand. The model tends to reuse words from each passage. This makes the task too easy and hides differences between the words users choose and those in the documents.
+  - title: Queries and documents are different things
+    text: |
+      A query has 5 words and a passage has 300. Many models handle this with an instruction or a prefix, such as `query:` and `passage:`. If you forget it, or use the document side for both, recall drops with no error message. Write the prefix into the index version, together with the model name and the pooling.
+
+      Do not mix independently trained vectors unless you verify that their spaces align. They live in different spaces, and a cosine between them means nothing, even at the same dimension. A new model needs a full new index. For 100 million chunks of 300 tokens that is 30 billion tokens. At an assumed 50,000 tokens per second on one GPU, this takes about 167 GPU hours. The hard part is that writes arrive during the change. Build the new index next to the old one, write to both, compare, then switch.
+
+      A tuned query side is cheaper. Train the query encoder against fixed document vectors and check recall. This can avoid a new index.
+  - title: Dimension and precision
+    text: |
+      Memory of the raw vectors is $n \cdot d \cdot b$ bytes. For 100 million vectors of 1,024 numbers in fp32 this is 410 GB. Three levers shrink it.
+
+      Truncation works for models trained with a nested loss, in which the first 64, 128 or 256 numbers are also good vectors. Cut and normalize again. From 1,024 to 256 saves a factor of 4. For a model without that training the same cut can change the ranking.
+
+      Precision: one byte per number saves a factor of 4 and usually costs little recall. One bit saves 32 and needs a second pass. Fetch 4 to 10 times more candidates with the bits, then score them again with the better vectors.
+
+      Decide with your own queries. Measure recall at the number of passages you will fetch, for each setting. For example 1,024 numbers in fp32 may give 0.93 and 256 numbers in int8 0.91. The second takes 25.6 GB and fits in one machine. If a reranker follows, fetch 100 in place of 50, and measure recall and the added time.
+  - title: What one vector cannot do
+    text: |
+      A single vector is a summary, so details drown. Check three common failures.
+
+      Exact strings: part numbers, error codes and rare names. The vectors of `E-4012` and `E-4021` can be close. Add keyword search.
+
+      Negation and numbers: "with sugar" and "without sugar" can be close despite their different meanings. Filter on structured fields, or let a reranker read both texts.
+
+      Many topics in one text: the vector of a 3,000 word page can lose details of any subject. Check for truncation too. With a 512-token limit, a fact at token 600 never enters the encoder. Cut it into chunks, or keep one vector per token and match late, which uses 100 times the vector storage for 100 tokens at the same width.
+
+      A public leaderboard cannot tell you which of these hurts you. Build 200 real queries with the right passage. Keep these labels separate from tuning data. Use them to compare the models and the index settings.
+worked:
+  problem: |
+    A batch has two pairs. The similarities are 0.7 and 0.5 for query 1 (right, wrong), and 0.6 and 0.4 for query 2 (right, wrong). The temperature is 0.1. Find the loss. Then find the loss if passage 1 is a near copy of a right answer for query 2 and its similarity to query 2 rises to 0.65.
+  steps:
+    - "Query 1: the gap is 0.2, divided by 0.1 it is 2. The loss is $\\ln(1 + e^{-2}) = 0.127$."
+    - "Query 2: the gap is also 0.2, so the loss is 0.127. The mean is 0.127."
+    - "After the change the gap of query 2 is $0.6 - 0.65 = -0.05$, divided by 0.1 it is $-0.5$. The loss is $\\ln(1 + e^{0.5}) = 0.974$."
+    - "The mean is $(0.127 + 0.974)/2 = 0.55$."
+  answer: The loss goes from 0.127 to 0.55, and nearly all of the gradient now pushes a right answer away from query 2. One false negative can outweigh many good pairs.
+exercise:
+  prompt: |
+    Your team moves from an embedding model with 768 numbers to one with 1,536. The index holds 60 million chunks in fp32 on machines with 256 GB of memory. The offline recall at 20 goes from 0.86 to 0.90. Compute the memory of both, propose a setting that fits on one machine, and write the plan for the switch without downtime.
+  hint: You can change the dimension, the bytes per number and the number of candidates. Which of them did the old index not use?
+  solution: |
+    The old vectors use $60 \cdot 10^6 \cdot 768 \cdot 4 = 184$ GB before index overhead. The new one has 369 GB and does not.
+
+    One byte per number gives 92 GB for the new model, half of today. Measure recall at 20 for this setting. If it falls, for example to 0.89, fetch 60 candidates and score them again with fp32 vectors from disk. If the model supports truncation, 768 numbers in one byte take 46 GB.
+
+    The old vectors and new int8 vectors together need about 276 GB. Use a second machine during the switch. Give the new index a version. Send each write to both. Embed the old 60 million chunks in the background. Check versions so an old write cannot replace a new one or restore a deleted chunk. Compare on the labeled queries and on a sample of live queries, where you log both results and serve only the old one. Move 5 percent of the traffic, then all. Keep the old index for two weeks for a rollback. Embed the query with the model of the index it goes to. A mix is the classic incident here.
+questions:
+  - id: random-start
+    kind: number
+    prompt: "A contrastive loss uses batches of 512 pairs with one right passage for each query. All similarities are equal. What is the loss in nats?"
+    answer: 6.24
+    unit: nats
+    tolerance: 0.01
+    check: ln(512)
+    difficulty: 1
+    why: It is cross-entropy over 512 equal classes, $\ln 512 = 6.24$. The value does not depend on the temperature when all scores are equal.
+  - id: temperature-ratio
+    kind: number
+    prompt: "The right passage has a cosine of 0.75 and a wrong one 0.60. The temperature is 0.05. How many times larger is the softmax weight of the right one?"
+    answer: 20.1
+    tolerance: 0.02
+    check: exp((0.75 - 0.60) / 0.05)
+    difficulty: 2
+    why: The ratio is $e^{0.15/0.05} = e^3$. Without the temperature it would be only $e^{0.15} = 1.16$, and the loss could hardly tell them apart.
+  - id: index-size
+    kind: number
+    prompt: "How many GB do 250 million vectors with 512 dimensions take at one byte per dimension, without the index structure?"
+    answer: 128
+    unit: GB
+    tolerance: 0
+    check: 250e6 * 512 / 1e9
+    difficulty: 1
+    why: $250 \cdot 10^6 \cdot 512$ bytes are 128 GB. In fp32 it would be 512 GB before overhead.
+  - id: batch-changes-vector
+    kind: choice
+    prompt: "The same text gives a cosine of 0.93 with itself when you embed it alone and in a batch with a long text. What is the most likely cause?"
+    choices:
+      - Rounding in 16-bit floats, which differs by batch size
+      - Dropout is off during inference
+      - Padding tokens enter the attention or the mean
+      - The vectors are normalized twice
+    answer: 2
+    difficulty: 2
+    why: A longer batch adds padding. Check the mask first. Compare with a full precision run to isolate rounding. Dropout that is off is correct, and a second normalization changes nothing.
+  - id: accumulate-contrastive
+    kind: choice
+    prompt: "You can fit 64 pairs in memory and want the effect of 1,024. A colleague adds gradient accumulation over 16 steps. What do you get?"
+    choices:
+      - Each query still sees only 63 wrong passages
+      - The same result as one batch of 1,024
+      - The same result, but the step takes 16 times longer
+      - A loss that is 16 times too large
+    answer: 0
+    difficulty: 2
+    why: The softmax runs inside each group of 64. To compare with 1,023 wrong passages, embed all 1,024 first, take the gradient for the vectors, and then run the backward pass in groups.
+  - id: part-numbers
+    kind: choice
+    prompt: "Users of a spare-parts shop search for codes such as KX-2207. The embedding search returns KX-2270 and KX-2707 first. What is the best first fix?"
+    choices:
+      - Move to a larger model with more dimensions
+      - Lower the temperature of the search
+      - Raise the number of results from 10 to 100 and show them all
+      - Add keyword search on the code field and merge both lists
+    answer: 3
+    difficulty: 2
+    why: An exact code needs an exact match, which an inverted index gives for almost no cost. More dimensions still blur similar strings. More results only move the right one somewhere down the list.
+  - id: truncate-or-quantize
+    kind: choice
+    prompt: "The vector data for 1,024 dimensions in fp32 must shrink by a factor of 4 without losing documents. The model has no nested training. Which choice is the safest one?"
+    choices:
+      - Keep the first 256 numbers of each vector and normalize the result again
+      - Store each number in one byte and check recall on your labeled queries
+      - Keep every fourth number
+      - Drop the oldest 75 percent of the documents
+    answer: 1
+    difficulty: 3
+    why: One byte per number keeps all directions and adds a small error. The first 256 numbers are special only when the training made them so. A cut discards 75 percent of the coordinates without a guarantee that the others suffice.
+  - id: model-switch-incident
+    kind: choice
+    prompt: "After a deploy, search results look random, with no errors and normal latency. The document index was not touched. What do you check first?"
+    choices:
+      - The number of replicas of the index
+      - Query encoder version and prefix
+      - The number of neighbors that the index visits
+      - Whether users have changed their queries
+    answer: 1
+    difficulty: 3
+    why: The query and document encoders must use compatible spaces. A changed query side gives vectors of the right size in the wrong space. A lower search effort loses some results, but the rest still looks sensible.
+cards:
+  - id: contrastive-start
+    kind: cloze
+    front: "With equal scores, the contrastive loss for $B$ pairs is {{$\\ln B$}}."
+  - id: contrastive-temperature
+    kind: basic
+    front: "Why does a contrastive loss on cosines need a small temperature?"
+    back: "Cosines span only -1 to 1. A temperature of 0.01 to 0.1 makes small gaps count and lets the loss approach zero."
+  - id: false-negative
+    kind: basic
+    front: "What is a false negative in contrastive training, and how do you limit it?"
+    back: "A mined wrong passage that is in fact right. Score the mined pairs with a stronger ranker and drop the high ones."
+  - id: padding-test
+    kind: basic
+    front: "How do you test the pooling of an embedding service?"
+    back: "Embed a text alone and in a batch with a long one. Check for a cosine near 1, for example above 0.999. Check vector norms separately."
+  - id: raw-vector-memory
+    kind: basic
+    front: "Memory of 100 million vectors with 1,024 numbers in fp32 and in int8?"
+    back: "410 GB and 102 GB, without the index structure."
+  - id: mixing-models
+    kind: basic
+    front: "Can you compare vectors of two embedding models with equal dimension?"
+    back: "Equal size does not imply alignment. Use a compatible pair of encoders or rebuild the index."
+  - id: nested-dimensions
+    kind: basic
+    front: "When may you cut an embedding to its first 256 numbers?"
+    back: "When the model was trained with a nested loss for that length. Normalize again after the cut."
+  - id: vector-blind-spots
+    kind: basic
+    front: "Which three kinds of text does one vector handle badly?"
+    back: "Exact codes, negation and numbers, and long texts with many topics."
+interview:
+  - id: choose-embedder
+    level: senior
+    prompt: You must choose an embedding model for search over 80 million support documents. How do you decide?
+    strong:
+      - Builds a labeled set of real queries first and reports recall at the depth that the next stage reads.
+      - Compares a keyword baseline with two or three models, and splits the errors by type.
+      - Puts memory, indexing cost and query latency next to recall.
+      - Plans the version switch before the first index is built.
+    weak:
+      - Takes the top model of a public leaderboard.
+      - Judges by looking at five queries.
+    followUps:
+      - Two models are 1 point apart on 200 queries. Is that a difference?
+      - When would you train your own?
+related:
+  levels: [agent-10]

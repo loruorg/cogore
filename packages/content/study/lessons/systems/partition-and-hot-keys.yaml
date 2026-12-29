@@ -1,0 +1,216 @@
+id: partition-and-hot-keys
+track: systems
+title: Split a hot key across partitions
+minutes: 22
+depth: advanced
+summary: Keep a live vote count under a surge, preserve one vote per viewer and move partitions without losing late writes.
+requires: [choose-a-store, replication-and-reads]
+outcomes:
+  - Compare range and hash placement against the busiest key.
+  - Split a popular act across owners and calculate the cost of reading the result.
+  - Plan a secondary index and a live move with one writer for each key.
+sections:
+  - title: Find the busiest shard
+    text: |
+      Viewers vote for acts in a live talent show. A viewer can set or clear one vote per act. The screen can show a count up to 2 s old. The final count must include each accepted change through the close of voting. A row keyed by show, act and viewer stores the current choice and its revision.
+
+      The first design puts all votes for an act on one shard. One transaction updates a viewer's vote and a count for the act. The total takes one lookup. Assume a host with 16 cores, 64 GiB of RAM and local NVMe storage with power loss protection. Suppose a counter stays locked for 0.2 ms per change with a local log flush. Only one transaction can hold it. That limits a single act to 5,000 changes/s.
+
+      Suppose each of 8 hosts can sustain 10,000 changes/s for many independent counters. The show receives 48,000/s. The mean is 6,000/s per host. One celebrity gets 20,000/s. The remaining 28,000/s spread evenly, or 3,500/s per host. The celebrity's host gets 23,500/s, about 3.92 times the mean. It falls behind by at least 13,500/s even without the lock. Measure the rate and queue time per host and lock waits per act.
+  - title: Split on a field that varies inside the act
+    text: |
+      A partition key selects the owner of a row. If you split increasing timestamps into ranges, all new votes go to the last range. A hash of the act ID spreads different acts, but every vote for one act has the same hash. Instead, compute a bucket from a stable hash of the viewer ID. Use `(show, act, bucket)` to place each vote. Keep the full viewer ID in the row key. Two viewers can have the same bucket.
+
+      Put eight buckets for the celebrity on eight distinct hosts. An even split adds 2,500 changes/s per host. Each now sees 6,000/s including other acts. Each bucket has its own counter. At 2,500/s a lock held for 0.2 ms has 50% utilization. If waiting for a second durable copy raises that time to 1 ms, one counter can do only 1,000/s. Even eight counters then fall short. Measure the lock through commit before choosing a bucket count.
+
+      Keep each vote and its bucket counter in one transaction. A change from clear to set adds one. Repeating set adds zero. Clearing a set vote subtracts one. Keep the revision even when a vote clears. Otherwise a delayed first request can recreate a vote as if it were new. Check the expected revision and save the result by request ID. A retry must return to the same bucket. If one viewer sends 6,000 retries/s, limit that viewer's rate. Hashing one ID cannot spread the retries.
+
+      In the board exercise "The shard key", one user sends two thirds of the orders. Predict the busiest shard's rate for each key, then compare the three shards.
+  - title: Pay for the new read path
+    text: |
+      The count now needs eight partial totals. At 4,000 screen refreshes/s for the finalist, a direct sum takes 32,000 bucket reads/s. Each host gets 4,000 extra reads/s alongside 6,000 writes/s. Test that mix. A read and a write can have different costs. At 100 bytes per bucket reply the payload is 3.2 MB/s. If each independent read finishes within 20 ms with probability 0.99, all eight do so with probability $0.99^8 \approx 0.923$. Shared pauses change that estimate.
+
+      Compute one public sum every second instead. That takes eight bucket reads/s per act. Keep the source read time of each contribution. Budget for clock error and delivery time when you check its age. If a shard misses a refresh, keep its last value and show the age of the oldest contribution. Stop calling the total live once that age exceeds 2 s. Treating a missing shard as zero can make a leading act appear to lose.
+
+      For the final result, stop admitting votes for the show. Count a vote as accepted when its transaction commits durably. At each owner, block new transactions and finish or abort those in progress. Record the close position. Reject later writes even from an API process that missed the shutdown. A retry can still retrieve an earlier result. Read through all close positions. Compare each counter with the active votes in its bucket. Wait for any missing owner. A live sum can mix several moments.
+  - title: Locate a viewer's votes
+    text: |
+      A viewer wants a list of all the acts they supported. Suppose each act has its own bucket map and the viewer's votes can be on any shard. A local index by viewer on each shard requires eight queries for a complete list. At 500 requests/s that is 4,000 local queries/s. If one shard is down, fail the request or label the result incomplete.
+
+      A global index partitioned by viewer can answer in one place. Suppose every change creates a 120 byte index update. At 48,000/s that adds 5.76 MB/s before replication. A synchronous update may require a transaction across two owners. An asynchronous index avoids that wait but can miss a new vote. Apply only higher revisions per vote. Keep the last revision of a clear so an old event cannot restore it. Track the last contiguous position from each source.
+
+      Check the placement rule before adding that index. If every act maps each viewer bucket to the same host, the API can route the viewer list there too. One busy viewer then concentrates work across acts. If acts use different maps, compare 4,000 local queries/s with 48,000 index updates/s. For a known act, read the primary vote row. The API can calculate the bucket from the viewer ID.
+  - title: Move ownership while the show runs
+    text: |
+      Separate logical partitions from machines. For example, map 400 partitions to 8 hosts, 50 each. Adding two hosts gives 40 each. Moving 10 from each original host transfers 80 partitions, or 20% of the bytes if sizes match. Changing `hash mod 8` to `hash mod 10` keeps only 8 of every 40 uniform residues on the same numbered host. The mappings agree for residues 0 through 7 and repeat after 40. Check that the move leaves the finalist's buckets on separate hosts.
+
+      Copy a snapshot at a known log position. Retain and replay later changes, including cleared votes and saved retry results. Compare rows and counts at a common position. Block writes on the old owner and apply through its final position. Transfer authority with a higher generation. Reject or redirect old routes. Once the new owner takes writes, copy those changes back before a return.
+
+      With 2 TB of equal partitions, 20% is 400 GB. At 100 MB/s the snapshot takes at least 4,000 s. At an example USD 0.02 per GB the transfer costs USD 8. Two hosts at USD 180 each add USD 360 per month. Throttle the copy if vote latency exceeds its limit. Check that replay still outruns new changes.
+
+      For small acts, one bucket saves reads. For a finalist, choose between more counters and counting from vote changes after commit. The second plan shortens the transaction but needs a durable record of changes. Test whether it keeps the live count within 2 s. If you split an existing bucket, version the routing rule and move the votes before accepting changes under the new rule.
+worked:
+  problem: |
+    A finalist gets 24,000 changes/s. Each owner already handles 4,000/s and must stay at or below 9,000/s total. Each bucket counter holds its lock for 0.2 ms per change. Keep lock utilization at or below 70%. Use one bucket per distinct owner and assume uniform demand. How many buckets are necessary?
+  steps:
+    - Each owner has room for 9,000 minus 4,000 = 5,000 more changes/s.
+    - The owner limit alone requires 24,000 / 5,000 = 4.8, or five buckets.
+    - One counter can handle 0.70 / 0.0002 = 3,500 changes/s at the lock limit.
+    - Divide 24,000 by 3,500 and round up to seven buckets.
+    - Each of seven owners gets about 3,429 new changes/s. Total load is about 7,429/s. Lock utilization is about 68.6%.
+  answer: Seven buckets meet both limits under uniform traffic. With eight available owners, an eighth bucket reduces lock utilization to 60% and costs one extra read per sum.
+exercise:
+  prompt: |
+    A move copies a 300 GB snapshot at 75 MB/s. The old owner receives 6 MB/s of changes throughout. The destination starts fetching and applying the log only after the copy. It processes 18 MB/s. Calculate the pending log at the end of the copy and the shortest time to finish replay from the start of the copy. Voting continues until replay catches up. Can a 20 GB circular log support the move without another archive?
+  hint: During the copy no change records have reached the destination. During replay new records still arrive.
+  solution: |
+    The copy needs 300,000 / 75 = 4,000 s. Changes add 6 times 4,000 = 24,000 MB, or 24 GB. A 20 GB log loses the oldest 4 GB if it overwrites on rotation. Increase retention or stream the changes to durable staging while the snapshot moves.
+
+    With enough retention, replay closes the gap at 18 minus 6 = 12 MB/s. That takes another 2,000 s. Allow at least 6,000 s, or 100 minutes, before verification and the final transfer of authority. If a required entry expires, restart from a valid snapshot.
+questions:
+  - id: skew
+    kind: number
+    prompt: A service gets 72,000 writes/s across 12 shards. One key receives 30% of all writes on a single shard. The rest spread evenly over all 12, including that shard. What rate reaches the busiest shard?
+    answer: 25800
+    unit: writes/s
+    tolerance: 0.001
+    check: 72000 * 0.30 + 72000 * 0.70 / 12
+    difficulty: 2
+    why: Add 21,600 hot writes and 4,200 background writes. Counting only the hot key understates the work on its owner.
+  - id: stable
+    kind: choice
+    prompt: A viewer can retry a vote after the first reply disappears. Which bucket rule both splits one celebrity's votes and sends each viewer's retry to the same bucket under a fixed layout?
+    choices:
+      - Pick the least busy owner for each attempt
+      - Use the server time rounded to the nearest minute
+      - Hash the act ID on every attempt
+      - Hash the viewer ID with a stable function
+    answer: 3
+    difficulty: 2
+    why: The viewer varies within the act and stays the same across retries. The act ID is stable but keeps every celebrity vote together.
+  - id: bucket-count
+    kind: number
+    figure:
+      kind: blocks
+      max: 24
+      step: 1
+    prompt: "A key gets 19,000 updates/s. Each holds a lock for 0.25 ms. How many equal, independent counters keep each lock at or below 60% use?"
+    answer: 8
+    unit: counters
+    tolerance: 0
+    check: ceil(19000 * 0.00025 / 0.60)
+    difficulty: 2
+    why: One counter allows 2,400 changes/s. Seven allow 16,800. Rounding down breaks the utilization limit.
+  - id: fanout
+    kind: number
+    figure:
+      kind: share
+    prompt: "You need all 10 replies. Each arrives within 30 ms with probability 0.98, independently. What percent of totals meet the deadline? Ignore merge time."
+    answer: 81.7073
+    unit: percent
+    tolerance: 0.001
+    check: 100 * 0.98^10
+    difficulty: 2
+    why: All ten events must occur. Multiplication gives about 81.71%. A single bucket's 98% does not describe the full request.
+  - id: lag
+    kind: choice
+    prompt: A viewer changes a vote. The global index by viewer is 8 s behind. The viewer asks for their current choice on that act immediately. No further edits occur. Which read reliably confirms it?
+    choices:
+      - Read the committed row from the current owner of that vote
+      - Search the viewer index for the newest matching row
+      - Read the last public sum and compare it with the prior sum
+      - Check the most recent entry from any local secondary index
+    answer: 0
+    difficulty: 3
+    why: Within a show, the viewer and act determine one primary key. A global list can lag. A count can change because another viewer voted.
+  - id: move
+    kind: order
+    prompt: Move one partition with a snapshot, log replay and a brief write pause. The old owner serves writes during the bulk copy.
+    items:
+      - Pin the change log at a consistent snapshot position
+      - Copy that snapshot to the new owner
+      - Replay later changes until the gap is small
+      - Fence writes on the old owner and record its final position
+      - Apply through that final position and verify the contents
+      - Activate the new owner with the next generation
+    difficulty: 3
+    why: The final position can move until the old writer stops. Activating the new owner before the last replay can expose stale state or accept conflicting changes.
+  - id: counts
+    kind: multi
+    prompt: A final tally must count each viewer at most once per act and include all accepted changes. Which checks support that guarantee?
+    choices:
+      - Count an unavailable bucket as zero after the display timeout
+      - Move late retries to a random owner to relieve load
+      - Reject stale edits using the vote revision
+      - Keep each vote and its counter change in one transaction
+      - Verify counters against active rows after draining accepted work
+    answers: [2, 3, 4]
+    difficulty: 3
+    why: The transaction preserves counts, revisions protect newer choices and a closed comparison catches drift. A missing bucket can contain accepted votes.
+  - id: switch-back
+    kind: choice
+    prompt: A new owner has accepted 900 changes since cutover. Its log is intact. The old owner still has the snapshot from cutover. A fault requires a return. What preserves the 900 changes?
+    choices:
+      - Send new traffic back to the old owner immediately
+      - Fence the new writer and replay the gap before return
+      - Route half the writes to each host during the repair
+      - Prefer whichever snapshot contains more total rows
+    answer: 1
+    difficulty: 3
+    why: The old snapshot lacks the accepted changes. A larger row count can reflect missed deletes. Restore one verified history before reopening writes.
+  - id: placed
+    kind: choice
+    prompt: Eight buckets each receive 2,000 changes/s. Each host has room for 5,000 changes/s from these buckets. One host gets three buckets. Two hosts get none. All other hosts are within capacity. Which single change clears the overload without changing vote keys?
+    choices:
+      - Double the bucket count for all existing votes
+      - Add a new host and leave every current placement intact
+      - Move one of the three buckets to an empty host
+      - Move all three buckets together to an empty host
+    answer: 2
+    difficulty: 3
+    why: The busiest host gets 6,000/s. One move leaves 4,000/s there and puts 2,000/s on an idle host. Moving all three together moves the overload too.
+cards:
+  - id: hot
+    kind: basic
+    front: Why can hashing the act ID leave a hot shard?
+    back: Every write for that act still has the same hash.
+  - id: split
+    kind: basic
+    front: Which property must a vote bucket key have across retries?
+    back: The same logical vote must map to the same bucket under the active layout.
+  - id: lock
+    kind: cloze
+    front: One serial counter held for 0.2 ms permits at most {{5,000}} changes/s.
+  - id: global
+    kind: basic
+    front: What cost moves from reads to writes with a global secondary index?
+    back: Each change must also reach the owner of its secondary key.
+  - id: tail
+    kind: basic
+    front: What is the probability that all n independent reads meet a deadline if each succeeds with probability p?
+    back: p raised to the power n.
+  - id: movement
+    kind: basic
+    front: What can stay fixed when hosts change but logical partitions remain?
+    back: The mapping from a row key to a logical partition. Only partition ownership changes.
+  - id: old-owner
+    kind: basic
+    front: When does a return to the old owner require reverse replay?
+    back: As soon as the new owner accepts a change missing from the old copy.
+interview:
+  - id: talent
+    level: staff
+    prompt: One finalist gets half of 48,000 vote changes/s. The rest spread evenly over eight hosts. Each host can take 10,000 changes/s. A counter lock lasts 0.2 ms. Totals can lag by 2 s. Design the write path and the closing procedure.
+    strong:
+      - Finds 27,000 changes/s on the original host and a 5,000/s lock limit. Tests the lock time with the required durability.
+      - Splits by viewer. Eight equal buckets get 3,000 changes/s each. Retains revisions after a clear and tests a delayed retry.
+      - Prices the read fan-out and defines the display when a contribution is old.
+      - Defines when a vote counts. Fences all writers at close and checks each final counter against active votes.
+    weak:
+      - Adds shards without changing the key that sends all writes to one owner.
+      - Treats the last cached count as a final result.
+    followUps:
+      - What changes if one viewer sends most of the retries?
+      - How do you split an act that already has a million votes?
+related:
+  levels: [scale-08, scale-10, store-09]

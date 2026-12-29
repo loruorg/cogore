@@ -1,0 +1,217 @@
+id: low-rank-adapters
+track: post-training
+title: Low-rank adapters
+minutes: 17
+depth: core
+summary: Train a small low-rank update in place of all weights, choose its rank and rate, and know when full tuning wins.
+requires: [low-rank-and-svd, supervised-fine-tuning]
+outcomes:
+  - Count the parameters and the memory of a LoRA run and compare them with full tuning.
+  - Choose rank, scale, layers and learning rate, and say what to change first when it learns too little.
+  - Decide between a merged adapter, a served adapter and full tuning.
+sections:
+  - title: The update as a product of two thin matrices
+    text: |
+      Low-rank adaptation (LoRA) keeps the weight $W$ frozen and adds a learned product:
+
+      $$W' = W + \frac{\alpha}{r} B A, \qquad A \in \mathbb{R}^{r \times d_{in}},\ B \in \mathbb{R}^{d_{out} \times r}$$
+
+      For a square layer of 4,096 and rank 16 the adapter has $16 \cdot (4096 + 4096) = 131072$ parameters. The full matrix has 16.8 million. That is 0.78 percent.
+
+      $A$ starts random and $B$ starts at zero, so the model is unchanged at step 0. The gradient of $A$ contains $B$, so it is zero in the first step. Only $B$ moves at first, then both do. If both start at zero, nothing ever learns.
+
+      It works because the change that a task needs is often much simpler than the model. A style change may need fewer directions than a new language. Verify this by varying rank at a fixed scale.
+  - title: Memory
+    text: |
+      Full tuning of a 70B model with AdamW needs weights, gradients and two moments. With 32-bit moments and master weights and 16-bit gradients that is about 14 bytes per parameter: 980 GB before activations. That is 13 GPUs with 80 GB for the states alone.
+
+      With LoRA the base is frozen. It needs no gradients and no moments: 140 GB in 16 bits. For example, suppose the adapter matrices contain 0.3 percent of the base count. At 14 bytes per parameter, 210 million adapter parameters need 2.94 GB. The fraction depends on the shapes and the layers you adapt.
+
+      QLoRA stores the frozen base in 4 bits, about 0.55 bytes per parameter with its scales. At this density a 70B base needs about 39 GB. Budget separately for adapters, activations and temporary dequantization buffers. Measure tokens per second with the intended kernels.
+
+      Compute falls less than memory. You skip the gradient of the frozen weights, about one third of the pass. So LoRA costs about two thirds of the FLOPs of full tuning. It is a memory saver first.
+    code:
+      lang: python
+      text: |
+        def adapter(shapes, rank):
+            return sum(rank * (rows + cols) for rows, cols in shapes)
+
+        d, hidden, layers = 4096, 14336, 32
+        attention = [(d, d), (d, 1024), (d, 1024), (d, d)]
+        feed_forward = [(d, hidden), (d, hidden), (hidden, d)]
+        full = layers * sum(a * b for a, b in attention + feed_forward)
+        for name, shapes in (("attention", attention), ("all layers", attention + feed_forward)):
+            count = layers * adapter(shapes, 16)
+            print(f"{name}: {count / 1e6:.1f} M, {count / full:.2%}")
+      output: |
+        attention: 13.6 M, 0.20%
+        all layers: 41.9 M, 0.60%
+      caption: Adapters of rank 16 on a decoder with about 7 billion weights in these layers.
+  - title: Rank, scale, layers and rate
+    text: |
+      Compare attention alone with attention plus feed-forward layers. Hold the parameter budget fixed by adjusting ranks. In the example above, the second option at the same rank costs about three times as much adapter memory.
+
+      The code gives 13.6 million parameters for attention at rank 16. Each unit of rank across all layers costs 41,943,040 divided by 16, or 2,621,440 parameters. Rank 5 across all layers costs 13,107,200 parameters. Compare it with attention at rank 16 to test placement at nearly equal memory. Keep the multiplier $\alpha/r$ fixed and tune the rate for each run. Matching the multiplier alone does not match the update norm.
+
+      Try ranks 8 and 64 on a representative subset. Low ranks have matched full tuning on some math reward tasks. A binary reward alone cannot predict the rank a policy needs. Measure held-out accuracy and the cost per improvement.
+
+      The factor $\alpha/r$ sets the size of the update. If you double $r$ and keep $\alpha$, the factor halves and part of the gain hides behind a smaller step. Some use $\alpha/\sqrt{r}$ for high ranks. Tune the rate separately. For example, if full tuning uses $10^{-5}$, test $10^{-5}$, $3 \times 10^{-5}$ and $10^{-4}$ at fixed rank and scale. A factor of 10 is a trial value. It can change with the optimizer and the scaling rule.
+  - title: Serve it
+    text: |
+      You have two ways to serve. Merge: add $\frac{\alpha}{r}BA$ to $W$ once and ship normal weights. The latency is that of the base. Do it in 32 bits on the unquantized base, because a small update vanishes when you round it into a 4-bit grid.
+
+      Or keep it apart: the engine computes $Wx + \frac{\alpha}{r}B(Ax)$. For the square 4,096 layer at rank 16 the extra matrix products add 0.78 percent to the layer FLOPs. Measure the extra latency. The gain is sharing. One base in memory can serve hundreds of adapters. At 0.2 billion parameters in 16 bits an adapter for a 70B model is 0.4 GB, and one full copy of the weights is 140 GB. For 100 customers this is 180 GB against 14 TB.
+
+      Evaluate the exact weights you plan to serve. A QLoRA adapter may compensate for errors in the quantized base. Merging it with the original base changes those errors.
+  - title: When full tuning wins
+    text: |
+      If the training data exceeds the adapter's capacity, its loss levels off above the loss from full tuning. More steps do not close the gap. This happens in continued pretraining, a new language, a large mixed SFT set, and tasks far away from the base model. Also compare batch sizes. A poor choice of batch or rate can look like a rank limit.
+
+      To detect a capacity limit early, run both methods for the first 10 percent of the steps on a smaller model of the family. If the curves overlap, stay with the adapter. If the gap grows with steps, raise the rank by 4. If the gap remains, use full tuning.
+
+      Then add the costs that are not in the loss. For ten tasks, sharing one base can simplify rollback. Compare the value of a one-point quality gain with its extra memory and serving cost.
+worked:
+  problem: |
+    A 32B model uses rank 32 on all linear layers, and the adapters have 0.9 percent of the parameters. Training uses 16-bit base weights and 14 bytes per trained parameter. Compare the state memory with full tuning at 14 bytes, and with a 4-bit base at 0.55 bytes.
+  steps:
+    - "Full tuning: $32 \\cdot 10^9 \\cdot 14 = 448$ GB."
+    - "Adapter parameters: $0.009 \\cdot 32 \\cdot 10^9 = 288$ million. At 14 bytes: 4.0 GB."
+    - "LoRA on a 16-bit base: $64 + 4 = 68$ GB."
+    - "QLoRA: $32 \\cdot 0.55 + 4 = 17.6 + 4 = 21.6$ GB."
+  answer: The states need 448 GB, 68 GB or 21.6 GB. LoRA cuts them by 6.6 times and QLoRA by 21 times. Activations come on top in all three cases.
+exercise:
+  prompt: |
+    You tune a 13B model with rank 8 on attention layers only, with learning rate 1e-5 and $\alpha = 8$. After 2,000 steps the training loss is 1.42. A full tuning run reached 1.18. List the changes in the order you try them and say why rank is not first.
+  hint: Which variables can you test without changing the parameter count?
+  solution: |
+    Compare 1e-5, 3e-5 and 1e-4 at fixed rank. This isolates rate from capacity without increasing the adapter memory.
+
+    Second, add the feed-forward layers. They often hold a large fraction of the weights, and at rank 8 the adapter stays tiny. Third, raise the rank to 64 and keep the ratio $\alpha/r$ at 1, so set $\alpha = 64$. If you leave $\alpha = 8$, the scale falls to 0.125 and the test mixes two changes.
+
+    Compare the first 200 steps as well as the final loss. A slow start suggests a rate problem. A later plateau can suggest a capacity limit. Neither curve proves the cause. Compare validation quality and cost with full tuning after the sweep.
+questions:
+  - id: adapter-size
+    kind: number
+    prompt: A linear layer maps 5,120 inputs to 20,480 outputs. How many parameters does an adapter of rank 32 add?
+    answer: 819200
+    unit: parameters
+    tolerance: 0
+    check: 32 * (5120 + 20480)
+    difficulty: 1
+    why: Rank times the sum of the two sizes. The full matrix has 104.9 million, so this is 0.78 percent.
+  - id: scale-change
+    kind: number
+    prompt: "An adapter uses alpha divided by rank. Alpha stays at 16 as rank rises from 16 to 64. What is the new multiplier divided by the old one?"
+    answer: 0.25
+    tolerance: 0.001
+    check: (16 / 64) / (16 / 16)
+    difficulty: 1
+    why: The scale is alpha over rank, from 1 to 0.25. A test that changes only the rank then also lowers the effective step, and a worse result says nothing about the rank.
+  - id: serve-many
+    kind: number
+    prompt: You serve 60 customers on one base of 140 GB with an adapter of 0.4 GB each. How many times less memory for weights is this than 60 merged models?
+    answer: 51.2
+    unit: times
+    tolerance: 0.02
+    check: 60 * 140 / (140 + 60 * 0.4)
+    difficulty: 2
+    why: 8,400 GB against 164 GB. The ratio stays below 60 because the adapters are not free.
+  - id: zero-init
+    kind: choice
+    prompt: Why does B start at zero and A at random values?
+    choices:
+      - The start equals the base model, and B can learn
+      - A zero B keeps the gradient of A large in the first step
+      - Both could start at zero, but random values in A converge faster
+      - Random values in B would raise the rank above r
+    answer: 0
+    difficulty: 2
+    why: The gradient of B contains A, so it can be nonzero. The gradient of A contains B and is zero in the first step. With both at zero both gradients are zero.
+  - id: merge-quantized
+    kind: choice
+    prompt: You trained an adapter on a 4-bit base. You must ship a 4-bit merged model. What is the safest way?
+    choices:
+      - Add the adapter to the 4-bit weights directly, because it was trained on them
+      - Round the adapter to 4 bits first, then add the two
+      - Keep the update apart and never merge, because quality always falls
+      - Merge into the 16-bit base, quantize again and evaluate
+    answer: 3
+    difficulty: 2
+    why: A small update is often less than half a step of the 4-bit grid, so a direct add rounds it away. After a new quantization you must test, because the rounding errors differ from training. A separate adapter also works but gives up the plain weights you need.
+  - id: loss-floor
+    kind: choice
+    prompt: "A LoRA run tracks full tuning for 1,000 steps and then stops improving. Both use the same unquantized base and data. A rate sweep did not close the gap. Which hypothesis should you test next?"
+    choices:
+      - The learning rate of the adapter is too low
+      - The adapter rank limits the fit
+      - The base model is quantized too strongly
+      - The data has too many duplicates
+    answer: 1
+    difficulty: 2
+    why: "Increase rank at fixed scale and compare the loss at equal steps. A rate problem is less likely after the sweep. The curve alone cannot prove a rank limit."
+  - id: choose-method
+    kind: multi
+    prompt: "You have two full tuning trials. You expect small adapters to work for narrow changes. Which two jobs most need a capacity comparison under that assumption?"
+    choices:
+      - Continued pretraining on 50 billion tokens of a new language
+      - A tone of voice from 2,000 examples
+      - RL on one math task with a 0-or-1 reward
+      - A mixed SFT set with 3 million examples for the main assistant
+      - A classifier with 5 labels
+    answers: [0, 3]
+    difficulty: 3
+    why: "A new language and a broad assistant mix are candidates for the two trials. A single reward task can still need high rank. The number of reward values alone gives no rank bound."
+  - id: fifty-tasks
+    kind: choice
+    prompt: "You must serve 50 tuned tasks at 10 requests per second in total. Each task needs separate rollback. All adapters meet the quality floor. Prompts alone fail it. Memory holds one base and all adapters. Which plan fits?"
+    choices:
+      - "Keep a full tuned copy for every task"
+      - "Use a prompt for each task on the base"
+      - "Use one base with a separate adapter per task"
+      - "Share a single adapter across all 50 tasks"
+    answer: 2
+    difficulty: 3
+    why: "The base can serve all adapters within the limit. A common adapter loses separate rollback. Separate full copies exceed memory."
+cards:
+  - id: lora-formula
+    kind: basic
+    front: "Write the LoRA weight and its parameter count."
+    back: "$W + \\frac{\\alpha}{r} BA$, with $r(d_{in} + d_{out})$ parameters."
+  - id: lora-init
+    kind: cloze
+    front: "In LoRA {{B}} starts at zero and {{A}} starts random."
+  - id: lora-rate
+    kind: basic
+    front: "Start value for the LoRA learning rate compared with full tuning?"
+    back: "Sweep both rates. For a full rate of 1e-5, try 1e-5, 3e-5 and 1e-4 with fixed adapter scaling."
+  - id: low-rate-or-low-rank
+    kind: basic
+    front: "How do you tell a low rate from a low rank?"
+    back: "Sweep the rate first. Then vary rank at fixed scale. A late plateau suggests a capacity limit but cannot prove it."
+  - id: qlora
+    kind: basic
+    front: "What does QLoRA store in 4 bits?"
+    back: "The frozen base, at about 0.55 bytes per parameter. Adapters stay in 16 or 32 bits."
+  - id: flops-saved
+    kind: basic
+    front: "How much compute does LoRA save against full tuning?"
+    back: "About one third, the gradients of the frozen weights. The large saving is memory."
+  - id: merge-rule
+    kind: basic
+    front: "How do you merge an adapter?"
+    back: "Add it to the unquantized base in high precision, then quantize again and evaluate the shipped file."
+interview:
+  - id: adapter-or-full
+    level: senior
+    prompt: A product team asks for a tuned 70B model. When do you give them an adapter, and when a full tuning run?
+    strong:
+      - Asks for the amount and kind of data, the traffic and the number of similar teams.
+      - Gives memory numbers for both training and serving.
+      - Runs a small comparison with a tuned learning rate for each method.
+      - Treats sharing, rollback and new base versions as part of the cost.
+    weak:
+      - Says that LoRA is always almost as good.
+      - Rejects a method after testing only a rate tuned for the other method.
+    followUps:
+      - The adapter is 2 points worse. Which three things do you try?
+      - How do you move 40 adapters to a new base model?

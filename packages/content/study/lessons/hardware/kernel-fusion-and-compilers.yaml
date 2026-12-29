@@ -1,0 +1,257 @@
+id: kernel-fusion-and-compilers
+track: hardware
+title: Kernel fusion and compilers
+minutes: 18
+depth: advanced
+summary: Follow a model from Python to fused kernels, find graph breaks and recompiles, and compute when a compile pays for itself.
+requires: [roofline-model]
+outcomes:
+  - Say which operations a compiler can fuse and what each fusion saves.
+  - Find the cause of a graph break or a recompile and remove it.
+  - Compute the break-even point of a compile and choose a plan for changing shapes.
+sections:
+  - title: From Python to a few kernels
+    text: |
+      An eager framework often launches separate kernels for adjacent operations. A compiler looks at many operations together. With `torch.compile` the path has three steps.
+
+      Capture: the compiler reads the bytecode of the function and records tensor operations in a graph. It also records guards, the facts that must stay true for the graph to be valid: types, shapes, devices, and the values of Python numbers and flags.
+
+      Fusion: the backend groups operations that can run in one loop over the same elements, and writes one kernel for each group. For matrix products it calls a library, or it picks a tuned template.
+
+      Execution: on each call the guards run first. If they hold, the compiled code runs. If no cached version matches, the compiler can make another version.
+
+      For example, JAX can trace a pure function for one training step. With static shapes XLA can optimize across the step, including communication. A new input shape can require a new program.
+  - title: What fuses, and what it saves
+    text: |
+      Fusion saves memory traffic, and a few microseconds of launch cost per removed kernel. It pays for memory-bound work.
+
+      | Pattern | Fuses | Effect |
+      |---|---|---|
+      | Chain of element-wise steps | often | bytes fall to inputs plus outputs |
+      | Element-wise steps, then a sum over rows | often | one pass |
+      | Matrix product, then an activation | often, with a template | saves one write and one read |
+      | Two large matrix products | rarely | each has its own tiles |
+      | Steps on both sides of a sort or a collective | often separate | check dependencies across threads or ranks |
+
+      Take a scaled, shifted and gated tensor in BF16: four element-wise steps on 1 billion values, with small vectors as the other operands. Each step reads 2 and writes 2 bytes, 16 GB in total and 4.8 ms on an H100. Fused it is 4 GB and 1.2 ms.
+
+      A model whose time is 80 percent large matrix products gains little. If the other 20 percent becomes 3 times faster, the step is 1.15 times faster. Measure the share first. The optimizer is a good target: hundreds of small tensors with the same formula become a few kernels.
+  - title: Graph breaks
+    text: |
+      A graph break occurs when the compiler reaches code it cannot trace. It ends the graph, runs that code in Python and starts a new graph. The result stays correct, but the compiler cannot fuse operations across the break. Python also takes time between the two parts.
+
+      Common causes include passing a tensor value to Python with `.item()` or `print`, an `if` that depends on tensor data and a call to library code the compiler does not recognize.
+
+      A break in the middle of a transformer block repeats in each layer. With 80 layers you can get 81 graph segments, and host work between all of them.
+
+      Compile with `fullgraph=True` in tests. Then a break is an error, so you can catch an unexpected split. The fixes are local: move the log out of the model, return the value as a tensor, replace a data-dependent branch by `torch.where` or `torch.cond`.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        import torch
+
+        def gated(x, limit):
+            peak = x.abs().max()
+            if peak > limit:          # reads a tensor in Python: graph break
+                x = x * (limit / peak)
+            return torch.nn.functional.gelu(x)
+
+        def gated_whole(x, limit):
+            peak = x.abs().max()
+            denom = torch.where(peak > limit, peak, torch.full_like(peak, limit))
+            scale = limit / denom
+            return torch.nn.functional.gelu(x * scale)
+
+        step = torch.compile(gated_whole, fullgraph=True)
+      caption: For finite FP32 inputs and a positive FP32 limit, the tensor branch avoids division by zero on an all-zero input.
+  - title: Recompiles and shapes
+    text: |
+      PyTorch caches compiled results per code object. The default recompile limit is 8. If no version matches and the limit applies, PyTorch normally warns and runs that input eagerly. Cached versions can still serve matching inputs. Check the settings of your installed version.
+
+      The usual trigger is a shape. The default setting compiles the first shape as fixed. When the shape changes, it tries to make another version with a symbolic size, which then covers most other sizes. Sizes 0 and 1 stay special and get versions of their own. The other trigger is a Python number that changes. A learning rate passed as a float is a constant in the graph, so a schedule can cause repeated compiles. Pass it as a tensor.
+
+      You have three plans for changing shapes. One dynamic version has no padding, but some optimizations need fixed sizes. Buckets pad each input to one of a few sizes, with one compile per bucket. A single fixed size is the simplest and wastes the most. XLA programs normally use buckets.
+    code:
+      lang: python
+      text: |
+        import random
+
+        random.seed(0)
+        lengths = [min(4096, int(random.lognormvariate(6.3, 0.9)) + 1)
+                   for _ in range(50_000)]
+
+        plans = {
+            "one size": [4096],
+            "powers of two": [2 ** p for p in range(5, 13)],
+            "every 256": list(range(256, 4097, 256)),
+        }
+        for name, sizes in plans.items():
+            padded = sum(min(s for s in sizes if s >= n) for n in lengths)
+            waste = 1 - sum(lengths) / padded
+            print(f"{name}: {len(sizes)} compiles, {waste:.0%} padding")
+      output: |
+        one size: 1 compiles, 81% padding
+        powers of two: 8 compiles, 29% padding
+        every 256: 16 compiles, 14% padding
+      caption: Example padding waste if the compiler makes a separate program for each bucket.
+  - title: When does a compile pay
+    text: |
+      Compilation costs $C$ in time once per version and process. At a saving of $\Delta$ per step, you recover that time after $C / \Delta$ steps.
+
+      Say a training step falls from 480 to 400 ms and the compile takes 6 minutes. The break-even point is $360 / 0.08 = 4{,}500$ steps, 30 minutes of compiled steps plus 6 minutes to compile. Even with a restart every two hours, this can pay. A test of 200 steps saves only 16 s and loses 344 s overall.
+
+      At scale the compile is part of the restart time. On 8,000 GPUs, 6 idle minutes cost 800 GPU hours per restart. Three things cut it: a cache of compiled code that all ranks load, a compile of one block that all 80 layers reuse in place of the full model, and a warm spare process.
+
+      Keep the eager path working. Compare both paths on a fixed batch each night. If the results differ more than expected from rounding, compare the outputs of individual layers to find the first difference.
+worked:
+  problem: |
+    A decode service handles prompts of any length up to 4,096. A teammate compiles prefill for each exact length. One compile takes 25 s. A compiled prefill saves 9 ms against eager code. The service gets 2 million requests per day over 40 replicas, and each replica restarts once per day. Assume uniform traffic across replicas. Each sees all lengths with a cold cache and fixed shapes. Compare this plan with 16 buckets of 256 tokens, where the padding costs 1.5 ms on average.
+  steps:
+    - "Each replica gets $2{,}000{,}000 / 40 = 50{,}000$ requests per day. Eager execution would cost $50{,}000 \\times 9 \\text{ ms} = 450$ s more than the compiled code."
+    - "Exact lengths: up to 4,096 versions times 25 s are 102,400 s, more than a day. With a limit of 8 versions, unseen shapes can fall back to eager execution."
+    - "Buckets: 16 compiles take 400 s per restart. The limit of versions must be raised from 8 to at least 16."
+    - "The saving with buckets is $50{,}000 \\times (9 - 1.5) \\text{ ms} = 375$ s per day."
+    - "So even the buckets lose 25 s per day per replica, unless the compiled code is cached."
+    - "With a shared cache that loads in 20 s, the plan wins 355 s per replica and day, 0.4 percent of the machine time."
+  answer: Exact lengths cost too much under these assumptions. Buckets pay only with a stored compile cache, and then they save 0.4 percent of the time. The latency gain of 7.5 ms per request can still be a reason to do it. Test whether one dynamic version covers the range and keeps the speed gain.
+exercise:
+  prompt: |
+    A compiled training step takes 310 ms for the first 2,000 steps. After several slow steps it settles at 390 ms. The log shows one warning about a recompile limit at step 2,008. Data has a fixed shape. The learning rate schedule first changes the rate at step 2,001 after a constant warm phase, and the optimizer step is inside the compiled function. Explain the sequence and give the fix and a guard against a repeat.
+  hint: What does the compiler assume about a Python float?
+  solution: |
+    Check the failed guards with `TORCH_LOGS="recompiles"`. A likely cause is a guard on a Python float for the learning rate. During the constant phase the guard holds. When the schedule starts, each step has a new value and so a new compile. After 8 versions, which come quickly, the limit is hit. From then on the function runs eagerly, and the step takes 390 ms.
+
+    The steps from 2,001 through 2,007 were also slow, because each one compiled. If the dashboard shows only averages over 100 steps, this looks like a short pause.
+
+    Fix: store the learning rate in a tensor and update its value in place. The graph then reads it as an input. Do the same for each number that changes by step, such as a loss weight or an EMA factor.
+
+    Guard: turn the recompile log on in the test, run 20 steps with an active schedule and assert that the number of compiles does not grow after step 2. Use `fullgraph=True` separately to catch graph breaks. Raising the limit would only move the failure to a later step.
+questions:
+  - id: fused-bytes
+    kind: number
+    prompt: "Five element-wise operations run one after the other on a BF16 tensor with 3 billion values. All other operands are single numbers. How many gigabytes of memory traffic does fusion into one kernel save?"
+    answer: 48
+    unit: GB
+    tolerance: 0.01
+    check: (5 * 4 - 4) * 3
+    difficulty: 2
+    why: "Each operation moves 4 bytes per value, so five move 60 GB. The fused kernel moves 12. The saving is 48 GB, and also four temporary tensors if they were alive."
+  - id: break-even
+    kind: number
+    prompt: A compile takes 210 seconds. It reduces the step from 350 to 280 ms. After how many steps has it paid for itself?
+    answer: 3000
+    unit: steps
+    tolerance: 0.01
+    check: 210 / (0.350 - 0.280)
+    difficulty: 1
+    why: "The saving is 70 ms per step, so $210 / 0.07 = 3{,}000$ steps. Dividing by the new step time gives 750, which ignores that the eager code would also have made progress."
+  - id: step-speedup
+    kind: number
+    prompt: "In a step, 75 percent of the time is large matrix products that a compiler does not change. The rest becomes 4 times faster. What is the speedup of the full step?"
+    answer: 1.23
+    unit: times
+    tolerance: 0.01
+    check: 1 / (0.75 + 0.25 / 4)
+    difficulty: 2
+    why: "The new time is $0.75 + 0.0625 = 0.8125$ of the old one, so the speedup is 1.23. Even an infinite gain on the rest would give only 1.33."
+  - id: find-the-break
+    kind: choice
+    prompt: A compiled model gives 81 graphs for 80 layers. The model has a line in each block that logs the norm of the activations every 100 steps with `.item()` behind an `if step % 100 == 0`. The step number is a Python integer that the model increases. What is the best fix?
+    choices:
+      - Raise the recompile limit so that each step number gets its own version
+      - Turn the compiler off in the steps that log
+      - Return tensor norms and move step checks outside the graph
+      - Log on each step, so that the graph does not depend on the step number
+    answer: 2
+    difficulty: 3
+    why: Two faults come together. `.item()` breaks the graph, and the changing integer is a guard that forces recompiles. Tensors as outputs remove both. Logging on each step keeps the break and adds a host wait to each layer.
+  - id: ninth-shape
+    kind: choice
+    prompt: A service is compiled with `dynamic=False`. It is fast in the load test with 5 prompt sizes. In production latency jumps after some minutes and stays high, with no error. The log reports a recompile limit of 8. What happened?
+    choices:
+      - The compile cache filled the GPU memory
+      - More than 8 sizes arrived, so new sizes run without the compiler
+      - The guards became slower, because they check all old shapes
+      - The compiled kernels were replaced by dynamic ones that are always slower
+    answer: 1
+    difficulty: 2
+    why: The default limit is 8 versions per code object. After it, the function runs eagerly for inputs with no matching version. With `dynamic=False` no symbolic version is made. The guard check costs microseconds and does not explain a jump that stays.
+  - id: no-fusion
+    kind: choice
+    prompt: Which pair of operations can a compiler fuse into one simple loop over the elements?
+    choices:
+      - A sort of a tensor and a threshold on the sorted values
+      - Two matrix products in a row
+      - An all-reduce of a tensor and the division by the number of ranks
+      - A GELU and a multiplication by a mask of the same shape
+    answer: 3
+    difficulty: 1
+    why: GELU and the mask product read element i to write element i. Sorting needs other elements and an all-reduce needs other ranks, and a matrix product needs a full row and column for each output.
+  - id: restart-price
+    kind: number
+    prompt: "A run on 4,096 GPUs restarts 30 times per month. Each restart waits 5 minutes for a compile that a shared cache would cut to 30 seconds. How many GPU hours per month does the cache save?"
+    answer: 9216
+    unit: GPU hours
+    tolerance: 0.01
+    check: 4096 * 30 * 4.5 / 60
+    difficulty: 2
+    why: "Each restart saves 4.5 minutes on 4,096 GPUs, 307 GPU hours, and 30 restarts save 9,216. At USD 2 per hour this is USD 18,000 per month."
+  - id: shape-plan
+    kind: choice
+    prompt: An offline job scores 100 million documents of 50 to 8,000 tokens on a compiler that makes one program per shape. Lengths are spread across the range. You can sort once and keep 20 programs. Minimize padding. Which plan do you choose?
+    choices:
+      - Sort by length and use 20 fixed batch shapes
+      - Pad all documents to 8,000 tokens, so that there is one program
+      - Compile each exact length, because the job is large
+      - Keep the order and pad each batch to its longest document
+    answer: 0
+    difficulty: 3
+    why: With a free order, a sort fills each bucket with similar lengths. Twenty shapes fit the limit and reduce padding. One size wastes most of the work. Padding to the longest in each batch makes thousands of shapes.
+cards:
+  - id: guard
+    kind: basic
+    front: "What is a guard in a compiled function?"
+    back: "A fact that must hold for the compiled version to be valid, such as a shape, a type or the value of a Python number."
+  - id: graph-break
+    kind: basic
+    front: "Name three common causes of a graph break."
+    back: "Reading a tensor value in Python (`.item()`, `print`), an `if` on tensor data, and a call into unknown code."
+  - id: recompile-limit
+    kind: cloze
+    front: With a recompile limit of {{8}}, PyTorch normally runs unmatched inputs {{eagerly}} once it hits the limit.
+  - id: float-guard
+    kind: basic
+    front: "Why does a learning rate schedule trigger recompiles, and what fixes it?"
+    back: "A Python float is a constant in the graph. Store it in a tensor."
+  - id: fullgraph
+    kind: cloze
+    front: "Compile with {{fullgraph=True}} in tests, so that a graph break is an {{error}}."
+  - id: compile-break-even
+    kind: basic
+    front: "After how many steps does a compile pay?"
+    back: "Compile time divided by the time saved per step."
+  - id: fusion-saves
+    kind: basic
+    front: "What does fusion save?"
+    back: "Reads and writes of temporary tensors, and launches. It does not save FLOPs."
+  - id: three-shape-plans
+    kind: basic
+    front: "Name three plans for changing shapes and their price."
+    back: "One dynamic version (fewer optimizations), buckets (some padding, one compile each), one fixed size (most padding)."
+interview:
+  - id: compile-the-stack
+    level: staff
+    prompt: Your training stack is eager. A team proposes to compile all of it before the next large run, which starts in six weeks. How do you decide?
+    strong:
+      - Profiles first and estimates the gain from the share of memory-bound and launch-bound work.
+      - Starts with one block and the optimizer, with full-graph errors on, and compares losses with the eager path.
+      - Plans for compile time in restarts, a shared cache and a switch back to eager.
+      - Lists risks such as recompiles by schedules, custom kernels, and harder debugging.
+      - Sets a date and a measured gain that must be reached, or the run goes on without it.
+    weak:
+      - Promises a fixed speedup with no profile.
+      - Ignores restarts and debugging.
+    followUps:
+      - The compiled loss differs from the eager loss at step 1. How do you search?
+      - The gain is 7 percent. Is it enough to change the plan six weeks before the start?

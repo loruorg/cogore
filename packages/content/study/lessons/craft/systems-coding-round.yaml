@@ -1,0 +1,365 @@
+id: systems-coding-round
+track: craft
+title: The systems coding round
+minutes: 26
+depth: core
+summary: Build a rate limiter, a cache, a streaming parser and a bounded worker pool that stay correct under load and failure.
+requires: []
+outcomes:
+  - Write a rate limiter and a cache with an injected clock, and test them with no sleep.
+  - Parse a byte stream whose chunks end at any point.
+  - Limit concurrency, merge equal requests and say what happens when one of them fails.
+sections:
+  - title: State first, then code
+    text: |
+      The tasks in this round look small: a limiter, a cache, a job queue, a log parser, a tiny key-value store. The grade depends on state under change. Before you write a method, say three things: which data you keep, which rule about it is always true, and who may change it at the same time.
+
+      For a cache with a size limit the rule is "the map never holds more than $n$ entries, and every entry in the map is in the order list once". Most bugs are a moment when the rule is broken, such as an update that adds a key to the list twice.
+
+      Ask only questions that change the design. One process or many. How many requests per second and how many keys. What the caller wants on overload: wait, fail or drop. Measure capacity at 1,000 and 100,000 requests per second. Include the cost of a shared store, for example 0.8 ms per request.
+
+      Pass time in as an argument or as a function. Code that calls the wall clock inside needs `sleep` in its tests, and a test of a 60 second window then takes 60 seconds. Use a monotonic clock in production, because the wall clock can jump back.
+  - title: A token bucket
+    text: |
+      A bucket holds up to $b$ tokens and fills at $r$ per second. A request takes $n$. Store the level and the time of the last update, and compute the refill when somebody asks. No timer and no background thread.
+
+      In any window of $t$ seconds the bucket lets through at most $b + r t$. A fixed window counter with a limit of 100 per minute can pass 200 in two seconds, at the end of one window and the start of the next. That edge is a favorite follow-up.
+
+      Return the wait time with the decision so the caller can sleep for that interval plus some random jitter. Refuse a request larger than $b$ at once, because it would wait forever.
+
+      With many processes the read, the refill and the write must be one atomic step in the shared store. Read-then-write from two processes lets both take the last token.
+    code:
+      lang: python
+      text: |
+        from math import isfinite
+
+        class Bucket:
+            def __init__(self, rate, burst, now):
+                if not all(map(isfinite, (rate, burst, now))) or min(rate, burst) <= 0:
+                    raise ValueError("invalid bucket")
+                self.rate, self.burst = rate, burst
+                self.level, self.at = burst, now
+
+            def take(self, n, now):
+                """Returns 0 when the request may go, or the seconds to wait."""
+                if not isfinite(n) or not isfinite(now) or n <= 0 or now < self.at:
+                    raise ValueError("invalid size or time")
+                if n > self.burst:
+                    raise ValueError("larger than the bucket")
+                filled = self.level + (now - self.at) * self.rate
+                self.level, self.at = min(self.burst, filled), now
+                if self.level < n:
+                    return (n - self.level) / self.rate
+                self.level -= n
+                return 0.0
+
+        bucket = Bucket(rate=10, burst=20, now=0.0)
+        print([bucket.take(n, now) for n, now in [(20, 0.0), (5, 0.0), (5, 0.5), (20, 60.0)]])
+      output: |
+        [0.0, 0.5, 0.0, 0.0]
+  - title: A cache with a size and an age limit
+    text: |
+      A least-recently-used cache needs lookup and reorder in constant time. A hash map with a linked list gives both, and an ordered dictionary has them built in.
+
+      Add an age limit by storing the expiry time next to the value and checking it on read. Expired entries that nobody reads stay until the size limit pushes them out. That is fine for a cache of 10,000 entries of 1 KB. It is a problem when each entry holds 50 MB.
+
+      When you write to an existing key, keep all other keys. Remove an expired key when you read it. To distinguish a stored `None` from a miss, return a pair or raise an exception.
+
+      Say the effect in numbers. At 2,000 reads per second and a hit rate of 90 percent, the store behind it sees 200. If the hit rate falls to 80 percent, it sees 400. A loss of 10 points doubles the load, so the backend needs that margin or a limit.
+    code:
+      lang: python
+      text: |
+        from collections import OrderedDict
+
+        class Cache:
+            def __init__(self, size, ttl):
+                self.size, self.ttl, self.items = size, ttl, OrderedDict()
+
+            def get(self, key, now):
+                value, expires = self.items[key]  # KeyError is a miss
+                if now >= expires:
+                    del self.items[key]
+                    raise KeyError(key)
+                self.items.move_to_end(key)
+                return value
+
+            def put(self, key, value, now):
+                self.items[key] = (value, now + self.ttl)
+                self.items.move_to_end(key)
+                if len(self.items) > self.size:
+                    self.items.popitem(last=False)
+
+        cache = Cache(size=2, ttl=10)
+        cache.put("a", 1, now=0)
+        cache.put("b", 2, now=0)
+        cache.get("a", now=1)
+        cache.put("c", 3, now=2)
+        print(list(cache.items))
+        cache.put("a", 9, now=3)
+        print(list(cache.items), cache.get("a", now=12))
+      output: |
+        ['a', 'c']
+        ['c', 'a'] 9
+  - title: A parser for a stream
+    text: |
+      A socket gives bytes in chunks that end anywhere: in the middle of a line, a number or a character. A character in UTF-8 takes 1 to 4 bytes. Code that decodes each chunk fails on the first accent or emoji that falls on an edge, perhaps once in thousands of responses.
+
+      Keep a rest buffer. Append the chunk, cut at the last full record, emit the complete records and keep the tail. Decode only complete records. At the end of the stream decide what a tail means: a last line without a newline, or a cut connection.
+
+      The example requires a final newline. Bound the buffer for complete and partial records. A client that never sends a newline would otherwise fill the memory.
+
+      The test for all of this is short. Take one input and feed it in every possible chunk size, down to one byte. All runs must give the same records. Also test uneven chunks, a line over the limit and a missing final newline.
+    code:
+      lang: python
+      text: |
+        class Lines:
+            def __init__(self, limit=1_000_000):
+                self.rest, self.limit = bytearray(), limit
+
+            def feed(self, chunk):
+                out = []
+                start = 0
+                while start < len(chunk):
+                    end = chunk.find(b"\n", start)
+                    stop = len(chunk) if end < 0 else end
+                    if len(self.rest) + stop - start > self.limit:
+                        raise ValueError("line too long")
+                    self.rest.extend(chunk[start:stop])
+                    if end < 0:
+                        break
+                    out.append(self.rest.decode())
+                    self.rest.clear()
+                    start = end + 1
+                return out
+
+            def finish(self):
+                if self.rest:
+                    raise ValueError("incomplete line")
+
+        data = "caf\u00e9\n\nlast\n".encode()
+
+        def run(size):
+            parser, out = Lines(), []
+            for i in range(0, len(data), size):
+                out += parser.feed(data[i : i + size])
+            parser.finish()
+            return out
+
+        print(all(run(size) == run(len(data)) for size in range(1, len(data))))
+        print(len(run(1)), run(1)[2])
+      output: |
+        True
+        3 last
+  - title: Limits, equal requests and failure
+    text: |
+      A pool that calls a slow service needs a limit on calls in flight. By Little's law the number in flight is rate times latency. For 200 calls per second at 0.3 s each you need 60. If the latency goes to 3 s, the same rate needs 600, and with a limit of 60 you get 20 per second. This reduces the load on the slow service and keeps the queue on your side, where you can shed requests.
+
+      When 500 callers ask for the same missing key, only one should load it. Keep a map from key to the running task, and let the others wait for that task. Remove the entry when the task ends, including on failure. The semaphore bounds active calls. Limit the queue of distinct keys separately.
+
+      With one event loop and the default task factory, this code does not yield between the lookup and insert, so check-then-insert is safe there. In threads it needs a lock. Hold the lock for the map only, never during the load, or one slow key blocks all others.
+    code:
+      lang: python
+      text: |
+        import asyncio
+
+        class Loader:
+            def __init__(self, load, limit):
+                self.load, self.gate, self.running = load, asyncio.Semaphore(limit), {}
+
+            async def get(self, key):
+                task = self.running.get(key)
+                if task is None:
+                    task = asyncio.ensure_future(self.guarded(key))
+                    self.running[key] = task
+                    task.add_done_callback(lambda _: self.running.pop(key))
+                return await asyncio.shield(task)
+
+            async def guarded(self, key):
+                async with self.gate:
+                    return await self.load(key)
+
+        async def main():
+            calls = []
+
+            async def load(key):
+                calls.append(key)
+                await asyncio.sleep(0.01)
+                if key == "bad":
+                    raise RuntimeError(key)
+                return key.upper()
+
+            loader = Loader(load, limit=2)
+            keys = ["a", "a", "bad", "b", "a", "bad"]
+            results = await asyncio.gather(*map(loader.get, keys), return_exceptions=True)
+            print([r if isinstance(r, str) else type(r).__name__ for r in results])
+            print(calls, len(loader.running))
+
+        asyncio.run(main())
+      output: |
+        ['A', 'A', 'RuntimeError', 'B', 'A', 'RuntimeError']
+        ['a', 'bad', 'b'] 0
+  - title: What to say in the last five minutes
+    text: |
+      Name the failure modes in the order of cost. For a limiter: the shared store is down, and you must choose. Fail open keeps users served and risks the backend. Fail closed protects the backend and stops everybody. For a limiter that protects your spend at a paid service, fail closed. For one that keeps free users fair, fail open, with a local limit as a floor.
+
+      Then give one number for retries. Three tries at each of three layers become $3^3 = 27$ calls for one request when the last layer is down. Retry at one layer only, with a budget such as 10 percent extra calls, and only when the call is safe to repeat.
+
+      At staff level say what you would not build. A limiter that is exact across 50 processes costs a network call per request. Local buckets can divide both rate and burst among 50 stable processes. A busy process may refuse requests while others have capacity. For most products the second is enough, and you can say which number would change your mind.
+worked:
+  problem: |
+    A batch job calls a model service with limits of 2,000 requests and 400,000 tokens per minute. A call uses 1,600 tokens on average and takes 6 s. The job has 48,000 items. Find the call rate, the number of calls in flight and the run time. Then say what changes when 4 percent of the calls fail and are repeated once.
+  steps:
+    - "Tokens allow $400000 / 1600 = 250$ calls per minute. Requests allow 2,000. Tokens bind."
+    - "The rate is $250/60 = 4.17$ calls per second."
+    - "Calls in flight are $4.17 \\cdot 6 = 25$. A pool of 25 to 30 is enough, and 200 workers would only create refusals."
+    - "The run time is $48000 / 250 = 192$ minutes."
+    - "With 4 percent repeats there are 49,920 calls, if a failed call uses its tokens. The time is 199.7 minutes."
+  answer: 250 calls per minute with about 25 in flight, 192 minutes, or 200 with repeats. The limiter must count tokens, because a limiter on requests would let through 8 times too much.
+exercise:
+  prompt: |
+    Extend the token bucket to two limits at once, requests and tokens. A call may go only when both have room. The token count of the answer is not known before the call. Write down your design and the bug that a naive version has.
+  hint: What happens to the first bucket when the second one refuses?
+  solution: |
+    The naive version takes from the request bucket, then asks the token bucket, gets a refusal and returns. The request is lost from the first bucket although no call was made. Under load the request budget drains with no work done.
+
+    Compute the wait of both without a change, take the larger one, and subtract from both only when it is 0. In one process this is safe between two `await` points or under one lock. In a shared store it must be one script or transaction.
+
+    For unknown output size, reserve the prompt tokens plus the output limit before the call, and give back the difference when the answer arrives. If the limit is 4,096 and the mean answer is 400 tokens, this reserves about ten times too much. For a hard limit, keep the full reservation. A percentile estimate can overspend before the actual counts arrive. Use it only for a soft limit.
+questions:
+  - id: bucket-burst
+    kind: number
+    prompt: "A token bucket has a rate of 50 per second and a capacity of 200. It is full. What is the largest number of requests of size 1 that it can admit in the next 10 seconds, including requests at both endpoints?"
+    answer: 700
+    tolerance: 0.001
+    check: 200 + 50 * 10
+    difficulty: 1
+    why: The bound is $b + rt = 200 + 500$. The answer 500 forgets the stored burst.
+  - id: in-flight
+    kind: number
+    prompt: "A service handles 120 calls per second, and each takes 2.5 s. How many calls are in flight on average?"
+    answer: 300
+    tolerance: 0.001
+    check: 120 * 2.5
+    difficulty: 1
+    why: Little's law says that the number in the system is the arrival rate times the time in the system.
+  - id: retry-storm
+    kind: number
+    prompt: "A request passes through 4 layers above a database. Each layer makes up to 3 tries. The database is down. How many calls can one user request cause at the database?"
+    answer: 81
+    tolerance: 0.001
+    check: 3 ^ 4
+    difficulty: 2
+    why: Tries multiply over layers, $3^4 = 81$. Adding the limits gives 12 and misses the nested calls. Retry at one layer and use a budget.
+  - id: hit-rate-drop
+    kind: number
+    prompt: "A cache hit rate falls from 98 to 94 percent at constant traffic. By what factor does the load on the store behind it grow?"
+    answer: 3
+    tolerance: 0.001
+    check: (1 - 0.94) / (1 - 0.98)
+    difficulty: 2
+    why: The store sees misses, which go from 2 to 6 percent. The change of 4 points in the hit rate looks harmless and triples the load.
+  - id: utf8-edge
+    kind: choice
+    prompt: "A stream reader decodes each network chunk to text and then splits it into lines. It fails about once a day with a decode error. What is the right fix?"
+    choices:
+      - "Decode each chunk with replacement and count bad characters"
+      - "Keep bytes in a buffer, cut at line ends and decode only full lines"
+      - "Read fixed 4 KB blocks to match the maximum character width"
+      - "Join the last two decoded chunks before splitting at line ends"
+    answer: 1
+    difficulty: 2
+    why: The edge of a chunk can fall inside a character of 2 to 4 bytes, for any chunk size. A larger chunk makes the error rarer and harder to find. To ignore it corrupts text without a trace.
+  - id: single-flight-error
+    kind: choice
+    prompt: "After an outage the backend is healthy. Uncached callers still get the old error for some keys. The loader map contains completed tasks for those keys and the backend sees no new calls. What is wrong?"
+    choices:
+      - The backend still fails for these keys
+      - The clients cache the error responses
+      - The lock around the map is held during the load, so old results stay in the map
+      - The entry is removed only on success, so the failed task stays in the map
+    answer: 3
+    difficulty: 2
+    why: Later callers find the finished, failed task and get its error again. Remove the entry when the task ends in any way. A lock held during the load makes other keys slow, but it does not repeat an error.
+  - id: limiter-down
+    kind: choice
+    prompt: "A paid API has a hard monthly cap. The shared budget store fails. Processes have no reserved credit and cannot know the remaining balance. What keeps spending inside the cap?"
+    choices:
+      - "Use the last known balance on each process"
+      - "Split the usual call rate equally across processes"
+      - "Stop new calls until the balance can be checked"
+      - "Log the cost and reconcile when the store recovers"
+    answer: 2
+    difficulty: 3
+    why: "The balance may already be zero. Splitting a rate limits speed, not total spending. Only previously reserved credit would let a process continue safely."
+  - id: exact-limit
+    kind: choice
+    prompt: "A fair-use limit is 600 requests per minute per user, over 40 processes behind a random load balancer. Checking a central store adds 0.8 ms to requests that take 900 ms. The team wants to split the limit into 15 per process to save the call. What do you advise?"
+    choices:
+      - Split it, because 0.8 ms per request adds up over many users
+      - Keep the central store, because a split refuses users early
+      - Split it and add sticky sessions, so that each user has one process
+      - Keep the central store, because a local counter cannot be made correct
+    answer: 1
+    difficulty: 3
+    why: "Random routing of 600 requests over 40 processes gives 15 on average with a spread of about 4, so many users hit a local limit far below 600. The cost of the exact check is tiny here. With sticky sessions one process would need the full limit, not 15."
+  - id: lru-touch
+    kind: choice
+    prompt: "In an LRU cache of size 2 you put a, put b, get a, put c, get b. What does the last call return?"
+    choices:
+      - A miss, because b was the least recently used entry when c came in
+      - The value of b, because a was put first and left first
+      - The value of b, because a read does not change the order
+      - A miss, because a put of c clears the cache
+    answer: 0
+    difficulty: 1
+    why: The read of a makes b the oldest, so c pushes b out. An order that ignores reads is first-in first-out and would drop a.
+cards:
+  - id: bucket-bound
+    kind: cloze
+    front: "A token bucket with capacity $b$ and rate $r$ admits at most {{$b + rt$}} in $t$ seconds."
+  - id: window-edge
+    kind: basic
+    front: "What is the flaw of a fixed window counter?"
+    back: "Twice the limit can pass in a short time around the border of two windows."
+  - id: injected-clock
+    kind: basic
+    front: "Why pass the time into a limiter or cache?"
+    back: "Tests need no sleep and are exact. In production pass a monotonic clock, because the wall clock can jump."
+  - id: littles-law
+    kind: cloze
+    front: "Calls in flight = {{arrival rate}} times {{latency}}."
+  - id: retry-product
+    kind: basic
+    front: "Three tries at each of three layers: how many calls reach the last one?"
+    back: "Up to 27. Retry at one layer only, with a budget and jitter."
+  - id: stream-test
+    kind: basic
+    front: "How do you test a streaming parser?"
+    back: "Feed the same input in every chunk size down to one byte. All runs must give the same records."
+  - id: miss-rate
+    kind: basic
+    front: "A hit rate falls from 90 to 80 percent. What happens to the backend?"
+    back: "Its load doubles, because misses go from 10 to 20 percent."
+  - id: fail-direction
+    kind: basic
+    front: "Limiter store is down. When do you fail open and when closed?"
+    back: "Closed when it protects money or a fragile backend. Open when it only keeps users fair. A local limit is the middle way."
+interview:
+  - id: shared-limiter
+    level: staff
+    prompt: Build a rate limiter for our model API. It has limits for requests and for tokens per customer, and it runs in 60 processes.
+    strong:
+      - Asks what a refusal costs the customer and how exact the limit must be.
+      - Writes one correct in-process bucket first, with time as an argument and a test without sleep.
+      - Checks both limits before it takes from either, and reserves output tokens with a later correction.
+      - Moves the state to a shared store with one atomic step, and says the added latency and the load per second on the store.
+      - Decides what happens when the store is down, with a reason from the business side.
+    weak:
+      - Starts with a distributed design and has no working code at minute 25.
+      - Reads the counter and writes it back in two calls.
+    followUps:
+      - One customer sends 40 percent of all traffic. Which part of your design hurts first?
+      - How do you raise a limit for one customer in ten seconds without a restart?
+related:
+  concepts: [token-bucket, request-coalescing, retries]
+  code: [rate-limiter]

@@ -1,0 +1,256 @@
+id: detection-consensus
+track: vision
+title: Consensus between detectors
+minutes: 17
+depth: advanced
+summary: Match boxes of several detectors, vote k of n, combine scores and boxes, and measure how far shared errors reduce the gain.
+requires: [detector-evaluation]
+outcomes:
+  - Group boxes from several models so that each model has one vote per object.
+  - Predict recall and false boxes of a k of n vote, and correct the prediction for shared errors.
+  - Decide between a vote, one larger model and a second look only at unsure frames.
+sections:
+  - title: Match first, then vote
+    text: |
+      Three detectors watch dock 7. Use a small local model, its previous release and a general model that accepts class names as text. Before voting, decide which boxes show the same object.
+
+      For one frame, sort boxes by decreasing score. Preserve input order for ties. A group needs the same class, an IoU of at least 0.5 with its first box and no previous vote from that model. Choose the eligible group with the largest IoU, then the earliest group on ties. If none fits, start a group. Remove duplicates within each model first. Otherwise they can start separate groups for one worker.
+
+      Compare a new box with one fixed reference, for example the first box of the group. If you accept a match with any member, groups can form chains. A overlaps B, B overlaps C, and two workers side by side become one object. A fixed reference limits chaining. It can still merge neighbors if the first box spans both.
+
+      Map the class names before the match. "Forklift", "fork truck" and "industrial vehicle" from three label sets do not match as strings. A broad class can include trucks, so check the label definitions first.
+    code:
+      lang: python
+      text: |
+        from statistics import median
+
+        def iou(a, b):
+            w = min(a[2], b[2]) - max(a[0], b[0])
+            h = min(a[3], b[3]) - max(a[1], b[1])
+            if w <= 0 or h <= 0:
+                return 0.0
+            area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+            return w * h / (area(a) + area(b) - w * h)
+
+        def consensus(found, k, limit=0.5):
+            """found: (model, class, score, box). A group has one box per model."""
+            groups = []
+            for item in sorted(found, key=lambda d: -d[2]):
+                fits = [g for g in groups if g[0][1] == item[1]
+                        and item[0] not in {model for model, *_ in g}
+                        and iou(g[0][3], item[3]) >= limit]
+                if fits:
+                    max(fits, key=lambda g: iou(g[0][3], item[3])).append(item)
+                else:
+                    groups.append([item])
+            return [(g[0][1], len(g), sum(d[2] for d in g) / len(g),
+                     tuple(median(side) for side in zip(*(d[3] for d in g))))
+                    for g in groups if len(g) >= k]
+
+        found = [
+            ("A", "person", 0.90, (400, 300, 480, 500)),
+            ("B", "person", 0.72, (404, 296, 484, 498)),
+            ("C", "person", 0.66, (398, 304, 520, 502)),    # too wide
+            ("A", "person", 0.41, (1500, 200, 1540, 300)),  # a coat on a hook
+            ("B", "pallet", 0.80, (900, 460, 1200, 700)),
+            ("C", "pallet", 0.58, (910, 470, 1204, 704)),
+        ]
+        for k in (1, 2, 3):
+            print(k, [(c, votes, round(s, 2)) for c, votes, s, _ in consensus(found, k)])
+        print(consensus(found, 3)[0][3])
+      output: |
+        1 [('person', 3, 0.76), ('pallet', 2, 0.69), ('person', 1, 0.41)]
+        2 [('person', 3, 0.76), ('pallet', 2, 0.69)]
+        3 [('person', 3, 0.76)]
+        (400, 300, 484, 500)
+      caption: Two votes remove the coat and keep the pallet. The median limits the effect of the wide box.
+  - title: What k of n does to the numbers
+    text: |
+      Assume correct grouping. Let each model find an object with probability $p$, independent of the others. With three models, the vote "2 of 3" finds it with
+
+      $$3p^2(1-p) + p^3$$
+
+      For example, set the hit rate to 0.8 and the false detection probability at one fixed location to 0.1.
+
+      | Rule | Recall | Same false box, each model at 0.1 |
+      |---|---|---|
+      | 1 of 3 | 0.992 | 0.271 |
+      | 2 of 3 | 0.896 | 0.028 |
+      | 3 of 3 | 0.512 | 0.001 |
+
+      The last column is the chance that a tempting place, such as a coat on a hook, gives a false box. Low $k$ buys recall with false boxes, and high $k$ does the opposite. For probabilities strictly between 0 and 1, a majority improves both rates only when $p$ is above 0.5 for real objects and the false rate is below 0.5. For a class with recall 0.4, "2 of 3" gives 0.352, worse than one model. So choose $k$ per class.
+  - title: Measure shared errors
+    text: |
+      The table assumes independence. Detectors trained on similar images can both miss a worker behind a pallet or a helmet in backlight.
+
+      Assume independent detections within each of two groups. Ten percent are hard, with $p = 0.2$ for each model. The rest have $p = 13/15$, about 0.867. The mean recall is still 0.8. Now "2 of 3" finds 0.951 of the easy ones and 0.104 of the hard ones, together 0.867. The gain over one model falls from 9.6 to 6.7 points. On the hard ones, the vote is worse than a single model.
+
+      Measure this before you build a voting service. On labeled frames, compute the miss rate of B, and then the miss rate of B among the objects that A missed. In the example it is 0.20 against 0.40. If the second rate is 0.8, B recovers only 20 percent of the misses of A. The same test on false boxes shows if both models fall for the coat.
+
+      Test different training data, input scales and model families. Measure joint misses for each pair. A different random seed alone gives no guarantee of different errors.
+  - title: Combine scores and boxes
+    text: |
+      A score of 0.7 can mean different things across models. On separate calibration frames, estimate the fraction of correct boxes within each score bin for the same class and match rule. Compare calibration by site. Scores affect which box starts a group.
+
+      For the group score, state what a missing vote means. Suppose only one of three models reports a box at 0.9. Averaging over voters gives 0.9. Dividing the sum by $n$ gives 0.3 because the other models contribute zero. Neither form guarantees a probability. Set the final threshold on validation data. Keep full precision until display.
+
+      For three independent edge errors with equal variance, an unweighted mean divides the standard deviation by $\sqrt{3}$. Unequal weights change that factor. In the code the mean right edge is about 495 and the median is 484. A median limits the effect of one large error. For two votes the code takes the midpoint. Compare it with the more accurate model on labeled boxes.
+  - title: When to pay for a vote
+    text: |
+      Three serial calls of 5 ms each cost 15 ms per frame before matching. Compare with one model at 15 ms. A larger input can reveal objects that all three smaller models miss. Measure recall at the same false alarm rate, cost and delay limit.
+
+      Test the vote in three places.
+
+      - Offline labels. Accept boxes on which all models agree, and send the rest to people. Check a random sample of the accepted ones, because agreement is no proof.
+      - A second look. Run one model on all frames and the others only when a score falls near the threshold. If that is 8 percent of the frames, the cost is $1 + 0.08 \cdot 2 = 1.16$ in place of 3. This can correct uncertain detections, but frames without a trigger get no second check.
+      - Release tests. Inspect disagreements and a random sample where both versions agree. Both can miss the same person.
+
+      With independent detections at $p = 0.8$, losing one voter turns "2 of 3" into "2 of 2". Recall falls from 0.896 to 0.64 if the timeout is independent of the scene. Record which models answered. Test a separate rule for outages and flag degraded results.
+worked:
+  problem: |
+    Assume all detections of the same helmet match. Models A, B and C each find 85 percent of helmets. On 1,000 labeled helmets, 150 are missed by A, 150 by B and 150 by C. Of the helmets, 60 are missed by all three, and 30 are missed by exactly two. Compute the recall of "2 of 3" and of "1 of 3", compare with the independent estimate, and say what the numbers tell you.
+  steps:
+    - "\"2 of 3\" fails when at least two models miss. This happens for $60 + 30 = 90$ helmets. The recall is 0.910."
+    - "\"1 of 3\" fails on the 60 helmets that all models miss. The recall is 0.940."
+    - "Independent models would give $3 \\cdot 0.85^2 \\cdot 0.15 + 0.85^3 = 0.939$ for \"2 of 3\" and $1 - 0.15^3 = 0.997$ for \"1 of 3\"."
+    - "All three miss 6 percent. Independence predicts $0.15^3 = 0.003375$, about 0.34 percent, so shared misses are 18 times as frequent."
+    - "The shared errors account for $3 \\cdot 60 + 2 \\cdot 30 = 240$ misses, and $450 - 240 = 210$ are misses of one model alone."
+  answer: The vote gives 0.91 in place of 0.85, and even "1 of 3" stops at 0.94. The 60 common misses are the real problem. Look at them before you add a fourth model. If most are under 10 pixels, test a larger input against a matched sample of larger helmets.
+exercise:
+  prompt: |
+    A team runs "2 of 3" for the class person. Recall per event in the night shift falls from 0.93 to 0.78 without a release. The dashboards of all three models show normal accuracy on the test set. The general model runs on a shared service with a timeout of 80 ms. Name a likely cause, a test for it and a design change.
+  hint: What does the rule mean when only two models answer?
+  solution: |
+    Test for timeouts first. For an object with independent detections at $p = 0.8$, recall drops from 0.896 to 0.64 when both remaining votes are required. These are per-object values. They cannot predict event recall of 0.78 without the event rule and the pattern of outages.
+
+    Compare response counts and timeouts by hour. Replay the same labeled night clips with all answers and with the recorded timeouts. Compare event recall and false alarms. If the loss remains with all answers, check lighting and scene changes.
+
+    Record model IDs and response times. Test a two-model fallback at the old false alarm rate. For example, alert if more than 1 percent of frames in an hour lack a vote. Check for sites where the fallback misses too many events.
+questions:
+  - id: two-of-three
+    kind: number
+    figure:
+      kind: share
+    prompt: Three independent detectors each give a matching box for an object with probability 0.7. What is the recall of the rule "at least 2 of 3"?
+    answer: 0.784
+    tolerance: 0.01
+    check: 3 * 0.7^2 * 0.3 + 0.7^3
+    difficulty: 2
+    why: Exactly two find it with 3 x 0.49 x 0.3 = 0.441, and all three with 0.343. This raises recall by 8.4 percentage points. Counting only exactly two excludes the unanimous hits.
+  - id: hard-objects
+    kind: number
+    prompt: Of all workers, 20 percent are hard and each of three models finds them with probability 0.3. The other 80 percent are found with probability 0.9. All correct boxes match. Within each kind the models are independent. What is the recall of "2 of 3"?
+    answer: 0.821
+    tolerance: 0.01
+    check: 0.8 * (3 * 0.9^2 * 0.1 + 0.9^3) + 0.2 * (3 * 0.3^2 * 0.7 + 0.3^3)
+    difficulty: 2
+    why: The easy ones give 0.972 and the hard ones 0.216. One model has 0.78. With independence at 0.78 you would predict 0.876. Mixing the two groups before the vote hides the shared difficulty.
+  - id: second-look-cost
+    kind: number
+    prompt: One detector runs on all frames. Two more run only on the 12 percent of frames that have a score near the threshold. All three cost the same. What is the cost per frame, in units of one detector?
+    answer: 1.24
+    unit: detectors
+    tolerance: 0.005
+    check: 1 + 0.12 * 2
+    difficulty: 1
+    why: The first run is always paid, and two more runs happen on 12 percent of the frames. Counting only one extra call gives 1.12. A full vote costs 3.
+  - id: weak-class
+    kind: choice
+    prompt: "Three independent models each detect a strap with probability 0.35. All correct boxes match. What does a \"2 of 3\" vote do to strap recall?"
+    choices:
+      - "It rises because at least one model can detect a strap"
+      - "It falls because two hits are less likely than one model hit"
+      - "It stays at 0.35 because the vote changes only false boxes"
+      - "It rises because the three scores are averaged before voting"
+    answer: 1
+    difficulty: 2
+    why: "At 0.35 a majority has probability 0.282. A union of detections raises recall, but that uses one vote. Shared errors would require a separate calculation."
+  - id: chain-group
+    kind: choice
+    prompt: "Three models supply boxes A, B, C in that order. IoUs are 0.6 for AB and BC and 0.2 for AC. At a limit of 0.5 all three enter one group. Which rule explains this?"
+    choices:
+      - "Each box must match the first box in its group"
+      - "Each box must match all earlier group members"
+      - "Each box must match any one group member"
+      - "Mean IoU with earlier members must pass"
+    answer: 2
+    difficulty: 2
+    why: "C matches B but fails against A. Its mean IoU with A and B is 0.4, below 0.5. A fixed first reference rejects C. If B comes first, a fixed reference can still join both neighbors."
+  - id: buy-third-model
+    kind: choice
+    prompt: "A and B each miss 15 percent of workers. B misses 80 percent of the misses of A. A third model with a new seed recovers 10 percent of their shared misses. A larger input recovers 25 percent. Both options keep all existing hits and have the same cost and false alarm rate. Which change gives the best recall, and by how much over the union of A and B?"
+    choices:
+      - "Use the larger input for a gain of 3 percentage points"
+      - "Use the larger input for a gain of 3.75 percentage points"
+      - "Use the third seed for a gain of 10 percentage points"
+      - "Use the third seed for a gain of 1.2 percentage points"
+    answer: 0
+    difficulty: 3
+    why: "Both miss 0.15 x 0.80 = 0.12 of workers. The larger input adds 0.12 x 0.25 = 0.03 of all workers. Using 0.15 counts workers B already recovered. The seed adds only 0.012."
+  - id: missing-voter
+    kind: choice
+    prompt: "One voter fails independently of the scene. Another two still run. All three normally vote independently at 0.8 per object and 0.1 per false location. With fixed grouping and two votes required, which per-location rates do you plan for?"
+    choices:
+      - "Recall 0.896 and false rate 0.028"
+      - "Recall 0.80 and false rate 0.10"
+      - "Recall 0.96 and false rate 0.19"
+      - "Recall 0.64 and false rate 0.01"
+    answer: 3
+    difficulty: 2
+    why: "Both remaining models must agree. Multiply the two hit rates and the two false rates. The 0.96 and 0.19 pair would require only one vote."
+  - id: group-score
+    kind: choice
+    prompt: "A single model gives false boxes at 0.75. True boxes usually have two votes of 0.9. All three models ran. Scores use the same scale. Which score rule at an inclusive limit of 0.6 rejects the lone false vote and keeps the two true votes?"
+    choices:
+      - "Use the median of the scores of the models that voted"
+      - "Require all three models to vote before scoring a box"
+      - "Divide the sum of voter scores by the full model count"
+      - "Take the lowest score from the models that voted"
+    answer: 2
+    difficulty: 3
+    why: "The lone vote gives 0.75/3 = 0.25. Two votes give 1.8/3 = 0.6, exactly the inclusive limit. The median and minimum both keep the lone vote. Unanimity loses the two-vote box."
+cards:
+  - id: majority-formula
+    kind: cloze
+    front: "For independent models with hit rate $p$, recall of 2 of 3 is {{$3p^2(1-p) + p^3$}}. For $p = 0.8$ it is {{0.896}}."
+  - id: one-per-model
+    kind: basic
+    front: "Which rule stops one model from voting twice for the same object?"
+    back: "A group takes at most one box from each model."
+  - id: half-rule
+    kind: basic
+    front: "When does a majority vote make recall worse?"
+    back: "For independent models with the same hit rate p, a 2 of 3 vote lowers recall when 0 < p < 0.5. Shared misses require a direct test."
+  - id: shared-test
+    kind: basic
+    front: "How do you test if two detectors fail together?"
+    back: "Compare the miss rate of B with the miss rate of B among the objects that A missed. A higher conditional rate suggests shared misses. Check uncertainty."
+  - id: silent-quorum
+    kind: cloze
+    front: "With independent votes and outages, when one of three voters is down, 2 of 3 becomes {{2 of 2}}, and recall at $p = 0.8$ falls to {{0.64}}."
+  - id: equal-cost
+    kind: basic
+    front: "What is the fair baseline for a vote of three detectors?"
+    back: "One detector or a larger input with the same total cost."
+  - id: silence-counts
+    kind: basic
+    front: "How do you make missing votes count in a group score?"
+    back: "Divide the sum of calibrated scores by the number of models that ran, not by the number that voted."
+interview:
+  - id: ensemble-request
+    level: senior
+    prompt: A teammate shows that a vote of three detectors has 5 points more precision than the best single one and wants it in production on 12 cameras. What do you ask before you agree?
+    strong:
+      - Checks recall at matched precision by class. Measures latency, capacity and cost on all 12 streams against a single model at the same cost.
+      - Asks how boxes are matched in crowds and how the scores of the three models were made comparable.
+      - Measures shared misses and shared false boxes on labeled frames.
+      - Asks what the rule does when one model times out, and how the result shows it.
+      - Offers a cheaper form, such as a second look on unsure frames or use for offline labels only.
+    weak:
+      - Accepts the gain because more models are always more reliable.
+      - Computes the expected gain with independent errors and stops there.
+    followUps:
+      - All three models were trained on labels made by the first one. What does agreement prove now?
+      - How would you roll this back to one model without a jump in alarms?
+related:
+  concepts: [graceful-degradation]

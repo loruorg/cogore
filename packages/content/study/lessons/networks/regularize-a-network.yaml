@@ -1,0 +1,213 @@
+id: regularize-a-network
+track: networks
+title: Regularize a network
+minutes: 17
+depth: core
+summary: Compare the costs of dropout, weight decay, augmentation and label smoothing, and explain why pretraining uses so little of them.
+requires: [bias-variance-regularization, normalization]
+outcomes:
+  - Compute what dropout, weight decay and label smoothing do to activations, weights and the loss.
+  - Choose regularizers from the gap between training and validation loss and from the data budget.
+  - Explain why large pretraining runs use weight decay and almost no dropout, and when repeated data changes that.
+sections:
+  - title: Measure the generalization gap
+    text: |
+      A regularizer trades fit on the training data for fit on new data. Measure training and validation loss with dropout off and the same targets. If training loss falls while validation loss rises, try stronger regularization. If both are high, check optimization and capacity first.
+
+      The gap depends on the ratio of data to parameters, and on repetition. A classifier with 25 million parameters on 1.2 million images sees each image for 90 epochs and can memorize it, so test regularization. A language model with 7 billion parameters on 2 trillion tokens sees most tokens once. An unseen batch can estimate performance on the training distribution before the update. Even one pass can produce memorization.
+
+      So the first question is how many times each example is seen. Below about one epoch, regularize little. Above many epochs, regularize a lot.
+  - title: Dropout
+    text: |
+      Dropout sets each activation to zero with probability $p$ during training, and multiplies the survivors by $1/(1-p)$ so that the mean stays the same. At evaluation it does nothing. With $p = 0.1$ a value of 2.0 becomes 0 or 2.22.
+
+      The effect is like training many thinned networks that share weights, and it stops units from relying on a single partner. The price is noise in the gradient and slower learning. At equal compute, check whether the gain on held-out examples offsets the slower fit.
+
+      In a residual network, put dropout inside the branch, before the addition. Never put it on the residual stream itself: the chance that a value survives 60 such layers at $p = 0.1$ is $0.9^{60} = 0.2$ percent.
+
+      For pretraining on mostly unique tokens, most recent large language models use no dropout. Fine-tuning on a small data set for several epochs is where it returns, often at 0.05 to 0.1. Dropout also costs memory: the mask must be kept or recomputed for the backward pass.
+  - title: Weight decay
+    text: |
+      L2 regularization adds $\frac{\lambda}{2}\lVert w \rVert^2$ to the loss. Its gradient is $\lambda w$, so each step shrinks the weights by the factor $1 - \eta\lambda$. With plain SGD this is the same as weight decay. With Adam the penalty changes both gradient moments. A large second moment reduces the direct effect of the penalty through division by the square root of that moment. AdamW applies decay separately. Each weight in the same group shrinks by the same fraction before the gradient update.
+
+      For example, take $\lambda = 0.1$ with a peak learning rate near $3 \times 10^{-4}$. The shrink per step is $1 - 3 \times 10^{-5}$, and the time scale of the decay is $1/(\eta\lambda) = 33{,}000$ steps. Over a run of 100,000 steps it matters. In 1,000 steps at that constant rate, decay alone removes about 3 percent.
+
+      For scale-invariant weights, decay can control the effective rate. One recipe applies decay to attention and feed-forward matrices and excludes biases, norm gains and embeddings. Test the exclusions, especially when the embedding also supplies the output weights.
+  - title: Label smoothing and augmentation
+    text: |
+      Label smoothing replaces the one-hot target with $1 - \epsilon$ on the true class and $\epsilon/V$ spread over all $V$ classes. The model can no longer gain by pushing the true logit to infinity. With $\epsilon = 0.1$ and $V = 1000$, the best logit gap between the true class and each other class is $\ln(0.9001/0.0001) = 9.1$, and the best possible loss is the entropy of the smoothed target, 1.01 nats in place of 0.
+
+      This often improves accuracy and calibration in image classifiers. It is a poor fit for language model pretraining: it distorts the predicted distribution, which matters when you sample from it or use its probabilities, and the reported loss is no longer the true cross-entropy. Most language models do not use it.
+
+      Augmentation creates new examples that keep the label: crops, flips and color changes for images, noise and speed changes for audio. It adds data where data is short, and it encodes what the model should ignore. A flip is wrong for text in images or for digits like 6 and 9. For text, the safe augmentations are few. Paraphrasing with a model is a form of synthetic data, with its own risks.
+    code:
+      lang: python
+      text: |
+        from math import log
+
+        def smoothed_optimum(eps, classes):
+            true = 1 - eps + eps / classes
+            other = eps / classes
+            entropy = -(true * log(true) + (classes - 1) * other * log(other))
+            return entropy, log(true / other)
+
+        for eps in (0.0001, 0.1, 0.2):
+            loss, gap = smoothed_optimum(eps, 1000)
+            print(f"eps {eps}: best loss {loss:.2f} nats, logit gap {gap:.1f}")
+      output: |
+        eps 0.0001: best loss 0.00 nats, logit gap 16.1
+        eps 0.1: best loss 1.01 nats, logit gap 9.1
+        eps 0.2: best loss 1.88 nats, logit gap 8.3
+  - title: When data runs out
+    text: |
+      When unique text runs out, compare repeats with fresh text at equal compute. In some moderate-size runs, up to about 4 passes over good data gave similar validation loss to one pass over the same number of fresh tokens. The result depends on model size, data and the quality of the alternative.
+
+      Repetition brings back the overfitting that pretraining usually does not have. The tools that help are then the classic ones: weight decay, dropout in some recipes, and more varied data such as rephrased copies. Measure it directly: hold out a set of documents that is never trained on, and compare the loss on it with the loss on documents seen for the k-th time. A gap that grows with each epoch is overfitting.
+
+      For a fixed compute budget, compare repetition with more varied sources on a small run. Include the cost of collecting and filtering the new data. Check rare tasks separately before you scale the winning mix.
+worked:
+  problem: |
+    A classifier with 40 million parameters trains on 200,000 images for 60 epochs. At the end the training loss is 0.05 and the validation loss is 1.10, and the validation loss was lowest, 0.85, at epoch 18. You may change one thing per run. List the changes in the order you would try, and say what each one costs.
+  steps:
+    - "Diagnose: a gap of 1.05 nats and a validation minimum at epoch 18 show strong overfitting. The data is small: 200 parameters for each image."
+    - "First, augmentation that fits the task, such as crops and flips. It costs only data loading time and adds the most useful information."
+    - "Second, weight decay tuned on a short grid, for example 0.01, 0.05 and 0.1 with AdamW. The cost is 3 runs. It helps more with long training, and 60 epochs is long."
+    - "Third, label smoothing with 0.1. It is cheap and often helps accuracy, but it changes the calibration, so check the calibration error if probabilities are used."
+    - "Fourth, dropout in the classifier head, for example 0.2. It slows training, so it may need more epochs."
+    - "Fifth, early stopping on validation loss as the guard for all of the above. It costs nothing, and it uses the validation set for choice, so keep a separate test set."
+  answer: Augmentation first, then weight decay, label smoothing and dropout, with early stopping throughout. If the gap stays large, compare with fine-tuning a pretrained model at the same cost.
+exercise:
+  prompt: |
+    A team pretrains a 1 billion parameter language model on 40 billion unique tokens for one epoch. They add dropout 0.1, label smoothing 0.1 and weight decay 0.1, all copied from an image recipe. The validation loss is 0.08 nats worse than a run without dropout and smoothing. Explain why, and say which of the three to keep and why.
+  hint: How often does the model see each token, and what does label smoothing do to the reported loss?
+  solution: |
+    Each training example appears once. Dropout can slow the fit at fixed compute. Compare both runs on the same validation targets with dropout off.
+
+    Label smoothing changes the target. The reported loss is cross-entropy against the smoothed target, and the predicted distribution is pulled toward uniform. The smoothing can hurt next-token accuracy. A change of the loss used for reporting can also change the number without any change in predictions.
+
+    For a control, keep weight decay 0.1 with AdamW, excluding norm gains and biases. Its role here is to control the size of the weights and the effective learning rate over a long run, not to stop memorization. Test dropout and smoothing separately. A joint comparison cannot identify which one caused the gap. If the team later trains for several epochs on a smaller set, measure the gap between seen and unseen documents before adding dropout back.
+questions:
+  - id: dropout-scale
+    kind: number
+    prompt: Dropout with p = 0.2 keeps an activation of 3.0. What is its value in training?
+    answer: 3.75
+    tolerance: 0.01
+    check: 3.0 / (1 - 0.2)
+    difficulty: 1
+    why: Survivors are divided by $1 - p = 0.8$ to keep the mean. Multiplying by 0.8 is the old convention that scales at test time, and it gives 2.4.
+  - id: decay-timescale
+    kind: number
+    prompt: AdamW uses a learning rate of 2e-4 and a decoupled weight decay of 0.05. After how many steps does decay alone shrink a weight by a factor of e, if the rate is constant?
+    answer: 100000
+    unit: steps
+    tolerance: 0.01
+    check: 1 / (2e-4 * 0.05)
+    difficulty: 2
+    why: "Each step multiplies by $1 - \\eta\\lambda = 1 - 10^{-5}$, so the time scale is $1/(\\eta\\lambda)$. After 10,000 steps the weight still retains about 90.5 percent of its initial value."
+  - id: smoothing-loss-floor
+    kind: number
+    prompt: "Label smoothing with $\\epsilon = 0.1$ over 10 classes puts 0.91 on the true class and 0.01 on each of the other 9. What is the lowest possible training loss in nats?"
+    answer: 0.5003
+    unit: nats
+    tolerance: 0.01
+    check: -(0.91 * ln(0.91) + 9 * 0.01 * ln(0.01))
+    difficulty: 2
+    why: The best prediction equals the smoothed target, so the loss is its entropy. A loss that does not go below 0.5 is then expected and is no sign of a bug.
+  - id: l2-vs-decoupled
+    kind: choice
+    prompt: "Two weights have equal magnitude. Adam uses an L2 penalty. Hold the moment denominators fixed. Which weight gets the smaller direct update from the penalty gradient?"
+    choices:
+      - "The one with the smaller second moment"
+      - "Both receive the same absolute update"
+      - "The one with the larger second moment"
+      - "The one with the larger raw loss gradient"
+    answer: 2
+    difficulty: 2
+    why: The L2 gradient passes through the adaptive scaling like the loss gradient, so weights with a large second moment get a small decay step. Decoupled decay shrinks every weight by the same factor. The penalty does shrink small weights less in absolute terms, but that is true of both methods.
+  - id: no-decay-params
+    kind: multi
+    prompt: "You apply decay only to attention and feed-forward weight matrices. Which parameters do you exclude in a model with separate embeddings?"
+    choices:
+      - Gains of normalization layers
+      - Biases
+      - Weight matrices of attention
+      - Weight matrices of the feed-forward layers
+      - Token embeddings
+    answers: [0, 1, 4]
+    difficulty: 2
+    why: "The rule selects only the two groups of matrices. Embeddings also have two dimensions, but this rule excludes them. Other recipes can include them."
+  - id: when-dropout
+    kind: choice
+    prompt: In which run is dropout most likely to help?
+    choices:
+      - Pretraining a 7 billion parameter model for one epoch on 2 trillion tokens
+      - Fine-tuning a 7 billion parameter model for 5 epochs on 20,000 examples
+      - Pretraining a 70 billion parameter model on 15 trillion tokens
+      - Training a small model on a stream of fresh data that never repeats
+    answer: 1
+    difficulty: 2
+    why: Repeated passes on a small set increase the risk of memorization. Compare the validation gap. Large fresh data sets give less reason to add noise.
+  - id: underfit-or-overfit
+    kind: choice
+    prompt: Training loss is 1.42 and validation loss is 1.44, both falling slowly at the end of the budget. A colleague proposes stronger weight decay and dropout to improve validation. What is your reply?
+    choices:
+      - "Add dropout to reduce the small gap"
+      - "Test more steps at the current settings"
+      - "Add smoothing and compare training losses"
+      - "Reduce capacity to match validation loss"
+    answer: 1
+    difficulty: 3
+    why: A gap of 0.02 nats is small and both curves still fall. The curves give little evidence of overfitting. Stronger dropout can slow the fit.
+  - id: repeat-or-grow
+    kind: choice
+    prompt: "You must keep the model size fixed. You have 300 billion unique tokens and compute for 1.2 trillion. Which trial tests whether repeats help without changing regularization?"
+    choices:
+      - Train 4 epochs on the 300 billion tokens and watch a held-out set
+      - Use 300 billion tokens once and spend the rest of the compute on a larger model
+      - Train 4 epochs with dropout 0.3 from the first step, to be safe
+      - Train for 1 epoch and stop, because repeated tokens are worthless
+    answer: 0
+    difficulty: 3
+    why: "Compare held-out loss after each epoch with the first epoch. More dropout would change a second variable. A larger model violates the size constraint."
+cards:
+  - id: dropout-rule
+    kind: basic
+    front: "What does dropout do in training and at evaluation?"
+    back: "In training it zeroes each activation with probability $p$ and divides survivors by $1-p$. At evaluation it does nothing."
+  - id: decoupled-decay
+    kind: basic
+    front: "How does AdamW decay differ from an L2 penalty with Adam?"
+    back: "AdamW shrinks each weight by $\\eta\\lambda w$ outside the adaptive scaling. L2 is scaled by Adam, so weights with large gradients decay less."
+  - id: decay-time
+    kind: cloze
+    front: "Decoupled weight decay has a time scale of {{$1/(\\eta\\lambda)$}} steps, about {{33,000}} for $\\eta = 3 \\times 10^{-4}$ and $\\lambda = 0.1$."
+  - id: smoothing-target
+    kind: basic
+    front: "What is the smoothed target with $\\epsilon$ over $V$ classes?"
+    back: "$1 - \\epsilon + \\epsilon/V$ on the true class and $\\epsilon/V$ on each other class."
+  - id: pretraining-reg
+    kind: basic
+    front: "Which regularizers do most large language model pretraining runs use?"
+    back: "Weight decay near 0.1, often with no dropout and no label smoothing."
+  - id: repeat-rule
+    kind: cloze
+    front: "In some moderate-scale runs, up to about {{4}} epochs of repeated data gave almost the same loss as unique data."
+  - id: first-check
+    kind: basic
+    front: "What do you check before you add a regularizer?"
+    back: "The gap between training and validation loss. If both are high and close, the model underfits."
+interview:
+  - id: small-data-finetune
+    level: senior
+    prompt: You fine-tune a large pretrained model on 5,000 labeled examples, and validation accuracy peaks after one epoch and then falls. What do you try, in what order, and why?
+    strong:
+      - Reads the curve as overfitting and keeps the checkpoint at the peak as a baseline.
+      - Lowers the learning rate or uses fewer trainable parameters, such as an adapter, because these limit how far the model can move.
+      - Adds dropout or a penalty on drift from the pretrained weights where it fits, and early stopping on a separate validation set.
+      - Considers more data, from augmentation or careful synthetic examples, and checks them for leaks into the test set.
+    weak:
+      - Trains longer, expecting the dip to recover.
+      - Picks the best epoch on the test set.
+    followUps:
+      - How would you know if a smaller learning rate helps more than dropout?
+      - When is full fine-tuning better than an adapter here?

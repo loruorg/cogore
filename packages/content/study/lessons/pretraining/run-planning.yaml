@@ -1,0 +1,209 @@
+id: run-planning
+track: pretraining
+title: Plan a pretraining run
+minutes: 23
+depth: advanced
+summary: Turn a GPU hour limit into a model size, token budget and deadline, then set the tests and staffing needed to start the run.
+requires: [compute-optimal-training, profiling-a-training-step, small-scale-proxies]
+outcomes:
+  - Convert reserved time into useful work without counting downtime twice.
+  - Choose a feasible model against data, memory, quality and calendar limits.
+  - Assign owners and set measurable conditions for each increase in spending.
+sections:
+  - title: Split the budget before you size the model
+    text: |
+      A GPU hour pays for one allocated device for one hour. Suppose you have 12,000 GPU hours at USD 2.50 each. The maximum device bill is USD 30,000. Put 1,200 hours into trials, 600 into separate evaluations and 600 into a reserve for exceptional failures. That leaves 9,600 GPU hours for the main job. Price storage, data preparation and staff time separately.
+
+      Measure the steady training rate per GPU on the intended shapes. Suppose each GPU sustains 250 trillion model FLOPs per second during ordinary steps. This rate already includes communication and input waits within those steps. Expect 80 percent of allocated time to produce steps you keep. The rest covers startup, saves, routine restarts and replay. The useful work is
+
+      $$C=9600(3600)(0.8)(250\times10^{12})=6.912\times10^{21}\ \text{FLOPs}$$
+
+      If your pilot reports useful tokens over the whole reservation, use that rate directly. A second factor of 0.8 would remove the same delays twice. Record which intervals enter the measurement. A pilot that never saves a checkpoint cannot measure time lost to saves.
+  - title: Remove infeasible choices
+    text: |
+      Under the dense $6ND$ estimate, the budget gives $ND=1.152\times10^{21}$. A 6 billion parameter model can process 192 billion tokens. An 8 billion parameter model can process 144 billion. These numbers assume both sustain the same model FLOP rate. Replace them with timed estimates as soon as both shapes run.
+
+      Suppose the data team can supply 160 billion distinct tokens and the plan permits one pass. The smaller model needs $9600(160/192)=8000$ GPU hours for that pass. It leaves 1,600 GPU hours unused at the assumed rate. The larger model fits the data supply. Suppose serving allows 14 GB for BF16 weights. At 2 bytes per parameter, the models need 12 GB and 16 GB. Only the smaller one fits. Refit the quality estimate at 160 billion tokens for the smaller model before you select it.
+
+      Set a quality requirement before the final trial. For example, require at most 2.35 nats on a fixed mixture. If the smaller run predicts 2.33 with a plausible upper loss of 2.39, the estimate crosses the limit. Spend trial hours on the uncertain part of the forecast or agree on the risk with the owner. A feasible memory estimate cannot settle a quality decision.
+  - title: Fit the work into the calendar
+    text: |
+      At 128 GPUs the 9,600 GPU hours allow 75 elapsed hours. At 96 GPUs they allow 100 hours. A reservation lasting 4 days rules out the second plan at full spend. Include time outside the reservation. If data preparation takes 14 hours before launch and export takes 6 hours after training, the first plan takes 95 hours from the start of preparation.
+
+      More devices can reduce efficiency. In a separate trial, suppose 128 GPUs give 80 percent of the per-device rate of 96. Then the throughput ratio is $128(0.8)/96=1.067$. A speed gain of 6.7 percent costs 25 percent more GPU hours for the same work. Repeat the estimate with the observed rates before booking.
+
+      In the lab, start with 4 groups of 256 GPUs, 45 percent utilization, 4 years between failures per GPU and 1.4 trillion tokens. The 70 billion parameter job takes about 15.48 days. Select 6 groups. The estimate falls to 10.44 days, and cost rises from about USD 760,782 to USD 769,489. The lab assumes equal utilization and independent failures. Its checkpoint interval falls from 89 to 73 minutes as the job fails more often. Both plans also depend on shared storage. Test a storage outage separately.
+    lab: run-planner
+  - title: Budget people and failure recovery
+    text: |
+      For 75 hours of training, schedule 10 primary shifts of up to 8 hours each plus backup coverage. Nine handovers with 15 minutes of overlap add 2.25 person hours to the 75 hours of primary coverage. Budget separate time for the data owner, training engineer and evaluator. Decide who can stop the run and who can approve a restart after a quality failure. Have the backup perform a restore before launch.
+
+      Write the risk list in units that lead to an action. For example, at 128 GPUs an input outage of 5 hours costs 640 GPU hours if all devices wait. A 10 percent chance adds only 64 hours to the expected cost. The full outage exceeds the 600 hour reserve. Arrange a local input buffer or a way to release devices. Check that a new reservation can start before the deadline.
+
+      Suppose interruptions follow a Poisson process with one event per 6,400 GPU hours on average. Over 9,600 GPU hours the expected count is 1.5. The chance of at least one interruption is $1-e^{-1.5}$, or 77.7 percent. Include ordinary interruptions in the useful time estimate. Reserve exceptional costs separately. Check the quota for replacement devices while the old ones still count against it.
+  - title: Release the allocation in stages
+    text: |
+      Give each trial a cost ceiling and a condition to proceed. For example, split the 1,200 trial hours as follows.
+
+      | Test | GPU hours | Evidence needed to proceed |
+      |---|---|---|
+      | Data and loss on one GPU | 8 | Target counts and the fixed batch test pass |
+      | Paired model trials | 680 | The chosen size meets the agreed quality rule |
+      | 32 GPUs for 8 hours | 256 | Save, replace a worker and restore with matching input IDs |
+      | 128 GPUs for 2 hours | 256 | Full shapes fit and the measured rate supports the deadline |
+
+      Set the minimum rate for the 2 hour trial from the main job limit. The 9,600 GPU hours allow 75 hours on 128 GPUs. For 160 billion tokens and 80 percent useful time, the required rate is $160\times10^9/(75\cdot3600\cdot0.8)$. Round up to 740,741 tokens per second across the job. Test after warmup at the longest planned context. For a mix of lengths, divide each token count by its measured rate and add the times. Check peak memory during a save as well as during a step.
+
+      Stop at a failed condition. For example, 600,000 tokens per second would deliver 129.6 billion tokens. Either approve a shorter plan after another quality check or fix the bottleneck and repeat the trial. Charge that repeat to a named budget.
+worked:
+  problem: |
+    A team has 8,000 GPU hours. Trials and separate evaluation use 1,600. There are 80 GPUs for at most 72 hours. Each delivers 5,000 tokens per second in ordinary steps on a 5 billion parameter model. The useful fraction is 0.85. A one-pass corpus has 95 billion tokens. The job needs at least 90 billion. Find the limit and the minimum useful fraction for the goal.
+  steps:
+    - The budget leaves $8000-1600=6400$ GPU hours.
+    - The calendar allows $80(72)=5760$ GPU hours. Use this smaller limit.
+    - Ordinary capacity is $5760(3600)(5000)=103.68$ billion tokens.
+    - At 85 percent useful time, the job can keep $103.68(0.85)=88.128$ billion tokens.
+    - The 95 billion token supply exceeds this count. Time limits the run.
+    - Divide the goal by ordinary capacity. The required fraction is $90/103.68=0.86806$.
+  answer: Do not start the proposed job at 85 percent. It needs at least 86.81 percent useful time at this rate, or a change in capacity or scope.
+exercise:
+  prompt: |
+    Two trials need 16 GPUs for 5 hours and 24 GPUs for 4 hours. Both require 3 hours of CPU preparation in common and a final hour of joint review. There are 32 GPUs. Each trial needs its whole group without interruption. The decision is due in 10 hours. Find the GPU hours, the earliest finish and one change that meets the deadline.
+  hint: Test whether the two groups can run at the same time.
+  solution: |
+    The trials cost $16(5)+24(4)=176$ GPU hours if the team releases idle devices. Their combined demand is 40 GPUs. With 32, only one trial can run at a time. The earliest finish is $3+5+4+1=13$ hours.
+
+    The deadline leaves 6 hours for 9 hours of trials. Overlap at least 3 hours. Reserve 8 extra GPUs for those 3 hours. Run the first trial from hour 3 to hour 8 and the second from hour 5 to hour 9. Review ends at hour 10. The total busy GPU hours stay at 176. Check the billing terms for idle capacity.
+questions:
+  - id: work
+    kind: number
+    prompt: A budget of 5,000 GPU hours includes 800 for trials and 200 for evaluation. Main steps sustain 200 TFLOP/s per GPU at a useful time fraction of 0.75. How many units of $10^{21}$ FLOPs can you keep?
+    answer: 2.16
+    unit: 10^21 FLOPs
+    tolerance: 0.001
+    check: (5000-800-200)*3600*200e12*0.75/1e21
+    difficulty: 2
+    why: The main allocation has 3,000 useful GPU hours. Using all 5,000 would charge the trial allocation to training too.
+  - id: calendar
+    kind: number
+    figure:
+      kind: blocks
+      max: 9000
+      step: 100
+    prompt: "You have a budget of 9,000 GPU hours and 120 GPUs for 60 hours. How many GPU hours can you use?"
+    answer: 7200
+    unit: GPU hours
+    tolerance: 0
+    check: min(9000,120*60)
+    difficulty: 1
+    why: The calendar ends before the budget runs out. Spending 9,000 would require 75 hours at this size.
+  - id: rate
+    kind: number
+    prompt: Train on 54 billion tokens in 50 elapsed hours. Ordinary training occupies 75 percent of that time. What aggregate token rate do you need during ordinary training?
+    answer: 400000
+    unit: tokens per second
+    tolerance: 0.001
+    check: 54e9/(50*3600*0.75)
+    difficulty: 2
+    why: Only 135,000 seconds produce retained work. A rate of 300,000 assumes no lost time.
+  - id: quota
+    kind: choice
+    prompt: The job uses 192 GPUs. These include 16 failed GPUs that still count against a quota of 200. A replacement needs 16 more before the old group leaves. How many additional quota slots must the team obtain?
+    choices:
+      - 16, for the whole replacement group
+      - 0, because the failed devices are idle
+      - 8, for the part above the current quota
+      - 24, for the group plus the unused quota
+    answer: 2
+    difficulty: 2
+    why: Overlap requires 208 slots. The current quota covers 200, including the failed devices. The 8 unused slots cover half the replacement group.
+  - id: effective
+    kind: choice
+    prompt: A full pilot reports 4,000 retained tokens per second per GPU across setup, saves and recovery. Useful time was 80 percent. Conditions will repeat. Which per-GPU rate belongs in the elapsed time estimate?
+    choices:
+      - 4,000 using the pilot time as measured
+      - 3,200 after another downtime adjustment
+      - 5,000 after removing the observed downtime
+      - 4,800 after adding the idle fraction back
+    answer: 0
+    difficulty: 3
+    why: The measured denominator already includes delays. Multiplying by 0.8 counts them twice.
+  - id: tail
+    kind: choice
+    prompt: A single outage costs 900 GPU hours with probability 0.05. The plan has 100 spare GPU hours and must withstand that outage. What does the expected cost establish?
+    choices:
+      - The 100 spare hours cover every modeled outcome
+      - The useful fraction must fall by exactly five percent
+      - The event can be omitted from the recovery exercise
+      - The mean fits. The outage exceeds the reserve.
+    answer: 3
+    difficulty: 3
+    why: The expectation is 45 hours. A realized outage still needs 900 hours unless mitigation cuts its impact.
+  - id: staffing
+    kind: number
+    figure:
+      kind: blocks
+      max: 24
+      step: 1
+    prompt: "Cover 94 hours with shifts of at most 8 hours. Exclude handover time. How many shifts do you need?"
+    answer: 12
+    unit: assignments
+    tolerance: 0
+    check: ceil(94/8)
+    difficulty: 2
+    why: Eleven assignments cover 88 hours. The last 6 hours still need a primary.
+  - id: full-test
+    kind: choice
+    prompt: A 16 GPU trial meets the per-device target. The 256 GPU job crosses several switches for the first time. What is the best test before the long reservation?
+    choices:
+      - Repeat the trial on 16 devices for a full day
+      - Time a short 256 GPU run across the intended switches
+      - Multiply the 16 GPU result by the new device count
+      - Use the switch peak rate as the achieved transfer rate
+    answer: 1
+    difficulty: 3
+    why: The full layout exercises the new communication paths. More time on one group gives no measurement of those paths.
+cards:
+  - id: allocated
+    kind: basic
+    front: How do you convert allocated GPU hours into elapsed hours at fixed device count?
+    back: Divide by the number of allocated GPUs.
+  - id: fraction
+    kind: basic
+    front: When should you omit a separate useful time factor?
+    back: When the measured rate already counts retained work over the whole reservation.
+  - id: deadline
+    kind: basic
+    front: What limits spend when a fixed pool is available for a fixed time?
+    back: The smaller of the budget and device count times available hours.
+  - id: risk
+    kind: basic
+    front: How do you estimate the expected cost of a single possible outage?
+    back: Multiply its probability by the cost if it occurs.
+  - id: interruption
+    kind: basic
+    front: Under a Poisson model with expected count $m$, what is the chance of at least one interruption?
+    back: $1-e^{-m}$.
+  - id: recovery
+    kind: basic
+    front: What should the backup operator demonstrate before launch?
+    back: A restore that resumes on the intended data with matching state.
+  - id: trial
+    kind: basic
+    front: What makes a trial result a go or no-go decision?
+    back: A measurable condition set before the trial and an owner who acts on it.
+interview:
+  - id: launch
+    level: staff
+    prompt: You have 30,000 GPU hours, a 5 day reservation and a choice of 192 or 256 GPUs. The faster layout has never restored a checkpoint. Present a launch decision.
+    strong:
+      - Computes the calendar limits of 23,040 and 30,720 GPU hours. Caps each by the budget left after trials and evaluation.
+      - Uses sustained rates at the planned shapes and states which delays they include.
+      - Checks the quality forecast against available data and serving constraints.
+      - Requires a timed restore, a staffing plan and an explicit response to a failed trial.
+    weak:
+      - Assumes that more devices reduce both elapsed time and GPU hours.
+      - Spends the whole budget on the main job and gives no stop condition.
+    followUps:
+      - Which trial would you cut if the reservation started a day late?
+      - Which outage can the expected cost hide?

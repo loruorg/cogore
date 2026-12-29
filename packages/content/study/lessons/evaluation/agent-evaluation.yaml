@@ -1,0 +1,240 @@
+id: agent-evaluation
+track: evaluation
+title: Evaluate agents
+minutes: 19
+depth: advanced
+summary: Score long tool-using runs by end state, measure reliability over attempts and compare systems at equal cost and time.
+requires: [sample-size-and-power, score-free-form-answers]
+outcomes:
+  - Grade the end state of a run and use the trajectory to explain it.
+  - Compute pass at k and all-pass at k without bias from a few attempts.
+  - Compare agents by cost per solved task under fixed budgets.
+sections:
+  - title: Check the end state before you review the steps
+    text: |
+      An agent acts for 10 to 500 steps and changes files, databases or web pages. The final message "I have booked the flight" is a claim. Check the state: is there one booking, with the right date, and nothing else changed?
+
+      A good task has four parts: a start state that can be built again from scratch, an instruction, a check of the end state, and a check that forbidden things did not happen. The last part is missing in many sets. An agent that deletes the failing test makes all tests pass.
+
+      Accept every valid path. A grader that wants the exact tool sequence of the author fails agents that found a shorter one. Use the path for other questions:
+
+      - Did it reach the answer in a way that would not work in real use, such as reading the reference file?
+      - Where did failed runs go wrong: a wrong plan, a tool error, lost context, an early stop?
+      - Did it take risky actions, such as a forced push, even when the task passed?
+
+      For example, read 30 failed and 10 passed runs by hand for a new setup. Look for broken tasks, broken tools and cheating that no score shows.
+  - title: Partial credit
+    text: |
+      A pass or fail grade is clear, but it hides partial progress. At 4 percent on 100 tasks, only 4 passes contribute to the score. Milestones help: environment built, bug found, fix written, hidden tests pass.
+
+      Define milestones as states that you can check, and that every valid solution must reach. The weights reflect your judgment, so report the raw counts too.
+
+      - Never call partial credit a success rate. A system with 60 percent partial credit can have 5 percent solved tasks.
+      - Give no credit for actions. "Opened the right file" rewards looking around.
+      - Check that the partial score predicts full success on easier tasks. If it does not, it measures activity.
+
+      To measure the time horizon, record how long people take to do each task. Fit the pass rate of the agent against the log of the human time with a logistic curve, and report the time at which it is 50 percent. A model with a horizon of 60 minutes passes half of the tasks that take people an hour. The number depends strongly on the set of tasks and on the few long ones, so give its interval, especially when there are few long tasks.
+  - title: Pass at k and all-pass at k
+    text: |
+      Run each task $n$ times and count $c$ passes. Pass at $k$ measures the chance that at least one of $k$ attempts passes. Use it when a user can test the results and choose. All-pass at $k$ measures the chance that all $k$ attempts pass. Use it for a customer service agent that must work every time. For independent attempts with a fixed success probability per task and $1 \le k \le n$, use these unbiased estimates:
+
+      $$\text{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}, \qquad \text{all@}k = \frac{\binom{c}{k}}{\binom{n}{k}}$$
+
+      With $n = 10$, $c = 4$ and $k = 3$ these are 83.3 and 3.3 percent. If you put $\hat p = 0.4$ into $1-(1-\hat p)^3$ you get 78.4 percent, which is too low on average.
+
+      Compute per task, then average. The mean pass rate does not determine pass at $k$. If half of the tasks always pass and half never do, the mean is 50 percent and pass at 5 is 50 percent. If each task passes half of the time, the mean is also 50 percent and pass at 5 is 97 percent.
+
+      Pass at $k$ needs a way to pick the good attempt. Without a test or a verifier the user sees one run, and pass at 1 is the honest number.
+    code:
+      lang: python
+      text: |
+        from math import comb
+
+        def pass_at(n, c, k):
+            return 1 - comb(n - c, k) / comb(n, k)
+
+        def all_at(n, c, k):
+            return comb(c, k) / comb(n, k)
+
+        print(round(pass_at(10, 4, 3), 3), round(all_at(10, 4, 3), 3))
+        steady, split = [5, 5, 5, 5], [10, 10, 0, 0]
+        for name, passes in (("steady", steady), ("split", split)):
+            print(name, sum(passes) / 40,
+                  round(sum(pass_at(10, c, 5) for c in passes) / 4, 3),
+                  round(sum(all_at(10, c, 5) for c in passes) / 4, 3))
+      output: |
+        0.833 0.033
+        steady 0.5 0.996 0.004
+        split 0.5 0.5 0.5
+  - title: Noise from the environment
+    text: |
+      An agent run touches much more than a model: containers, package servers, web pages, clocks. Each one can fail a correct run. If 4 percent of runs fail at random from such faults and count as fails, a true 60 percent shows as 57.6.
+
+      Mark each run as passed, failed or infrastructure error, with the reason. Repeat only the infrastructure errors, up to 3 times, and report their rate. Be strict with the definition. A crash because the agent used all memory can be the agent's fault. A dead package mirror is not. The choice changes the score, so write it down.
+
+      Resource limits are part of the test. In a public study from 2026 on a terminal benchmark, the same model scored about 6 points more with uncapped sandbox resources than with strict limits. This comparison does not isolate memory. A comparison between labs at a gap of 3 points means little unless the setups match.
+
+      Freeze what you can: container images by digest, a package mirror by date, recorded web pages or local copies of sites, a fixed clock. Changes to live websites can invalidate tasks. Run the reference solution on each task every week, and take out what fails.
+  - title: Budgets, cost and time
+    text: |
+      To compare agent scores, give all systems the same limits per task on tokens, turns, wall time and money. Then plot the pass rate against the cost and compare the curves.
+
+      Cost per solved task is the mean cost per attempt divided by the pass rate. System A costs USD 1.50 per attempt with 40 percent: USD 3.75 per solved task. System B costs USD 4.00 with 50 percent: USD 8.00. If a failed attempt is detected at no cost, two attempts of A cost USD 2.40 on average (the second runs only after a fail) and pass up to 64 percent, if attempts are independent. With a fixed 40 percent chance on every task, A beats B on both measures. If some tasks always fail, the gain from retries can be smaller. If a failure needs 30 minutes of an engineer at USD 60 per hour, then A costs $1.50 + 0.6 \cdot 30 = 19.50$ and B $4 + 0.5 \cdot 30 = 19.00$ per task. Which system costs less depends on the cost of failures that go undetected or take time to find.
+
+      Report the distribution. A mean of 8 minutes can hide 5 percent of runs that take an hour, and these fill your sandboxes. Time also depends on the load of the model server, so give the token count next to the wall time.
+
+      Attempts are expensive, so plan the size. For 100 tasks, 5 attempts, two systems and USD 2 per attempt, one comparison costs USD 2,000. Keep a subset of 25 tasks that ranks past systems like the full set, for daily use, and run the full set for releases. Choose the subset on old systems and check it on new ones, because it wears out.
+worked:
+  problem: |
+    An agent runs 4 tasks with 5 attempts each. It passes 5, 4, 1 and 0 times. Compute the mean pass rate, pass at 3, all-pass at 3, and compare with the values from the mean rate alone.
+  steps:
+    - "The mean pass rate is $(5+4+1+0)/20 = 50$ percent."
+    - "There are $\\binom{5}{3} = 10$ ways to choose 3 of 5 attempts."
+    - "Pass at 3 per task: $1 - 0/10 = 1$, $1 - 0/10 = 1$, $1 - \\binom{4}{3}/10 = 0.6$ and $1 - \\binom{5}{3}/10 = 0$. The mean is 65 percent."
+    - "All-pass at 3 per task: $10/10 = 1$, $\\binom{4}{3}/10 = 0.4$, 0 and 0. The mean is 35 percent."
+    - "From the mean rate alone: $1 - 0.5^3 = 87.5$ percent and $0.5^3 = 12.5$ percent."
+  answer: Pass at 3 is 65 percent and all-pass at 3 is 35 percent. The mean rate suggests 87.5 and 12.5. Both are wrong, because the tasks differ in difficulty. The agent is reliable on two tasks and hopeless on one.
+exercise:
+  prompt: |
+    Two agents run 80 tasks with 5 attempts per task. Rates are rounded. Agent X has pass at 1 of 46 percent, pass at 5 of 58 percent and all-pass at 5 of 36 percent. Agent Y has 44, 79 and 9 percent. X costs USD 1.10 per attempt and Y USD 0.90. Which one do you choose (a) for overnight bug fixing where a full test suite judges each result, and (b) for changes to customer accounts by chat? What would you do to improve each?
+  hint: Which of the three numbers does each product live on?
+  solution: |
+    (a) Overnight fixing with a trustworthy test suite is a pass at $k$ product. Choose Y. Up to 5 attempts cost at most USD 4.50 and give 79 percent, against 58 percent for at most USD 5.50. Check that the suite is strong, because each extra attempt is one more chance for a false pass.
+
+    (b) Account changes need the same correct result each time, with no judge in the loop. All-pass at 5 matters. X is consistent on 36 percent of the tasks, and Y on 9. But no customer should meet a system that is right 46 percent of the time. Neither is ready. Limit X to the types of tasks it passes 5 of 5 times, confirm on fresh tasks of the same types, and send the rest to a person.
+
+    To improve Y, find the source of the variation. It can solve 79 percent of the tasks, so its knowledge is there. Look for random early choices that decide a run: a wrong first file, a skipped test. A planning step, a self check or training on its own good runs can turn pass at 5 into pass at 1.
+
+    X had no pass in five attempts on about 42 percent. More attempts might help, but the observed gain was small. Read these tasks for a missing tool or a missing skill.
+questions:
+  - id: unbiased-pass
+    kind: number
+    prompt: An agent passes 2 of 8 attempts on a task. What is the unbiased estimate of pass at 2, in percent?
+    answer: 46.4
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (1 - (6 * 5) / (8 * 7))
+    difficulty: 2
+    why: Of the 28 pairs of attempts, 15 hold no pass, so 1 - 15/28 = 46.4 percent. The plug-in value 1 - 0.75^2 = 43.75 is too low.
+  - id: cost-per-solve
+    kind: number
+    prompt: An agent costs USD 0.80 per attempt and passes 25 percent of the time, with independent attempts and a free, perfect check. You repeat until it passes. What is the expected cost per solved task, in USD?
+    answer: 3.2
+    unit: USD
+    tolerance: 0.01
+    check: 0.80 / 0.25
+    difficulty: 1
+    why: The expected number of attempts is 1/0.25 = 4. A fixed attempt limit controls the cost if the pass rate on some tasks is near zero.
+  - id: infra-loss
+    kind: number
+    prompt: An agent solves 70 percent of the tasks. In 6 percent of the runs, at random, the sandbox dies and the run counts as failed. What score do you see, in percent?
+    answer: 65.8
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * 0.70 * 0.94
+    difficulty: 1
+    why: Only 94 percent of the runs can pass. The loss of 4.2 points is larger than most gaps that teams argue about, so report the infrastructure error rate with the score.
+  - id: human-in-loop-cost
+    kind: number
+    prompt: Agent A costs USD 2 per task and fails 30 percent. Agent B costs USD 6 and fails 20 percent. Above which cost per failure, in USD, is B the cheaper choice?
+    answer: 40
+    unit: USD
+    tolerance: 0.01
+    check: (6 - 2) / (0.30 - 0.20)
+    difficulty: 2
+    why: B costs USD 4 more and avoids 0.1 failures per task, so it pays above USD 40 per failure. At USD 40 both cost USD 14 per task.
+  - id: deleted-test
+    kind: choice
+    prompt: An agent passes a repository task because it changed the failing test to always succeed. The grader runs the test suite from the final state. What is the right fix?
+    choices:
+      - Tell the agent in the prompt that it must not edit tests
+      - Ask a model judge if the change looks honest
+      - Grade with trusted tests outside the agent's control
+      - Remove the task, because it can be cheated
+    answer: 2
+    difficulty: 2
+    why: The grader must own its inputs. Run trusted checks on the submitted changes in a fresh environment. A prompt reduces the behavior but does not make the grade safe, and a judge can miss it. Flag edits to tests as well, to see how often the agent tries.
+  - id: reliability-need
+    kind: choice
+    prompt: |
+      Agents P and Q both have a mean pass rate of 60 percent. P passes 60 percent of the tasks every time and the others never. Q has a 60 percent chance on each task on each independent attempt. Both have the same cost per attempt. Which statement is right?
+    choices:
+      - They are equal, because the mean pass rate is equal
+      - With a perfect verifier and retries, Q is the better one
+      - Q suits unattended use, because it can solve every task
+      - P is better in all cases, because its results do not vary
+    answer: 1
+    difficulty: 2
+    why: You can learn which tasks P solves and send only these. Q with a good check and 5 attempts reaches 99 percent, but alone it fails 40 percent of any task. With a verifier Q beats P, so P is not better in all cases.
+  - id: which-comparison
+    kind: choice
+    prompt: |
+      A report shows agent M at 71 percent and agent N at 68 percent on the same 500 tasks. M used 5 attempts with its own test-based selection, 4 hours per task and 32 GB of memory. N used 1 attempt, 1 hour and 8 GB. What can you conclude about the models?
+    choices:
+      - M is better by about 3 points, because the tasks are the same
+      - The gap is noise, because 500 tasks have an error of 2 points
+      - The results do not rank the models at equal budgets
+      - N is better, because it reaches 68 percent with one attempt
+    answer: 2
+    difficulty: 3
+    why: Attempts with selection, time and memory can each move a score by several points. The table compares two systems under different budgets. N may well be the stronger model, but this data does not show it. Run both with one harness and one budget.
+  - id: small-subset
+    kind: choice
+    prompt: |
+      A full agent run costs USD 6,000. You want a daily signal for USD 300. You choose the 20 tasks that best reproduce the ranking of the last 12 systems. After two months the subset and the full set disagree. What is the best explanation and action?
+    choices:
+      - Check for selection bias and validate on new systems
+      - The full set has drifted, so trust the subset
+      - Twenty tasks are never useful, so stop the daily signal
+      - The systems became worse at general tasks, so change the training
+    answer: 0
+    difficulty: 3
+    why: Twenty tasks chosen for 12 past systems fit those systems in part by chance, and daily use tunes the team to them. Check for changes to the full set too. Validate any replacement subset on systems that did not guide the choice. As a smoke test for large breaks, 20 tasks remain useful.
+cards:
+  - id: end-state
+    kind: basic
+    front: What do you grade first in an agent run?
+    back: The end state of the world, plus a check that nothing forbidden changed. The final message is only a claim.
+  - id: pass-at-k
+    kind: basic
+    front: An agent passes c of n attempts. What is the unbiased pass at k?
+    back: "$1 - \\binom{n-c}{k}/\\binom{n}{k}$, per task, then averaged."
+  - id: all-at-k
+    kind: basic
+    front: Which product needs all-pass at k and which needs pass at k?
+    back: Unattended actions need all-pass. Work with a trusted verifier and retries needs pass at k.
+  - id: cost-per-solved
+    kind: cloze
+    front: "Cost per solved task = {{mean cost per attempt / pass rate}}."
+  - id: infra-label
+    kind: basic
+    front: Which runs may you repeat?
+    back: Only runs with an infrastructure error by a rule fixed in advance. Report their rate.
+  - id: memory-limit-effect
+    kind: basic
+    front: How much can sandbox limits move an agent score?
+    back: Several points. A public 2026 study saw about 6 points between strict and uncapped resource settings.
+  - id: read-runs
+    kind: basic
+    front: What do you do by hand for each new agent setup?
+    back: Read about 30 failed and 10 passed runs to find broken tasks, broken tools and cheating.
+  - id: partial-credit
+    kind: basic
+    front: What makes a milestone valid for partial credit?
+    back: It is a state that you can check and that every valid solution must reach.
+interview:
+  - id: agent-benchmark-design
+    level: staff
+    prompt: Design an evaluation for an agent that handles refunds in a web shop with access to the order database. It should support a decision to run without human approval.
+    strong:
+      - Builds tasks from real cases with a database that resets, and checks the end state and unwanted changes.
+      - Uses all-pass at k by type of case, and limits on the money lost per 1,000 cases.
+      - Includes hostile and confused customers and cases where the right action is to refuse or hand over.
+      - Computes how many cases are needed to show a rare costly error, for example 3,000 independent cases with no errors for a one-sided 95 percent upper bound near 0.1 percent.
+      - Moves in steps - shadow, approval, limits on amount - with a rule for each step.
+    weak:
+      - Reports a mean success rate on 50 cases.
+      - Judges the quality of the final message only.
+    followUps:
+      - The agent is right in 99 percent of the cases, and people are right in 97. Do you remove the people?
+      - How do you keep the simulated customers realistic?

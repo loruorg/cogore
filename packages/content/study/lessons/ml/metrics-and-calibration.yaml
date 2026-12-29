@@ -1,0 +1,252 @@
+id: metrics-and-calibration
+track: ml
+title: Metrics and calibration
+minutes: 19
+depth: core
+summary: Set a threshold from error costs, choose a metric for rare classes and check predicted probabilities against observed rates.
+requires: [linear-and-logistic-models, splits-and-leakage]
+outcomes:
+  - Compute precision at a new base rate from recall and false positive rate.
+  - Set a threshold from the cost of each error or from a review capacity.
+  - Measure calibration, know the bias of the measure, and repair a bad model.
+sections:
+  - title: Four counts and the base rate
+    text: |
+      A threshold turns scores into four counts: true positives, false positives, false negatives and true negatives. Recall is $TP/(TP+FN)$. The false positive rate is $FP/(FP+TN)$. Precision is $TP/(TP+FP)$.
+
+      Recall and the false positive rate look at one class each, so a change in class proportions alone leaves them unchanged if the score distribution within each class stays fixed. Precision does. With recall $r$, false positive rate $f$ and base rate $\pi$:
+
+      $$\text{precision} = \frac{r\pi}{r\pi + f(1-\pi)}$$
+
+      Take $r = 0.90$ and $f = 0.05$. On a balanced test set the precision is 94.7 percent. In real use with one positive in 100, it is 15.4 percent: 11 false alarms for every 2 real cases. Nothing in the model changed.
+
+      Accuracy fails in the same setting. A program that always says "no" is 99 percent accurate at a base rate of 1 percent. Report precision and recall at the threshold you use, on data with the real base rate.
+  - title: Where AUC can hide false alarms
+    text: |
+      The ROC curve plots recall against the false positive rate for every threshold. Its area (AUC) is the probability that a random positive scores higher than a random negative, plus half the probability of a tie. A coin gives 0.5.
+
+      AUC is a good measure of ranking over the full range, and it does not change in expectation when you sample one class at random. With 1,000 positives and 1 million negatives, a false positive rate of 1 percent looks tiny on the curve and means 10,000 false alarms. Two models with an AUC of 0.95 can differ by a factor of two in recall at a false positive rate of 0.1 percent, the only region that a fraud team can use.
+
+      For rare positives use the precision-recall curve, its average precision, or the direct number: recall at a fixed precision, or precision in the top 500. For a large random ranking the average precision approaches the base rate, so 0.30 is excellent when positives are 0.1 percent and useless when they are 30 percent. Never compare average precision between data sets with different base rates.
+  - title: The threshold comes from costs
+    text: |
+      Say a false positive costs $c_{FP}$, a false negative costs $c_{FN}$, and correct decisions cost nothing. Acting on a case with probability $p$ costs $(1-p)c_{FP}$ on average. Not acting costs $p\,c_{FN}$. Act when
+
+      $$p > t = \frac{c_{FP}}{c_{FP} + c_{FN}}$$
+
+      A blocked good payment that costs USD 5 and a missed fraud that costs USD 95 give a threshold of 5 percent. The habit of 0.5 is right only for equal costs. When the loss is the payment amount, the threshold differs per row: at USD 1,000 it is 0.5 percent.
+
+      This rule needs true probabilities. A model with a good ranking and bad probabilities acts at the wrong point.
+
+      A capacity limit changes the rule. If reviews have equal cost and prevent the full loss, and 20 people can review 2,000 cases per day, sort by expected value (probability times loss avoided) and take the top 2,000. The value of the last case in the list is the price of review capacity. Expand if the next cases also save more than the full cost of extra reviews.
+
+      F1 is a compromise that hides these costs. It weighs precision and recall equally, whatever the business pays. Use it to compare systems when no cost is known, and say so.
+  - title: Calibration
+    text: |
+      A model is calibrated when, among all cases with a prediction near 70 percent, 70 percent are positive. Test it with bins. Sort the predictions into $B$ bins and compare the mean prediction with the observed rate:
+
+      $$ECE = \sum_{b=1}^{B} \frac{n_b}{n}\,\lvert \text{rate}_b - \text{mean prediction}_b \rvert$$
+
+      Noise in each bin can bias the ECE estimate above zero even for a calibrated model. For 1,000 rows, 15 equal bins and predictions spread evenly from 0 to 1 it is about 3.9 points. A measured ECE of 4 points on 1,000 rows is therefore no evidence of a fault. Simulate labels from your own predictions, compute the ECE 200 times, and compare.
+
+      ECE also accepts a useless model. Predicting the base rate for everybody is perfectly calibrated. Report it with log loss or the Brier score, the mean of $(p-y)^2$. Both reward calibration and separation together, and both have their best expected value at the true probability.
+
+      A model can be well calibrated overall yet predict probabilities that are too high for new users and too low for existing ones. Check each segment that gets its own decision.
+    code:
+      lang: python
+      text: |
+        import random
+
+        rng = random.Random(0)
+
+        def ece(pairs, bins=15):
+            groups = {}
+            for p, y in pairs:
+                groups.setdefault(min(int(p * bins), bins - 1), []).append((p, y))
+            return sum(abs(sum(p - y for p, y in g)) for g in groups.values()) / len(pairs)
+
+        def perfect(n):
+            draws = [rng.random() for _ in range(n)]
+            return [(p, int(rng.random() < p)) for p in draws]
+
+        for n in (1000, 100000):
+            runs = 100 if n == 1000 else 5
+            print(n, round(100 * sum(ece(perfect(n)) for _ in range(runs)) / runs, 1))
+      output: |
+        1000 3.9
+        100000 0.4
+  - title: Repair the probabilities
+    text: |
+      Large networks trained to near zero loss are often too sure. The simplest repair is temperature scaling: divide all scores by one number $T$, fitted on validation data by log loss. With $T = 1.5$ a score of 3.0 becomes 2.0 and the probability falls from 95.3 to 88.1 percent. The order of the classes within a row stays, so accuracy does not change. Check the fitted temperature on independent rows.
+
+      If the curve has the wrong shape, use Platt scaling (a logistic fit on the score, two parameters) or isotonic regression (a nondecreasing fit). Isotonic needs more data. Below about 1,000 rows it often fits noise.
+
+      When the base rate changes from $\pi$ to $\pi'$ and the classes themselves look the same, multiply the odds by $\frac{\pi'/(1-\pi')}{\pi/(1-\pi)}$. This also corrects a model that was trained on resampled classes.
+
+      Do not balance the classes by habit. Oversampling to 50-50 changes the probabilities and rarely improves the ranking of a well-regularized model with enough positives. Move the threshold first. Resample to save compute, and correct the odds after it.
+
+      Calibration on last month's data does not promise calibration on the next. When the inputs shift, a model is often too sure in the new region. Track the ratio of predicted to observed positives per week.
+worked:
+  problem: |
+    A fraud model has a recall of 80 percent at a false positive rate of 0.5 percent. The base rate is 0.2 percent of 1 million payments per day. A missed fraud costs USD 120. A blocked good payment costs USD 4. Find the precision, the cost per day, and compare it with no model. A second threshold gives a recall of 65 percent at a false positive rate of 0.1 percent. Which one is better?
+  steps:
+    - "There are 2,000 frauds and 998,000 good payments per day."
+    - "First threshold: 1,600 frauds caught and 4,990 good payments blocked. The precision is $1600/6590 = 24.3$ percent."
+    - "Its cost is $400 \\cdot 120 + 4990 \\cdot 4 = 48{,}000 + 19{,}960 = 67{,}960$ USD."
+    - "With no model the cost is $2000 \\cdot 120 = 240{,}000$ USD."
+    - "Second threshold: 1,300 caught and 998 blocked. The precision is $1300/2298 = 56.6$ percent."
+    - "Its cost is $700 \\cdot 120 + 998 \\cdot 4 = 84{,}000 + 3{,}992 = 87{,}992$ USD."
+  answer: The first threshold is better by about USD 20,000 per day, even with a precision of only 24 percent. The step from the second to the first catches 300 more frauds (USD 36,000) for 3,992 more blocked payments (USD 15,968).
+exercise:
+  prompt: |
+    A content filter reports 98 percent precision and 95 percent recall on a test set with equal classes. In use, 0.5 percent of the posts violate the rules. Assume only the base rate changes. The reviewers say that most alarms are wrong. (a) Compute the false positive rate from the test. (b) Compute the precision in use. (c) What false positive rate do you need for a precision of 80 percent at the same recall? (d) How many negatives give a relative standard error near 20 percent for that rate?
+  hint: With equal classes, precision r/(r+f) gives you f. For (d), think about how many false positives you must see.
+  solution: |
+    (a) With equal classes $0.98 = 0.95/(0.95+f)$, so $f = 0.95 \cdot 0.02/0.98 = 1.94$ percent.
+
+    (b) In use: $0.95 \cdot 0.005 = 0.00475$ and $0.0194 \cdot 0.995 = 0.0193$. The precision is $0.00475/0.0240 = 19.8$ percent. The reviewers are right.
+
+    (c) You need $0.8 = 0.00475/(0.00475 + f \cdot 0.995)$, so $f = 0.00475 \cdot 0.25/0.995 = 0.119$ percent. The rate must fall by a factor of 16.
+
+    (d) To know a rate of 0.12 percent within about 20 percent (one standard error) you need about 25 false positives, because the relative error is $1/\sqrt{25}$. That takes $25/0.0012 = 21{,}000$ negatives. A balanced test set of 2,000 rows would show one false positive, and tell you nothing. Build the test from real traffic, or sample negatives heavily.
+questions:
+  - id: precision-in-use
+    kind: number
+    figure:
+      kind: share
+    prompt: "A detector has 85% recall and a 2% false positive rate. If 1% of cases are positive, what is the precision in percent?"
+    answer: 30.0
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * 0.85 * 0.01 / (0.85 * 0.01 + 0.02 * 0.99)
+    difficulty: 2
+    why: Per 10,000 cases there are 85 true alarms and 198 false ones, so 85/283 = 30 percent. On a balanced set the same model shows 97.7 percent.
+  - id: threshold-from-cost
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "A false alarm costs USD 8. A miss costs USD 192. Correct decisions cost nothing. Above what calibrated probability should you act? Give a percent."
+    answer: 4
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * 8 / (8 + 192)
+    difficulty: 1
+    why: The threshold is $c_{FP}/(c_{FP}+c_{FN}) = 8/200$. The ratio 8/192 = 4.2 percent is the threshold in odds, not in probability.
+  - id: temperature-effect
+    kind: number
+    prompt: A binary model gives a log odds of 4.0. You fit a temperature of 2.0. What is the new probability, in percent?
+    answer: 88.1
+    unit: "%"
+    tolerance: 0.005
+    check: 100 / (1 + exp(-4.0 / 2.0))
+    difficulty: 1
+    why: The score becomes 2.0 and the sigmoid gives 88.1 percent. Before it was 98.2 percent. The temperature divides the score, never the probability.
+  - id: same-auc
+    kind: choice
+    prompt: |
+      Models A and B both have an AUC of 0.94. You can block at most 0.1 percent of good traffic. At that rate A has a recall of 31 percent and B 52 percent. At a rate of 20 percent, A has 95 and B 88. Which do you ship?
+    choices:
+      - Either one, because equal AUC means equal ranking quality
+      - A, because its recall is higher over most of the curve
+      - B, because it wins at the operating point you can afford
+      - An average of the two scores, which is safe without a test
+    answer: 2
+    difficulty: 2
+    why: Only the region up to 0.1 percent matters for this use, and B catches about 68 percent more at the limit. AUC averages over false positive rates that you would never accept. An average of the scores may help, but you must test it.
+  - id: ece-noise
+    kind: choice
+    prompt: |
+      Two models have an ECE of 3.6 and 4.1 points on 1,000 rows with 15 bins and predictions spread over the full range. The team wants to add isotonic regression to the second one. What is the best answer?
+    choices:
+      - Agree, because isotonic regression can only lower the calibration error
+      - Agree, because 4.1 points is above the usual limit of 2 points
+      - Refuse, because ECE has no meaning for binary models
+      - First check the noise, because a perfect model scores near 3.9 here
+    answer: 3
+    difficulty: 3
+    why: With about 67 rows per bin, sampling noise alone gives about 3.9 points. Both values could result from noise. Isotonic regression on so few rows could fit that noise and could make new predictions worse.
+  - id: oversample-default
+    kind: choice
+    prompt: |
+      A model has 1.5 million rows and 30,000 positives (2 percent). It predicts no positives at a threshold of 0.5. A teammate starts to oversample the positives to 50 percent. What do you say?
+    choices:
+      - Good, because a model cannot learn from only 2 percent positives
+      - Look at the ranking first, then set the threshold from the costs
+      - Good, but use synthetic positives and not copies
+      - Undersample instead, since fewer negatives always give a better ranking
+    answer: 1
+    difficulty: 3
+    why: No predicted positives at 0.5 does not show that the ranking failed. Check recall at the allowed false positive rate. Oversampling mostly shifts the intercept, which a threshold does for free, and it breaks the probabilities.
+  - id: which-depend
+    kind: multi
+    prompt: You keep all positives and drop 90 percent of the negatives at random from the test set. Which measures depend on the class mix and can change in expectation?
+    choices:
+      - Recall at a fixed threshold
+      - Precision at a fixed threshold
+      - ROC AUC
+      - Average precision
+      - False positive rate at a fixed threshold
+    answers: [1, 3]
+    difficulty: 2
+    why: Precision and average precision mix both classes, so they rise when negatives vanish. Recall uses positives only, the false positive rate uses negatives only, and AUC compares random pairs from each class. These three keep their expected value.
+  - id: capacity-rule
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "One review prevents the entire loss. Each bar shows the loss in USD. Fraud risks for A, B, C and D are 90%, 10%, 20% and 5%. Which review saves the most in expectation?"
+    choices:
+      - "A · 10 USD"
+      - "B · 1500 USD"
+      - "C · 1000 USD"
+      - "D · 5000 USD"
+    answer: 3
+    difficulty: 2
+    why: "Multiply each amount by its risk. D saves USD 250 on average. C saves USD 200. The highest risk, A, saves only USD 9."
+cards:
+  - id: precision-formula
+    kind: basic
+    front: "Give precision from recall r, false positive rate f and base rate $\\pi$."
+    back: "$r\\pi/(r\\pi + f(1-\\pi))$."
+  - id: auc-meaning
+    kind: basic
+    front: What does ROC AUC mean as a probability?
+    back: The probability that a positive beats a negative, plus half the probability of a tie.
+  - id: cost-threshold
+    kind: cloze
+    front: "With calibrated probabilities, act when p is above {{cost of a false positive / (cost of a false positive + cost of a false negative)}}."
+  - id: ap-baseline
+    kind: basic
+    front: What is the large-sample average precision baseline for random ranking?
+    back: The base rate of positives.
+  - id: ece-bias
+    kind: basic
+    front: Why can ECE exceed zero for a calibrated model?
+    back: Each bin has sampling noise, and the absolute value turns it into error. About 3.9 points for 1,000 evenly spread predictions in 15 bins.
+  - id: temperature
+    kind: basic
+    front: What does temperature scaling change, and what stays?
+    back: It divides all scores by T and changes the confidence. Positive T preserves the top class and its accuracy. A decision at a fixed probability threshold can change.
+  - id: resample-order
+    kind: basic
+    front: Classes are imbalanced. What do you try before resampling?
+    back: Move the threshold. Resample only to save compute, then correct the odds.
+  - id: proper-scores
+    kind: basic
+    front: Name two scores whose best expected value is the true probability.
+    back: Log loss and the Brier score.
+interview:
+  - id: alarms-are-wrong
+    level: senior
+    prompt: An operations team says that 9 of 10 alarms from your anomaly model are false and wants to turn it off. Your offline report says 92 percent precision. Explain and act.
+    strong:
+      - Suspects the base rate of the test set first and recomputes precision from recall and false positive rate.
+      - Asks for the cost of a false alarm and of a miss, because 10 percent precision can still pay.
+      - Offers a ranked list with a size that fits the capacity of the team.
+      - Fixes the offline test so that it uses real traffic.
+    weak:
+      - Raises the threshold until the complaints stop.
+      - Defends the offline number.
+    followUps:
+      - How many real alarms do you need to label before you trust the new precision?
+      - The probabilities drift each month. What do you automate?

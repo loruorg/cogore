@@ -1,0 +1,179 @@
+id: validate-model-extractions
+track: agents
+title: "Check a model's extracted values"
+minutes: 19
+depth: core
+summary: "Verify the source of each field and decide which records can go to the warehouse without review."
+requires: [prompts-and-context]
+outcomes:
+  - "Define a valid output for absent and conflicting evidence."
+  - "Reject a value that has the right type but belongs to another row."
+  - "Compute the error rate among records that pass all checks."
+sections:
+  - title: "A valid number from the wrong row"
+    text: |
+      Suppose a shop receives a request to repair two appliances. Line 7 says "Dryer 0042, replace 2 belts." Line 8 says "Washer 0043, replace 1 seal." A model returns dryer ID 0042 and a quantity of 1. Both values appear in the document. The worker packs one belt.
+
+      An output schema can require a four-character ID and a positive integer quantity. It can reject a quantity of zero or a missing ID. The response above passes both checks. To accept the quantity, the shop needs evidence that it belongs to the specified appliance and part.
+
+      Give the model stable line IDs from an immutable input revision. Ask for a separate record for each requested part. Require a reference to the line that supports each value. A record for 0042 that cites line 8 for the quantity now exposes the error.
+
+      Keep 0042 as text. Converting it to the number 42 can join it to a different asset in a system that accepts both codes. Parse the quantity as a count only after you establish what it counts.
+  - title: "Give uncertainty a place in the record"
+    text: |
+      On another form, line 9 says "Check dryer 0081 for loose feet." The request has no replacement quantity. If the only legal output is a positive integer, the model must guess or fail to return a record. A default of 1 would add a part the customer never requested.
+
+      Use separate states for the evidence. A known quantity has a value and a source reference. An absent quantity has no value. A conflict carries the competing references and no accepted value. Enforce these combinations in the application. A record that claims absence and supplies 2 fails validation.
+
+      Suppose a second note changes the order from 2 belts to 3. If it explicitly replaces the first order and comes from an authorized revision, the current count is 3. If the two counts come from separate notes with no defined precedence, send both to a reviewer. File order alone cannot establish which one applies.
+
+      Treat an unreadable scan separately. A reviewer cannot infer absence from a blank line if half the page failed to load. Track input failures so a parser outage cannot appear as a rise in missing quantities.
+  - title: "Verify the evidence before conversion"
+    text: |
+      Fetch the cited line from the same input revision. Check its section and the asset it describes. A line in a list of previous repairs can contain an exact match for every field while saying nothing about today's order.
+
+      For a table, retain the column headings with the cell. Consider a row with 6 under "installed" and 2 under "requested." Both cells describe the same part. A search for the number 6 in the row passes. Checking the column proves that it describes the wrong operation.
+
+      Determine the unit from the source and apply a documented conversion. Suppose the customer requests 2 boxes of 6 clips. A warehouse that ships individual clips needs 12. Preserve the count of boxes and the pack size as distinct inputs. Verify the pack size against the correct product revision before multiplying.
+
+      Reject a result when the model cites a line outside the input. A quote inside the response cannot serve as its own evidence. When a check cannot decide whether a phrase changes the order, send that phrase and the competing interpretation to the reviewer.
+  - title: "Account for records the model omitted"
+    text: |
+      Start with a list of expected items from an independent source. Suppose the intake system marks 100 order lines. The model returns 98 records. Two records describe the same line and all others refer to distinct expected lines. Only 97 lines have a record. Three disappeared.
+
+      Check uniqueness before counting coverage. If one line can request several parts, use a line and part identifier together. A second belt on one line can mean a quantity of 2. It need not mean two independent orders.
+
+      Some documents have no trusted line list. In that case a check over returned records cannot establish completeness. Review a random sample of entire documents and mark every expected item before showing reviewers the extractions. Include empty responses in the sample.
+
+      Measure the effect of rejected items on neighboring ones. A job that requires both a belt and a seal may have to wait if either quantity is unresolved. Report the number of complete jobs alongside the number of correct fields.
+  - title: "Set the release rule"
+    text: |
+      Assume a test set has 500 jobs. The system releases 400 without review. A full audit finds 8 wrong jobs among those 400. Coverage is 400 / 500, or 80 percent. The error rate on automatic releases is 8 / 400, or 2 percent.
+
+      A new rule rejects 40 of the released jobs, including 6 of the errors. The remaining 360 contain 2 errors. Coverage drops to 72 percent and the error rate falls to about 0.56 percent. The review queue grows from 100 to 140 jobs.
+
+      If staff can inspect 120 jobs per day and this mix repeats daily, 20 jobs accumulate each day. Measure which rule causes the extra work. A missing column heading may require one fix to the importer. Asking reviewers to read every row again consumes capacity every day.
+
+      Check how long the backlog can grow before the next collection. If the warehouse can hold 60 jobs overnight, the extra 20 per day fill that space in 3 days. Reduce intake or add review time before the fourth day.
+
+      A second model attempt can repair a malformed response when the original input is intact. It cannot supply a missing page. Keep the original job ID when retrying and send only the accepted version to the warehouse.
+worked:
+  problem: "Of 240 jobs, 216 parse. Of those, 12 cite a wrong row. Another 4 fail the unit check. An audit finds 3 errors in the remaining jobs. Compute automatic coverage and the observed error rate on released jobs."
+  steps:
+    - "Parsing rejects 240 minus 216, or 24 jobs."
+    - "The two later checks reject 12 plus 4, or 16 more."
+    - "Release 216 minus 16, or 200 jobs. Coverage is 200 / 240."
+    - "Divide the 3 residual errors by 200 released jobs."
+  answer: "Coverage is 83.33 percent. The released jobs have a 1.5 percent error rate. Reviewers receive 40 jobs."
+exercise:
+  prompt: "A note says \"Use 3 packs for unit 007. Each pack holds 4 pads.\" A prior repair lists 6 pads. The model returns unit 7, quantity 6 and a quote from the old repair. Repair the record and name the required checks."
+  hint: "Check identity and the purpose of each source line before arithmetic."
+  solution: |
+    Preserve 007 as text. Reject the old repair as evidence for this order. Verify the current request and the pack size for the specified item. If the warehouse ships pads, record 3 packs times 4 pads per pack, or 12 pads. If it ships packs, record 3 packs.
+questions:
+  - id: absent
+    kind: choice
+    prompt: "A complete note requests an inspection and gives no part count. Which result preserves the evidence?"
+    choices:
+      - "A known count of zero"
+      - "An absent count with no value"
+      - "A conflict with the usual count"
+    answer: 1
+    difficulty: 2
+    why: "Zero asserts a count. A conflict requires competing evidence."
+  - id: unique
+    kind: number
+    prompt: "A form has 60 expected lines. The model returns 58 records for expected lines. One line appears three times. All other returned lines occur once. How many expected lines are missing?"
+    answer: 4
+    unit: "lines"
+    tolerance: 0
+    check: "60-(58-2)"
+    difficulty: 2
+    why: "The triplet adds two extra records for one line. The 58 records cover 56 lines."
+  - id: unit
+    kind: number
+    prompt: "A current request asks for 4 cartons of 12 filters each. The warehouse ships filters. How many should it ship?"
+    answer: 48
+    unit: "filters"
+    tolerance: 0
+    check: "4*12"
+    difficulty: 2
+    why: "Each of the 4 cartons contains 12 filters. Returning 4 would use the wrong unit."
+  - id: row
+    kind: choice
+    prompt: "One row shows 8 units in stock and 2 requested. The model cites the row and requests 8. Which check isolates the fault?"
+    choices:
+      - "Verify that the row contains the number 8"
+      - "Require the value to be a positive integer"
+      - "Match the cited cell to the requested quantity column"
+    answer: 2
+    difficulty: 3
+    why: "The reference and type are valid. Only the column distinguishes available stock from demand."
+  - id: rate
+    kind: number
+    prompt: "Of 1,000 records, 750 pass and 15 of those are wrong. What percent of the accepted records are wrong?"
+    answer: 2
+    unit: "percent"
+    tolerance: 0
+    check: "100*15/750"
+    difficulty: 2
+    why: "The question concerns the 750 accepted records. Using all inputs gives 1.5 percent."
+  - id: precedence
+    kind: choice
+    prompt: "Two valid notes give different counts for the same order. Neither supersedes the other. The policy requires a confirmed count. What can the system release?"
+    choices:
+      - "Neither count until review"
+      - "The count in the last uploaded note"
+      - "The smaller count to limit excess stock"
+    answer: 0
+    difficulty: 3
+    why: "Upload order says nothing about authority. The smaller count can still be wrong."
+  - id: omission
+    kind: choice
+    prompt: "A new parser skips an entire page. Every returned field matches its source. Which audit can detect the loss?"
+    choices:
+      - "Check the exact quotes for a sample of returned fields"
+      - "Compare complete originals with the output"
+      - "Check every field against its allowed range"
+    answer: 1
+    difficulty: 3
+    why: "Missing items never enter the returned set. A sample drawn from that set cannot find a lost page."
+cards:
+  - id: identity
+    kind: basic
+    front: "Why keep a numeric-looking asset ID as text?"
+    back: "Leading zeros can distinguish assets."
+  - id: absence
+    kind: basic
+    front: "How does a missing count differ from zero?"
+    back: "Zero is a stated value. Absence means the source supplies no count."
+  - id: cell
+    kind: basic
+    front: "What distinguishes two quantities in the same table row?"
+    back: "The column headings and units."
+  - id: conflict
+    kind: basic
+    front: "What should accompany an unresolved conflict?"
+    back: "The competing references with no accepted value."
+  - id: release
+    kind: basic
+    front: "What is the denominator for error on automatic releases?"
+    back: "All records released automatically."
+  - id: coverage
+    kind: basic
+    front: "How can you check omissions without a trusted item list?"
+    back: "Independently mark expected items in a random sample of complete inputs."
+interview:
+  - id: validate-model-extractions-round
+    level: staff
+    prompt: "Our model always returns valid JSON. The warehouse still receives wrong orders. How would you choose the next check?"
+    strong:
+      - "Traces an incorrect count to the asset, column and revision."
+      - "Counts missing items from complete documents."
+      - "Prices the review load at the proposed coverage."
+    weak:
+      - "Checks only that the schema parses."
+      - "Treats a quoted number as proof."
+    followUps:
+      - "How do you handle a superseded order?"
+      - "When would a retry help?"

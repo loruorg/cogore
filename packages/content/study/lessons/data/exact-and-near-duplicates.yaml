@@ -1,0 +1,217 @@
+id: exact-and-near-duplicates
+track: data
+title: Exact and near duplicates
+minutes: 21
+depth: advanced
+summary: Find copied pages and passages, compute the chance that MinHash finds an edited copy and estimate the cost of checking pairs.
+requires: [probability-and-expectation, splits-and-leakage]
+outcomes:
+  - Choose a whole document hash, a suffix array or a set of word sequences for a given type of copy.
+  - Compute the probability that a pair shares at least one band of a MinHash signature.
+  - Estimate storage and pair counts before a distributed search.
+sections:
+  - title: Define equality before you hash
+    text: |
+      Suppose 20 sites republish a report and each site adds its own footer. A hash of the raw HTML can give 20 different values. Extract the report, choose a rule for whitespace and hash the resulting bytes. Keep the original record ID and the version of the rule. Match the same representation in every batch.
+
+      Normalization can remove a real difference. A line break between two statements or four spaces before a line of Python can change the program. Record separate hashes for byte equality and for any looser rule. Check the actual bytes under the chosen rule before you discard a match.
+
+      For example, each record holds a 16-byte fingerprint and an 8-byte ID. Two billion records take 48 GB before sort buffers. Sort blocks that fit in memory. Merge the sorted blocks and process equal keys together. In a distributed job, send equal keys to the same worker. A local set on each of 64 workers can keep 64 copies of a common page.
+
+      A Bloom filter can save disk reads when you check a new batch against an index. It sets several bits per key. One clear bit rules out a key in the indexed batch. Other keys can set all the same bits, so look up each positive result. At a 0.5 percent false positive rate, discarding all hits would lose about 5,000 of a million new keys.
+
+      Retain the most complete eligible copy. Use the ID to break ties. Keep the other IDs for later audits. If 3 questions use one passage, keep all 3 question IDs with that passage. Put the whole family in one split before you draw validation pages.
+  - title: Find a passage inside a longer page
+    text: |
+      A 120-token notice can appear inside 5,000 different articles. All article hashes can differ. A suffix array gives one way to find exact runs without choosing the start of a paragraph.
+
+      A suffix starts at a token position and runs to the end of the text. Sort the start positions by the sequence of tokens that follows. All suffixes that start with the same 120 tokens form a contiguous range. Scan the lengths of the common prefixes of adjacent suffixes. A run of 4 adjacent comparisons with length at least 120 identifies 5 starts with that prefix. Check their document IDs. A single page can repeat itself.
+
+      Insert a separator outside the token vocabulary between documents before sorting. Stop each match at the first separator. Without this rule, the end of one page and the start of the next can form a false match. Merge overlapping intervals before you count the tokens to remove. Two spans of length 120 with 100 tokens in common cover 140 tokens.
+
+      At one trillion tokens, an array of 8-byte positions alone takes 8 TB. Input tokens, temporary arrays and prefix lengths add to this. Independent arrays on separate shards miss cross-shard copies unless you also compare across them.
+  - title: Estimate the overlap of two sets
+    text: |
+      A shingle is a short sequence of adjacent words. Slide a window one word at a time. A 24-word page gives 20 windows of width 5 and at most 20 distinct shingles. One changed word affects at most 5 of those windows. Repeated occurrences of the same shingle count once in the set.
+
+      For nonempty sets $A$ and $B$, Jaccard similarity is
+
+      $$s = \frac{|A \cap B|}{|A \cup B|}$$
+
+      For example, two sets of 90 and 110 shingles share 80. The union has 120, so $s=2/3$. If all 90 occur in a set of 900, the score is only 0.1. To measure how much of the shorter page the longer one contains, divide the shared count by the shorter page's shingle count. Here all 90 match, so containment is 1. Send pages shorter than one window to a separate check.
+
+      A MinHash signature holds one number per row. For one row, give each possible shingle a random rank with no ties. Save the smallest rank in each set. The minima match exactly when the first shingle in the union belongs to both sets. Each member has the same chance to come first. The match probability is therefore $s$. Use the same rank function for both pages and independent functions across rows. The fraction of matching rows estimates $s$. In practice, use seeded hash functions to approximate the random ranks. Check the estimates against exact scores on a sample.
+  - title: Tune the candidate probability
+    text: |
+      Locality-sensitive hashing (LSH) groups the rows into $b$ bands of $r$ rows each. Use the band number and its tuple of values as a bucket key. A pair becomes a candidate if at least one band matches in every row.
+
+      Under the independent row model, one whole band matches with probability $s^r$. One band misses with probability $1-s^r$. All bands miss with probability $(1-s^r)^b$. The S-curve gives the chance of at least one match.
+
+      $$P(s)=1-(1-s^r)^b$$
+
+      For 32 rows in 8 bands of 4 the halfway point is $(1-0.5^{1/8})^{1/4}\approx 0.537$. A pair can still match below that point or escape detection above it.
+
+      Try the two pairs in the lab. It uses sets of individual words. The close pair shares 9 of 11 distinct words in the union. The other shares 4 of 16. With 8 bands the chances are 99.1 and 3.1 percent. With 16 bands of 2, the second chance rises to 64.4 percent. Shorter bands at fixed signature length increase the verification load. Check the rack numbers in the close pair. Even a high score can hide a change in meaning.
+    lab: duplicate-curve
+    code:
+      lang: python
+      text: |
+        def candidate(s, bands, rows):
+            return 1 - (1 - s ** rows) ** bands
+
+        for bands in (4, 8, 16):
+            rows = 32 // bands
+            rates = [candidate(s, bands, rows) for s in (9/11, 4/16)]
+            print(bands, rows, *(f"{p:.2%}" for p in rates))
+      output: |
+        4 8 59.21% 0.01%
+        8 4 99.14% 3.08%
+        16 2 100.00% 64.39%
+      caption: The display rounds the last close-pair probability to 100 percent.
+  - title: Budget for the largest bucket
+    text: |
+      For a billion documents, a full comparison takes about $5 \times 10^{17}$ unordered pairs. At 128 rows and 4 bytes per row, the full set of signatures takes 512 GB. With 16 bands you also emit 16 billion bucket records. With a separate file per band, an 8-byte hash of the tuple and an 8-byte document ID cost 256 GB in total. Verify the tuple on a hash match.
+
+      A bucket with $m$ entries gives $m(m-1)/2$ unordered pairs. One bucket of 100,000 entries gives nearly 5 billion pairs. Inspect the largest buckets first. Empty bodies and repeated menus can dominate the work. Correct the extraction before you impose a size cap. To split a large bucket across workers, divide it into blocks. Compare within each block and across every pair of blocks. This spreads the work without losing pairs. A cap can hide a large family of copies.
+
+      Remove repeated candidate pairs across bands. Compute exact scores for the distinct pairs. To measure misses, compare all pairs in a small sample, including pairs that shared no band. A match can link A to B and B to C even when A and C differ. For split isolation, keep linked pages together. For deletion, check each page against the copy you will retain. Otherwise a link through B can cause you to discard C even when it differs from A.
+worked:
+  problem: A sample has 10,000 pairs at similarity 0.77 and 2 million at 0.25. You need at least 95 percent expected recall on the close pairs and can check 80,000 distinct pairs in expectation. Choose 4, 8 or 16 equal bands for a 32-row signature. Assume independent MinHash rows.
+  steps:
+    - For 4 bands, the close pair probability is $1-(1-0.77^8)^4\approx 0.4100$. This misses the recall target.
+    - For 8 bands, it is $1-(1-0.77^4)^8\approx 0.96873$. Expect about 9,687 close candidates.
+    - For a distant pair with 8 bands, $1-(1-0.25^4)^8\approx 0.030826$. Expect about 61,652 distant candidates.
+    - Add the two counts. About 71,339 distinct pairs need a check. The probability already counts a pair with several matching bands once.
+    - With 16 bands of 2, the distant pairs alone give $2{,}000{,}000(1-(1-0.25^2)^{16})$ checks in expectation. That is about 1.29 million, over budget.
+  answer: Use 8 bands of 4. Expected recall is 96.87 percent and the expected count fits. Check actual bucket sizes before allocating a fixed buffer.
+exercise:
+  prompt: Sets A, B and C contain the integers 1 through 10, 2 through 11 and 3 through 12 respectively. Connect pairs at Jaccard similarity of at least 0.8. A must survive. Decide which pages can share a split and which you can delete if every deletion must match A directly.
+  hint: Compute the two neighboring overlaps and the overlap of the endpoints.
+  solution: |
+    A and B share 9 of 11. B and C also share 9 of 11. Both scores exceed 0.8. A and C share 8 of 12, or 0.667. All three form one connected group and must stay in the same split to keep matched pairs together.
+
+    Only B matches A directly. Keep C as well as A. A rule that saves only one copy per connected group would remove C through a link to B.
+questions:
+  - id: fingerprint
+    kind: choice
+    prompt: Two workers each keep one copy of the same normalized page. Which change gives one result across workers?
+    choices:
+      - Add the worker ID to each fingerprint
+      - Use a longer fingerprint on each worker
+      - Group records globally by fingerprint and verify equality
+      - Sort each worker's records by capture time before hashing
+    answer: 2
+    difficulty: 2
+    why: Equal keys must meet. More bits cannot expose a record held only by a different worker.
+  - id: union
+    kind: number
+    prompt: Two sets have 70 and 90 distinct shingles. They share 60. What is their Jaccard similarity as a fraction?
+    answer: 0.6
+    tolerance: 0.001
+    check: 60 / (70 + 90 - 60)
+    difficulty: 1
+    why: The union has 100 members. Dividing by 70 gives containment of the smaller set.
+  - id: chance
+    kind: number
+    prompt: With 18 independent MinHash rows in 6 equal bands, what is the probability of at least one band match at Jaccard similarity 0.5? Give a fraction.
+    answer: 0.5512
+    tolerance: 0.002
+    check: 1 - (1 - 0.5^3)^6
+    difficulty: 2
+    why: A band hits with probability 1/8. Subtract the chance of six misses from one. Adding six hit rates counts some pairs more than once.
+  - id: embedded
+    kind: choice
+    prompt: A copied paragraph starts at different positions in unrelated long pages. You need its exact token boundaries. Which method fits?
+    choices:
+      - Raise the number of rows per band at fixed band count
+      - Compare the hash of each complete article
+      - Require a larger Jaccard score for each pair of pages
+      - Scan common prefixes of sorted suffixes
+    answer: 3
+    difficulty: 3
+    why: Each suffix position is a possible start. Whole-page Jaccard can stay small even when the paragraph occurs word for word.
+  - id: bucket-cost
+    kind: number
+    prompt: One bucket holds 20,000 distinct documents. How many unordered pairs does it emit if you compare each pair once?
+    answer: 199990000
+    unit: pairs
+    tolerance: 0
+    check: 20000 * 19999 / 2
+    difficulty: 2
+    why: Each document has 19,999 partners. Divide by two because either member can come first.
+  - id: band-change
+    kind: choice
+    prompt: You keep 64 rows and split each of 8 equal bands in half. What happens to a pair with similarity strictly between 0 and 1 under the independent model?
+    choices:
+      - The candidate probability rises because a shorter match suffices
+      - The candidate probability stays fixed because the row count is fixed
+      - The estimated Jaccard similarity doubles in expectation
+      - The candidate probability falls because each band is shorter
+    answer: 0
+    difficulty: 2
+    why: Every old full match still gives a match. A partial match can now suffice. The row average still estimates the same similarity.
+  - id: caps
+    kind: choice
+    prompt: One shared menu creates a bucket of 2 million pages. A size cap removes the cost and misses known copies. What should you try first?
+    choices:
+      - Drop the bucket and report recall only on smaller buckets
+      - Remove the menu and retest known pairs across all sizes
+      - Keep the first article as the sole copy of the entire bucket
+      - Split the bucket at random and compare only inside each part
+    answer: 1
+    difficulty: 3
+    why: Removing the common menu targets the cause. A random split separates real copies too and reduces recall.
+  - id: span-count
+    kind: number
+    prompt: A suffix scan marks spans of 85 and 110 tokens on one page. They overlap by 30 tokens. How many distinct token positions do they cover?
+    answer: 165
+    unit: tokens
+    tolerance: 0
+    check: 85 + 110 - 30
+    difficulty: 2
+    why: The overlap belongs to both spans. Summing lengths alone counts those 30 tokens twice.
+cards:
+  - id: exact
+    kind: basic
+    front: What confirms equality after two document hashes agree?
+    back: Compare the bytes under the same normalization rule.
+  - id: suffix
+    kind: basic
+    front: Why can adjacent suffixes expose a repeated passage?
+    back: All suffixes with that passage as a prefix are consecutive in sorted order.
+  - id: minhash
+    kind: basic
+    front: What is the chance that one ideal MinHash row agrees on two nonempty sets?
+    back: Their Jaccard similarity. The first member of the union must belong to both.
+  - id: band
+    kind: basic
+    front: What is the chance of at least one full band match for $b$ bands of $r$ independent rows at similarity $s$?
+    back: $1-(1-s^r)^b$.
+  - id: bucket
+    kind: basic
+    front: How many unordered pairs come from a bucket of $m$ distinct pages?
+    back: $m(m-1)/2$.
+  - id: containment
+    kind: basic
+    front: Why can a complete copy of a short document have low Jaccard similarity to a long one?
+    back: The union includes all the extra shingles in the long document.
+  - id: bridge
+    kind: basic
+    front: What should you check before deleting a page from a group of near duplicates?
+    back: Verify a direct match with the retained copy. A chain of matches can join distinct pages.
+interview:
+  - id: scale
+    level: staff
+    prompt: You sample each page independently with probability 0.01. You see 3 million pairs across all buckets before removing repeats. The full job stalls on a few workers. Estimate pair volume and propose a fix that preserves recall.
+    strong:
+      - Holds band keys fixed. Each pair has probability 0.0001 of appearing in the sample. Estimates 30 billion pair occurrences before removing repeats.
+      - Checks the largest buckets for shared layout and empty sets. Splits the work within and between blocks without dropping pairs.
+      - Notes that pairs with a shared page enter the sample together more often than independent pairs. Checks the estimate against full bucket counts.
+      - Separates repeated candidates from distinct pairs and checks exact scores on candidates.
+      - Measures recall with a full comparison on a small sample. Includes known matches that cross shard boundaries.
+    weak:
+      - Multiplies the sample wall time by 100 without a check of bucket sizes.
+      - Drops the largest buckets without measuring missed pairs.
+    followUps:
+      - What changes if every page contains the same 200-token notice?
+      - How do you handle a pair found in six bands?

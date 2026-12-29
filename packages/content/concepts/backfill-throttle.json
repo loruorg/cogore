@@ -1,0 +1,253 @@
+{
+  "id": "backfill-throttle",
+  "world": "flow",
+  "parent": "data-pipelines",
+  "related": [
+    "data-pipelines",
+    "backpressure",
+    "capacity",
+    "queueing"
+  ],
+  "levels": [
+    "flow-10",
+    "flow-02",
+    "flow-15"
+  ],
+  "comparisons": [],
+  "numbers": [
+    {
+      "label": "writes",
+      "value": 2500,
+      "unit": "writes/s",
+      "source": "part:db.postgres#/props/writesPerVcpu/default"
+    },
+    {
+      "label": "diskIops",
+      "value": 50000,
+      "unit": "IOPS",
+      "source": "part:db.postgres#/capacity/diskIops"
+    },
+    {
+      "label": "writeIops",
+      "value": 2,
+      "unit": "IOPS",
+      "source": "part:db.postgres#/props/iopsPerWrite/default"
+    }
+  ],
+  "miniBoard": {
+    "spec": {
+      "id": "learn-backfill-throttle",
+      "slug": "learn-backfill-throttle",
+      "world": "flow",
+      "order": 10,
+      "type": "build",
+      "difficulty": 4,
+      "concepts": [
+        "data-pipelines"
+      ],
+      "priceTable": "2026-10",
+      "simVersion": "1",
+      "seed": "15001010",
+      "time": {
+        "ticks": 8000,
+        "tickSeconds": 1
+      },
+      "traffic": {
+        "classes": [
+          {
+            "id": "live",
+            "from": "events",
+            "rate": {
+              "base": 3000,
+              "curve": "flat"
+            },
+            "reqBytes": 500,
+            "respBytes": 50,
+            "readRatio": 0
+          },
+          {
+            "id": "backfill",
+            "from": "replay",
+            "rate": {
+              "base": 0,
+              "curve": "flat"
+            },
+            "reqBytes": 500,
+            "respBytes": 50,
+            "readRatio": 0,
+            "jobs": {
+              "initialCount": 30000000,
+              "durationSeconds": 0
+            }
+          }
+        ],
+        "primaryClass": "live"
+      },
+      "limits": {
+        "budgetUsdPerMonth": 160,
+        "allowedParts": [
+          "svc.worker",
+          "batch.engine",
+          "svc.ratelimit"
+        ],
+        "bannedParts": [],
+        "maxParts": 4,
+        "regions": [
+          "eu-central"
+        ],
+        "managedServices": true
+      },
+      "targets": [
+        {
+          "metric": "p99",
+          "class": "live",
+          "max": 50
+        },
+        {
+          "metric": "completionTime",
+          "class": "backfill",
+          "max": 7200
+        },
+        {
+          "metric": "lostWrites",
+          "max": 0
+        }
+      ],
+      "events": [],
+      "given": {
+        "schema": 1,
+        "catalogVersion": "1",
+        "priceTable": "2026-10",
+        "parts": [
+          {
+            "id": "events",
+            "type": "client.web",
+            "x": 0,
+            "y": 60,
+            "parent": null,
+            "props": {
+              "connections": 5000,
+              "newConnectionRatio": 0
+            },
+            "locked": true
+          },
+          {
+            "id": "live-worker",
+            "type": "svc.worker",
+            "x": 240,
+            "y": 60,
+            "parent": null,
+            "props": {
+              "vcpu": 2,
+              "ramGb": 2
+            },
+            "locked": true
+          },
+          {
+            "id": "serving",
+            "type": "db.postgres",
+            "x": 700,
+            "y": 160,
+            "parent": null,
+            "props": {
+              "vcpu": 16,
+              "ramGb": 16,
+              "maxConnections": 400,
+              "iopsPerWrite": 4
+            },
+            "locked": true
+          },
+          {
+            "id": "replay",
+            "type": "client.web",
+            "x": 0,
+            "y": 300,
+            "parent": null,
+            "props": {
+              "connections": 1,
+              "newConnectionRatio": 0
+            },
+            "locked": true
+          },
+          {
+            "id": "backfill-queue",
+            "type": "queue.rabbit",
+            "x": 240,
+            "y": 300,
+            "parent": null,
+            "props": {
+              "bufferSize": 30000000,
+              "vcpu": 4,
+              "ramGb": 4,
+              "diskGb": 40,
+              "durable": true,
+              "consumers": 64,
+              "prefetch": 100,
+              "visibilityTimeoutS": 300
+            },
+            "locked": true
+          }
+        ],
+        "connections": [
+          {
+            "id": "live-in",
+            "from": {
+              "node": "events",
+              "port": "out"
+            },
+            "to": {
+              "node": "live-worker",
+              "port": "in"
+            },
+            "protocol": "http2",
+            "latency": 1
+          },
+          {
+            "id": "live-write",
+            "from": {
+              "node": "live-worker",
+              "port": "out"
+            },
+            "to": {
+              "node": "serving",
+              "port": "in"
+            },
+            "protocol": "sql",
+            "latency": 1
+          },
+          {
+            "id": "replay-in",
+            "from": {
+              "node": "replay",
+              "port": "out"
+            },
+            "to": {
+              "node": "backfill-queue",
+              "port": "in"
+            },
+            "protocol": "amqp",
+            "latency": 1
+          }
+        ],
+        "zones": []
+      },
+      "stars": {
+        "third": {
+          "metric": "cost",
+          "max": "par"
+        }
+      },
+      "reference": {
+        "board": "backfill-throttle.ref.json"
+      },
+      "naive": {
+        "board": "backfill-throttle.naive.json"
+      },
+      "alternatives": []
+    },
+    "interactive": {
+      "kind": "toggle",
+      "target": "backfill"
+    }
+  }
+}

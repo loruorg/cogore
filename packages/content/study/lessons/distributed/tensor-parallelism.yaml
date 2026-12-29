@@ -1,0 +1,219 @@
+id: tensor-parallelism
+track: distributed
+title: Tensor parallelism
+minutes: 22
+depth: advanced
+summary: Split a matrix product across GPUs, keep attention heads local and price the reductions in a transformer block.
+requires: [matrices-as-maps, multi-head-variants, next-token-loss, ring-and-tree-all-reduce]
+outcomes:
+  - Decide which partial products to add and which to place side by side.
+  - Assign attention heads and vocabulary rows without gathering all logits.
+  - Count the bytes sent by one rank in forward and backward.
+  - Compare a one-dimensional split with a grid of ranks and a grid with extra copies.
+sections:
+  - title: Split the output features first
+    text: |
+      Write a linear layer as $Y=XW$. Rows of $X$ are tokens. Each column of $W$ produces one output feature. Suppose $X$ has shape $512 \times 3072$ and $W$ has shape $3072 \times 12288$. Give each of four tensor ranks 3,072 columns of $W$ and the same $X$. Each rank computes 512 rows of 3,072 complete output features.
+
+      If another operation needs all 12,288 features, an all-gather can put the four outputs side by side. A pointwise activation such as GELU needs only one value at a time. Run it on each rank without a gather. For a gated layer, place matching columns of the gate and value projections on the same rank. Feature 17 of the gate must multiply feature 17 of the value.
+
+      For local output gradient $G_r$ and local weight columns $W_r$, the weight gradient is $X^\top G_r$. Each rank contributes $G_r W_r^\top$ to the same input gradient. Sum those contributions across the tensor group in backward. Averaging them would make the input gradient four times too small.
+  - title: Match the rows of the second matrix
+    text: |
+      The next weight matrix $V$ maps 12,288 features back to 3,072. Give each rank the 3,072 rows of $V$ that match its local features $H_r$. Each product $H_r V_r$ already has the final shape, $512 \times 3072$. Its values contain only a quarter of the terms in each dot product.
+
+      $$Y=\sum_{r=0}^{3} H_r V_r + b$$
+
+      All-reduce the partial outputs, then add the bias $b$ once. Adding it on each rank before the sum would give $4b$. A bias error can escape a test if all biases start at zero. Set one entry to 1 and use zero inputs to check the reduction.
+
+      In backward, every rank gets the full output gradient. It multiplies by its own transposed rows of $V$ to obtain the gradient for its local features. That matches the split of the first projection. The pair needs one sum in forward and one in backward. There is no exchange at the wide intermediate layer.
+    code:
+      lang: python
+      text: |
+        h = [3, -2, 1, 4]
+        rows = [(1, 0), (2, 1), (-1, 3), (0, 2)]
+
+        def product(indices):
+            return [sum(h[i] * rows[i][j] for i in indices) for j in range(2)]
+
+        parts = [product(range(2)), product(range(2, 4))]
+        total = [sum(column) for column in zip(*parts)]
+        assert total == product(range(4))
+        print(parts, total)
+      output: |
+        [[-1, -2], [-1, 11]] [-2, 9]
+  - title: Keep a head and its keys together
+    text: |
+      A model has 48 query heads and 12 key and value (KV) heads. Each KV head supplies four query heads. On six ranks, give each rank eight query heads and their two KV heads. Split the query, key and value projections by output columns. One rank now has every position and coordinate it needs for each local head. The softmax runs locally across positions.
+
+      Each head has width 128. The eight local heads give 1,024 features per token. Match them to 1,024 rows of the output projection. Sum the six partial products to restore the 6,144 features of each token before the residual addition.
+
+      On 24 ranks each rank could own two query heads, but there are only 12 KV heads. One option puts each KV head on two ranks. This doubles aggregate KV storage. If both ranks train copies of a KV projection, sum their weight gradients before the update. For the input gradient, include each query group's contribution only once. Summing two copies of an already combined KV gradient doubles that term. Another option moves the KV activations to the ranks that need them. Time that transfer before you increase the group size.
+  - title: Divide the vocabulary
+    text: |
+      Split a 96,000-row embedding table into eight ranges of 12,000 IDs. For token 25,007, rank 2 reads local row 1,007. The other ranks contribute zero vectors. A sum returns the embedding on all ranks. A tied output layer uses the same rows to score only that part of the vocabulary.
+
+      For a token with target $y$, each rank has local logits $z_v$. Reduce the local maxima with MAX to get $m$. Compute a local sum of $e^{z_v-m}$ and contribute the target logit only on its owner. One SUM over the pair gives the global denominator $s$ and $z_y$. Compute the loss as $(m-z_y)+\ln s$ so that adding a small log term to a large maximum cannot erase it. The shared maximum keeps every exponential at most 1.
+
+      For 512 positions, a full BF16 logit array costs $512 \cdot 96000 \cdot 2=98{,}304{,}000$ bytes, or 98.304 MB. Each shard needs 12.288 MB. The reduction inputs total three FP32 scalars per position, or 6,144 bytes before the collective traffic factor. For backward, each rank computes its local probabilities. Only the owner subtracts 1 at the target. Sum the contributions to the hidden gradient across all eight ranks.
+  - title: Count traffic for a complete block
+    text: |
+      With replicated block inputs, the attention pair and the feed-forward pair each require two all-reduces across training. This count assumes dense layers, local head groups, and no extra gathers or recomputation. It excludes the embedding and loss. Let $p$ be the tensor rank count. For $T$ token rows, width $h$ and $q$ bytes per value, each reduction handles $S=Thq$ bytes. This assumes that gradients use the same format.
+
+      $$\text{ring sends per rank}=4 \cdot 2\frac{p-1}{p}S$$
+
+      With 2,048 tokens, width 6,144 and BF16, $S=24$ MiB. At $p=4$ a rank sends 144 MiB per block per microbatch. At 300 GiB/s outbound, allow 0.469 ms before startup costs, compared with 4.69 ms at 30 GiB/s. Over 40 blocks the slower link needs 187.5 ms.
+
+      Compare the time saved in matrix kernels with the extra wait on the critical path. A wider split makes each multiply smaller but can also reduce its throughput. Trace the actual shapes and collective times. A kernel can start on complete token rows while other rows arrive. Verify that all partial sums for a row arrive before the kernel reads it.
+  - title: From one rank axis to a grid
+    text: |
+      The column and row pair uses one rank axis (1D). A 2D product on a $4 \times 4$ grid assigns one tile of the result to each rank. At each of four rounds, broadcast an input tile along a grid row and a weight tile down a grid column. Accumulate their product. At the end, each rank owns a complete tile. Check that the next layer can use this layout without a full gather.
+
+      A 2.5D product spends more memory on copies. For example, 64 ranks can form one $8 \times 8$ grid or four $4 \times 4$ grids. In the second layout, replicate both input matrices across grids. Give each grid one quarter of the inner dimension to process. Sum matching partial output tiles across grids. A rank now stores four times the input data of the single-grid layout.
+
+      For square matrices of side $n$, let $c$ be the number of copies and $g=\sqrt{p/c}$ the grid width. A rank processes $g/c$ rounds with two tiles of $n^2/g^2$ entries per round. Thus the main panel traffic scales as $n^2/\sqrt{pc}$ when $c \le p^{1/3}$ and the rounds divide evenly. For 64 ranks, one grid uses eight rounds of two $n^2/64$ tiles. Four grids use one round of two $n^2/16$ tiles per rank. This halves the panel volume per rank before you discount local tiles. Count the initial copies and final reduction too. A narrow token dimension or a slow link between grids can remove the gain.
+worked:
+  problem: |
+    A block has a paired attention projection and a paired feed-forward projection. Each uses one forward and one backward ring all-reduce. There are 8 ranks, 1,024 tokens and 8,192 features. The forward reductions use BF16 and the backward reductions use FP32. Find the sends per rank and the link time at 140 GiB/s without startup.
+  steps:
+    - One full buffer contains $1024 \cdot 8192=8{,}388{,}608$ entries.
+    - At 2 bytes each, a forward buffer is 16 MiB. At 4 bytes each, a backward buffer is 32 MiB.
+    - Two of each give $2(16+32)=96$ MiB of reduction inputs.
+    - A ring sends $2(7/8)=1.75$ times each input. One rank sends $96 \cdot 1.75=168$ MiB.
+    - Divide by $140 \cdot 1024$ MiB/s to get 0.001171875 seconds.
+  answer: One rank sends 168 MiB per block. The link takes at least 1.17 ms. Counting only forward would give 56 MiB.
+exercise:
+  prompt: |
+    A classifier splits four logits across two ranks. Rank 0 holds 9 and 9. Rank 1 holds 8 and 7. The target has logit 8. Compute the loss without a logit gather. Explain why adding the sums after each rank subtracts its own maximum gives a wrong answer.
+  hint: Rescale the second rank to the first rank's maximum.
+  solution: |
+    The global maximum is 9. Rank 0 contributes 2. Rank 1 contributes $e^{-1}+e^{-2}=0.5032$. The denominator is 2.5032 and the loss is $9+\ln(2.5032)-8=1.918$ nats.
+
+    With a local maximum of 8, rank 1 would contribute $1+e^{-1}=1.3679$. Multiply that local sum by $e^{8-9}$ before adding it. Otherwise the second rank gets too much probability.
+questions:
+  - id: columns
+    kind: number
+    prompt: A weight matrix has 6,144 input rows and 18,432 output columns. Eight ranks split the columns equally. How many output features per token does each rank compute?
+    answer: 2304
+    unit: features
+    tolerance: 0
+    check: 18432 / 8
+    difficulty: 1
+    why: Divide the output width by eight. Dividing 6,144 instead would split the terms of each dot product.
+  - id: ring-bytes
+    kind: number
+    prompt: A block has four ring all-reduces per training microbatch. Each buffer has 1,024 rows of 4,096 values at 2 bytes each. With 8 ranks, how many MiB does each send?
+    answer: 56
+    unit: MiB
+    tolerance: 0
+    check: 4 * 2 * 7 / 8 * 1024 * 4096 * 2 / 2^20
+    difficulty: 2
+    why: Each buffer is 8 MiB and each ring sends 14 MiB per rank. Counting a single ring phase gives half the traffic.
+  - id: kv-copies
+    kind: number
+    prompt: There are 64 query heads, 8 KV heads and 32 ranks with 2 query heads each. Assign contiguous groups of 8 query heads to one KV head. Each rank keeps two adjacent queries from the same group and their full KV head. How many ranks store each KV head?
+    answer: 4
+    unit: ranks
+    tolerance: 0
+    check: 64 / 8 / 2
+    difficulty: 2
+    why: Each KV head supports eight queries. Two queries fit on each rank, so four ranks need the same KV head. Eight counts queries per group.
+  - id: shared-input
+    kind: choice
+    prompt: A column split uses a replicated input. What must happen to the local contributions to its input gradient in backward?
+    choices:
+      - Concatenate them along the feature axis
+      - Average them over the tensor group
+      - Keep only the contribution from the input owner
+      - Sum the contributions for each input entry
+    answer: 3
+    difficulty: 2
+    why: Each column group contributes different terms to the same input coordinates. Their sum is the derivative. A mean would introduce an extra divisor.
+  - id: bias
+    kind: choice
+    prompt: A four-way row split gives the correct output for nonzero inputs with zero bias. With zero input and bias 0.25 the output is 1. Which change fixes the error?
+    choices:
+      - Add one copy after the output sum
+      - Replace the output sum with a mean
+      - Divide each input feature by four
+      - Gather the partial outputs by column
+    answer: 0
+    difficulty: 3
+    why: Four bias contributions give 1. A mean fixes the zero-input test but also divides the signal from nonzero inputs by four.
+  - id: loss
+    kind: choice
+    prompt: Every rank has a different vocabulary slice. Which quantities suffice to compute exact cross-entropy for one target on every rank?
+    choices:
+      - Maximum local probability and mean local loss
+      - Sum of logits and the count of vocabulary entries
+      - Global maximum, shifted exponential sum and target logit
+      - Global maximum, sum of local softmax probabilities and target logit
+    answer: 2
+    difficulty: 2
+    why: The shifted sum gives the common normalizer. Each local softmax sums to one, so adding those probabilities gives only the rank count.
+  - id: grid
+    kind: choice
+    prompt: A 2.5D multiply with four copies cuts exposed panel transfers from 6 ms to 3 ms. A new output reduction adds 5 ms with no overlap. Compute time stays the same. Which test targets the new delay?
+    choices:
+      - Add more copies to shorten only the panel transfers
+      - Reduce matching output tiles over faster links
+      - Split the inner dimension across more slow links
+      - Gather all output tiles on one rank before the sum
+    answer: 1
+    difficulty: 3
+    why: The reduction costs 5 ms against 3 ms saved. Faster links for the matching tiles target that cost. More copies add participants in the same reduction and consume more memory.
+  - id: gate
+    kind: choice
+    prompt: A sharded gated layer has correct output shapes but disagrees with the reference only when the gate varies by feature. What should you inspect first?
+    choices:
+      - The correspondence between gate and value columns
+      - The precision of the residual addition after the block
+      - The number of token rows in the shared input batch
+      - The bucket size of the data-parallel gradient reduction
+    answer: 0
+    difficulty: 3
+    why: A uniform gate hides a column permutation. A varying gate exposes the wrong products before the output sum. The gradient bucket cannot change that forward result.
+cards:
+  - id: output-split
+    kind: basic
+    front: What does splitting the columns of $W$ in $XW$ produce?
+    back: Disjoint, complete output features for the same input rows.
+  - id: row-split
+    kind: basic
+    front: How do you combine products from matching input features and weight rows?
+    back: Sum their partial dot products, then add the bias once.
+  - id: paired-reductions
+    kind: basic
+    front: How many sums does one column then row pair need with replicated input and output?
+    back: One in forward for the output and one in backward for the input gradient.
+  - id: heads
+    kind: basic
+    front: What must a rank have to compute a complete attention head locally?
+    back: Its query coordinates and the matching keys and values for all visible positions.
+  - id: vocab-lookup
+    kind: basic
+    front: How can ranks recover a lookup from an embedding table split by token ID?
+    back: The owner contributes the embedding. Other ranks contribute zeros. Sum the vectors.
+  - id: loss-sum
+    kind: basic
+    front: For finite logits on vocabulary shards, which shift keeps all exponentials at most 1 and at least one equal to 1?
+    back: The global maximum for that token.
+  - id: grid-cost
+    kind: basic
+    front: What costs can offset the panel traffic saved by a 2.5D multiply?
+    back: Extra input copies, their distribution and a reduction of matching output tiles.
+interview:
+  - id: cross-server
+    level: staff
+    prompt: A block of width 8,192 has 64 query heads, 8 KV heads and width 128 per head. Each microbatch has 2,048 token rows. The team wants to split the block over two servers of eight GPUs each. Compare this with one server. Assume BF16 activations and gradients.
+    strong:
+      - Counts eight query heads and one KV head per rank on one server. With 16 ranks, four queries per rank share one KV head with another rank.
+      - Prices KV replication or exchange. For width 8,192 and four ring reductions of 32 MiB each, gets 224 versus 240 MiB sent per rank. Checks which links carry that traffic.
+      - Compares saved compute against extra wait across all blocks and tests a layout that keeps tensor groups local.
+      - Checks output and weight gradients against the smaller group, including duplicated KV projections.
+    weak:
+      - Predicts twice the speed from twice the GPU count.
+      - Divides every activation and KV buffer by 16 without checking the layout.
+    followUps:
+      - What changes if the output vocabulary is much larger than the hidden width?
+      - How would you find a missing sum in backward?

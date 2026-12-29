@@ -1,0 +1,69 @@
+{
+  "title": "Web search: crawl and index",
+  "brief": "Crawl the web politely, skip URLs you know, build an inverted index in a batch window, and answer 36,000 queries/s from a sharded index that survives the loss of a box.",
+  "focus": "Crawling and inverted indexes",
+  "burnIn": "The second box fails for 60 s while queries rise x1.25. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "One pace per site group",
+      "brief": "The frontier sends 150 news, 800 shop and 1,000 blog fetches/s. News sites allow 200 fetches/s in total, shops 1,000, blogs 20,000. At 0:20 sitemaps load: news x3, shops x2 for 15 s. A fetch takes 450 ms. Lose no URL, keep waits under 30 s. Budget: 40 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the errors of the news sites when the sitemaps load.",
+        "A site over its limit refuses fetches. A queue holds the burst. It needs enough consumers: limit x fetch time.",
+        "Queue the news and shop fetches. About 90 consumers for news and 450 for shops. Blogs need no queue."
+      ],
+      "explanation": "News sites take 200 fetches/s, but the burst sends 450/s, so direct fetches lose 3 of every 10 news requests. A queue per group holds the burst and lets it out at the host limit. A fetch holds a consumer for 450 ms, so 200/s needs 200 x 0.45 s = 90 consumers for news and 450 for shops. With 10 consumers news reaches only 22/s and waits 51 s. Blogs allow 20,000/s and need no queue.",
+      "concept_card": "A host limit is a pace, not a size. Queue each limited group and give it consumers = limit x fetch time: 200 fetches/s x 0.45 s = 90 consumers. Fewer consumers leave the crawl behind its pace. A group with a high limit needs no queue.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Bloom filter for seen URLs",
+      "brief": "The parser finds 100,000 links/s. A store of 10 billion seen URLs reads 50,000/s at most, and 55 percent of the links are new. Keep seen p99 under 40 ms with the earlier targets. Budget: 165 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk of the seen-URL store. How many of the 100,000 lookups ask for a URL it does not hold?",
+        "A Bloom filter says never seen with no error. Only maybe seen needs the store. More bits per URL give fewer false hits.",
+        "Put a cache with a Bloom filter before the store: 5 to 8 bits per URL, RAM = 10 billion x bits / 8."
+      ],
+      "explanation": "55 percent of the lookups are new URLs, so the store gets 100,000 reads/s and takes 50,000. A Bloom filter answers never seen for a new URL without the store. At 7 bits per URL, 3.5 percent of new URLs get a false maybe. The store then gets about 47,000 reads/s. The filter needs 10 billion x 7 / 8 = 8.75 GB of RAM.",
+      "concept_card": "A Bloom filter turns never seen into a RAM lookup. It costs bits per item: 7 bits per URL is 8.75 GB for 10 billion URLs, with 3.5 percent false hits. It cuts store reads from 100,000/s to about 47,000/s. A smaller filter has more false hits and more load on the store.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Build the index in parallel",
+      "brief": "Each night 1.2 TB of fetched pages, 9,375 splits of 128 MB, must become an index in storage within 30 minutes. A worker moves about 125 MB/s through its 1 Gbps NIC. The crawl load runs for the first 2 minutes. Earlier targets stay. Budget: 290 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Check how long the build takes with the workers you have.",
+        "1.2 TB in 1,800 s needs 667 MB/s. A worker with a 1 Gbps NIC moves 125 MB/s. Splits do not depend on each other.",
+        "Run at least 6 workers from the split queue and write to the index store. 8 workers leave margin."
+      ],
+      "explanation": "A worker moves about 125 MB/s, so 1.2 TB takes 9,600 s on one worker. Splits are independent, so workers take them in parallel. 6 workers need 1,600 s and 8 need 1,200 s. 3 workers need 3,200 s and miss the 1,800 s limit. A bigger NIC helps only up to the disk: about 205 MB/s per worker.",
+      "concept_card": "A batch build is parallel work over independent splits. Time = data / (workers x speed per worker). 1.2 TB at 125 MB/s per worker takes 9,600 s on one worker and 1,200 s on eight. Add workers until the time meets the deadline.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Shard the index, keep two copies",
+      "brief": "36,000 queries/s of 8 terms search 200 billion pages. One query costs 0.5 ms of CPU on one shard. Two boxes of 8 vCPU hold the index. At 10:00 box-a fails for 2 minutes. Keep query p99 under 100 ms and errors under 0.2 percent. Budget: 405 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the CPU of the index node that stays up when box-a fails.",
+        "On one shard a query costs 0.5 ms of CPU. More shards split the work of one query. One box must carry all 36,000/s.",
+        "Put an index node in each box with 4 or more shards. Send queries through the front balancer to both."
+      ],
+      "explanation": "One query on one shard costs 0.5 ms of CPU, so 36,000 queries/s need 18 vCPU, and a box has 8. With 6 shards a query costs 0.08 ms and one box serves all 36,000/s with 3 vCPU. Each box holds a full index. When box-a fails, the balancer finds it in 0.4 s and box-b answers every query.",
+      "concept_card": "Shards split the work of one query. Copies in separate boxes keep the index up. At 0.5 ms per query on one shard, 36,000 queries/s need 18 vCPU. With 6 shards they need 3 vCPU. Size each box to carry the full load alone, because a failure removes the other.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

@@ -1,0 +1,242 @@
+id: splits-and-leakage
+track: ml
+title: Splits and leakage
+minutes: 17
+depth: core
+summary: Match the split to production use, detect five common types of leakage and keep tuning separate from the final test.
+requires: [learning-from-examples]
+outcomes:
+  - Choose a random, group or time split from the way the model will be used.
+  - Find target, preprocessing, group, time and selection leakage with cheap tests.
+  - Compute how much a search over many settings inflates the best score.
+sections:
+  - title: A split is a simulation
+    text: |
+      A test score answers one question: how good is the model on rows that relate to the training rows in the same way as the test rows do. The split defines that relation, so choose it from the use.
+
+      | Use | Split | Typical trap |
+      |---|---|---|
+      | New rows from the same users | random by row | later events can leak into earlier ones |
+      | New users, patients or repositories | by group | the same user on both sides |
+      | The future | by time, with a gap | labels that were not known yet |
+      | New users in the future | by group and time | only one of the two rules is applied |
+
+      Take 1,000 patients with 5 scans each and independent assignment of each scan to the test set with probability 0.2. The probability that a test scan has no other scan of its patient in training is $0.2^4 = 0.16$ percent. So 99.8 percent of the test scans come from a patient the model saw. A model that recognizes patients looks excellent and fails in a new clinic.
+
+      Split first, before you look at the data, scale it or remove outliers. Store the split as a stable hash of the group ID, for example the SHA-256 of `patient_id` modulo 100, with values below 20 for the test. Do not use the built-in `hash` of Python on strings, because its value changes from run to run. Then new rows of an old patient always land on the same side.
+  - title: Time needs a gap
+    text: |
+      For a forecast, train on the past and test on the future. Leave a gap that is at least as long as the label window. If the label is "cancels within 30 days", a training row from 10 days before the test period has a label that looks 20 days into it.
+
+      Repeat the test on several periods. With 24 months of data you can train on months 1 to 12 and test on 14, train on 1 to 15 and test on 17, and so on. Report each period. A mean of 0.82 that hides 0.88, 0.85, 0.80 and 0.75 is a model that decays, so check recent changes before forecasting next month.
+
+      A time split holds back the newest rows, which help training the most. A common approach is to make all choices with the time split, then train the final model on all the data. That model has no test score of its own, so monitor its first online test closely.
+  - title: Five kinds of leakage
+    text: |
+      Leakage is information in training or in the features that you will not have at the moment of prediction.
+
+      - Target leakage: a feature is a result of the label. `refund_id` predicts fraud perfectly because staff fill it after they confirm the fraud.
+      - Preprocessing leakage: a scaler, an imputer, a target encoding or a vocabulary was fitted on all rows. Scaling with the global mean does little harm. Target encoding of a rare category gives the answer away.
+      - Group leakage: near copies, or rows of the same person or document, are on both sides.
+      - Time leakage: a feature table holds the value of today, and not the value at the time of the event.
+      - Selection leakage: features, thresholds or models were chosen with the test rows.
+
+      The code shows the last kind with pure noise. There are 100 rows, 5,000 random features and labels with no relation to them. When the 20 best features are chosen on all rows, 5-fold cross-validation reports 92 percent accuracy. When each fold chooses its own features, it reports 54 percent, which is chance within the error of 5 points.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        x, y = rng.normal(size=(100, 5000)), np.repeat([0, 1], 50)
+        order = np.random.default_rng(1).permutation(100)
+
+        def best_features(rows):
+            a, b = x[rows][y[rows] == 1], x[rows][y[rows] == 0]
+            return np.argsort(-abs(a.mean(0) - b.mean(0)))[:20]
+
+        def accuracy(leak):
+            hits = 0
+            for test in np.split(order, 5):
+                train = np.setdiff1d(order, test)
+                keep = best_features(order if leak else train)
+                one = x[train][y[train] == 1][:, keep].mean(0)
+                zero = x[train][y[train] == 0][:, keep].mean(0)
+                rows = x[test][:, keep]
+                guess = ((rows - zero) ** 2).sum(1) > ((rows - one) ** 2).sum(1)
+                hits += (guess == y[test]).sum()
+            return hits / 100
+
+        print(accuracy(leak=True), accuracy(leak=False))
+      output: |
+        0.92 0.54
+  - title: Cross-validation and what it costs
+    text: |
+      With $k$ folds you train $k$ models, each on $(k-1)/k$ of the data, and test each row once. Use it when the data is small. At 500 rows a single 20 percent test set has 100 rows and a standard error of 4 points at 80 percent accuracy. Five folds test all 500 rows. Independent errors would give about 1.8 points, at 5 times the compute.
+
+      The error bar is only approximate. Any two of the 5 training sets share 75 percent of their rows, so the fold scores depend on each other. The spread of the folds divided by $\sqrt 5$ usually gives an interval that is too narrow. For a comparison, use the same folds for both models and look at the difference per row.
+
+      For a large sample of independent rows, one fixed split can be enough. A test set of 50,000 rows has a standard error of 0.18 points at 80 percent, and the other sources of doubt are larger. At one week per fit, five folds cost five training weeks.
+
+      Every fitted step belongs inside the fold: imputation, scaling, feature choice, resampling and early stopping. If you copy rows of a rare class before the split, the copies land on both sides.
+  - title: Tuning uses up the validation set
+    text: |
+      Noise in each score favors the winner among $m$ trials. If $m$ settings are equally good and the score errors are independent normal draws with standard deviation $\sigma$, the winner looks better than the truth by about 1.9 $\sigma$ for 20 trials and 2.5 $\sigma$ for 100.
+
+      At 80 percent accuracy on 1,000 validation rows $\sigma$ is 1.26 points. One hundred equal settings then produce a best score near 83.2 percent. Real settings give correlated errors on the same rows, so positive correlation can reduce this effect.
+
+      Use three parts: train, validation for choices, and a test set that you use once for the final model. With small data, nest the loops. An inner cross-validation picks the setting and an outer one scores the whole procedure. With 5 outer folds, 5 inner folds and 20 settings you pay $5 \cdot 5 \cdot 20 = 500$ fits plus 5 refits.
+
+      A shared test set wears out too, when 30 people read it each week. Keep a count of the reads. Hold a second set that only a release may touch, and replace it on a schedule.
+
+      Train on each feature alone, and suspect any one that reaches an AUC above 0.95. Train a classifier to separate training rows from test rows, because chance performance on new rows has expected AUC 0.5. Compare the offline score with the first week in use. If a result is better than the experts in the field, assume a leak until you have found the reason.
+worked:
+  problem: |
+    A scan classifier reports 95.0 percent accuracy on a random split of 1,000 patients with 5 scans each (each scan goes to test independently with probability 0.2). On scans of patients that it never saw, it has 78 percent. Estimate the accuracy on seen patients, the expected score in a new clinic, and the standard error of a proper group test with 200 patients, if scans of one patient have a correlation of 0.6 in their errors.
+  steps:
+    - "A test scan has no training scan of its patient with probability $0.2^4 = 0.0016$. The other 99.84 percent are seen patients."
+    - "Solve $0.9984\\,s + 0.0016 \\cdot 0.78 = 0.950$. This gives $s = 0.9503$, so the report describes seen patients only."
+    - "A new clinic has new patients, so use 78 percent if the patient mix and scanner match. Otherwise test there."
+    - "The group test has 200 patients and 1,000 scans. The design effect is $1 + (5-1) \\cdot 0.6 = 3.4$, so the test is worth $1000/3.4 = 294$ independent scans."
+    - "The standard error is $\\sqrt{0.78 \\cdot 0.22/294} = 2.4$ points. The naive formula with 1,000 rows gives 1.3 points."
+  answer: The random split mostly measures performance on known patients. Expect about 78 percent, with an interval of 73.3 to 82.7 percent from a test with 200 new patients.
+exercise:
+  prompt: |
+    A model predicts readmission within 30 days for new patients. Its AUC is 0.97. Your baseline on the same task has an AUC of 0.70. You have one day. List the checks you run, in order of cost, and say what each result would mean.
+  hint: Begin with single features and with the time stamps of each column.
+  solution: |
+    First, fit a one-feature model for each column and sort by AUC. This takes minutes. A column with 0.95 alone, such as a discharge code or a follow-up booking, is probably filled after the event.
+
+    Second, compare the time stamp of each value with the time of prediction. Any value that was written later is a leak, even when its name looks harmless.
+
+    Third, count patients on both sides of the split. If there are any, split by patient again and train again. A fall from 0.97 to 0.85 shows that memory of patients carried part of the score.
+
+    Fourth, split by time with a gap of 30 days, because the label looks 30 days ahead.
+
+    Last, remove the suspicious columns and train again. A fall to 0.70 to 0.75 would implicate the removed columns. Verify their availability times. If it stays at 0.97 with no reason you can name, continue to search. Do not publish the number.
+questions:
+  - id: unseen-patients
+    kind: number
+    prompt: Each user has 4 rows. You assign each row to the test set independently with probability 0.25. What percentage of the test rows come from a user with at least one row in training?
+    answer: 98.4
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (1 - 0.25^3)
+    difficulty: 2
+    why: A test row has 3 other rows of the same user. All 3 are in the test set with probability $0.25^3 = 1.6$ percent. The rest have a user that the model saw.
+  - id: gap-length
+    kind: choice
+    prompt: The label is "machine fails within 14 days". The last training prediction is at the end of 31 May. You predict at the end of each day, after all labels due that day arrive. What is the earliest day that a clean test period can start, if you make no change to the training rows?
+    choices: ["1 June", "8 June", "14 June", "It can start before 31 May if machines differ"]
+    answer: 2
+    difficulty: 2
+    why: The label of 31 May uses events through 14 June, so a test that starts earlier shares events with the training labels. A start on 14 June means that predictions are made at the end of that day. Different machines do not remove shared causes such as a heat wave.
+  - id: nested-fits
+    kind: number
+    prompt: You run nested cross-validation with 5 outer folds, 4 inner folds and 30 settings, and refit the best setting once per outer fold. How many model fits do you pay for?
+    answer: 605
+    unit: fits
+    tolerance: 0.001
+    check: 5 * 4 * 30 + 5
+    difficulty: 2
+    why: Each outer fold runs 4 x 30 = 120 inner fits and one refit. Five outer folds give 600 + 5. The 5 x 30 = 150 fits of a plain search do not give an honest score of the winner.
+  - id: which-step-leaks
+    kind: multi
+    prompt: Which steps risk leakage if you do them before a random row split?
+    choices:
+      - Replace each city with the mean label of that city
+      - Convert prices from cents to dollars
+      - Copy the rows of the rare class ten times
+      - Choose the 50 features with the highest correlation to the label
+      - Parse the date into day of week
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: Target encoding and feature choice read test labels. Copies put the same row on both sides. A fixed unit change and date parsing use only the row itself, so they are safe anywhere.
+  - id: too-good
+    kind: choice
+    prompt: |
+      A fraud model has an AUC of 0.99 offline and 0.74 in its first week. The offline split was by time. The feature table is refreshed each night and keeps only the latest value. What is the most likely cause?
+    choices:
+      - The fraud pattern changed in the week after the launch
+      - Training rows joined values from after the event
+      - The time split had too few rows, so 0.99 was noise
+      - The model is overfit and needs stronger regularization
+    answer: 1
+    difficulty: 3
+    why: A table with only the latest value gives past events their future state, such as "account closed". A time split cannot remove that. Check historical feature values before attributing the gap to drift. Drift alone cannot explain future information in training.
+  - id: winner-inflation
+    kind: number
+    prompt: You test 100 settings that are equally good. The normal noise of each validation score has a standard deviation of 0.8 points and is independent. The expected maximum of 100 standard normal draws is 2.51. By how many points does the best score overstate the truth?
+    answer: 2.01
+    unit: points
+    tolerance: 0.01
+    check: 2.51 * 0.8
+    difficulty: 2
+    why: The winner is the largest of 100 noisy values, so it is about 2.5 standard deviations too high. An independent test gives an unbiased estimate. The team often reads this drop as drift.
+  - id: small-budget-split
+    kind: choice
+    prompt: |
+      You have 600 labeled documents from 40 customers. The model will serve new customers. You compare two models. Which plan gives the most useful evidence?
+    choices:
+      - One random 80/20 split of documents, repeated with 10 seeds
+      - Leave one document out, which gives 600 tests
+      - Five folds by customer, with the same folds for both models
+      - One test set with the 8 largest customers, since they have the most rows
+    answer: 2
+    difficulty: 3
+    why: To test on new customers, keep each customer's rows together. The sample size is 40 customers. Random or leave-one-out splits put the same customer on both sides. The 8 largest customers are one small and unusual sample.
+  - id: retrain-on-all
+    kind: choice
+    prompt: You chose a model with a time split and now train it again on all data, with the newest months included. What do you lose?
+    choices:
+      - Nothing, because the settings did not change
+      - A held-out score for the exact model that you ship
+      - The validity of the score from the earlier time split
+      - The ability to train the model again later
+    answer: 1
+    difficulty: 1
+    why: No unseen rows remain, so the shipped weights have no offline score. This is usually a good trade, since the newest data helps. Cover it with a small rollout and close monitoring. The earlier estimate for the procedure stays valid.
+cards:
+  - id: split-rule
+    kind: basic
+    front: How do you choose between a random, a group and a time split?
+    back: Copy the use. New rows of known units allow random, new units need a group split, and the future needs a time split.
+  - id: gap-rule
+    kind: basic
+    front: How long is the gap between training and test in a time split?
+    back: At least the length of the label window, plus any delay before the label is known.
+  - id: five-leaks
+    kind: cloze
+    front: "Leakage kinds: {{target}}, {{preprocessing}}, {{group}}, {{time}} and {{selection}}."
+  - id: best-of-hundred
+    kind: cloze
+    front: "With independent normal errors, the best of 100 equal trials looks about {{2.5}} standard deviations too good, and the best of 20 about {{1.9}}."
+  - id: single-feature-test
+    kind: basic
+    front: What is the cheapest test for target leakage?
+    back: Train on each feature alone. Suspect any feature that is almost perfect, then check when its value was written.
+  - id: inside-the-fold
+    kind: basic
+    front: Which steps belong inside each cross-validation fold?
+    back: Everything that is fitted - imputation, scaling, target encoding, feature choice, resampling and early stopping.
+  - id: hash-split
+    kind: basic
+    front: How do you keep a split stable while the data grows?
+    back: Hash the group ID and assign by the hash value.
+interview:
+  - id: offline-online-gap
+    level: staff
+    prompt: A model wins by 6 points of AUC offline and shows no gain online. Walk me through your diagnosis.
+    strong:
+      - Logs the features at serving time and scores the same events offline to separate feature skew from a bad split.
+      - Checks time stamps, label windows and repeated units between train and test.
+      - Asks how many models were tried on the test set and estimates the inflation.
+      - Checks that the online test had the power to see the expected gain, and that the online metric depends on ranking quality.
+      - Names the process fix, such as point-in-time joins and a release-only test set.
+    weak:
+      - Says that offline metrics are never reliable and stops.
+      - Proposes a larger model.
+    followUps:
+      - The logged features match and the split is clean. What is left?
+      - Who may read the final test set, and how often?

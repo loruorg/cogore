@@ -1,0 +1,243 @@
+id: ring-and-tree-all-reduce
+track: distributed
+title: Ring and tree all-reduce
+minutes: 18
+depth: core
+summary: Estimate the time for ring, tree, halving-doubling and hierarchical all-reduce, then choose a method for your message size and network.
+requires: [collectives]
+outcomes:
+  - Run a ring all-reduce by hand and count its rounds and bytes.
+  - Find the message size at which a ring beats a tree.
+  - Explain why one all-reduce per server can use all of its network cards.
+  - Read a slow all-reduce benchmark and name the likely cause.
+sections:
+  - title: The ring moves the least data
+    text: |
+      Put $N$ ranks in a ring and cut the buffer in $N$ chunks. In the first phase each rank sends one chunk to its right neighbour, receives one from the left and adds it. After $N-1$ rounds each rank owns one chunk of the final sum. In the second phase the finished chunks travel round the ring for $N-1$ more rounds.
+
+      $$t_{\text{ring}} = 2(N-1)\,\alpha + 2\,\frac{N-1}{N}\cdot\frac{S}{\beta}$$
+
+      The second term is the lower bound for ranks that do the sums, and it hardly depends on $N$. For $S$ = 1 GB and 50 GB/s it is 37.5 ms with 16 ranks and 40 ms with 1,024.
+
+      The first term is the weak point. With 1,024 ranks and 5 µs per round the latency is 10.2 ms for any buffer, even for one number.
+
+      Every rank sends at all times, so the slowest link sets the pace of the whole ring. One network card that fell back from 400 to 200 Gb/s doubles the time for all 1,024 ranks.
+    lab: ring-all-reduce
+    code:
+      lang: python
+      text: |
+        def ring(data):
+            n, sent = len(data), 0
+            for phase in ("add", "copy"):
+                shift = 0 if phase == "add" else 1
+                for step in range(n - 1):
+                    out = [(r, (r - step + shift) % n) for r in range(n)]
+                    moved = [data[r][c] for r, c in out]
+                    for (r, c), value in zip(out, moved):
+                        to = (r + 1) % n
+                        data[to][c] = data[to][c] + value if phase == "add" else value
+                    sent += 1
+            return data, sent
+
+        result, sent = ring([[1, 2, 3, 4], [10, 20, 30, 40],
+                             [100, 200, 300, 400], [1000, 2000, 3000, 4000]])
+        print(result[0], all(row == result[0] for row in result))
+        print("chunks sent per rank:", sent, "of 4 in the buffer")
+      output: |
+        [1111, 2222, 3333, 4444] True
+        chunks sent per rank: 6 of 4 in the buffer
+  - title: Trees and doubling cut the rounds
+    text: |
+      A binomial tree sums up to a root in $\log_2 N$ rounds and copies back in $\log_2 N$ rounds. Recursive doubling needs only $\log_2 N$ rounds: in round $k$ each rank swaps its full buffer with a partner at distance $2^k$ and adds.
+
+      | Method | Rounds | Bytes per rank |
+      |---|---|---|
+      | Ring | $2(N-1)$ | $2S(N-1)/N$ |
+      | Binomial tree | $2\log_2 N$ | $2S\log_2 N$ on the critical path |
+      | Recursive doubling | $\log_2 N$ | $S\log_2 N$ |
+      | Halving-doubling | $2\log_2 N$ | $2S(N-1)/N$ |
+
+      Halving-doubling swaps half of the buffer, then a quarter, then an eighth, and goes back the same way. On paper it wins on both terms. In practice its largest swap goes to a partner at a fixed distance, and with a careless order that partner is far away. Many such flows meet on the same upper links. It also wants a power of two.
+
+      A pipelined pair of trees is a common middle way. The buffer goes in small pieces, each rank is an inner node of at most one tree, and all links stay busy. The latency grows with $\log N$ and the bandwidth time stays near $2S/\beta$.
+  - title: Where the ring starts to win
+    text: |
+      Compare the ring with recursive doubling for $N$ = 64, $\alpha$ = 5 µs and $\beta$ = 50 GB/s.
+
+      Recursive doubling costs $6\alpha + 6S/\beta$. The ring costs $126\alpha + 1.97S/\beta$. They are equal when $120\alpha = 4.03\,S/\beta$, so $S = 29.8\,\alpha\beta$ = 7.4 MB.
+
+      A 64 KB buffer takes 38 µs with doubling and 633 µs with the ring. A 1 GB buffer takes 120 ms with doubling and 40 ms with the ring. The best choice changes within a training step because metrics and gradient norms are small while gradient buckets are large.
+
+      Libraries such as NCCL pick the method for each message size from a model of the machine. Leave that choice alone until a benchmark at your message size shows a gap. A forced global setting that helps the 1 GB buckets can make each small call 10 times slower.
+  - title: Hierarchy uses the fast links first
+    text: |
+      A server with 8 GPUs has 450 GB/s per GPU inside and 50 GB/s per GPU outside. The hierarchical form has three parts:
+
+      1. Reduce-scatter inside the server. Each GPU now owns one eighth of the server sum.
+      2. All-reduce of that eighth between servers. GPU 0 talks only with the GPUs 0 of other servers, and so on. These 8 groups use 8 network cards at once.
+      3. All-gather inside the server.
+
+      For 1 GB and 64 servers, parts 1 and 3 cost $2 \cdot 0.875 / 450$ = 3.9 ms. Part 2 moves 0.125 GB: $2 \cdot 0.984 \cdot 0.125 / 50$ = 4.9 ms. The total is 8.8 ms for 512 GPUs. A single ring through one card per server needs 40 ms.
+
+      The server acts as one node with 400 GB/s. This is the number to use for data-parallel traffic: divide the gradient size by 400 GB/s per server, and by 50 GB/s only when a GPU has private data for its own group.
+
+      Libraries get the same bandwidth with 8 parallel rings, one per card. Then the difference is latency. A flat ring over 512 GPUs has 1,022 rounds. The hierarchy has $2(7 + 63)$ = 140.
+  - title: What a slow result tells you
+    text: |
+      Compute the ideal time first, then measure at your real message size. A healthy fabric reaches about 80 to 95 percent of the line rate on large messages. The exact figure depends on the fabric, so record it at acceptance and compare later runs with your own number.
+
+      - Large messages at half of the expected rate: a card or a cable runs at half speed, or traffic uses 4 of 8 cards. Run the benchmark on pairs of servers to find the bad one.
+      - Good results on 2 servers and bad on 64: flows collide on upper links, or the rank order sends each hop through the top of the network. Print the ring order next to the server names.
+      - Good at 1 GB and bad at 1 MB: latency. Look for a long ring, a missing tree, or a helper thread on a busy CPU core.
+      - Good in the benchmark and bad in training: the collective waits for a late rank. This is a compute problem that looks like a network problem.
+
+      In-network reduction removes about half of the traffic, because each rank sends the buffer up once and receives it once. The price is switch support, limits on the number of groups that can use it at the same time, and one more part that can fail. Buy it when a profile shows that the all-reduce is exposed and is not hidden behind compute.
+worked:
+  problem: |
+    A data-parallel job has 256 servers with 8 GPUs each. The gradient buffer is 16 GB. Inside a server each GPU has 450 GB/s each way, outside 50 GB/s. The latency is 2 µs per round inside and 5 µs outside. Find the time of a hierarchical all-reduce with a ring at each level. Then find the gain from in-network reduction between servers.
+  steps:
+    - "Inside: reduce-scatter and all-gather move $2 \\cdot 7/8 \\cdot 16 = 28$ GB per GPU. At 450 GB/s this is 62.2 ms. The latency is $14 \\cdot 2$ µs = 0.03 ms."
+    - "Between servers each GPU holds $16/8 = 2$ GB. The ring moves $2 \\cdot 255/256 \\cdot 2 = 3.98$ GB at 50 GB/s: 79.7 ms."
+    - "The latency between servers is $2 \\cdot 255 \\cdot 5$ µs = 2.55 ms."
+    - "Total: $62.2 + 79.7 + 2.6 = 144.5$ ms. The three parts can overlap when the buffer is cut in pieces, and then the time moves toward the slowest part, about 80 ms."
+    - "With reduction in the switches each GPU sends its 2 GB once and receives 2 GB once, in both directions at the same time: 40 ms in place of 82.3 ms."
+  answer: About 145 ms with no overlap. In-network reduction cuts it to about 102 ms, a gain of 29 percent. It matters only if this time is not hidden behind the backward pass.
+exercise:
+  prompt: |
+    A benchmark on 128 servers gives 21 ms for an all-reduce of 2 GB with 8 GPUs and 8 cards of 50 GB/s per server. Two weeks later the same benchmark gives 38 ms. Benchmarks on each single server are normal. Compute the ideal inter-server time, judge the first result, and give a test plan of at most three steps that finds the cause.
+  hint: The inter-server part moves about 2 times one eighth of the buffer per card.
+  solution: |
+    Ideal between servers: $2 \cdot 127/128 \cdot 0.25 / 50 = 9.9$ ms. Inside a server: $2 \cdot 0.875 \cdot 2 / 450 = 7.8$ ms. The sum is 17.7 ms, so the first result of 21 ms was healthy, at 84 percent of the ideal.
+
+    The second result is 17 ms longer. If only the outer part changed, it grew from about 13 ms to about 30 ms, a little more than double. A single card at half speed predicts double, because the ring moves at the pace of its slowest link. Single-server tests cannot see this.
+
+    1. Read the negotiated speed and the error counters of all 1,024 cards and their switch ports. This takes a minute and needs no downtime.
+    2. If all look normal, run the benchmark on halves: 64 servers, then the bad 32, and so on. Seven rounds find one bad server among 128.
+    3. If no half is slow alone, the fault appears only with traffic between halves. Compare the rank order and the switch routes with those of two weeks ago.
+questions:
+  - id: ring-rounds
+    kind: number
+    prompt: A ring all-reduce runs over 256 ranks. Each round has a latency of 4 µs. What is the latency part of the time in milliseconds?
+    answer: 2.04
+    unit: ms
+    tolerance: 0.02
+    check: 2 * 255 * 4e-6 * 1000
+    difficulty: 1
+    why: The ring has 255 rounds of adding and 255 rounds of copying. With only one phase you get 1.02 ms, which is the latency of a reduce-scatter.
+  - id: ring-size
+    kind: number
+    prompt: A 4 GB gradient goes through a single ring over 32 ranks. Each rank has 50 GB/s in each direction. What is the bandwidth time in milliseconds?
+    answer: 155
+    unit: ms
+    tolerance: 0.02
+    check: 2 * 31 / 32 * 4 / 50 * 1000
+    difficulty: 1
+    why: Each rank sends 2 x 31/32 x 4 = 7.75 GB at 50 GB/s. If you forget the second phase you get 77.5 ms.
+  - id: crossover
+    kind: number
+    prompt: For 16 ranks, α = 5 µs and β = 50 GB/s, compare recursive doubling (4 rounds, 4S bytes) with a ring (30 rounds, 1.875S bytes). At what buffer size in MB do they take the same time?
+    answer: 3.06
+    unit: MB
+    tolerance: 0.02
+    check: 26 * 5e-6 * 50e9 / (4 - 1.875) / 1e6
+    difficulty: 2
+    why: The ring has 26 more rounds, 130 µs. Doubling sends 2.125 S more bytes. Equal time means S = 130 µs x 50 GB/s / 2.125 = 3.06 MB. Below it use doubling, above it the ring.
+  - id: hierarchy-time
+    kind: number
+    prompt: 128 servers with 8 GPUs run a hierarchical all-reduce of 4 GB. Each GPU has one card with 50 GB/s each way. How long is only the part between servers, in milliseconds, without latency?
+    answer: 19.8
+    unit: ms
+    tolerance: 0.02
+    check: 2 * 127 / 128 * (4 / 8) / 50 * 1000
+    difficulty: 2
+    why: After the reduce-scatter inside the server each GPU carries 0.5 GB to its partners. All 8 cards work in parallel. With the full 4 GB per card the result is 159 ms, which is the time of one card per server.
+  - id: slowest-link
+    kind: choice
+    prompt: One of 1,024 network cards in a ring drops from 400 to 100 Gb/s. What happens to the bandwidth time of large all-reduces?
+    choices:
+      - It grows by about 0.1 percent, the share of the slow card
+      - It grows by a factor of about 4
+      - It does not change, because the ring sends data the other way
+      - It grows by a factor of about 2, because only one phase uses the slow card
+    answer: 1
+    difficulty: 2
+    why: Every chunk must pass every link, so all ranks wait for the slowest one in each round, in both phases. The average view of 0.1 percent is the usual mistake.
+  - id: forced-algorithm
+    kind: choice
+    prompt: An engineer sets an environment variable that forces the ring for all calls. The benchmark with 1 GB buffers gets 6 percent faster. The training step on 2,048 GPUs gets 9 percent slower. What is the most likely reason?
+    choices:
+      - The gradient buckets are too large for a ring
+      - The ring sends more bytes in total than a tree
+      - The step has many small collectives, and each now pays thousands of rounds
+      - The benchmark did not include the time inside the servers
+    answer: 2
+    difficulty: 3
+    why: A ring over 2,048 ranks has 4,094 rounds, about 20 ms at 5 µs. A few small calls for norms, counts and flags then cost more than the gain on the buckets. The ring sends fewer bytes than a tree, so the byte count cannot be the cause.
+  - id: buy-switch-reduction
+    kind: choice
+    prompt: A profile of a dense model shows 90 ms of all-reduce per step. Of this, 80 ms run at the same time as the backward pass. The step is 6 s. A vendor offers in-network reduction that halves the all-reduce. What is the best answer?
+    choices:
+      - Buy it, because the all-reduce gets 45 ms shorter in every step of the run
+      - Buy it, because the ring limits the job at a larger scale
+      - Do not buy it, because the reduction in switches changes the sum
+      - Do not buy it for this job, because at most 10 ms of 6 s are exposed
+    answer: 3
+    difficulty: 3
+    why: Only the exposed 10 ms lengthen the step, so the best gain is 0.17 percent. The 45 ms figure counts time that the backward pass already hides. The answer can change for a smaller local batch, so say at which exposed time you would buy.
+  - id: two-to-sixty-four
+    kind: choice
+    prompt: An all-reduce of 1 GB reaches 92 percent of the line rate on any pair of servers. On 64 servers it reaches 45 percent. All links report full speed. What do you check first?
+    choices:
+      - The latency per round of the ring
+      - The rank order and the routes, because flows can share upper links
+      - The reduction kernels on the GPUs
+      - The power limit of the GPUs in each server
+    answer: 1
+    difficulty: 3
+    why: Pairs prove that the cards, cables and kernels are good. The failure appears only when many flows run together, which points at shared links. Latency for 126 rounds is about 0.6 ms and cannot double the time of a 1 GB call.
+cards:
+  - id: ring-time
+    kind: cloze
+    front: "Ring all-reduce time: {{$2(N-1)\\alpha$}} + {{$2\\frac{N-1}{N}\\frac{S}{\\beta}$}}."
+  - id: doubling-time
+    kind: basic
+    front: Rounds and bytes per rank of recursive doubling?
+    back: "$\\log_2 N$ rounds and $S \\log_2 N$ bytes. Good for small messages."
+  - id: crossover-rule
+    kind: basic
+    front: 64 ranks, 5 µs, 50 GB/s. From what size does a ring beat recursive doubling?
+    back: About 7 MB.
+  - id: server-rate
+    kind: basic
+    front: What bandwidth do you use for gradient traffic of a server with 8 GPUs and 8 cards of 400 Gb/s?
+    back: 400 GB/s each way for the server. The hierarchy lets all cards share one buffer.
+  - id: hierarchy-parts
+    kind: cloze
+    front: "Hierarchical all-reduce: {{reduce-scatter}} inside the server, {{all-reduce}} between servers for each GPU index, {{all-gather}} inside the server."
+  - id: one-slow-card
+    kind: basic
+    front: One card in a ring runs at half speed. What happens to the all-reduce?
+    back: The part between servers takes twice as long for every rank.
+  - id: switch-reduction
+    kind: basic
+    front: How much traffic does in-network reduction save?
+    back: About half. Each rank sends S once and receives S once, in place of 2S each way.
+interview:
+  - id: slow-all-reduce
+    level: staff
+    prompt: The all-reduce in a 4,096-GPU run takes twice as long as in your model of the network. Walk me through how you find the reason.
+    strong:
+      - States the ideal time from size, group and per-server bandwidth before any theory.
+      - Separates waiting for a late rank from moving bytes, with the start time of the call on each rank.
+      - Repeats the measurement in isolation at the same message size and group.
+      - Uses the scale at which the fault appears. One server, a pair, one block and many blocks point at different parts.
+      - Reads link speed and error counters, then halves the set of servers.
+      - Says what the slowdown costs the run in time, and when they would stop looking and drain servers.
+    weak:
+      - Starts with library environment variables.
+      - Blames the network with no check for a late rank.
+    followUps:
+      - The isolated benchmark is perfect. What now?
+      - Would you accept a job with one card at half speed? For how long?
+related:
+  levels: [fabric-04]

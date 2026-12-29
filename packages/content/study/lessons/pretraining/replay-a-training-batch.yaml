@@ -1,0 +1,279 @@
+id: replay-a-training-batch
+track: pretraining
+title: Replay a training batch after a restart
+minutes: 24
+depth: advanced
+summary: Save a run with four workers, resume with six and compare the next batch and update with an uninterrupted run on one worker.
+requires: [deterministic-data-loading, one-update-by-hand, batch-size-and-noise]
+outcomes:
+  - Save the data position that belongs to the optimizer state.
+  - Rebuild the ordered rows and targets after a change in worker count.
+  - Locate a mismatch even when the two updates agree.
+sections:
+  - title: Set the test before the restart
+    text: |
+      A job loses its four workers after the first update. Six workers are free. Test the restart on this example stream before you give it the next block of data. Keep 12 rows per update. The first update consumes IDs 0 through 11 in order. The next 12 IDs come from a fixed list. The ID names a row. Its position in the list determines when to use it.
+
+      | Position in next batch | Row IDs |
+      |---|---|
+      | 0 to 3 | 17, 12, 16, 20 |
+      | 4 to 7 | 15, 19, 14, 21 |
+      | 8 to 11 | 13, 23, 18, 22 |
+
+      Use one worker to process both batches without a restart. Keep its second trace as the reference. Match row IDs, input tokens and targets exactly at each position. A sum can hide a row swap. Set an absolute tolerance of $10^{-12}$ for the new weight and velocity in this small calculation.
+  - title: Save the state that produced the weight
+    text: |
+      Assign each zero-based batch position to the worker with ID equal to the position modulo the worker count. With four workers, worker 0 gets positions 0, 4 and 8 of the first batch. Each worker has also read one row ahead. At the save point the reader has issued 16 rows. Only 12 rows contributed to the weight. Predict the first ID on restart if you use 16 as the next position. It is 15. The job skips 17, 12, 16 and 20.
+
+      Save the next unused position 12 with the weight and momentum velocity after update 1. Use one snapshot of the row list and tokenizer. This example fixes both in the program. Discard the read queue. On restart, rebuild it from position 12. Publish the checkpoint only after all its parts are durable. A new cursor with an old weight skips an update. If the job stops after only 6 of the next 12 rows, discard the partial gradients and replay all 12 from this checkpoint.
+
+      Here each row is complete and each transform is fixed. A packer with a partial row must save its unused tokens and boundaries or reconstruct them. If you draw a random crop, derive the draw from the run seed, epoch and global position. The same row can go to a different worker when six workers take the queue.
+  - title: Check who gets each target
+    text: |
+      For the example, divide the row ID by 3. The remainder selects a complete token sequence. Each row contains one document. Drop its first token to form the list of next-token targets. Keep slot numbers from zero for the predictions.
+
+      | Remainder | Tokens | Targets |
+      |---|---|---|
+      | 0 | 0 1 | 1 |
+      | 1 | 1 0 0 | 0 0 |
+      | 2 | 0 1 1 1 | 1 1 1 |
+
+      Six workers now take two positions each. Worker 0 gets rows 17 and 14. Worker 1 gets 12 and 21. Worker 2 gets 16 and 13. Their valid counts are 6, 2 and 4. The next three workers repeat these counts. Reassemble by global position. If you append whole worker lists, you get 17 then 14. The first wrong ID is at position 1.
+
+      Check the target list at that position even if the total looks right. Row 12 must contribute one target of 1. Row 14 would contribute three. A count of 24 over the step cannot tell the two orders apart.
+  - title: Compute the reference update
+    text: |
+      Use a scalar predictor $w$ with loss $(w-y)^2/2$ per target. Its derivative is $w-y$. Sum these derivatives across workers. Divide once by the global valid count. Use momentum $v'=0.5v+g$ and $w'=w-0.6v'$. Start both values at zero.
+
+      Each batch has four rows of each type. Count 16 ones and 8 zeros. On the first batch the mean gradient is $-16/24$. Save velocity $-2/3$ and weight 0.4. For the second batch the gradient is $0.4-16/24=-4/15$. The new velocity is $-1/3-4/15=-0.6$. Predict the new weight before you run the test.
+
+      Both runs must give 0.76. If you restore only the weight, you get 0.56. Check the gradient before you blame the input. In this case even the wrong mean of worker means gives the right result. Two workers see zeros only and four see ones only. Change the assignment in a second test to expose that fault.
+  - title: Compare the first different field
+    text: |
+      The program simulates the workers in one process. It saves the four-worker checkpoint as a string and reads back the three numbers. The reference reads the target column of the table directly. If both paths used the same faulty shift, they could agree on wrong labels. The last line shows the effect of a lost velocity.
+
+      If row IDs differ, inspect the committed position and the order file. If only the inputs differ, check the first token. It never appears in the target list. If inputs agree and targets differ, inspect shifts and boundaries. For equal data, compare the global gradient sums and divisors. Local sums can change when rows move. A matching mean gradient with a different velocity points to optimizer state or settings.
+
+      Try a failure that leaves the arithmetic intact. Exchange the first two IDs of the restart batch after the save. Both rows still enter the sum. The ordered comparison must detect the swap, even if the weight passes. If this test succeeds with the swap in place, check whether the reference and the restart share a mutable list.
+
+      Test a fault that keeps the IDs fixed too. Exchange the first target of row 17 with the first target of row 16. This moves a 1 and a 0. Their sum stays fixed. The first wrong value is now the target at position 0, slot 0. A check of IDs and total count alone would pass.
+
+      A large floating-point reduction can change its rounding when you change worker count. Measure that spread with fixed inputs before you set a tolerance. Keep the exact data comparison. A larger weight tolerance cannot repair one missing row.
+    code:
+      lang: python
+      text: |
+        import json
+        from math import isclose
+
+        order = list(range(12)) + [17,12,16,20,15,19,14,21,13,23,18,22]
+        rows = [(0,1), (1,0,0), (0,1,1,1)]
+
+        def step(state, workers, stream=order, table=rows):
+            pos, w, v = state
+            batch = stream[pos:pos+12]
+            assert len(batch) == 12
+            seen, sums, counts = [], [], []
+            for r in range(workers):
+                local = []
+                for i in range(r, len(batch), workers):
+                    key = batch[i]
+                    tokens = table[key % 3]
+                    labels = tokens[1:]
+                    seen.append((i,key,tokens,tuple(enumerate(labels))))
+                    local.extend(w-y for y in labels)
+                sums.append(sum(local))
+                counts.append(len(local))
+            g = sum(sums) / sum(counts)
+            v = 0.5*v + g
+            return (pos+12, w-0.6*v, v), sorted(seen), counts
+
+        start = (0, 0, 0)
+        reference = [((0,1),(1,)), ((1,0,0),(0,0)), ((0,1,1,1),(1,1,1))]
+        rw = rv = 0
+        for pos in (0,12):
+            expected = []
+            targets = []
+            for i,key in enumerate(order[pos:pos+12]):
+                tokens, labels = reference[key % 3]
+                expected.append((i,key,tokens,tuple(enumerate(labels))))
+                targets.extend(labels)
+            rv = 0.5*rv + rw - sum(targets)/len(targets)
+            rw -= 0.6*rv
+        ref = (pos+12, rw, rv)
+        saved = json.dumps(step(start, 4)[0])
+        pos, w, v = json.loads(saved)
+        got, actual, counts = step((pos,w,v), 6)
+        assert actual == expected and got[0] == ref[0]
+        for a, b in zip(got[1:], ref[1:]):
+            assert isclose(a, b, rel_tol=0, abs_tol=1e-12)
+        swapped = order.copy()
+        swapped[pos:pos+2] = reversed(swapped[pos:pos+2])
+        other, trace, _ = step((pos,w,v), 6, swapped)
+        assert trace != expected
+        assert isclose(other[1], rw, rel_tol=0, abs_tol=1e-12)
+        changed = [(1,1), *rows[1:]]
+        _, trace, _ = step((pos,w,v), 6, table=changed)
+        assert trace != expected and [r[3] for r in trace] == [r[3] for r in expected]
+        bad = actual.copy()
+        for i,y in [(0,0),(2,1)]:
+            j,key,tokens,ys = actual[i]
+            bad[i] = (j,key,tokens,((0,y), *ys[1:]))
+        assert bad != expected and sum(y for *_,ys in bad for j,y in ys) == sum(targets)
+        print(pos, round(w, 2), round(v, 6), order[pos+4])
+        print([key for i,key,tokens,ys in actual])
+        print(counts, sum(counts), sum(y for *_,ys in actual for j,y in ys))
+        print([round(x, 2) for x in got])
+        print(round(step((pos,w,0), 6)[0][1], 2))
+      output: |
+        12 0.4 -0.666667 15
+        [17, 12, 16, 20, 15, 19, 14, 21, 13, 23, 18, 22]
+        [6, 2, 4, 6, 2, 4] 24 16
+        [24, 0.76, -0.6]
+        0.56
+worked:
+  problem: |
+    Use global order [12, 14, 15, 16] and the same row table. One worker gets 12 and 15. The other gets 14 and 16. Start at w = 0.4, v = 0. Use rate 0.6. Compare the correct step with the mean of worker means.
+  steps:
+    - Rows 12 and 15 give two ones. Rows 14 and 16 give three ones and two zeros.
+    - The local sums of w minus y are 0.8 - 2 = -1.2 and 2 - 3 = -1.
+    - Divide the combined sum by 7. The gradient is -2.2/7. The weight becomes 0.4 + 0.6 times 2.2/7, about 0.58857.
+    - The worker means are -0.6 and -0.2. Their mean is -0.4. That gives a weight of 0.64.
+  answer: Reject 0.64. Each target on the first worker got 2.5 times the weight of one on the second.
+exercise:
+  prompt: |
+    Keep global order [12, 14, 15, 16] and the same worker assignments. A merge returns 12, 15, 14, 16. The weight matches the reference. Give the first mismatch and a check that detects it.
+  hint: Compare the intended global list with a list in worker order.
+  solution: |
+    At position 1 the expected ID is 14. The merge returns 15. Both sums include the same targets. Save global positions with each row and compare the reconstructed sequence before you accept the update.
+  code:
+    lang: python
+    text: |
+      rows = [(0,1), (1,0,0), (0,1,1,1)]
+      order = [12,14,15,16]
+      groups = [order[::2], order[1::2]]
+      local = [[0.4-y for k in group for y in rows[k%3][1:]] for group in groups]
+      a, b = local
+      print(round(0.4-0.6*sum(a+b)/len(a+b), 5))
+      print(round(0.4-0.3*(sum(a)/len(a)+sum(b)/len(b)), 5), len(b)/len(a))
+      merged = groups[0] + groups[1]
+      print(next((i,x,y) for i,(x,y) in enumerate(zip(order,merged)) if x != y))
+    output: |
+      0.58857
+      0.64 2.5
+      (1, 14, 15)
+questions:
+  - id: queue
+    kind: number
+    prompt: The reader will fetch position 95 next. Three workers each hold 5 rows. Their queues contain the last 15 positions read, with no overlap. All earlier rows went into committed updates. What zero-based position must the checkpoint store for replay?
+    answer: 80
+    tolerance: 0
+    check: 95-3*5
+    difficulty: 2
+    why: The 15 queued rows start at 80. Using 95 skips them. Position 79 already contributed.
+  - id: repartition
+    kind: choice
+    prompt: The next batch contains ordered IDs [7, 3, 6, 1, 9, 5]. Positions and worker numbers start at 0. Assign position modulo 3. Which IDs go to worker 1?
+    choices: ["7 and 1", "3 and 9", "6 and 5", "3 and 6"]
+    answer: 1
+    difficulty: 2
+    why: Positions 1 and 4 belong to worker 1. Taking adjacent IDs instead breaks the specified assignment.
+  - id: velocity
+    kind: number
+    prompt: A checkpoint has w = 2 and v = -0.4. The next gradient sums are 1 and 3 for 2 and 6 targets. Use v' = 0.5v + mean gradient and w' = w - 0.1v'. What is w'?
+    answer: 1.97
+    tolerance: 0.00001
+    check: 2-0.1*(0.5*(-0.4)+(1+3)/(2+6))
+    difficulty: 2
+    why: The gradient is 0.5 and the velocity becomes 0.3. Resetting velocity gives 1.95 and loses the previous step's effect.
+  - id: exact
+    kind: multi
+    prompt: Two restarts use the same deterministic documents and packing. The workers split the rows differently. Which fields must match exactly for the next global batch?
+    choices:
+      - The row ID at each global position
+      - Each worker's local target count
+      - The slot and token ID of each valid target
+      - The bits of each floating-point partial sum
+      - The global valid count
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: The data define the global rows, labels and count. A different partition can change local counts and floating-point sums.
+  - id: diagnose
+    kind: choice
+    prompt: After a resize, row IDs and byte strings match. The first target mismatch occurs at the last slot of a document. Its label is the next document's first token. What do you check first?
+    choices:
+      - The saved velocity for the output layer
+      - The permutation of the remaining files
+      - The order of the floating-point additions
+      - The boundary test in the label shift
+    answer: 3
+    difficulty: 3
+    why: The mismatch occurs at the shift. A wrong permutation would change the input order. The gradient reduction runs after the labels exist.
+  - id: replay
+    kind: order
+    prompt: Rebuild the next batch from a checkpoint. The loader reconstructs rows from the saved order and splits the batch by position. Order these steps.
+    items:
+      - Load the committed cursor and state
+      - Select the next global interval from that cursor
+      - Assign positions in the interval to the new workers
+      - Collect and check their ordered rows and targets
+      - Compare the resulting update with the reference
+    difficulty: 2
+    why: The committed position determines the interval. Choosing local offsets first can repeat rows. Equal updates cannot establish row order.
+  - id: insufficient
+    kind: choice
+    prompt: A two-worker restart passes with equal valid counts per worker. You suspect that the loader averages local means. Which test can expose the error?
+    choices:
+      - Give workers unequal target counts and different local means
+      - Give workers equal counts and different local means
+      - Double the local counts and keep them equal
+      - Give workers unequal counts with identical means
+    answer: 0
+    difficulty: 3
+    why: With two workers, both counts and means must differ to separate the two formulas. Identical means hide the error at any count.
+  - id: batch-width
+    kind: number
+    prompt: A step uses 4 workers. Each processes 3 micro-batches of 8 rows. Resume on 6 workers with 8 rows per micro-batch. How many micro-batches must each worker accumulate to keep the step size in rows?
+    answer: 2
+    unit: micro-batches
+    tolerance: 0
+    check: 4*3*8/(6*8)
+    difficulty: 2
+    why: Keep 96 rows. Three micro-batches on six workers would increase the batch to 144 rows.
+cards:
+  - id: cursor
+    kind: basic
+    front: Which data position belongs with an optimizer checkpoint?
+    back: The first position after the rows in committed updates.
+  - id: partial
+    kind: basic
+    front: What must a streaming packer recover besides its file offset?
+    back: Its unused tokens and document boundaries.
+  - id: crop
+    kind: basic
+    front: How can a random crop stay fixed when a row changes workers?
+    back: Use a draw keyed by run seed, epoch and global position.
+  - id: targets
+    kind: basic
+    front: What identifies a target in a replay test?
+    back: Global row position, row ID, prediction slot and target token ID.
+  - id: reduction
+    kind: basic
+    front: How do you combine unequal local target counts for a token mean?
+    back: Divide the global sum by the global count.
+  - id: hidden
+    kind: basic
+    front: Why can a replay produce the right gradient after a row swap?
+    back: A sum can give the same result in either order.
+interview:
+  - id: change-workers
+    level: staff
+    prompt: A restart adds two workers. Loss agrees to three decimals. What evidence would let you continue the run?
+    strong:
+      - Builds an uninterrupted reference and holds the global step size fixed.
+      - Checks every input token, target and position. Sets an error limit for weights and velocity from repeated reductions.
+      - Tests a partial queue and a missing optimizer field to prove that the checks can fail.
+    weak:
+      - Compares only the displayed loss and the initial seed.
+    followUps:
+      - How would you set a tolerance for the weight comparison?
+      - What if the job stopped halfway through gradient accumulation?

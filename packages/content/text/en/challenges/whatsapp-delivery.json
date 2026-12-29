@@ -1,0 +1,84 @@
+{
+  "title": "WhatsApp: delivery",
+  "brief": "Deliver chat messages between phones. Hold 2M open sockets, keep messages for offline recipients, stop repeats, send to groups of 1,000, and give each of 4 devices its own copy.",
+  "focus": "Delivery guarantees",
+  "burnIn": "A delivery node crashes at peak: messages x1.5 for 10 s, and the delivery part of one device stops for 12 s. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Sockets in memory",
+      "brief": "2,000,000 phones keep a WebSocket open to your gateway. Together they send 5,000 messages/s, one per phone every 7 minutes. Keep p99 under 100 ms and errors under 0.1 percent. Budget: 330 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at p99. Most sends wait about 200 ms longer than the network needs.",
+        "A phone sends once in 7 minutes. A socket that stays idle for 30 s closes, and the next send must connect again.",
+        "Raise the idle timeout of the phone link to many hours, and give the gateway the RAM that 2,000,000 sockets need."
+      ],
+      "explanation": "A phone sends once per 7 minutes. With the default 30 s idle timeout almost every send opens a new socket: 3 extra round trips, about 200 ms. With an idle timeout of a day, p99 stays near 70 ms. Each open WebSocket holds 20 KB: 2,000,000 sockets take 40 GB, so a gateway with 1 GB fails almost every send.",
+      "concept_card": "An idle socket closes, and the next send pays 3 round trips, about 200 ms. Keeping 2,000,000 sockets open takes 40 GB of RAM at 20 KB each. Memory is the price of fast sends.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Store and forward",
+      "brief": "At 0:20 the delivery tier stops for 20 s: recipients are offline. Senders still need an answer, and no message may be lost. Keep p99 under 100 ms, errors under 0.1 percent and queue age under 45 s. Budget: 330 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the sends while the delivery tier is down. Do they fail, or are they lost?",
+        "Without a buffer, every send fails. A queue holds messages, but it gives up after a few tries and has a size limit.",
+        "Put a durable queue between the router and the delivery tier. Allow enough tries and room for 20 s of traffic."
+      ],
+      "explanation": "Without a buffer, every send fails while the delivery tier is down: 17 percent errors in this run. A queue keeps the message until the recipient is back. The default queue gives up after 5 tries and loses 9,250 messages. With 50 tries but a buffer of 10,000, the 100,000 messages of 20 s overflow. 50 tries and 300,000 slots hold them all. A log needs no tries.",
+      "concept_card": "Store and forward turns an outage into delay, not loss. At 5,000 messages/s, a 20 s outage leaves 100,000 messages waiting: the queue needs room for them and enough tries to outlast the outage.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Receipts and repeats",
+      "brief": "Each message now brings 2 receipts: 10,000 receipts/s next to 5,000 messages/s. 25 media sends/s take 40 s to deliver. Keep the earlier targets, and no message may arrive twice. Budget: 360 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the duplicates counter. Which messages repeat?",
+        "The queue gives a message to a consumer for a lease of 30 s. A media send takes 40 s, so the queue thinks it failed.",
+        "Keep the lease alive with heartbeats, or let a consumer that remembers message ids ignore the second copy."
+      ],
+      "explanation": "The queue lends a message for 30 s, and a media send takes 40 s. The lease ends, the queue sends it again, and 275 messages arrive twice. Heartbeats extend the lease while the consumer works. An idempotent consumer keeps the ids it has seen and ignores the copy, for extra CPU and memory.",
+      "concept_card": "At-least-once delivery repeats a message when the work outlasts the lease. A 40 s send on a 30 s lease repeated 275 messages. Heartbeats, or an idempotent consumer, make the repeat harmless.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Groups of 1,000",
+      "brief": "Groups of 1,000 members start. One group send is 1,000 deliveries: 20 sends/s are 20,000 deliveries/s. At 0:30 groups send 5 times faster for 15 s. Keep 1:1 messages under 3 s in the queue and group messages under 60 s. Budget: 420 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the queue age of 1:1 messages during the burst. Who waits behind whom?",
+        "A shared queue serves in arrival order. A burst of group deliveries delays every 1:1 message behind it.",
+        "Give group deliveries their own queue with their own consumers, and keep the queue for 1:1 messages apart."
+      ],
+      "explanation": "A shared queue serves in arrival order. The burst adds 100,000 deliveries/s, more than the 53,000/s that the delivery tier takes, so the backlog grows and 1:1 messages wait 9 s. In a separate queue the backlog stays in its own lane: 1:1 messages wait 0 s and group messages about 14 s.",
+      "concept_card": "A slow lane must not block a fast one. A burst of 100,000 deliveries/s in a shared queue made 1:1 messages wait 9 s. A separate queue per kind of traffic keeps them at 0 s.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "One copy per device",
+      "brief": "Every user has 4 devices, and every message goes to all 4. At 0:10 the laptop is offline for 15 s. Traffic stops at 0:40. Lose nothing, keep p99 under 100 ms and finish all deliveries by 1:30. Budget: 620 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the lost messages while the laptop is offline. Which devices miss their copy?",
+        "A work queue gives each message to one consumer. A device needs its own copy and its own backlog.",
+        "Use pub/sub: one durable queue per device, fed by one publisher, with enough tries and buffer for 15 s."
+      ],
+      "explanation": "A work queue splits messages between its consumers: each device got a quarter, and 2,580,000 deliveries were lost. Pub/sub keeps one durable queue per device. The laptop's queue holds 15 s of messages while the other 3 devices go on. When it returns, its queue drains and all copies arrive by 1:19.",
+      "concept_card": "Each device needs its own copy and its own backlog. A work queue shared by 4 devices lost 2,580,000 copies. Pub/sub with one queue per device lost none while 1 device was offline for 15 s.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

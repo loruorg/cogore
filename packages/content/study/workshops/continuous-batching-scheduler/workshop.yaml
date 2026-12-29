@@ -1,0 +1,56 @@
+id: continuous-batching-scheduler
+title: A continuous-batching scheduler with paged memory
+minutes: 90
+level: deep
+summary: Simulate the core of an inference server, with a token budget, memory pages, preemption and strict order.
+needs: []
+brief: |
+  At each step, an inference server can process part of a new prompt and one token for each answer in progress. Write the scheduler that selects the tokens and the allocator that assigns memory pages. Simulate the work by counting tokens and pages without running a model.
+
+  Enforce three limits at each step. A token budget keeps the step short, and a request limit caps the number of active requests. Their keys and values must fit in a fixed number of pages. Each answer grows by one token per step. If the server runs out of pages before the answers are complete, one request must release its pages.
+
+  The docstring of `Scheduler.step` gives the exact rules. The checks allow more than one schedule. After each step, they verify that no page has two owners, the scheduler stays within budget, requests keep their output and arrival order holds. The checks run 60 random loads with little memory.
+tasks:
+  - title: The pages
+    ask: Write `PagePool`. `take` gives all pages that you ask for, or none. A page that comes back twice is an error, because it would soon have two owners.
+  - title: The size of a request
+    ask: Write `todo`, `pages_for` and `submit`. `todo` is the number of tokens to process before the next output token. `submit` refuses a request that does not fit into the empty memory.
+  - title: Preemption
+    ask: Write `preempt`. The request gives all pages back and goes to the front of the queue. It keeps its output, and its context must be processed again.
+  - title: The step
+    ask: Write `step`. Running requests come first, the longest running one first. If pages are missing, the request that started last must leave. Then start waiting requests strictly in order. At the end, count the new tokens and free what is finished.
+hints:
+  - Find one description that covers a new prompt, a half-read prompt, a request that writes, and one that lost its pages. Then the step needs no cases.
+  - The context of a request is its prompt plus the tokens it has made. Compare this with the number of tokens in the cache.
+  - "`todo = prompt + made - cached`. For a request that writes, this is 1. After a preemption `cached` is 0, so the whole context is due again. A request makes a token when its `todo` reaches 0."
+  - In the loop over the running requests, the victim is always the last one. So it has not had its turn in this step, and nothing must be undone. If the victim is the request itself, go on with the next part.
+  - If the first waiting request does not fit, stop. Do not look for a smaller one behind it.
+notes: |
+  A request that writes is a request with one token of its context left to read. With this view, prompts in parts, writing and a restart after preemption are the same case, and the step is one loop.
+
+  A free place is used in the next step. In the check with four long and twelve short requests, four places and batches that wait for their longest member need 160 steps. This scheduler needs 64. The gain grows with the spread of output lengths.
+
+  The token budget protects the requests that write. A prompt of 100 tokens in a single step makes that step long, and all others feel a pause. With a budget of 10 and two writers, the prompt takes 8 tokens in each step and is ready after 13. A larger budget gives a faster first token and longer pauses. A smaller one does the opposite.
+
+  Pages waste at most one part of a page for each request, half a page on average. The older way reserves room for the longest possible answer. A request that reserves 4,096 places and uses 500 wastes 88 percent.
+
+  Preemption is safe because the oldest request never leaves. It takes pages from the younger ones, and `submit` has proved that it fits alone, so it finishes. Then the next one is the oldest. If the oldest request were the victim, two large requests could throw each other out for ever.
+
+  What the checks catch:
+  - Pages that a finished request keeps. The server gets slower over hours and then stops.
+  - `cached` that stays after a preemption. The model would read keys that belong to somebody else.
+  - Small requests that pass a large one. The mean wait looks better, and the large one never starts.
+  - A page count that rounds down.
+  - Prompts that start only when they fit in the budget as a whole.
+
+  Follow-up questions for practice
+  - Preemption happens often. Keep a few percent of the pages free when you start requests, or start fewer. Each restart reads the whole context again.
+  - When do you copy pages to host memory in place of a restart? Compare the time for two transfers with the time to read the context again. Long contexts favor the copy.
+  - Many requests share a prompt. Count the users of each page, start with the shared pages, and copy a page before a write.
+  - Some customers pay for speed. Use one queue for each class with a guaranteed share, so that no class waits for ever.
+extend:
+  - Share full pages of equal prompts with a count of users, and measure the saved tokens.
+  - Give each step a time, for example 5 ms plus 0.02 ms for each token. Then plot the 99th percentile of the first token and of the gap between tokens against the budget.
+  - Keep a reserve of free pages when you start a request, and find the reserve with the fewest steps.
+  - Let one request ask for four answers to the same prompt, with shared pages.
+lessons: [continuous-batching, paged-and-prefix-caches, chunked-prefill, kv-cache-memory, latency-and-goodput, prefill-and-decode]

@@ -1,0 +1,210 @@
+id: move-a-live-partition
+track: systems
+title: Move a live partition and keep a way back
+minutes: 24
+depth: advanced
+summary: Move a workspace to a new shard while edits continue, prove that both copies agree and return safely after the first new write.
+requires: [partition-and-hot-keys, consistency-across-services]
+outcomes:
+  - Compute copy time, log retention and the spare rate needed for replay.
+  - Protect concurrent edits and deletes from a late backfill.
+  - Switch the writer once and prove when it is safe to switch back.
+sections:
+  - title: An edit disappears during the copy
+    text: |
+      A drawing service keeps all documents for one workspace on shard A. A large workspace now uses 480 GB and sends 4,000 edits/s at peak. Move it to B. Old clients send a title and a folder path. New clients send a title and a folder ID. Both must work during the move. A save must survive a lost reply. The team can pause writes for at most 2 s at the switch.
+
+      The first design uses double writes. It sends every edit to A and B. A backfill copies older rows while edits continue. At 0 ms the copier reads document 83 at version 6 on A. At 5 ms a writer saves version 7 on both shards. At 9 ms the copier puts version 6 on B. Both writes succeeded. A user on B now sees the old title.
+
+      Add a version check and try a delete. At 10 ms the writer deletes 83 from both stores. At 15 ms a delayed copy finds no row on B and inserts version 6. Keep a deletion record with version 8 so B can reject the copy. A crash between the two live writes still leaves one store behind. No choice of write order covers every crash.
+  - title: Keep one writer while both versions serve
+    text: |
+      Route old and new clients through one adapter. For this move, keep a stable mapping from each allowed folder path to its ID. Freeze path reuse and reject ambiguous moves. Preserve the old representation for the return path. Test that an old client changing only the title keeps the folder ID. Delay support for two folders with the same path until the old format can retire.
+
+      Give A exclusive write access at epoch 41. An epoch is a generation number that the store checks on each write. In the same transaction as the edit, record its operation key, result and a complete change record. The record contains document ID, version, folder mapping revision and either full new state or a deletion marker. Include the stored operation result in the copy. Otherwise an edit that lost its reply before the switch can run twice on B.
+
+      Obtain a consistent snapshot and its matching commit log position from the source. Start retention at that position before copying any page. This log of committed changes supplies the live part of the move. A timestamp from the copier can miss a transaction that started earlier and committed later. Read snapshot pages by stable key. Store the last completed range after its destination commit. If a worker stops after commit, it can repeat that page from the same snapshot. If the snapshot or the required log has expired, restart with a new matched pair in a clean target. A new snapshot can omit a row that an earlier page copied before deletion.
+  - title: Budget for traffic that arrives during the move
+    text: |
+      Assume a 120 MB/s copy limit after reserving bandwidth for live traffic. Decimal 480 GB takes 480,000 / 120 = 4,000 s, or 66 minutes 40 seconds. At 4,000 changes/s with 1,500 bytes per change, the log grows at 6 MB/s. If replay waits for the snapshot, it starts 24 GB behind.
+
+      B can apply 18 MB/s of change data. New edits use 6 MB/s. The queue shrinks at 12 MB/s, so replay needs 2,000 s. The full move takes at least 100 minutes before checks. A log that expires records after 60 minutes loses the first changes before replay starts. Allow for stalls. At the end of the copy, a 10-minute delay adds 3.6 GB. Check the oldest available position on restart. If the database retains a shared log, size that disk for writes from all workspaces.
+
+      At USD 0.03 per GB transferred, the snapshot plus 6,000 s of edits costs (480 + 36) times 0.03 = USD 15.48. Three additional copies of 480 GB at USD 0.12 per GB-month cost USD 5.76 per day in a 30-day month. Include indexes and temporary files when checking free space.
+
+      Limit copy traffic by live save latency. If p99 exceeds 250 ms, halve the copy rate and recalculate retention. A slower copy can fill the log disk on A.
+  - title: Compare the same point in history
+    text: |
+      B inserts a missing row. It replaces an existing row only if the incoming source version is newer. A repeated version must have identical contents. A different payload at the same version stops the move. A delta such as "add 3 shapes" needs consecutive versions or a fresh full row. Skipping version 7 because 8 arrived first can lose shapes.
+
+      Track the highest contiguous commit position applied on B. If 102 finishes before 101, the safe position stays at 100. A position alone does not hide later writes. Stage results that finish out of order. Publish whole transactions in order so a reader never sees the effects of 102 without 101. Keep a separate record of processed operation keys even if an old row image loses the version check.
+
+      After the last snapshot page commits, pause publication on B. Take a fresh source snapshot at position P. Publish through P on B and hold later changes. Compare counts and checksums of sorted, normalized records by range. Include deletion markers and retry results. Inspect differing rows. Equal counts alone can hide a missing row and an extra one. Retain the stream while checking, then resume it.
+
+      For a shadow read, send a copy of a real query to B and return only the answer from A. Compare the answers at equal versions. Then serve 1 percent of eligible reads from B. If a reader saved document 83 at version 42, require at least version 42 for that document. A folder listing needs the entire commit. Wait for its log position or read A. Serve access checks from the current authority throughout the move. Watch for missing folders and changed pagination as well as slower reads.
+  - title: Fence the old writer and time the return
+    text: |
+      Stop new writes for this workspace. At A, take an exclusive ownership lock that conflicts with each edit transaction's shared ownership lock. Let earlier edits finish. Persist a fence that rejects epoch 41 even on stale routes. Record the final commit position F. Wait for B to apply through F with no gaps. Compare changes continuously after P so only a small final range remains. Verify through F. Close B to delayed copy jobs and start reverse capture before B accepts its first write. Use a conditional update on one strongly consistent owner record. Grant B epoch 42 only if the record still names this transfer and A has installed the fence. A stale client refreshes its route and repeats its original key.
+
+      Suppose the fence and drain take 400 ms, the final checks take 300 ms and routing takes 300 ms. Only 1 s remains for replay. At 18 MB/s after the fence, a 27 MB gap needs 1.5 s. If the current gap already exceeds the limit, postpone the switch. Check again after the drain. If time runs short, cancel the move on the same record. Reopen A at a fresh epoch only if cancellation wins. If the grant reply is lost, read the owner record. If its state is unknown, keep writes paused even past 2 s. A timeout cannot revoke a grant.
+
+      After B writes, returning requires another move. Replay B's changes into fenced A through a restricted path that accepts only this transfer and generation. Exclude replicated changes from reverse publication. Fence B, drain to its last position, verify and grant A epoch 43. I would pay for a day of reverse replication while old clients remain common. If the team needs duplicate paths today, first retire or upgrade incompatible clients and give up the return to A. A cannot represent those folders. Any later repair must preserve B as the source of truth.
+worked:
+  problem: |
+    Copy 900 GB at 150 MB/s. Edits arrive at 8 MB/s. Replay starts after the copy at 20 MB/s. A review then stops replay for 15 minutes. Find the total time through the second catch-up. Can a 40 GB log hold the first backlog?
+  steps:
+    - Copy time is 900,000 / 150 = 6,000 s. The first backlog reaches 6,000 times 8 = 48,000 MB.
+    - The 40 GB log fills at 40,000 / 8 = 5,000 s. Increase it beyond 48 GB or start replay during the copy.
+    - With enough space the net rate is 20 - 8 = 12 MB/s. First catch-up takes 48,000 / 12 = 4,000 s.
+    - The pause adds 900 times 8 = 7,200 MB. Second catch-up takes 7,200 / 12 = 600 s.
+    - Total time is 6,000 + 4,000 + 900 + 600 = 11,500 s.
+  answer: The move needs at least 3 hours 11 minutes 40 seconds with a larger log. The original log can lose the first required change 1,000 s before the copy ends.
+exercise:
+  prompt: |
+    B owns epoch 42. A has received B positions 501, 503 and 504 after a complete copy through 500. An operator proposes to return to A because 504 is the latest entry. A retry for the edit at 502 is already waiting. Give the return sequence.
+  hint: Establish both a complete prefix and a fixed upper bound on the changes to copy.
+  solution: |
+    The safe position is 501. Recover 502 with its operation key, apply any dependent changes in order and verify through 504. If 502 is gone, restore a consistent copy before returning.
+
+    Stop new writes and fence B. It may have accepted more edits during repair. Record its final position, replay through it and compare the changed rows and request results. Only then grant A the next epoch. The waiting retry must reuse the saved result for 502. If a check fails, keep A fenced until it passes.
+questions:
+  - id: tail
+    kind: number
+    prompt: Copy 360 decimal GB at 90 MB/s. Edits arrive at 5 MB/s. After the copy, replay runs at 15 MB/s while edits continue. How many seconds does replay alone need?
+    answer: 2000
+    unit: s
+    tolerance: 0.001
+    check: 360000 / 90 * 5 / (15 - 5)
+    difficulty: 2
+    why: The copy leaves 20,000 MB. Only 10 MB/s reduce that backlog. Dividing by 15 assumes writes already stopped.
+  - id: fence-budget
+    kind: number
+    figure:
+      kind: blocks
+      max: 48
+      step: 1
+    prompt: "A pause can last 1.8 s. Fencing takes 350 ms and routing plus checks take 450 ms. At 24 MB/s, how many MB can you replay in the time left?"
+    answer: 24
+    unit: MB
+    tolerance: 0.001
+    check: (1.8 - 0.35 - 0.45) * 24
+    difficulty: 2
+    why: One second remains. After the fence there are no new edits to subtract from the replay rate.
+  - id: copy-throttle
+    kind: number
+    prompt: A 600 GB snapshot copies at 100 MB/s for 40 minutes. The operator then cuts the rate to 50 MB/s. Changes arrive at 6 MB/s throughout. Replay waits for the whole copy. How many decimal GB of changes must the log hold at that point?
+    answer: 57.6
+    unit: GB
+    tolerance: 0.001
+    check: (40 * 60 + (600000 - 100 * 40 * 60) / 50) * 6 / 1000
+    difficulty: 3
+    why: The first 2,400 s move 240 GB. The remaining 360 GB need 7,200 s. The log grows for 9,600 s. Using the lower rate for the entire snapshot would overstate the requirement.
+  - id: old-delete
+    kind: choice
+    prompt: A delayed snapshot row at version 12 arrives after a delete at 14. B no longer has a live row. What keeps the document gone during replay?
+    choices:
+      - Insert only when no live row exists
+      - Choose the last record to arrive at the destination
+      - Compare the copier's wall clock against the last edit time
+      - Retain the version 14 deletion marker
+    answer: 3
+    difficulty: 2
+    why: The marker preserves the newer decision. An absence test cannot distinguish a deleted row from one that never arrived.
+  - id: stale-route
+    kind: choice
+    prompt: A client cached the old shard address for 10 minutes. Which control still prevents its write after the switch?
+    choices:
+      - Reject the old epoch at the source store
+      - Publish the new address twice to every router
+      - Lower the cache lifetime for all future lookups
+      - Wait for the target to report zero replication lag
+    answer: 0
+    difficulty: 3
+    why: The store checks authority inside the write transaction. A route update can miss an old client. Zero lag says nothing about a later write to A.
+  - id: true-check
+    kind: multi
+    prompt: Which findings block a planned switch that must preserve all edits and retry results?
+    choices:
+      - A range has equal counts but different normalized contents at the same position
+      - A shadow read ran before the matching source edit reached B and then matched on replay
+      - One source operation key is absent from the target at the final fence
+      - A source commit below the reported maximum is still missing
+    answers: [0, 2, 3]
+    difficulty: 3
+    why: Content, retry results and a gap-free log all matter. A read at an earlier version can differ temporarily without showing a copy error.
+  - id: switch
+    kind: order
+    prompt: Order a switch after the initial comparison. The source emits a final marker only after fencing. Reverse capture starts from the verified target state.
+    items:
+      - Fence A and wait for its active edits to finish
+      - Read the final source marker
+      - Apply the stream on B through that marker
+      - Verify the final changes and retry records
+      - Start reverse capture from that state
+      - Grant B the new epoch and admit edits
+    difficulty: 3
+    why: A marker taken before the fence can omit a late edit. Starting reverse capture after admission can miss the first write needed for a return.
+  - id: incompatible
+    kind: choice
+    prompt: B now stores two folders with the same path. A requires unique paths. Reverse replay stops. Which response preserves all new data immediately?
+    choices:
+      - Reopen A and merge the folders that share a path
+      - Keep B as writer until A can store both folders without loss
+      - Reopen A from its last snapshot and replay only unique paths
+      - Give A the next epoch and retry the rejected rows later
+    answer: 1
+    difficulty: 3
+    why: A cannot yet represent the current state. A fresh epoch controls future writes. It cannot restore data dropped by a conversion.
+  - id: missing-grant
+    kind: choice
+    prompt: A is fenced. The request to grant B epoch 42 timed out. No edits on B are visible from A. The 2 s pause is almost over. What is safe?
+    choices:
+      - Reopen A because reverse replay has shown no edits
+      - Let A accept retries while B handles new operations
+      - Resolve the grant at the owner record or stay paused
+      - Grant A epoch 43 without checking B's last commit
+    answer: 2
+    difficulty: 3
+    why: B may have committed its first edit before reverse replay began to deliver it. A higher epoch cannot copy that edit. Resume A directly only after proving that the grant failed and cannot succeed later.
+cards:
+  - id: start-point
+    kind: basic
+    front: What must accompany the source snapshot?
+    back: Its matching commit log position and retained changes after that point.
+  - id: net
+    kind: basic
+    front: When does live replay catch up?
+    back: Its sustained apply rate must exceed the new change rate.
+  - id: delete
+    kind: basic
+    front: Why keep a version on a deleted record?
+    back: It rejects an older image that arrives late.
+  - id: prefix
+    kind: basic
+    front: Which applied log position is safe to advertise?
+    back: The highest position with every required earlier commit complete.
+  - id: fence
+    kind: basic
+    front: What does a write fence prevent?
+    back: The previous owner accepting another edit after it gives up authority.
+  - id: return
+    kind: basic
+    front: What changes after the first write on the new owner?
+    back: A return must carry new commits and retry results back before the old owner can serve.
+interview:
+  - id: shorten-move
+    level: staff
+    prompt: A snapshot needs 5 hours. The log holds 3 hours at 6 MB/s. Replay handles 10 MB/s while the snapshot runs. Would you buy more space or replay while copying?
+    strong:
+      - Finds 108 GB of changes and only 64.8 GB of space. A 1-hour stall leaves 21.6 GB. Live replay at a net 4 MB/s needs 90 minutes to recover.
+      - Explains version checks for rows, deletes and repeated operations.
+      - Compares the price of capacity with the cost of merging changes before a range is complete.
+      - Stops the move on missing positions or a breached live latency limit.
+    weak:
+      - Assumes the latest observed position proves a complete copy.
+      - Switches routing back without checking writes on the new owner.
+    followUps:
+      - How would you handle a transaction that edits two ranges?
+      - When could you delete the old copy?
+related:
+  levels: [store-12, store-24, flow-10, quorum-22, watch-14]

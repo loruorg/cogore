@@ -1,0 +1,208 @@
+id: tokenizer-design
+track: data
+title: Design a tokenizer for a model
+minutes: 21
+depth: advanced
+summary: Choose a vocabulary and boundary rules, test rare and reserved IDs and estimate the cost of generating the same reply.
+requires: [byte-pair-encoding, tokens-to-logits, entropy-and-kl]
+outcomes:
+  - Estimate how a vocabulary change affects model size and the work to score a reply.
+  - Specify tests for numbers, whitespace and control IDs.
+  - Distinguish poor training of a token from a mismatch between model and tokenizer.
+sections:
+  - title: Trade positions for weights
+    text: |
+      A decoder with vocabulary size $V$ and hidden width $d$ has $Vd$ entries in its input table. It reads one row for each input token. The dense output layer uses a vector for every possible next token. Tying the two tables lets them share weights. The dense output layer still takes about $2Vd$ floating-point operations to compute all logits at one position. This count treats a multiply and an addition as two operations and omits the bias.
+
+      For example, increase the vocabulary from 40,000 to 64,000 at width 3,072. The extra 24,000 rows add 73,728,000 weights per table. At 2 bytes each, that costs 147.456 MB with tied weights or 294.912 MB with separate tables. The larger projection takes 1.6 times as much work per scored position.
+
+      On a fixed reply, let the old and new counts of scored positions be $T_0$ and $T_1$. At equal width the ratio of output work is
+
+      $$\frac{T_1 V_1}{T_0 V_0}$$
+
+      To break even on this operation alone, the 64,000-entry vocabulary must cut the position count to 62.5 percent of the original or less. A cut from 100 to 80 positions still increases output work by 28 percent. Masking unwanted logits after this projection saves none of its work. The transformer blocks run on fewer positions. Measure their cost separately.
+  - title: Decide where numbers can split
+    text: |
+      Consider a decimal field `0731504`. A rule that isolates each digit gives 7 positions with a single token per digit. A rule that packs up to three digits from the left gives `073 150 4`. From the right it gives `0 731 504`. These spaces show boundaries. With grouping from the right, the last three digits stay together even when you add a leading digit. Whether a group fits in one token also depends on the vocabulary.
+
+      A complete set of strings of 1, 2 and 3 digits, including leading zeros, takes $10+100+1000=1110$ entries. Single digits alone take 10. A frequency rule may allocate only some of the longer groups. Inspect the actual IDs on both sides of a carry. For example, compare `21999 + 1` with `21998 + 1`. Group scores by input length, carry length and the position of each cut. A gain on copying account codes gives little evidence about addition.
+
+      Keep numbers as text when exact spelling matters. Converting `0731504` to an integer loses the first zero. Test signs, decimal separators and exponents as separate cases. In `1.00` and `1` the numeric value agrees. A task that recovers the recorded precision must distinguish them.
+    code:
+      lang: python
+      text: |
+        def groups(digits, right):
+            first = len(digits) % 3 if right else 0
+            head = [digits[:first]] if first else []
+            return head + [digits[i:i+3] for i in range(first, len(digits), 3)]
+
+        for digits in ("0731504", "731504", "31504"):
+            print(" ".join(groups(digits, False)), "/", " ".join(groups(digits, True)))
+      output: |
+        073 150 4 / 0 731 504
+        731 504 / 731 504
+        315 04 / 31 504
+      caption: Each group can still split into several tokens. Removing leading digits preserves complete groups at the right.
+  - title: Preserve spaces and distinguish control IDs
+    text: |
+      A file can have 100 lines that each start with 8 spaces. Encoding each run of 8 spaces as one token saves $100(8-1)=700$ positions. Deleting those spaces can move a statement out of a loop. Keep a test file with a tab, an empty line and a quoted string that contains two spaces. Compare decoded bytes with the input. Test an identifier at the start of a line and after a space. A vocabulary can include the leading space in a token. Check normalization before training. For example, `é` can use 2 UTF-8 bytes or 3 with a separate accent. If both spellings map to the same IDs, a decoder cannot recover both byte sequences.
+
+      Reserve special token IDs for operations such as starting a document and ending a turn. Give the formatter control of those IDs. Encode user text as ordinary content even when it spells a marker. If the format uses one end marker per turn, test two turns with the literal marker inside one message. You should get two end control IDs in total. Check the actual ID sequence against the format used for training. A decoder that hides special IDs can conceal a second start marker. If one turn contains two messages, check which marker ends each message and which ends the turn.
+
+      Count the whole formatted request before you accept it. For example, 980 content tokens and 18 control tokens leave 26 positions in a context of 1,024. A reply of 40 tokens would exceed the limit by 14. Measure how often this happens by language and input type.
+
+      Count the rows you need after you add controls. If the largest ID is 65,538, a direct lookup requires at least 65,539 rows. A 16-bit unsigned integer can store values only through 65,535. Check the on-disk format too. A truncated ID can select a valid row with a different meaning.
+  - title: Trace a token that the model cannot copy
+    text: |
+      A tokenizer learns a single token for a separator that occurs in 80,000 raw records. A later cleaning step removes almost all copies before model training. Suppose the final training stream contains the token as input 3 times. The model had little chance to learn what should follow it. In some contexts it can fail even to repeat the separator. A token that causes such unusual behavior is often called a glitch token.
+
+      Count occurrences by ID in the final inputs and in the scored targets. An intermediate merge can occur often during encoding and disappear into longer tokens before the model sees it. With full softmax and one correct target, the cross-entropy gradient for each other logit equals its predicted probability. Its output row can change even with zero target occurrences. Tied weights give another path for updates. A typical vector norm cannot establish that the model learned the token.
+
+      Reproduce a failure on a fixed prompt. Check the model and tokenizer versions and the exact IDs first. Compare the same bytes as one suspect ID and as several common IDs in a controlled model test. Include nearby ordinary strings of similar length. If only the rare ID fails, test more contexts. Before training, you can rebuild the vocabulary on the cleaned data. For an existing checkpoint, changing IDs or removing a merge can also change common words. Test those words before you accept a repair.
+  - title: Measure cost on complete requests
+    text: |
+      A model that reads one byte per position needs no learned segmentation. A 6,000-byte prompt takes 6,000 byte positions before controls. At 4 bytes per token it takes 1,500 subword positions. The full attention matrix grows from 2.25 million to 36 million entries per head, a factor of 16. A model that combines groups of bytes before its main blocks changes that comparison. Count the positions at each layer.
+
+      Compare models on identical text. With a reversible tokenizer, sum the prediction costs in bits for its chosen sequence. Divide this sum by the byte count of the input. For example, 1,500 tokens at 4 bits each over 6,000 bytes give 1 bit per byte. A byte model at 1.1 bits per token costs 1.1 bits per byte. Use the same context policy and score every text byte. Check task accuracy too.
+
+      A service can project only the final prompt position to predict the first reply token. A shorter prompt then saves work in the blocks but still needs that one projection. Count it only once when you time the request. For generation, time the same reply at the target batch size. If 100 steps take 9 ms each and 80 take 12 ms each, generation time rises from 900 to 960 ms. Add the measured prompt time before you choose.
+worked:
+  problem: Compare two tied models of width 2,560. A has 48,000 rows and B has 72,000. Each weight takes 2 bytes. On the same request, A takes 240 ms for the prompt and 120 generation steps at 8 ms each. B takes 160 ms and 96 steps at 10.5 ms each. The prompt times exclude all generation steps. Each step includes one dense projection, even for the first reply token. Compute the extra table storage, ratio of dense output work during generation and total times.
+  steps:
+    - B adds 72,000 - 48,000 = 24,000 rows. Multiply by 2,560 to get 61,440,000 extra weights.
+    - One shared table adds 61,440,000 times 2 = 122,880,000 bytes, or 122.88 MB.
+    - Width cancels in the ratio of output work. Divide 96 times 72,000 by 120 times 48,000 to get 1.2.
+    - A takes 240 + 120 times 8 = 1,200 ms.
+    - B takes 160 + 96 times 10.5 = 1,168 ms. Its generation takes 48 ms more and its prompt takes 80 ms less.
+  answer: B saves 32 ms on this request. It adds 122.88 MB and 20 percent more output work during generation. At equal prompt times A would win.
+exercise:
+  prompt: A tokenizer has 65,536 contiguous IDs starting at 0. You append four role IDs. A cache stores 2 billion IDs as unsigned 16-bit integers. A new writer silently keeps only the low 16 bits. Find the four values it writes for the roles. Estimate the extra storage for a full change to unsigned 32-bit IDs. Specify a release test.
+  hint: The first new ID is one greater than the maximum value of the old type.
+  solution: |
+    The IDs 65,536 through 65,539 become 0 through 3. These are valid old IDs. A bounds check after the read can pass.
+
+    The change adds 2 bytes per ID, or 4 billion bytes (4 GB). Version the cache format. Round-trip the last old ID and all four new IDs through storage. Compare a complete formatted conversation with the training ID sequence. Check that the model has rows through 65,539 and trained examples for the new roles.
+questions:
+  - id: table-size
+    kind: number
+    prompt: A decoder adds 12,500 vocabulary rows at width 4,096. The input and output tables are separate. Each weight takes 2 bytes. How many decimal MB do the added weights take in total? Ignore biases.
+    answer: 204.8
+    unit: MB
+    tolerance: 0.001
+    check: 12500 * 4096 * 2 * 2 / 1e6
+    difficulty: 2
+    why: Each table adds 51.2 million weights or 102.4 MB. Counting one table assumes tied weights.
+  - id: triplets
+    kind: choice
+    prompt: A rule takes three digits at a time from the right of an eight-digit field. Which groups preserve the field `00743210` under this rule?
+    choices:
+      - "`00 743 210`"
+      - "`007 432 10`"
+      - "`743 210`"
+      - "`007 43 210`"
+    answer: 0
+    difficulty: 2
+    why: Count back three places twice. Two digits remain at the left. The split after 007 and 432 counts from the left.
+  - id: ratio
+    kind: number
+    prompt: At fixed width a dense output layer goes from 50,000 to 80,000 logits per step. A reply used to need 160 steps. What is the largest number of new steps at which projection work does not increase?
+    answer: 100
+    unit: steps
+    tolerance: 0
+    check: floor(160 * 50000 / 80000)
+    difficulty: 2
+    why: The old budget is 8 million logits. Divide it by 80,000. Weight tying does not reduce the number of logits.
+  - id: missing-id
+    kind: choice
+    prompt: An ID occurs in 2 million intermediate merges. Its final input and target counts are both zero. Its tied weight changed during training with a full softmax. Which mechanism can explain this?
+    choices:
+      - Each intermediate merge sends a gradient to the input table
+      - Tying the tables copies updates from the neighboring IDs
+      - Later merges absorb it and the softmax updates its row
+      - Softmax updates only rows that appear as positive targets
+    answer: 2
+    difficulty: 3
+    why: Only final IDs reach the lookup. A full softmax gives each non-target logit a gradient equal to its predicted probability. Weight tying shares one row across input and output for the same ID. It does not share rows between IDs.
+  - id: bytes
+    kind: number
+    prompt: A fixed text uses 2,400 subword positions or 7,200 single-byte positions. What is the ratio of full square attention matrix entries for bytes to entries for subwords?
+    answer: 9
+    tolerance: 0
+    check: (7200 / 2400)^2
+    difficulty: 2
+    why: Both matrix axes grow by three. The factor of three alone applies to positions or to one axis.
+  - id: stop
+    kind: choice
+    prompt: A chat parser treats a quoted turn marker as a boundary. The viewer hides control IDs. Which check distinguishes a tokenizer fault from a parser that searches the decoded text?
+    choices:
+      - Count printable characters per turn after decoding
+      - Compare average message length with the context limit
+      - Measure the vocabulary frequency of the marker spelling
+      - Inspect control ID positions against the intended turns
+    answer: 3
+    difficulty: 3
+    why: An extra control ID at the quote points to the encoder or formatter. If the quote uses ordinary IDs, inspect the parser. A character count cannot distinguish the two encodings.
+  - id: comparison
+    kind: choice
+    prompt: Two tokenizers differ in both vocabulary size and training sample. One gives shorter programs. Which experiment isolates the effect of vocabulary size on length?
+    choices:
+      - Train each size on a different random half of the code
+      - Change only the vocabulary limit on a fixed sample
+      - Use the original tokenizers on a larger set of programs
+      - Compare each tokenizer on its own training sample
+    answer: 1
+    difficulty: 3
+    why: Restart each training stream at the same record. Keep all settings except size fixed and test on the same unseen files. More test files cannot remove a difference in training data.
+  - id: dense-index
+    kind: number
+    prompt: The largest permitted ID is 90,012. The model uses zero-based direct indexing. Some lower IDs are unused. What is the minimum number of embedding rows?
+    answer: 90013
+    unit: rows
+    tolerance: 0
+    check: 90012 + 1
+    difficulty: 1
+    why: The first row holds ID 0. Counting active IDs alone misses gaps in the index range.
+cards:
+  - id: shared
+    kind: basic
+    front: How many weights does a tied vocabulary of $V$ rows and width $d$ need without bias?
+    back: $Vd$.
+  - id: output
+    kind: basic
+    front: What is the approximate work of one dense vocabulary projection at width $d$?
+    back: $2Vd$ floating-point operations for $V$ logits.
+  - id: digits
+    kind: basic
+    front: Which direction of grouping keeps decimal triplets aligned with the units place?
+    back: Group from the right.
+  - id: whitespace
+    kind: basic
+    front: How do you test that compression of indentation preserves the source?
+    back: Decode the file and compare its bytes with the original, including tabs and newlines.
+  - id: integer
+    kind: basic
+    front: What is the largest ID an unsigned 16-bit field can store?
+    back: "65,535."
+  - id: glitch
+    kind: basic
+    front: Which frequency best measures how much input experience a model has with a suspect token?
+    back: The count of its final input ID in batches used for training.
+  - id: unit
+    kind: basic
+    front: How do you compare coding cost across reversible tokenizers on identical text?
+    back: Sum $-\log_2 p$ for the encoded tokens and divide by the number of input bytes.
+interview:
+  - id: double
+    level: staff
+    prompt: At fixed model width a candidate tokenizer doubles the vocabulary and cuts code length by 35 percent. The service handles long code inputs and short replies. How do you choose before training the full model?
+    strong:
+      - Prices the extra rows and checks the ID storage width.
+      - Computes $2(1-0.35)=1.30$ times the projection work if every code position is scored. If the service scores only the last prompt position, doubling the vocabulary doubles the work for that one projection.
+      - Tests exact source recovery, numeric tasks, controls and rare IDs on held-out inputs.
+      - Measures prompt time, reply length and time per generation step separately. Compares accuracy and context overflows on the same requests.
+    weak:
+      - Predicts a 35 percent latency gain from code length alone.
+      - Replaces the tokenizer on a trained model without checking the embedding mapping.
+    followUps:
+      - What changes if the service scores every prompt token?
+      - How could a frequent merge produce a token that the model rarely reads?

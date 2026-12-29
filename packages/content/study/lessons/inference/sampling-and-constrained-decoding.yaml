@@ -1,0 +1,239 @@
+id: sampling-and-constrained-decoding
+track: inference
+title: Sampling and constrained decoding
+minutes: 18
+depth: core
+summary: Turn scores into a token with temperature, cut-offs, penalties and grammar masks, and know what makes the result repeatable.
+requires: [tokens-to-logits, floating-point-math]
+outcomes:
+  - Compute the kept tokens and new probabilities for top-k, top-p and min-p.
+  - Build a grammar mask and name the errors that it cannot prevent.
+  - Explain why temperature 0 still gives different answers, and which log-probability to store.
+sections:
+  - title: Temperature changes the odds
+    text: |
+      The model gives one score $z_v$ for each token. Temperature divides the scores before the softmax:
+
+      $$p_v = \frac{e^{z_v/T}}{\sum_u e^{z_u/T}}$$
+
+      The ratio of two tokens becomes $e^{(z_a - z_b)/T}$, so temperature raises the old ratio to the power $1/T$. A token that was 4 times more likely is 16 times more likely at $T = 0.5$ and 2 times at $T = 2$. As $T$ approaches 0, the probability of a unique highest score approaches 1. Engines treat 0 as a separate greedy path, because a division by zero gives no answer.
+
+      Suppose a vocabulary of 128,000 has 100,000 tokens that make no sense here. If each one has a probability of $10^{-7}$, together they hold 1 percent. A bad token every 100 steps is enough to ruin an answer of 1,000 tokens. At $T = 1.5$ the tail can grow quickly. A cut-off limits this risk.
+  - title: Three ways to cut the tail
+    text: |
+      Take probabilities 0.50, 0.25, 0.12, 0.08, 0.03 and 0.02.
+
+      - Top-k keeps the $k$ best tokens. With $k = 3$ it keeps 0.50, 0.25 and 0.12. It ignores the shape: $k = 50$ is too wide when the model is sure and too narrow when 500 names fit.
+      - Top-p keeps the smallest set with a sum of at least $p$. With $p = 0.9$ the sums are 0.50, 0.75, 0.87 and 0.95, so it keeps 4 tokens.
+      - Min-p keeps each token with at least a share of the best probability. With min-p 0.1 the limit is $0.1 \times 0.50 = 0.05$, so it also keeps 4. The limit moves with the confidence of the model.
+
+      After top-p or min-p here, divide by the kept sum. The first token now has $0.50 / 0.95 = 0.526$.
+
+      The order of operations matters. If temperature comes first, $T = 1.5$ flattens the distribution and top-p then keeps more tokens. If the cut comes first, the set is fixed by the original model. Libraries differ, so two servers with equal settings can give different text. Write the order in your API contract.
+
+      Good defaults depend on the task. Follow the settings that the model was tuned with, or test several temperatures, for example 0.6 and 1.0. Greedy decoding of a model that was trained with sampling can loop.
+    lab: sampler
+  - title: Penalties are a blunt tool
+    text: |
+      A presence penalty subtracts a constant from the score of each token that already appeared. A frequency penalty subtracts a constant times the count. A repetition penalty $r > 1$ divides positive scores by $r$ and multiplies negative scores by $r$.
+
+      All of them see tokens and no meaning. In code, the tokens for a line break, a bracket and a variable name must repeat. A frequency penalty of 0.5 on a token that appeared 20 times takes 10 from its score, which divides its odds against an unchanged token by about 22,000 at temperature 1. The function then gets a new variable name in the middle.
+
+      The repetition penalty has another fault. Softmax does not change when you add a constant to all scores, but this penalty does, because it depends on the sign. Its effect depends on an offset with no meaning.
+
+      Use penalties for a known loop in short prose, with small values. For code, JSON and tool calls start with additive penalties at 0 and the repetition factor at 1. A model that loops at normal settings has a problem in its training, its chat template or its quantization.
+  - title: Masks that force a format
+    text: |
+      A tool call must be valid JSON for its schema. Constrained decoding compiles the schema to an automaton or a stack machine. At each step it finds the tokens that keep the text valid, sets all other scores to $-\infty$, and samples from the rest.
+
+      Token boundaries need not match grammar symbols. One token can hold `"},` and cross three rules. One implementation tests vocabulary entries at each state and stores a bit mask. For 128,000 tokens a mask is 16 KB. Measure compile time. Key the cache by schema, tokenizer and compiler settings. The time per step must be far below the model step, for example 50 µs for each sequence, or a batch of 200 loses 10 ms.
+
+      A mask can also save work. After `{"na` a schema may allow only `me": "`. Append such forced text without sampling and process it in one pass. Tokenize it again with care, because the model saw other token borders in training.
+
+      The mask raises the total probability of the legal tokens from 5 percent to 100 percent.
+
+      A correct mask guarantees syntax for completed outputs within its supported grammar. It does not make values true, it cannot repair an answer cut off by the token limit, and it changes the distribution. The method removes bad tokens one step at a time. It does not sample from the correct distribution over all valid answers. If the model wants to write "I do not know" and the schema has only a number, you get a confident number. Give the schema a way out, such as a null value, and let the model think in free text before the constrained part.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        def softmax(scores, temperature=1.0):
+            top = max(scores.values())
+            raw = {k: exp((s - top) / temperature) for k, s in scores.items()}
+            total = sum(raw.values())
+            return {k: v / total for k, v in raw.items()}
+
+        def top_p(probs, limit):
+            kept, mass = {}, 0.0
+            for token, p in sorted(probs.items(), key=lambda item: -item[1]):
+                kept[token] = p
+                mass += p
+                if mass >= limit:
+                    break
+            return {k: v / mass for k, v in kept.items()}
+
+        scores = {"Paris": 5.0, "Lyon": 3.5, "42": 2.0, "null": 1.0}
+        print({k: round(v, 3) for k, v in top_p(softmax(scores), 0.9).items()})
+        legal = {k: scores[k] for k in ("42", "null")}
+        print({k: round(v, 3) for k, v in softmax(legal).items()})
+        print(round(sum(softmax(scores)[k] for k in legal), 3))
+      output: |
+        {'Paris': 0.818, 'Lyon': 0.182}
+        {'42': 0.731, 'null': 0.269}
+        0.053
+  - title: Repeatable answers and stored log-probabilities
+    text: |
+      A fixed seed repeats the draws only with the same random stream and draw order. It does not repeat the scores. Floating-point sums depend on their order, and the kernels choose the order by batch size, piece size and GPU count. With other requests in the batch, a score can change in the last digits. When two tokens are almost equal, the winner flips, and from there the texts differ. So temperature 0 is not deterministic on a busy server.
+
+      To get equal results you need kernels that give the same value at every batch size, a fixed model version, fixed hardware and a random stream per request. The cost depends on the kernels and the workload. Replay the same requests with both modes. For example, a fall from 1,000 to 800 tokens/s costs 20 percent of throughput. Set a repeatability target for audits. For a chat product, test with many samples.
+
+      Say which log-probability you store. The raw one is $\ln$ softmax of the scores at $T = 1$. The sampling one includes temperature, cuts and masks. In the example above, the token with 0.50 has a raw value of $-0.693$ and a sampling value of $\ln 0.526 = -0.642$. An API user who measures confidence wants the raw one. A trainer that corrects for the sampling policy needs the probability that really drew the token. A wrong choice gives a silent bias.
+worked:
+  problem: |
+    Four tokens have scores A 4.0, B 3.0, C 2.0 and D 0.0. Use temperature 0.8, then min-p 0.15. Find the final probabilities. Then find the log-probability of B under the raw model and under the sampler.
+  steps:
+    - "Divide by 0.8: 5.0, 3.75, 2.5 and 0. Relative to A the weights are 1, $e^{-1.25} = 0.2865$, $e^{-2.5} = 0.0821$ and $e^{-5} = 0.0067$."
+    - "Min-p compares with the best token, so the limit is 0.15 in these relative weights. A and B stay. C and D go."
+    - "Normalize: $1 / 1.2865 = 0.777$ for A and $0.2865 / 1.2865 = 0.223$ for B."
+    - "Raw model at $T = 1$: the weights are 1, 0.3679, 0.1353 and 0.0183, with a sum of 1.5215. B has 0.2418."
+    - "Raw log-probability of B: $\\ln 0.2418 = -1.420$. Under the sampler: $\\ln 0.2227 = -1.502$."
+  answer: The sampler draws A with 0.777 and B with 0.223. For B the raw log-probability is -1.420 and the sampling one is -1.502. The difference of 0.08 nats per token adds up over a long answer.
+exercise:
+  prompt: |
+    A tool-calling service uses a JSON schema mask, temperature 0.7, a frequency penalty of 0.6 before temperature scaling and a limit of 512 output tokens. Users report three faults: argument lists where later items use strange synonyms for field values, 2 percent of outputs that do not parse, and dates that are valid but wrong. Give the cause of each fault and the change you make.
+  hint: Which of the faults can a mask prevent, and what does the penalty see in a list?
+  solution: |
+    The strange synonyms come from the frequency penalty. A value such as "active" repeats in each item, so its score falls by 0.6 each time, and after 10 items its odds against an unchanged token fall by a factor of $e^{6/0.7} \approx 5{,}279$. Set the penalty to zero for tool calls.
+
+    The outputs that do not parse are most likely cut at 512 tokens. A mask keeps each prefix valid and cannot close the JSON in time. Check the stop reason. Raise the limit, or shorten the schema, and return an error for a cut output.
+
+    The wrong dates are a content fault. The mask permits every valid date. Let the model reason before the call, allow null for unknown values, and validate the date against the conversation in code. Measure the share of correct arguments, because the parse rate says nothing about it.
+questions:
+  - id: ratio-at-temperature
+    kind: number
+    prompt: At temperature 1, token A is 9 times more likely than token B. How many times more likely is it at temperature 0.5?
+    answer: 81
+    unit: times
+    tolerance: 0.01
+    check: 9 ^ (1 / 0.5)
+    difficulty: 1
+    why: Temperature raises the ratio to the power $1/T = 2$, so it is 81. Multiplying the ratio by 2 gives 18, which is the wrong rule.
+  - id: top-p-share
+    kind: number
+    prompt: The probabilities are 0.45, 0.30, 0.10, 0.08, 0.04 and 0.03. You use top-p 0.8. What is the probability of the first token after the cut?
+    answer: 0.529
+    tolerance: 0.01
+    check: 0.45 / (0.45 + 0.30 + 0.10)
+    difficulty: 2
+    why: The sums are 0.45, 0.75 and 0.85. The set must reach at least 0.8, so three tokens stay, and $0.45 / 0.85 = 0.529$. With two tokens you get 0.6, but 0.75 does not reach the limit.
+  - id: frequency-odds
+    kind: number
+    prompt: A frequency penalty of 0.4 applies. A token has appeared 10 times. By what factor does the penalty divide its odds against an unchanged token at temperature 1?
+    answer: 54.6
+    unit: times
+    tolerance: 0.01
+    check: exp(0.4 * 10)
+    difficulty: 2
+    why: The score falls by $0.4 \times 10 = 4$, and $e^4 = 54.6$. In code this destroys tokens that must repeat.
+  - id: min-p-behavior
+    kind: choice
+    prompt: The model is very sure and gives its best token 0.96. Then it writes a name, and 50 tokens each have probability 0.02. How do the kept sets of top-k 50 and min-p 0.1 differ?
+    choices:
+      - Both keep the same tokens, because both depend on the rank
+      - Min-p keeps few tokens in the first case and many in the second, and top-k keeps 50 in both
+      - Top-k keeps few tokens in the first case and many in the second, and min-p keeps 10 percent in both
+      - Min-p keeps every token in the first case, because the limit is 0.1 for all
+    answer: 1
+    difficulty: 2
+    why: The min-p limit is 0.096 in the first case, so only the best token stays. It is 0.002 in the second, so many names stay. Top-k uses only ranks and always keeps 50.
+  - id: greedy-differs
+    kind: choice
+    prompt: The same prompt at temperature 0 gives two different answers on one server with one model version. What is the most likely reason?
+    choices:
+      - The random seed was not set for the greedy path
+      - The prefix cache returned the blocks of another prompt with an equal start
+      - The batch had other sizes, so rounding changed a near tie between two scores
+      - The softmax overflowed in 16-bit numbers
+    answer: 2
+    difficulty: 2
+    why: Greedy decoding uses no random numbers, so the seed has no effect. Different batch shapes change the order of floating-point sums. The last digits change, and one flipped token changes all that follows.
+  - id: mask-limits
+    kind: multi
+    prompt: A server uses a correct grammar mask for a JSON schema. Which faults can still happen?
+    choices:
+      - The output ends in the middle of an object because it reached the token limit
+      - A field has a valid type and a wrong value
+      - A string field gets a number without quotes
+      - A required field is missing from an object that the model closed
+    answers: [0, 1]
+    difficulty: 2
+    why: The mask permits only valid next tokens, so a wrong type or an early closing bracket cannot occur. It has no knowledge of the truth of a value, and it does not control the token limit.
+  - id: which-logprob
+    kind: choice
+    prompt: A reinforcement-learning trainer uses importance ratios between the new policy and the policy that sampled. The trainer needs support for all tokens. The server samples with temperature 0.8 and top-p 0.95 and returns raw log-probabilities. What do you do?
+    choices:
+      - Keep them, because temperature cancels in the ratio
+      - Multiply each returned value by 0.8 before the ratio, and ignore the cut at 0.95
+      - Drop tokens with a log-probability below -5
+      - Remove the cut and log actual sampling probabilities
+    answer: 3
+    difficulty: 3
+    why: The denominator needs the actual sampling probability. Recompute it or collect new samples. Temperature does not cancel, because each softmax has its own normalizer, and multiplying by 0.8 ignores the normalizer too. A cut gives zero probability to some tokens, so the simplest correct setup has no cut and one shared temperature.
+  - id: schema-way-out
+    kind: choice
+    prompt: "A schema forces the field `invoice_total` to be a number. On scans with no total, the model returns plausible numbers. The mask works as designed. What is the best change?"
+    choices:
+      - Permit null in the schema, and measure how often the model uses it correctly
+      - Lower the temperature to 0, so that the model stops inventing numbers on these scans
+      - Remove the mask and repair the JSON with a parser afterwards
+      - Lower min-p, so that more tokens stay in the set
+    answer: 0
+    difficulty: 3
+    why: The mask removed the honest answer, so the probability moved to numbers. Null gives that answer a legal form. Temperature 0 returns the most likely number, which is still invented. Without the mask you get broken JSON and the same problem in the consumer.
+cards:
+  - id: temperature-rule
+    kind: cloze
+    front: "Temperature $T$ raises the ratio of two token probabilities to the power {{$1/T$}}."
+  - id: top-p-rule
+    kind: basic
+    front: "Which tokens does top-p keep?"
+    back: "The smallest set of the most likely tokens with a sum of at least $p$. Then divide by the kept sum."
+  - id: min-p-rule
+    kind: cloze
+    front: "Min-p keeps tokens with a probability of at least {{min-p × the best probability}}."
+  - id: penalty-in-code
+    kind: basic
+    front: "Why disable frequency penalties for code and tool calls?"
+    back: "Brackets, names and values must repeat. At temperature 1 the odds against an unchanged token fall by a factor of $e^{\\text{penalty} \\times \\text{count}}$."
+  - id: mask-size
+    kind: cloze
+    front: "A grammar mask over 128,000 tokens needs {{16 KB}} for each state."
+  - id: mask-promise
+    kind: basic
+    front: "What does a grammar mask not guarantee?"
+    back: "True values, a complete output at the token limit, and samples from the right distribution over valid answers."
+  - id: greedy-noise
+    kind: basic
+    front: "Why can temperature 0 give different answers?"
+    back: "The batch changes the order of floating-point sums. A near tie flips one token, and the rest follows."
+  - id: two-logprobs
+    kind: basic
+    front: "Which two log-probabilities can a server return?"
+    back: "The raw one at temperature 1, and the one of the sampler after temperature, cuts and masks. Say which one you store."
+interview:
+  - id: json-quality
+    level: senior
+    prompt: After you turned on schema-constrained output, every response parses, but the task score fell by 3 points. Why, and what do you do?
+    strong:
+      - Explains that the mask acts on single steps and moves probability to legal but poor tokens.
+      - Looks at how much probability the mask removes at each step and finds where the model wanted something else.
+      - Tests whether changing the field order affects accuracy on the same examples.
+      - Suggests free text first and a constrained part after it, and a legal way to say "unknown".
+      - Checks that forced text is tokenized as in training.
+    weak:
+      - Says that constrained output cannot change quality.
+      - Lowers the temperature and hopes.
+    followUps:
+      - How would you turn the removed probability into a production alarm?
+      - The schema comes from the customer and has 5,000 states. What do you protect?

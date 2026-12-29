@@ -1,0 +1,236 @@
+id: linear-and-logistic-models
+track: ml
+title: Linear and logistic models
+minutes: 18
+depth: core
+summary: Fit a line and a log-odds model by hand, read coefficients safely and know when a linear model is the right product.
+requires: [learning-from-examples, gradients-and-jacobians, bayes-and-likelihood]
+outcomes:
+  - Choose between a direct solve and gradient steps from n, d and the condition number.
+  - Do one gradient step of logistic regression by hand.
+  - Turn a coefficient into an odds ratio, and correct the intercept after sampling negatives.
+sections:
+  - title: Least squares and its closed form
+    text: |
+      A linear model predicts $\hat y = Xw$, with $n$ rows and $d$ columns in $X$ (one column holds ones for the intercept). The mean squared error is lowest where the residual is orthogonal to every column. The inverse below requires full column rank.
+
+      $$X^\top (Xw - y) = 0 \quad\Rightarrow\quad w = (X^\top X)^{-1} X^\top y$$
+
+      To build $X^\top X$ costs about $n d^2$ multiplications (half if you use symmetry), and to solve it costs about $d^3/3$. With 1 million rows and 1,000 columns that is $10^{12}$ and $3 \cdot 10^8$, before the cost of reading the data. With 1 million columns the matrix alone needs 8 TB in 64-bit floats. Then you must iterate.
+
+      Do not compute the inverse. Solve the system, or use a QR or SVD routine on $X$. The matrix $X^\top X$ squares the condition number. If $X$ has a condition number of $10^5$, the normal equations have $10^{10}$, and 64-bit arithmetic keeps about 6 of its 16 digits. In 32-bit floats no accurate digits are guaranteed.
+  - title: Gradient steps and why scale matters
+    text: |
+      The gradient of $\frac{1}{2n}\lVert Xw-y\rVert^2$ is $\frac{1}{n} X^\top(Xw-y)$. One full step costs about $2nd$ multiplications. The curvature is $H = X^\top X / n$. A step size $\eta$ is stable only below $2/\lambda_{max}$, where $\lambda_{max}$ is the largest eigenvalue of $H$.
+
+      With $\eta = 1/\lambda_{max}$ the error in the flattest direction shrinks by $1 - 1/\kappa$ per step, where $\kappa = \lambda_{max}/\lambda_{min}$. At $\kappa = 1000$ a reduction by a factor of 1,000 needs about $1000 \cdot \ln 1000 = 6{,}900$ steps. At $\kappa = 10$ it needs about 66.
+
+      Different units can make $\kappa$ large. For example, income in dollars may have a variance near $10^9$ and age one near $10^2$. Subtract the mean and divide by the standard deviation of the training rows. Scaling can reduce the step count by a factor of 100. It does not repair two columns that carry almost the same information. A penalty does: adding $\lambda$ to every eigenvalue caps $\kappa$ at $(\lambda_{max}+\lambda)/\lambda$.
+  - title: Logistic regression predicts log odds
+    text: |
+      For a yes or no label, let the linear score be the log of the odds:
+
+      $$\ln \frac{p}{1-p} = w^\top x + b, \qquad p = \sigma(z) = \frac{1}{1+e^{-z}}$$
+
+      A score of 0 is 50 percent, 2.2 is 90 percent, 4.6 is 99 percent. The likelihood of independent labels gives cross-entropy, and its gradient has the same form as in least squares:
+
+      $$\nabla_w = \frac{1}{n} X^\top (p - y)$$
+
+      There is no closed form, because $p$ depends on $w$ through the sigmoid. The loss is convex, so any local minimum is global. Newton steps require a linear solve at each iteration. Check convergence on your data. L-BFGS or stochastic gradients handle larger $d$.
+
+      If a plane separates the classes perfectly, the likelihood has no maximum: a larger $w$ is always better, and the weights grow without end. A fit that does not converge, or a coefficient above 15 on a scaled feature, often means separation or a leak. A small L2 penalty gives a finite answer.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        rows = [(1, 0), (2, 1), (3, 1)]
+        w = b = 0.0
+
+        def p(x):
+            return 1 / (1 + exp(-(w * x + b)))
+
+        def loss():
+            return -sum(log(p(x) if y else 1 - p(x)) for x, y in rows) / 3
+
+        print(round(loss(), 4))
+        dw = sum((p(x) - y) * x for x, y in rows) / 3
+        db = sum(p(x) - y for x, y in rows) / 3
+        w, b = w - 0.6 * dw, b - 0.6 * db
+        print(round(w, 2), round(b, 2), round(loss(), 4))
+      output: |
+        0.6931
+        0.4 0.1 0.5187
+  - title: Read a coefficient with care
+    text: |
+      In a logistic model a coefficient $w_j$ multiplies the odds by $e^{w_j}$ for one unit of $x_j$, with the other features fixed. A weight of 0.7 doubles the odds. From a base of 2 percent the odds go from 0.0204 to 0.0411, so the probability becomes 3.9 percent. From a base of 50 percent it becomes 66.8 percent. The effect on the probability depends on where you start.
+
+      Three things make a reading wrong:
+
+      - Scale. A weight per dollar looks tiny next to a weight per year. Compare weights only after you scale the features.
+      - Correlation. Two copies of a feature can get weights 50 and -48 with a sum of 2. Predictions are fine, but each weight alone means nothing. For least squares with independent errors of equal variance, the variance of a weight grows by $1/(1-R^2)$, where $R^2$ says how well the other features predict this one. At $R^2 = 0.95$ that is a factor of 20.
+      - Cause. A hospital model can find that asthma lowers the risk of death, because asthma patients get intensive care sooner. The weight describes the data and says nothing about an intervention.
+  - title: Sampled negatives need a new intercept
+    text: |
+      Click and fraud data has far more negatives than positives. You can keep all positives and a uniform random fraction $r$ of the negatives. The odds in the sample are then $1/r$ times the true odds. Only the intercept is affected, when the log-odds model is right:
+
+      $$z_{true} = z_{sample} + \ln r$$
+
+      With $r = 0.01$, subtract 4.61. A probability of 50 percent in the sample corresponds to 0.99 percent in the population. The ranking does not change, so AUC does not show a missing correction. Any product that uses the probability, such as a bid of value times probability, is wrong by up to 100 times.
+
+      At $r = 0.1$ you save almost 90 percent of the training compute for rare positives, but check precision in rare segments.
+  - title: When to ship a linear model
+    text: |
+      A linear model with 1 million hashed features needs 4 MB in 32-bit floats. With 100 active features per row it needs 100 lookups and additions for binary inputs. It can learn online from a stream, a person can audit it, and it fails in ways that you can predict.
+
+      It cannot find interactions or curves that you did not give it. Test for them: fit boosted trees on the same columns. If the trees win by less than the noise of your test, keep the linear model. If they win by a lot, look at which interactions they use. One crossed feature often recovers a large part of the gap.
+
+      The other common use is a probe on top of a frozen network. With 768-dimensional embeddings and 2,000 labels, a linear probe uses about 1.54 million weights and gives a baseline. Beat it before you fine-tune anything. If the probe has 91 percent and fine-tuning has 92, the extra point costs a separate model deployment for every task.
+worked:
+  problem: |
+    Three rows have one feature: $x = 1, 2, 3$ with labels $0, 1, 1$. Start a logistic model at $w = 0, b = 0$. Do one gradient step with step size 0.6. Give the new parameters, the three probabilities and the mean loss before and after.
+  steps:
+    - "All scores are 0, so all probabilities are 0.5. The loss is $\\ln 2 = 0.693$."
+    - "The errors $p - y$ are 0.5, -0.5 and -0.5."
+    - "The slope gradient is $(0.5 \\cdot 1 - 0.5 \\cdot 2 - 0.5 \\cdot 3)/3 = -0.667$. The intercept gradient is $-0.5/3 = -0.167$."
+    - "The step gives $w = 0.6 \\cdot 0.667 = 0.4$ and $b = 0.6 \\cdot 0.167 = 0.1$."
+    - "The scores are 0.5, 0.9 and 1.3. The probabilities are 0.622, 0.711 and 0.786."
+    - "The losses are $-\\ln(1-0.622) = 0.974$, $-\\ln 0.711 = 0.341$ and $-\\ln 0.786 = 0.241$. The mean is 0.519."
+  answer: The parameters are w = 0.4 and b = 0.1. The loss falls from 0.693 to 0.519. The first row got worse, because the intercept and the slope both moved up. At the new scores the mean prediction exceeds 2/3, so the next step lowers the intercept.
+exercise:
+  prompt: |
+    You train a click model on all clicks and 2 percent of the non-clicks. The mean prediction in the sample is 0.33. The true click rate is about 1 percent. The auction bids value times probability. (a) What does the model predict on real traffic for a score of $z = 0$ after the correction? (b) What happens to spend if you forget it? (c) Which offline metric would have caught it?
+  hint: Work in odds. The sample multiplies the odds by 1 divided by the kept fraction.
+  solution: |
+    (a) The correction is $\ln 0.02 = -3.91$. The probability is $1/(1+e^{3.91}) = 0.0196$, so 1.96 percent. In odds: 1 to 1 in the sample becomes 0.02 to 1.
+
+    (b) Without the correction the bid uses 50 percent where 1.96 percent is right, about 25 times too much. For very small probabilities the factor approaches 50. Spend can rise. The change depends on clearing prices and budget caps.
+
+    (c) AUC does not see it, because the order is the same. Log loss on unsampled rows and the ratio of the sum of predictions to the sum of clicks both show it at once. That ratio should be near 1.0. Its exact value depends on the score distribution. Put this ratio in the release gate and in live monitoring for each traffic segment.
+questions:
+  - id: odds-to-probability
+    kind: number
+    prompt: A logistic model gives a base probability of 10 percent. A feature with weight 1.1 increases by one unit. What is the new probability, in percent?
+    answer: 25.0
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (1/9 * exp(1.1)) / (1 + 1/9 * exp(1.1))
+    difficulty: 2
+    why: The odds go from 1/9 = 0.111 to 0.111 x 3.004 = 0.334, which is 25.0 percent. If you multiply the probability by 3.0 you get 30 percent, which is an error that grows with the base rate.
+  - id: negative-sampling
+    kind: number
+    prompt: You keep all positives and 5 percent of the negatives. The uncorrected model says 40 percent. What is the corrected probability, in percent?
+    answer: 3.23
+    unit: "%"
+    tolerance: 0.02
+    check: 100 * (0.4 / 0.6 * 0.05) / (1 + 0.4 / 0.6 * 0.05)
+    difficulty: 2
+    why: The sample odds are 0.667. Times 0.05 they are 0.0333, which is 3.23 percent. Multiplying the probability by 0.05 gives 2.0 percent and is wrong, because sampling scales odds.
+  - id: one-step
+    kind: number
+    prompt: A logistic model with one weight and no intercept starts at w = 0. The rows are x = 2 with label 1 and x = -1 with label 0. What is w after one step on the mean loss with step size 1?
+    answer: 0.75
+    tolerance: 0.005
+    check: -((0.5 - 1) * 2 + (0.5 - 0) * (-1)) / 2
+    difficulty: 2
+    why: The errors are -0.5 and 0.5. The gradient is (-1.0 - 0.5)/2 = -0.75, so w moves to 0.75. Both rows push the weight up.
+  - id: solver-choice
+    kind: choice
+    prompt: You must fit least squares with 50 million rows and 300 columns that are already scaled. The matrix is well conditioned. You need a direct solution. Which plan is the simplest good one?
+    choices:
+      - Stochastic gradient descent, because 50 million rows do not fit a closed form
+      - Add up the 300 x 300 matrix in chunks, then solve the system once
+      - Take the explicit inverse of the 300 x 300 matrix and store it
+      - Sample 1 percent of the rows, because more rows cannot help
+    answer: 1
+    difficulty: 3
+    why: The matrix has only 90,000 entries and is a sum over rows, so one pass in chunks is enough. It costs about 4.5e12 multiplications. Gradient descent also works but adds a step size and many passes. The number of columns decides the method, and the rows only set the time of the pass.
+  - id: exploding-weights
+    kind: choice
+    prompt: A logistic fit with no penalty reports training accuracy of 100 percent, a loss near zero, and weights that still grow after 10,000 iterations. What is happening?
+    choices:
+      - The step size is too large, so the fit oscillates
+      - The loss has several local minima and the fit moves between them
+      - The classes are separable, so the loss has no finite minimum
+      - The features are not scaled, so the condition number is high
+    answer: 2
+    difficulty: 2
+    why: With perfect separation every larger multiple of the weights lowers the loss. Check for a leaking feature, then add a small L2 penalty. The loss is convex, so the story of several local minima cannot be true.
+  - id: unstable-coefficient
+    kind: choice
+    prompt: |
+      The weight of "page load time" changes from -0.8 to +0.5 when you retrain on the next month. Test loss is the same in both months. The feature "server time" has a correlation of 0.98 with it. What do you tell the team that wants to use the sign for a decision?
+    choices:
+      - Use the newer sign, because it has the most recent data
+      - Average both weights, because the mean of two fits is unbiased
+      - The model is broken, since a weight must be stable if the loss is stable
+      - The weights cannot be read alone, so run an experiment
+    answer: 3
+    difficulty: 3
+    why: In a least-squares fit with equal error variance, two features with correlation 0.98 inflate the variance of each weight about 25 times, even when the predictions stay stable. An average is still noisy and still not causal. To learn what load time does, change it in an experiment.
+  - id: condition-steps
+    kind: number
+    prompt: On a positive definite quadratic, gradient descent runs with step size $1/\lambda_{max}$ and a condition number of 200. About how many steps reduce the slowest error by a factor of 100? Use $\kappa \ln(100)$.
+    answer: 921
+    unit: steps
+    tolerance: 0.02
+    check: 200 * ln(100)
+    difficulty: 2
+    why: Each step multiplies the slowest error by $1 - 1/\kappa$, so you need about $\kappa \ln(100) = 921$ steps. Scaling the features often lowers the condition number, which helps more than any choice of step size.
+  - id: keep-the-linear
+    kind: choice
+    prompt: |
+      A linear model has an AUC of 0.812 and boosted trees have 0.815 on the same 20,000 rows. The paired standard error of the difference is 0.003. The service has a limit of 1 ms and the team must explain each decision. The linear model meets both requirements. A change needs evidence of a gain. What do you ship?
+    choices:
+      - The linear model, because the gain is within noise
+      - The trees, because any gain in AUC is worth having at this size
+      - An average of both, because an ensemble never loses
+      - Neither, until a neural network has been tested
+    answer: 0
+    difficulty: 3
+    why: The gain is one standard error, so it may be zero. The linear model is faster and easier to explain. Trees can also meet 1 ms, so the lack of a proven gain is the main reason. An ensemble has the cost of both.
+cards:
+  - id: normal-equations
+    kind: basic
+    front: What system does least squares solve?
+    back: "$X^\\top X w = X^\\top y$. The residual is orthogonal to every column."
+  - id: condition-squared
+    kind: basic
+    front: Why prefer QR or SVD on X to the normal equations?
+    back: The matrix of the normal equations has the square of the condition number of X, so you lose twice as many digits.
+  - id: logistic-gradient
+    kind: cloze
+    front: "The gradient of the mean logistic loss is {{$X^\\top(p - y)$}} divided by {{$n$}}."
+  - id: log-odds-anchors
+    kind: cloze
+    front: "A log odds of 0 is 50 percent, 2.2 is {{90}} percent and 4.6 is {{99}} percent."
+  - id: odds-ratio
+    kind: basic
+    front: What does a logistic weight of 0.7 mean?
+    back: One unit of the feature multiplies the odds by about 2, with the other features fixed.
+  - id: sampling-correction
+    kind: basic
+    front: You kept a fraction r of the negatives. How do you correct the score?
+    back: "Add $\\ln r$ to the log odds. For $r = 0.01$ subtract 4.61."
+  - id: separation
+    kind: basic
+    front: Logistic weights grow without end. What are the two usual causes?
+    back: The classes are perfectly separable, or a feature leaks the label. Add a small L2 penalty after you exclude the leak.
+  - id: stable-step
+    kind: cloze
+    front: "Gradient descent on a quadratic is stable for a step size below {{2 divided by the largest curvature}}."
+interview:
+  - id: explain-coefficients
+    level: senior
+    prompt: A regulator asks why your logistic model rejected a loan. The model has 80 features and some are correlated. What do you say, and what do you not say?
+    strong:
+      - Gives the contribution of each feature to the log odds against a reference applicant.
+      - Groups correlated features and reports the group.
+      - Says that the weights describe the model and not the cause of default.
+      - Checks proxies for protected groups and the stability of the reasons across retrains.
+    weak:
+      - Lists the largest raw weights without scale.
+      - Claims that a linear model is fair because it is simple.
+    followUps:
+      - Two retrains give different top reasons for the same person. What do you change?
+      - Would you accept boosted trees for this use?

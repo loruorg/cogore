@@ -1,0 +1,240 @@
+id: queues-and-streams
+track: systems
+title: Size a queue and recover a stream
+minutes: 21
+depth: core
+summary: Run a print preview service through a burst, a worker crash and a bad file while keeping each accepted job recoverable.
+requires: [api-and-data-model, one-machine-first]
+outcomes:
+  - Estimate backlog, waiting time and recovery time from an arrival trace.
+  - Choose a work queue or a retained stream and define the order that matters.
+  - Handle duplicate delivery, bad jobs and overload without losing accepted work.
+sections:
+  - title: Define what the upload response promises
+    text: |
+      Designers upload a poster to a print shop. The editor then requests a preview by file ID. The first API returns the finished image in the same call. The editor waits for the reply before it lets the designer change the layout. Suppose the service spends 30 ms saving the request and 100 ms producing the preview. Even with no queue, 130 ms exceeds the 80 ms limit for resuming edits. Ask whether the designer can work with the last preview while a new one runs.
+
+      Store the immutable file first. Give it a revision. In one transaction, save a job and a record for a relay to publish. This table of pending messages is an outbox. Return 202 and the job ID after commit. The editor can resume work and check the job later. If the reply disappears, the editor can repeat the request with the same submission key.
+
+      The relay sends committed jobs to a durable queue. It marks a record sent only after the broker confirms receipt. If the relay stops before that mark, it can send the same record again. Include the job ID on each copy.
+
+      Set a second target for the time from acceptance to a usable preview. Suppose 99% must finish within 40 s. Track the oldest unpublished job as well as the queue. A stopped relay can leave the queue empty while every designer waits.
+  - title: Calculate what the queue can absorb
+    text: |
+      For example, run four workers on each of five hosts with 8 vCPUs, 16 GiB of RAM and 10 Gbit/s links. Assume each worker takes 100 ms to fetch one 8 MB image, resize it, store the result and record completion. With similar images and enough storage bandwidth, 20 workers complete 200 jobs/s.
+
+      Start with an empty queue. An import sends 300 jobs/s for 60 s. The rate then returns to 120/s. Approximate arrivals and service as continuous. The queue gains 100 jobs/s during the import, so 6,000 jobs wait at its end.
+
+      Under first-in, first-out service, the last job of the import waits about $6000/200 = 30$ s to start. That leaves about 9.9 s of the 40 s target for publication and other delays after 100 ms of work. Later arrivals wait behind it. The whole queue takes $6000/(200-120) = 75$ s to empty. Measure time from acceptance to completion for each job. A few large files can change the 99th percentile even at the same job count.
+
+      A 500 byte reference per job takes 3 MB for the backlog. Copying the posters into the queue would take 48 GB. The workers still need 1.6 GB/s of file reads at 200 jobs/s. That is 12.8 Gbit/s across the fleet. Check the shared storage path. At 800 MB/s, capacity falls to at most 100 jobs/s. The queue grows even at the normal rate.
+
+      Use the board exercise "Backpressure" to limit a burst of 1,000 jobs/s. Check the age of the oldest job and count any work lost after acceptance.
+    code:
+      lang: python
+      caption: Count waiting jobs at one-second intervals with a constant service rate.
+      text: |
+        waiting = 0
+        for second in range(1, 136):
+            incoming = 300 if second <= 60 else 120
+            waiting = max(0, waiting + incoming - 200)
+            if second in (60, 90, 135):
+                print(second, waiting, waiting / 200)
+      output: |
+        60 6000 30.0
+        90 3600 18.0
+        135 0 0.0
+  - title: Choose who needs to read the job
+    text: |
+      A work queue assigns a delivery to one worker. When the worker confirms success, the queue can remove the message. A retained stream keeps entries in order within each partition. A consumer group saves its position, called an offset, in each partition. Two independent groups can both read revision 42, one to render previews and one to check print quality. Two workers in the same group divide the partitions.
+
+      With 12 partitions and one sequential consumer per partition, only 12 of the 20 workers can run at once. At 10 jobs/s each, their combined limit is 120/s. The import leaves $(300-120) \times 60 = 10{,}800$ jobs. Afterward, arrivals use all the capacity. The backlog never falls. Add partitions or run independent renders in parallel per partition. Keep the queue if only the renderer needs jobs. Use a retained stream if other groups must replay the history.
+
+      Route revisions of one poster to the same partition when order matters. The log records arrival order. A delayed producer can still send revision 41 after 42. Parallel workers can finish in reverse order too. Publish a preview as current only if its revision still matches the poster. Track completed positions without advancing past unfinished work.
+  - title: Make a repeated delivery safe
+    text: |
+      A worker renders revision 42, stores the result and stops before acknowledging the message. When its lease expires, the queue delivers the job again. This is at-least-once delivery. Acknowledging before saving would lose the result if the process stopped in that gap.
+
+      Use the job ID and renderer version for a stable output key. Write a complete object only if that key is absent. On a duplicate, verify that the existing result belongs to the job. In a transaction, change the job from pending to complete once. Advance the visible pointer only if revision 42 is still current. Acknowledge after commit. A crash after the object write leaves enough evidence for the next attempt to finish the transaction.
+
+      For a stream, suppose offsets 70, 71 and 72 run together. After 70 and 72 finish, save 71 as the next read. Saving 73 would skip unfinished work on restart. Once 71 finishes, advance to 73. A restart can repeat 72. Keep the completion record through the replay period. If a consumer loses its partition, stop it from saving further offsets for that assignment.
+  - title: Bound failures and decide what to buy
+    text: |
+      For consecutive offsets, subtract the group's next saved offset from the next offset at the end of each partition. This lag counts records since the checkpoint. It can include completed jobs such as 72. Track the age of the oldest unfinished job too. A backlog of 600 similar jobs takes 20 s at 30/s and 60 s at 10/s, before new arrivals.
+
+      Retry a temporary storage error with increasing delays and jitter. Limit attempts. For a file that always fails, change only a pending job to failed. Commit the reason and an outbox record for a dead-letter queue in the same transaction. Then acknowledge. A late failure must never overwrite success. Keep the file until repair. After a decoder fix, reopen the failed job once and replay by ID. Other posters can proceed. If each change needs the previous result, stop that key at the gap.
+
+      Losing five workers cuts capacity to 150/s. The same burst leaves 9,000 waiting, or 60 s of work. To allow 30 s of work, limit unfinished jobs to 4,500 at that rate. Include jobs with the relay, in the queue and in service. Reserve a slot in the acceptance transaction. Release it once on completion or permanent failure. If no slot remains, reject the request before acceptance and give a retry time. A queue metric can be stale when several API hosts admit jobs at once.
+
+      At an example USD 0.12 per worker-hour, five extra workers for 720 hours cost USD 432. One hour per day costs USD 18 per 30 days. Start them before a scheduled import. For surprise imports, compare the cost of delayed submissions with the cost of five permanent spares. With five down, 20 remain and the peak wait returns to about 30 s. Check that storage can serve all 25 when healthy. They need 2 GB/s of input alone. Spread the workers so one failed host removes at most five.
+worked:
+  problem: |
+    A stream partition has 18,000 waiting jobs. New jobs arrive at 40/s. One consumer completes 50/s. Each job references 4 MB. Estimate the wait for a new job, time to clear lag and required file bandwidth. Can a second consumer in the same group halve the lag on this single sequential partition?
+  steps:
+    - A new job waits behind 18,000 jobs at 50/s, or about 360 s.
+    - Each second removes 50 jobs and adds 40. The net reduction is 10/s.
+    - Clearing 18,000 at 10/s takes 1,800 s, or 30 minutes.
+    - At 50 reads/s of 4 MB, file storage must deliver 200 MB/s.
+    - Only one group member owns this partition. The second member has no independent partition to process.
+  answer: Plan for a 6 minute wait and 30 minutes to catch up. To improve the rate, speed up that consumer or split independent work while preserving the required order.
+exercise:
+  prompt: |
+    A render worker has a 20 s lease. A large poster takes 35 s. Another worker can start at second 20. The designer creates revision 43 at second 25 while both render revision 42. Specify the allowed final state and a test for a crash between the object write and database commit.
+  hint: A lease can reduce duplicate work. It cannot prove the first worker stopped.
+  solution: |
+    Both workers may finish. Require one verified object for the output key, one completion record and no change from revision 43 back to 42. A superseded job can complete without publishing its preview as current.
+
+    Stop the first worker after creating the object. Let the second verify the object, commit completion and acknowledge. Restart the first and force a late retry. Check the same invariants again. Renew the lease while a healthy worker makes progress to reduce wasted renders. Keep the conditional writes.
+questions:
+  - id: backlog
+    kind: number
+    figure:
+      kind: blocks
+      max: 20000
+      step: 100
+    prompt: "An empty queue gets 420 jobs/s. Workers finish 300/s. At constant rates, how many jobs wait after 45 s?"
+    answer: 5400
+    unit: jobs
+    tolerance: 0
+    check: (420 - 300) * 45
+    difficulty: 2
+    why: The queue grows by 120 jobs/s. Multiplying arrivals alone by 45 counts the 13,500 jobs already served.
+  - id: clear
+    kind: number
+    figure:
+      kind: blocks
+      max: 300
+      step: 1
+    prompt: "Workers finish 300 jobs/s while 240/s arrive. How many seconds to clear 5,400 waiting jobs?"
+    answer: 90
+    unit: s
+    tolerance: 0.001
+    check: 5400 / (300 - 240)
+    difficulty: 2
+    why: Only 60 completions/s reduce the backlog. The 18 s at full rate estimates the wait for a job at the back now.
+  - id: payloads
+    kind: number
+    figure:
+      kind: blocks
+      max: 200
+      step: 1
+    prompt: "Each job reads 6 MB. Storage supplies 900 MB/s. Workers can finish 200 jobs/s. With no cache, how many jobs/s can both stages sustain?"
+    answer: 150
+    unit: jobs/s
+    tolerance: 0
+    check: min(900 / 6, 200)
+    difficulty: 2
+    why: The storage path serves 150 files/s. Adding workers beyond that rate cannot supply more input.
+  - id: next-offset
+    kind: choice
+    prompt: Offsets below 31 are complete. Offset 31 is running. Offsets 32 and 33 have finished. The checkpoint stores the next offset to read. What is the largest safe checkpoint now?
+    choices:
+      - "34"
+      - "31"
+      - "32"
+      - "30"
+    answer: 1
+    difficulty: 3
+    why: Restart must include 31. A checkpoint of 34 skips it. A checkpoint of 30 repeats an earlier completed record without need.
+  - id: replay
+    kind: choice
+    prompt: Quality checks must read every preview request independently of renderers. They also need to replay all requests from the last 24 hours. Which broker setup provides both?
+    choices:
+      - Add quality workers to the renderer queue and retain failed jobs
+      - Send a copy to each of two queues that remove acknowledged jobs
+      - Keep a two-day stream with one consumer group per task
+      - Give both tasks one stream group with two days of history
+    answer: 2
+    difficulty: 2
+    why: Each group advances its own position and can reread retained records. Two queues give both tasks a copy, but these queues discard acknowledged jobs. One group divides partitions between its members.
+  - id: poison
+    kind: multi
+    prompt: A file always fails to decode. Each poster revision contains a complete independent file. Which actions let other posters progress while keeping this failure recoverable?
+    choices:
+      - Replay the same job ID after repairing the decoder
+      - Keep a durable dead-letter reference before acknowledgment
+      - Retry at full speed on every available worker
+      - Record the failed job ID and a reason code
+      - Acknowledge first and save the failed reference later
+    answers: [0, 1, 3]
+    difficulty: 3
+    why: A durable record supports later repair. A crash between an early acknowledgment and recording the failure can discard the only reference. Immediate retries consume useful capacity.
+  - id: commit
+    kind: order
+    prompt: Order a successful first render. The worker must verify a newly stored object before recording completion.
+    items:
+      - Lease a queued job
+      - Render its immutable input revision
+      - Store the complete output at the job key
+      - Verify the stored object
+      - Commit completion and conditionally update the current preview
+      - Acknowledge the delivery
+    difficulty: 2
+    why: The completion record must point to a usable result. A crash after commit can cause a harmless repeat. A crash after an early acknowledgment can lose work.
+  - id: no-lag
+    kind: choice
+    prompt: Acceptance stays at 100 jobs/s. The queue is empty, workers are idle and the oldest pending job is 2 minutes old. The count of unpublished committed jobs rises. Where do you look first?
+    choices:
+      - At file read latency in the preview renderer
+      - At the time workers wait for acknowledgment
+      - At the number of worker processes per partition
+      - At the relay from the database to the broker
+    answer: 3
+    difficulty: 3
+    why: The backlog is before the queue. More consumers cannot process jobs that never reach the broker.
+  - id: failed-pool
+    kind: choice
+    prompt: After a failure, 12 workers each complete 8 jobs/s. Admission allows 20 s of work across all unfinished jobs. There are 1,488 queued jobs, 12 in service and 300 awaiting publication. With no completions during admission, how many more jobs fit?
+    choices:
+      - 420 jobs
+      - 120 jobs
+      - 300 jobs
+      - 1,920 jobs
+    answer: 1
+    difficulty: 3
+    why: The limit is 12 times 8 times 20 = 1,920 jobs. Subtract all 1,800 unfinished jobs. Counting only queued and running jobs would admit 420 and omit the relay backlog.
+cards:
+  - id: wait
+    kind: basic
+    front: How do you estimate the wait behind B jobs in a first-in, first-out queue?
+    back: Divide B by the full completion rate for those jobs.
+  - id: recovery
+    kind: cloze
+    front: Backlog clears at {{completion rate minus arrival rate}} when that difference is positive.
+  - id: position
+    kind: basic
+    front: Which stream offset is safe to save as the next read with parallel processing?
+    back: The first unfinished offset after the contiguous completed prefix.
+  - id: ack
+    kind: basic
+    front: Which failure causes a repeated delivery after successful work?
+    back: The worker commits the result and stops before the broker records acknowledgment.
+  - id: groups
+    kind: basic
+    front: How can two teams replay the same stream independently?
+    back: Use separate consumer groups with separate positions and retain the entries long enough.
+  - id: blocked
+    kind: basic
+    front: When can a dead-letter queue break correctness?
+    back: When later records depend on the missing change and processing continues across the gap.
+  - id: oldest
+    kind: basic
+    front: Which time catches a stalled relay even when broker lag is zero?
+    back: Age of the oldest accepted job that still needs a result.
+interview:
+  - id: preview-burst
+    level: staff
+    prompt: A print shop promises 99% of previews within 40 s. An import leaves 6,000 waiting. Workers finish 200/s. New jobs arrive at 120/s. The queue takes 75 s to empty. Decide whether to buy more workers. Which evidence could change your decision?
+    strong:
+      - Estimates a 30 s wait and distinguishes it from 75 s to clear all work. Requires completion times for the slowest jobs before deciding.
+      - Checks acceptance time separately and includes relay, storage and rendering in the completion target.
+      - Checks the shared file bandwidth before buying workers. Limits accepted work across the relay, queue and workers.
+      - Specifies the visible result when a late duplicate finishes.
+    weak:
+      - Compares drain time directly with the per-job deadline.
+      - Assumes more workers can split one ordered partition without a change.
+    followUps:
+      - What if one poster holds 60% of the jobs?
+      - How would you test the loss of an acknowledgment?
+related:
+  levels: [queue-11, queue-01, queue-04, queue-02]

@@ -1,0 +1,156 @@
+id: computer-use-slow-reset
+title: A computer-use environment with a slow reset
+area: environments
+kind: design
+minutes: 45
+summary: Desktop episodes take 2 minutes and the reset takes 90 seconds. Cut the reset, size the pool and test for state that survives a reset.
+prompt: |
+  A team trains an agent that uses a desktop computer through screenshots, mouse and keyboard. Each episode runs in a virtual machine with a browser, an office suite and a mail client. Tasks are things like "find the invoice from March and put its total in the spreadsheet".
+
+  After each episode the VM reboots and its disk is restored from an image. This takes 90 seconds. Episodes take 2 minutes on average. The trainer needs 2,000 episodes every 10 minutes and today often waits. Make this faster without making the environment less trustworthy.
+clarify:
+  - ask: What does one VM need?
+    answer: 4 vCPU and 8 GB of memory.
+  - ask: Do tasks use services outside the VM?
+    answer: The mail client talks to a mail server, and some web tasks use test web apps. Both run on shared servers today.
+  - ask: How do we know that a reset is clean today?
+    answer: We trust the reboot and the disk restore. Nobody checks.
+  - ask: Do all tasks start from the same desktop state?
+    answer: Most start from one of 12 base states, such as a desktop with certain files and mails. A task then adds a few files.
+  - ask: Can the trainer accept some delay between policy and episode?
+    answer: Up to one step, as today.
+plan:
+  - phase: Numbers
+    minutes: 6
+    aim: Compute the time lost to reset and the pool size today.
+    cue: "How much time do we lose to resets? How big is the pool now?"
+  - phase: Faster reset
+    minutes: 12
+    aim: Replace reboot and restore with snapshots, and keep warm VMs ready.
+    cue: "What if we had machines ready to go? Show me how you'd use snapshots."
+  - phase: Clean state
+    minutes: 12
+    aim: Find every place where state survives and test the reset.
+    cue: "Where could the last task have left state behind? How would you test that?"
+  - phase: Shared services
+    minutes: 7
+    aim: Bring outside state under the same reset.
+    cue: "What about state outside the machine? How does that get cleared?"
+  - phase: Changes
+    minutes: 8
+    aim: Answer changes from the interviewer.
+    cue: "I've got a few concerns about this reset. Can we go through them?"
+numbers:
+  - label: Share of VM time spent on reset today
+    value: 43
+    unit: percent
+    check: 100 * 90 / (90 + 120)
+  - label: Episodes per VM in 10 minutes today
+    value: 2.86
+    unit: episodes
+    check: 600 / (90 + 120)
+  - label: VMs needed today
+    value: 700
+    unit: VMs
+    check: 2000 / (600 / (90 + 120))
+  - label: Memory of that pool
+    value: 5.6
+    unit: TB
+    check: 700 * 8 / 1000
+  - label: VMs needed with a 3-second snapshot restore
+    value: 410
+    unit: VMs
+    check: 2000 / (600 / (3 + 120))
+  - label: Episodes per 10 minutes from 700 VMs with fast reset
+    value: 3415
+    unit: episodes
+    check: 700 * 600 / 123
+walkthrough:
+  - title: What the reset costs
+    text: |
+      A VM spends 120 seconds on an episode and 90 on a reset, so 43 percent of its time is reset. In 10 minutes it gives $600 / 210 = 2.86$ episodes, and the trainer needs 700 VMs to get 2,000. With 8 GB each, that is 5.6 TB of guest memory before spare capacity.
+
+      If the reset took 3 seconds, the same 2,000 episodes need 410 VMs. At steady load, 700 VMs give about 3,400 episodes per 10 minutes. These are mean rates. I add spare capacity for bursts and measure trainer wait.
+    lab: rollout-fleet
+  - title: Snapshots instead of reboots
+    text: |
+      A reboot repeats work whose result is always the same: boot the system, start the desktop, open the apps, load the base state. I do this work once per base state and save the full VM, memory and disk, as a snapshot.
+
+      A reset then restores the snapshot. The disk comes back with copy on write: the VM writes to a thin layer over the base image, and a reset drops the layer. Memory comes back from the snapshot file, with pages loaded on demand. I use 3 seconds as a target from reset to the first usable screen. I measure it with cold and warm caches, including task setup. Lazy loading can shift delay to the first actions.
+
+      With 12 base states, each host keeps 12 snapshots and can start any task from any of them. I include the time to add the task files.
+
+      I also keep a few restored VMs waiting for each base state. A new episode takes a ready VM at once, and the restore of the used one happens while the next episode runs. I measure misses when many tasks need the same base state at once.
+  - title: Where state survives a snapshot
+    text: |
+      A reset is correct only if no information from the last episode reaches the next one. A snapshot fixes the disk and the memory. Some state lives elsewhere, and some is created by the restore itself.
+
+      - The clock. A restored clock can show the time of the snapshot. Mail dates, file times and certificate checks then look wrong, and an agent can learn to rely on them. I set the clock from the host at each restore, and the task fixes the date that it needs.
+      - Randomness. Clones can start with the same random state. Two episodes can create the same session IDs and the same temporary file names. This is a source of strange bugs and of leaks between episodes that share a server. I supply fresh host entropy before use. I also restart clients with cached credentials, connections or random state.
+      - Network identity. Many VMs from one snapshot have the same machine ID and address settings. They get new ones at restore.
+      - Outside services. The mail server and the web apps keep what the last agent did, such as a sent mail or a changed record. A reset of the VM does not touch them.
+
+      Each of these is a place where the next episode can see the previous one, or where the same action gives a different result by chance. Both damage the reward.
+  - title: Bring the services inside the reset
+    text: |
+      The shared mail server and the test web apps hold state that outlives the episode. Two agents that share a mail server can see each other's mails, and a task that checks "the mail was sent" can count a mail from another episode.
+
+      I move each service into the episode's own scope. Small services, such as a mail server for tests and the test web apps, run in the VM or in a separate service with its own reset. I wait for both resets before I start the task. For a service that is too large for that, each episode gets its own account and data, created at the start and deleted at the end, and the grader reads only that account.
+
+      This adds memory to each VM, perhaps 1 to 2 GB. The pool of 410 VMs then needs about 4 TB instead of 3.3. The trade is worth it, because a reward that depends on another episode is noise that no amount of training removes.
+  - title: Test for state that survives a reset
+    text: |
+      Today nobody checks the reset. I add three checks.
+
+      - A probe at the start of each episode records a fingerprint: the hash of the files that tasks use, the list of processes, the mail count, the clock, and a fresh random value. All episodes from one base state must give the same fingerprint, except for the values that must differ. The platform rejects a VM whose fingerprint is wrong.
+      - A canary task in every few hundred episodes writes a secret file and sends a mail. The next episode on the same VM checks that neither exists. If one survives, the pool stops.
+      - Golden episodes: a fixed script of actions, replayed on a fresh boot and on a restored VM, must give the same screenshots and the same grade. Small pixel differences from fonts or cursors are allowed with a set tolerance.
+
+      Snapshots age. When the OS or an app gets an update, I build new snapshots and run the golden episodes again before the pool uses them.
+turns:
+  - ask: The security team asks if snapshots are less isolated than reboots.
+    answer: |
+      A restore can copy active credentials, device state and random state. I build snapshots without live sessions. I protect their contents, verify the base image and refresh identity and randomness before use. The VM boundary stays in place. I test the restore path and isolate any pool that fails a check. A clean replay cannot rule out every leak.
+  - ask: Some tasks need a long setup, such as a spreadsheet with 10,000 rows created by a script, which takes 40 seconds.
+    answer: |
+      I make that setup a base state of its own: build it once, snapshot it, and start those tasks from it. If there are too many such setups to snapshot all of them, I group tasks by setup and snapshot the most used ones, and accept the slow setup for the rare ones. A snapshot of a base state costs some disk, which is cheap next to 40 seconds of a VM for each episode.
+  - ask: The golden episode differs on 3 percent of restored VMs.
+    answer: |
+      I stop using restored VMs for training until I know why. I look at the first screenshot that differs. If it is a dialog box, such as an app that asks for an update because of the clock, the fix is in the snapshot or the clock step. If it is a timing difference, such as a page that loads more slowly after a restore, the episode has a race, and the task needs a wait for a ready state, not for a fixed time.
+rubric:
+  - id: numbers
+    criterion: Quantifies the cost of the reset
+    weight: 0.15
+    weak: Says the reset is slow, with no numbers.
+    senior: Computes the share of time and the pool size.
+    staff: Shows both ways to spend the gain, fewer VMs or more episodes, and sets the reset target from them.
+  - id: mechanism
+    criterion: Designs a fast reset
+    weight: 0.2
+    weak: Proposes faster disks or more VMs.
+    senior: Uses memory and disk snapshots with copy on write.
+    staff: Snapshots each base state, keeps warm restored VMs, and hides the restore behind the next episode.
+  - id: leaks
+    criterion: Finds where state survives
+    weight: 0.3
+    weak: Assumes that a snapshot restore is clean.
+    senior: Mentions the clock and outside services.
+    staff: Lists clock, random state, identity and outside services, explains how each one damages the reward, and fixes each.
+  - id: proof
+    criterion: Tests the limits of the reset
+    weight: 0.25
+    weak: Trusts the reset as today.
+    senior: Adds a check of the state at the start.
+    staff: Adds fingerprints, canary tasks and golden replays with tolerances, and runs them again when snapshots are rebuilt.
+  - id: tradeoffs
+    criterion: Weighs cost against trust
+    weight: 0.1
+    weak: Optimizes speed only.
+    senior: Accepts more memory for services inside the reset.
+    staff: Computes memory with the added services and explains which false grades that change prevents.
+pitfalls:
+  - A fast reset that shares random state between VMs. Rare collisions then look like flaky tasks.
+  - Resetting the VM and forgetting the mail server.
+  - Checking the reset once at build time. Snapshots age with each update.
+  - Waits for a fixed time in tasks. A restored VM has different timing, and the grade changes by chance.
+lessons: [code-and-computer-use-environments, sandboxes, determinism-and-replay, serve-environments-at-scale, state-and-observation, environment-quality-control]

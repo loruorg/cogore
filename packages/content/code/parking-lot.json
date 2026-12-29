@@ -1,0 +1,208 @@
+{
+  "id": "parking-lot",
+  "title": "Parking Lot",
+  "difficulty": "medium",
+  "minutes": 55,
+  "concepts": [
+    "capacity",
+    "concurrency",
+    "transactions",
+    "idempotency"
+  ],
+  "relatedLevels": [
+    "quorum-18",
+    "quorum-16",
+    "store-09",
+    "queue-04"
+  ],
+  "brief": "A 4-deck garage under a ski gondola fills by 08:30 on snow days. Build the garage: fit vehicles to bays, issue tickets, charge at exit and keep the road sign true. Then run 3 gates at once and add pay stations and new prices.",
+  "story": "A ski resort garage sits under the gondola station: 4 decks, 400 bays, 12 with chargers. On a snow day it fills by 08:30, and the queue backs onto the mountain road. Last Saturday the road sign said 14 free while every deck was full, and 14 drivers did a slow loop to find out.",
+  "requirements": [
+    "The garage has 4 decks. Each deck has bays of 4 kinds: motorcycle, standard, charger and large.",
+    "A vehicle is a motorcycle, a car or a van. A car can be electric and can ask for a charge.",
+    "Fit rules: a motorcycle takes a motorcycle bay, else a standard bay. A car takes a standard bay. An electric car that asks for a charge takes a charger bay, else a standard bay. A van takes a large bay only.",
+    "Entry takes the lowest free bay that fits, deck 1 first. It returns a ticket with an id, the bay and the entry time. When no bay fits, entry fails with a reason.",
+    "Exit takes a ticket, frees the bay and returns the fee: 3 USD for each started hour. Each 24 hours from entry costs at most 24 USD.",
+    "The road sign shows the free bays of each kind for the whole garage. It never counts a bay that is taken.",
+    "Time comes from a clock that tests can set."
+  ],
+  "outOfScope": [
+    "Card processing. A payment is a call that returns paid or failed.",
+    "Plate cameras and barrier hardware.",
+    "Bookings made in advance.",
+    "More than one garage."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Core garage",
+      "ask": "Build entry, exit and the road sign for one garage. Each of the 4 decks has 10 motorcycle, 70 standard, 3 charger and 17 large bays. Charge 3 USD for each started hour, at most 24 USD for each 24 hours from entry.",
+      "checks": [
+        "A van never gets a standard bay. A motorcycle takes a standard bay only when all motorcycle bays are taken.",
+        "A car that does not ask for a charge never takes a charger bay.",
+        "Bays fill from deck 1, lowest bay number first. A test fills deck 1 and sees the next car on deck 2.",
+        "A 61-minute stay costs 6 USD. A 25-hour stay costs 27 USD.",
+        "Exit with an unknown ticket, or with a ticket that already left, fails and frees nothing.",
+        "After any mix of entries and exits, the sign count for each kind equals the number of free bays of that kind.",
+        "Fit rules live in one table or object, not in branches across the entry code.",
+        "A bay state is one value: free, or taken by one ticket."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Three gates",
+      "ask": "The garage opens 3 entry gates and 2 exit gates. Each gate runs on its own thread and calls the garage at the same time. At 08:00 on a snow day, 300 cars arrive in 10 minutes. Two gates must never get the same bay, and the sign must stay true.",
+      "checks": [
+        "A test runs 3 entry threads that send 500 cars into the 280 standard bays. Exactly 280 tickets exist, each bay has at most one ticket, and 220 entries fail as full.",
+        "Find a free bay and take it is one atomic step. No check in one call and take in a second call.",
+        "The lock covers only bay choice and the state change. Payment, printing and logs run outside it.",
+        "Sign counts change in the same atomic step as the bay state, or the sign computes them from bay states.",
+        "An exit and an entry for the same bay at the same time cannot leave it both free and taken.",
+        "During the thread test, a reader thread never sees a negative or too high sign count."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Pay stations and new prices",
+      "ask": "The resort adds pay stations near the lifts. A driver pays there, then has 15 minutes to reach the exit. New prices: a stay of 20 minutes or less is free, a started hour that begins on a Saturday or Sunday costs 4 USD, charger bays add 0.30 USD for each kWh, and season pass holders pay no parking fee but still pay for energy. A pay station can send one payment again when its link drops.",
+      "checks": [
+        "A ticket moves through 3 states: parked, paid, left. A driver who reaches the exit more than 15 minutes after payment owes the price of the whole stay minus what was paid.",
+        "Each price rule is its own unit. A fee comes from the rules in a fixed order. A new rule does not edit the other rules.",
+        "A stay from Friday 23:00 to Saturday 02:00 costs 3 + 4 + 4 = 11 USD.",
+        "On a Tuesday: entry at 09:00, payment of 3 USD at 10:00, exit at 10:20. The driver owes 3 USD more.",
+        "A season pass holder who charges 20 kWh pays 6 USD.",
+        "A payment carries a request id. The same id sent twice charges once and returns the first receipt.",
+        "Money is in integer cents. No float holds a price.",
+        "The exit opens only when the ticket owes 0. A payment at the exit goes through the same pay station path as a payment near the lifts."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      {
+        "name": "Garage",
+        "role": "Decks, bays and the ticket table. The only place that hands out a bay."
+      },
+      {
+        "name": "Bay",
+        "role": "Id, deck, kind and state: free, or taken by one ticket."
+      },
+      {
+        "name": "FitTable",
+        "role": "Maps a vehicle to an ordered list of bay kinds it may use."
+      },
+      {
+        "name": "Ticket",
+        "role": "Id, bay, entry time, state and payments."
+      },
+      {
+        "name": "PriceRule",
+        "role": "One rule that changes a fee: hourly rate, free short stay, daily cap, energy or season pass."
+      },
+      {
+        "name": "PayStation",
+        "role": "Takes a ticket and a request id. Records one payment for each request id."
+      }
+    ],
+    "approach": "Start with the fit rule, because every other part uses it. A `FitTable` maps a vehicle to an ordered list of bay kinds:\n\n- motorcycle: motorcycle, then standard\n- car: standard\n- electric car that asks for a charge: charger, then standard\n- van: large\n\nOne table in one place beats if-else in the entry code. A new vehicle kind is one more row.\n\n### Choose a bay\n\nFor each kind in the list, ask the decks in order for the lowest free bay of that kind. Keep a sorted free set for each deck and kind, so a choice does not scan 400 bays. The sign reads the sizes of those sets.\n\n### One atomic claim\n\nFind a free bay and mark it taken must be one step. With 3 gates, a check in one call and a take in the next gives one bay to two cars. Put both in one method under one lock, or take the bay with a compare-and-set and retry on failure.\n\nDo the numbers before you split locks. At 08:00 the garage takes 300 cars in 10 minutes, which is 0.5 entries each second. One claim holds a lock for a few microseconds. One garage lock is free more than 99.9 percent of the time. A lock for each deck adds lock-order rules and buys nothing at this load. What matters is what the lock does not hold: no payment, no printing, no network.\n\n### The sign\n\nCompute counts from the free sets, or change counters inside the same lock as the claim. A counter that a second method updates after the claim drifts after the first exception.\n\n### Stage 3: the ticket\n\nA ticket moves from parked to paid to left. Exit reads the state. A ticket that already left fails and frees nothing. The 15-minute grace belongs to the ticket: paid at time T, the exit owes nothing until T + 15 minutes. After that it owes the price of the whole stay minus what was paid, which keeps the daily cap right.\n\n### Price rules\n\nTurn the stay into a list of started hours, each with its start time. Each rule takes the stay and the fee so far and returns a new fee: free short stay, hourly rate by the day of each hour, daily cap, energy and season pass. Run the rules in a fixed order, and test the order. The season pass must remove the parking part and keep the energy part, so the energy rule runs after it. Keep money in integer cents.\n\n### Pay station\n\nA payment carries a request id from the station. Keep a map from request id to receipt. A repeat id returns the first receipt and charges nothing. Do not key on the ticket id: a driver who stays too long makes a second, real payment on the same ticket.",
+    "patterns": [
+      "Table-driven fit rules",
+      "Atomic find-and-claim",
+      "Counts derived from state",
+      "State machine for each ticket",
+      "Chain of price rules",
+      "Idempotency key for payments",
+      "Injected clock"
+    ],
+    "pitfalls": [
+      "A free count read in one call and a bay taken in another. Two gates take one bay.",
+      "A sign counter that a separate method updates, so it drifts from the bay states.",
+      "Fee code as one long if-else chain that each new rule edits.",
+      "A lock held while the payment call waits on the network.",
+      "Wall-clock time in tests, so the weekend test passes only on weekends.",
+      "Payments keyed by ticket id. The extra payment after an overstay is then refused.",
+      "Prices in floating point, so 0.30 USD for each kWh adds up wrong."
+    ],
+    "tradeoffs": [
+      "One garage lock or a lock for each deck: one lock is simple and fast enough at 0.5 entries each second. Deck locks matter only with far more gates, and they need a fixed lock order.",
+      "Counts from state or kept counters: counts from the free sets cannot drift, and kept counters must change in the same atomic step.",
+      "Lowest bay first or nearest to the lift: lowest is simple to test, and nearest needs a distance for each bay and fills one corner first.",
+      "Grace period on the ticket or at the gate: on the ticket keeps one record of what is owed."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Bays, tickets, fit rules and price rules are separate, and states are single values.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "One garage class holds fit logic, fees and counters. Bay and ticket states are loose flags.",
+        "solid": "Fit table, bay state, ticket state and price rules are separate types.",
+        "strong": "Also, sign counts come from bay state, and a ticket cannot move to left while it owes money."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Many gates never share a bay, and locks hold no slow work.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "No lock, or a check in one call and a take in another.",
+        "solid": "Find and take is one atomic step, and a thread test proves exactly one ticket for each bay.",
+        "strong": "Also, the lock holds no payment or I/O, sign counts change in the same step, and the notes size the lock with the 0.5 entries each second."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Fit order, fees, grace and repeated payments give the stated numbers.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Fees are wrong at hour edges or across midnight, or a repeated payment charges twice.",
+        "solid": "The fee examples in the stages pass, and a repeat request id charges once.",
+        "strong": "Also, money is in integer cents, the daily cap holds across days, and overstay math uses the whole stay minus paid."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "New prices and vehicle kinds are local changes.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Each new price rule edits the exit method.",
+        "solid": "Price rules share one interface and run in a list.",
+        "strong": "Also, a new vehicle kind is one row in the fit table, and the rule order is explicit and tested."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests use a fake clock and real threads, and cover the edges.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Few tests, real time, or no thread test.",
+        "solid": "A fake clock drives the fee tests, and one thread test covers entry.",
+        "strong": "Also, tests cover the full garage, the sign under load, weekend hours, grace, the season pass and repeated payments."
+      }
+    }
+  ],
+  "debrief": [
+    "Show the code path when two gates ask for a bay at the same moment. What makes only one of them win?",
+    "Your sign shows 14 free standard bays. How do you know that number is true right now?",
+    "How many entries each second does the garage need at 08:00? Does your lock need to be faster than that?",
+    "Where does a new price rule go? What existing code does it touch?",
+    "A pay station sends the same payment 3 times after a link drop. Trace each request.",
+    "Which test fails first if someone removes your lock?"
+  ],
+  "hints": [
+    "Find every place where your code reads state and then changes it. With 3 gates, each one is a race.",
+    "Find and claim a free bay in one method under one lock. Handle payment separately. Let the sign read the state of each bay.",
+    "Give the ticket a small state machine. List each hour the stay covers, including a partial hour. Apply the pricing rules in order to each hour. Key payments by a request id from the station."
+  ],
+  "selfReview": [
+    "No method reads a free count and then takes a bay in a separate step.",
+    "A 3-thread test gives exactly one ticket for each bay it fills.",
+    "Sign counts match bay states after every test.",
+    "Money is in integer cents.",
+    "Each price rule has its own test with a fixed clock.",
+    "A repeated payment request id charges once.",
+    "No lock is held across a payment call.",
+    "Fit rules are in one table."
+  ]
+}

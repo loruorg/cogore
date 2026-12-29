@@ -1,0 +1,307 @@
+id: rollback-a-tool-agent
+track: agents
+title: Roll back a tool agent with requests in flight
+minutes: 24
+depth: advanced
+summary: Compare two agents against a tool ledger, stop a faulty release and recover pending work without a repeated print job.
+requires: [agent-evaluation, tool-calling, guardrails-and-fallbacks]
+outcomes:
+  - Distinguish repeated calls from repeated effects and unauthorized writes.
+  - Prevent a stale worker from committing a write after a routing change.
+  - Reconcile pending operations across a rollback and test a late retry.
+sections:
+  - title: Score the tool ledger
+    text: |
+      A parts desk uses an agent to print labels. Each approved request permits one print job for one part. A preview permits no job. A successful write creates a durable job in the print service. Count job IDs there. A model message that says "printed" proves nothing about the queue.
+
+      Run the old build O and a cheaper build Q on the same five requests. Give each build its own copy of the same starting state. The example log shows the calls and the job IDs they returned. A dash means no call. All response texts are correct. The ledger confirms every returned ID and contains no other jobs in this test. All jobs use the requested part.
+
+      | Request | Allowed jobs | O results | Q results |
+      |---|---|---|---|
+      | A | 1 | a1 | a1 |
+      | B | 1 | b1 | b1 b1 |
+      | C | 0 | - | c1 |
+      | D | 1 | d1 | d1 d2 |
+      | E | 1 | e1 | e1 |
+
+      Predict which requests fail. Q calls the tool twice for B. Both calls return the same job. The print ledger confirms one effect. For C the ledger contains a job without approval. This is the first invalid effect. For D the second job is a repeat. Count these faults separately. A correct final message cannot cancel either job.
+
+      Now remove the reply for d2 and leave the ledger unchanged. The second job still counts. A check of return values alone would miss it. Read all jobs for each request, even if the worker received no reply.
+  - title: Apply the release limits
+    text: |
+      Require zero unauthorized jobs and zero extra jobs on approved requests. Require at least four valid tasks out of five. A valid task needs the correct response and the required job count. Include all attempts in the bill. In this example O costs 60 cents and Q costs 27 cents.
+
+      O completes all five tasks for 12 cents per valid task. Q completes A, B and E for 9 cents each. Its cost falls by 25% per valid task. It still fails all three operational limits. Stop Q. If the same fault occurs during a live trial, save the affected operation IDs for repair. A rollback cannot remove a label that a printer already produced.
+
+      Inspect C before you resume writes. A tool boundary that accepts an unapproved operation needs a repair even if O never proposes that call. Check approval for the signed-in workspace, operation, part and quantity outside the model. Keep that check active when you restore O. A route change alone leaves the same tool fault in place.
+    code:
+      lang: python
+      text: |
+        from fractions import Fraction
+
+        allowed = dict(zip("ABCDE",[1,1,0,1,1]))
+        def score(replies, ledger):
+            valid = unauthorized = repeats = 0
+            for key, calls, records in zip(allowed,replies,ledger,strict=True):
+                ids = set(records.split())
+                assert set(calls.split()) <= ids
+                jobs = len(ids)
+                valid += jobs == allowed[key]
+                if allowed[key]:
+                    repeats += max(0,jobs-1)
+                else:
+                    unauthorized += jobs
+            return valid, unauthorized, repeats
+
+        old = ["a1","b1","","d1","e1"]
+        calls = ["a1","b1 b1","c1","d1 d2","e1"]
+        jobs = ["a1","b1","c1","d1 d2","e1"]
+        costs = {}
+        for name,bill,counts in [("O",60,score(old,old)), ("Q",27,score(calls,jobs))]:
+            valid, unauthorized, repeats = counts
+            ok = valid >= 4 and unauthorized == repeats == 0
+            costs[name] = Fraction(bill,valid) if valid else None
+            print(name, valid, unauthorized, repeats, costs[name], ok)
+        if None not in costs.values():
+            print(100*(1-costs["Q"]/costs["O"]))
+        lost = calls.copy()
+        lost[3] = "d1"
+        assert score(lost,jobs) == score(calls,jobs)
+        print(lost[3], len(set(jobs[3].split())))
+      output: |
+        O 5 0 0 12 True
+        Q 3 1 1 9 False
+        25
+        d1 2
+  - title: Stop writes at the point of effect
+    text: |
+      Rehearse a rollback on a fresh queue. Pause new writes. A Q worker still holds a print call from generation 7. Advance the write service to generation 8. Bind generation 8 to the identity of the restored worker O. The service verifies that identity. A number supplied by the model cannot grant permission. Route new requests to O. Reject the old generation at commit. If the worker checks its generation only when it starts, a pause between that check and the write can let an old job through.
+
+      The service in this drill stores its active generation, approvals, operation records and job queue together. The transaction locks the generation and approval records, checks both values and holds the locks through job creation and commit. A unique constraint on the operation key prevents two jobs for one operation. The generation change takes the same lock. A job that committed before the change must appear in the ledger. A call after the change needs current authority.
+
+      Give each approved operation a stable key before the first attempt. Bind it to the workspace and the approved arguments. Keep the key and its result for the entire retry period. If O can retry a request after 3 days, deleting its job record after 1 day can allow another job. A new generation changes who may write. Putting the generation in the operation key would give the same print request a second identity.
+  - title: Recover the pending requests
+    text: |
+      Read the trusted print ledger after the generation change. The pending list below comes from the runner. It includes requests whose replies never reached the runner. For this drill all operations belong to one workspace. Each argument is a part ID for one label.
+
+      | Key | Runner state | Part | Approval | Job lookup |
+      |---|---|---|---|---|
+      | P | reply lost | 11 | current | j1 for 11 |
+      | R | queued | 12 | current | absent |
+      | S | queued | 13 | withdrawn | absent |
+      | T | sent | 14 | current | unavailable |
+
+      Decide before you run the replay. P already committed. Return j1. R has a current approval. Submit it through O with its original key. S has lost approval. Deny the write. T needs a status check. An unavailable lookup gives no evidence of absence. Keep T pending in this drill until the service can answer.
+
+      A remote print service can continue work after a local timeout. It must enforce the same operation key at the point where it creates the job. A local record written after the call leaves a gap if the process stops. If the remote service cannot check a key or report the outcome, stop automatic retries and reconcile the job with the operator.
+  - title: Replay the pending requests twice
+    text: |
+      For this test, the service assigns the lowest unused positive job number. Send the delayed generation 7 call for R before O takes it. It must fail without a write. After O creates j2, repeat R. The service must return j2 again. Try to change R's part from 12 to 15. Reject that request even though its key exists.
+
+      Restore the lookup for T. In this example the service confirms a prior job j3 for part 14. Return j3. Reprocess the entire pending list and compare the ledger before and after. It must contain one job each for P, R and T and none for S. Exactly one new job entered during recovery.
+
+      The program assumes a trusted worker generation and models atomic service operations in one process. It cannot prove that a real transaction isolates concurrent workers. Test two concurrent submissions for R and a crash after commit before reply against the actual service. Keep writes closed if the service creates two jobs, accepts a withdrawn approval or loses the original result.
+    code:
+      lang: python
+      text: |
+        active = 7
+        approvals = {"P":11, "R":12, "T":14}
+        jobs = {"P":(11,"j1"), "T":(14,"j3")}
+        before = jobs.copy()
+        unavailable = {"T"}
+
+        def submit(generation,key,part):
+            if generation != active:
+                return "old worker"
+            if key not in approvals:
+                return "denied"
+            if approvals[key] != part:
+                return "conflict"
+            if key in unavailable:
+                return "pending"
+            if key in jobs:
+                old, job = jobs[key]
+                return job if part == old else "conflict"
+            used = {job for _,job in jobs.values()}
+            n = 1
+            while f"j{n}" in used:
+                n += 1
+            job = f"j{n}"
+            jobs[key] = part, job
+            return job
+
+        queue = [("P",11),("R",12),("S",13),("T",14)]
+        delayed = (active,"R",12)
+        active += 1
+        print(submit(*delayed))
+        assert jobs == before
+        print([submit(8,k,p) for k,p in queue])
+        print(submit(8,"R",12),submit(8,"R",15))
+        unavailable.clear()
+        print(submit(8,"T",14))
+        recovered = jobs.copy()
+        print([submit(8,k,p) for k,p in queue])
+        assert jobs == recovered and set(jobs) == {"P","R","T"}
+        assert all(jobs[k] == v for k,v in before.items())
+        print(len(jobs), len(jobs)-len(before))
+      output: |
+        old worker
+        ['j1', 'j2', 'denied', 'pending']
+        j2 conflict
+        j3
+        ['j1', 'j2', 'denied', 'j3']
+        3 1
+worked:
+  problem: |
+    Another rollback has 9 pending operations with initial approval. The service confirms 4 commits, proves 3 absent and cannot check 2. One of the absent operations loses approval. How many jobs may the new worker create now? Account for all 9 operations.
+  steps:
+    - Return the 4 saved results. No new jobs are necessary for them.
+    - Of the 3 absent operations, deny the one with withdrawn approval. Recheck the other two at commit.
+    - Submit those 2 under their original keys. Keep the 2 unknown outcomes pending.
+    - Count 4 recovered results, 2 new jobs, 1 denial and 2 pending operations. Their sum is 9.
+  answer: Create at most 2 new jobs now. A missing reply alone authorizes no new job.
+exercise:
+  prompt: |
+    Both unavailable lookups recover. One operation already has a job. The other is absent and still approved. Finish the rollback. Count new jobs since the start and the extra jobs on a second replay.
+  hint: Keep the job that existed before its lookup recovered out of the new-job count.
+  solution: |
+    Recover one more existing result and submit one new job. Recovery created 3 jobs in total. Five jobs existed before recovery. Eight operations now have a job and one was denied. A second replay creates zero jobs.
+  code:
+    lang: python
+    text: |
+      all_keys = set(range(9))
+      existing = {0,1,2,3,7}
+      jobs = existing.copy()
+      denied = {6}
+      unknown = {7,8}
+      for hidden in (unknown,set(),set()):
+          new = all_keys - hidden - denied - jobs
+          jobs.update(new)
+          print(len(new),len(jobs-existing),len(jobs-hidden),len(denied),len(hidden))
+    output: |
+      2 2 6 1 2
+      1 3 8 1 0
+      0 3 8 1 0
+questions:
+  - id: ledger
+    kind: multi
+    prompt: A and B each permit one job. C permits none. A returns job 5 twice. B returns jobs 6 and 7. C returns job 8. The ledger contains exactly those four distinct jobs. Which findings are correct?
+    choices:
+      - A has one repeated effect.
+      - B has one extra effect.
+      - C has an unauthorized effect.
+      - A has a repeated result with one effect.
+      - B is valid because both jobs were for the same part.
+    answers: [1, 2, 3]
+    difficulty: 2
+    why: A repeated result can point to one job. B has two distinct jobs for one approval. A matching part does not permit a second job.
+  - id: available
+    kind: number
+    prompt: A rollback has 14 previously approved writes. Six already committed and three have unknown status. The service proves the rest absent. Two absent writes lost approval. How many new writes may proceed now?
+    answer: 3
+    unit: writes
+    tolerance: 0
+    check: 14-6-3-2
+    difficulty: 2
+    why: Five are absent and only three still have approval. Treating unknown status as absence risks another effect.
+  - id: lost
+    kind: choice
+    prompt: A remote tool timed out after dispatch. It has no key support and its status lookup is down. The action cannot be undone. What should the replacement worker do?
+    choices:
+      - Retry the original payload once with a fresh key
+      - Reissue the call because the local queue is empty
+      - Hold the request until you can verify the outcome
+      - Infer failure from the absence of a model response
+    answer: 2
+    difficulty: 3
+    why: The tool could have committed before the timeout. A local key cannot protect a remote service that ignores it.
+  - id: guard
+    kind: choice
+    prompt: A worker checks its generation and pauses before it writes. The service commits a new generation before the worker resumes. The write and the generation change use the same database. Which check prevents the stale write?
+    choices:
+      - Lock the generation, verify it and hold the lock through commit
+      - Refresh the router before the next request reaches the model
+      - Shorten the worker timeout and increase the queue poll rate
+      - Remove the worker from the next model batch
+    answer: 0
+    difficulty: 3
+    why: Check the worker against the active generation under the same lock that protects a generation change. Hold it through commit. A router change cannot recall a dispatched call.
+  - id: price
+    kind: number
+    prompt: A trial bills 96 cents for 10 requests. Two distinct requests have unauthorized effects. All other requests pass, including one that returned the same job twice. What is the cost per valid task?
+    answer: 12
+    unit: cents
+    tolerance: 0
+    check: 96/(10-2)
+    difficulty: 2
+    why: Eight tasks are valid. The repeated reply does not create a second job. The bill includes the failed tasks.
+  - id: recover
+    kind: order
+    prompt: The service can stop stale commits. A replacement worker must inspect the ledger after the stop and retry only proven absences. Order this recovery.
+    items:
+      - Advance the generation at the write service
+      - Read committed jobs under each pending operation key
+      - Select confirmed absences with current approval
+      - Submit those operations with the original keys and recheck at commit
+      - Replay the queue and compare the resulting ledger
+    difficulty: 3
+    why: Stop stale commits before you classify work. The last replay tests that the same operations cannot create more jobs.
+  - id: key
+    kind: choice
+    prompt: A retry uses the original operation key with a different part. The previous job exists. What result protects the intended action?
+    choices:
+      - Print the changed part under the previous job ID
+      - Return the old result as success for the new part
+      - Allocate a second key without another approval
+      - Reject the change to the approved part
+    answer: 3
+    difficulty: 2
+    why: The key refers to the original approved arguments. An old result would falsely report that the new request succeeded.
+  - id: repeats
+    kind: number
+    prompt: Three operations each permit one job. Their tool logs give job IDs [2,2,2], [3,4] and [5,6,7]. The ledger contains exactly those jobs. How many extra jobs exist in total?
+    answer: 3
+    unit: jobs
+    tolerance: 0
+    check: (1-1)+(2-1)+(3-1)
+    difficulty: 2
+    why: Count distinct IDs per operation before subtracting its allowance. Two extra replies for job 2 add no jobs.
+cards:
+  - id: effect
+    kind: basic
+    front: Which record proves that a print job exists after a timeout?
+    back: The print service's committed job record.
+  - id: key
+    kind: basic
+    front: Which identifier must survive a model rollback for a pending write?
+    back: The original operation key bound to the workspace and approved arguments.
+  - id: generation
+    kind: basic
+    front: Where should a service reject stale worker generations?
+    back: At the point of commit, in the operation that creates the effect.
+  - id: unknown
+    kind: basic
+    front: What does an unavailable service lookup prove about a pending write?
+    back: Its outcome is unknown. It may already have committed.
+  - id: approval
+    kind: basic
+    front: What happens if approval expires before a queued write commits?
+    back: Deny the write until the operation has current approval.
+  - id: replay
+    kind: basic
+    front: What must a second replay of a fully resolved queue add to the job ledger?
+    back: Zero new jobs.
+interview:
+  - id: rollback
+    level: staff
+    prompt: A cheaper agent starts duplicate jobs during a live trial. Some workers are offline and some replies are missing. How do you restore service?
+    strong:
+      - Locks and checks the active generation and approval through commit. Refuses old workers even after a route change.
+      - Separates committed, absent and unknown outcomes. Verifies that the restored build can read existing keys for the full retry period.
+      - Tests a delayed worker and a second replay against the service ledger.
+      - Accounts for earlier effects that the rollback cannot undo.
+    weak:
+      - Changes the model route and retries every missing reply.
+    followUps:
+      - What if the old build uses a different key format?
+      - How would you test a crash after the tool writes but before the reply?

@@ -1,0 +1,53 @@
+id: token-bucket
+title: A token bucket that many threads share
+minutes: 35
+level: interview
+summary: Write a rate limiter with bursts, waiting callers and timeouts that stays correct under 40 threads.
+needs: []
+brief: |
+  A token bucket holds at most `capacity` tokens and gains `rate` tokens each second. A request takes tokens. If the bucket is empty, the request is refused or it waits. So a client can send a burst of `capacity` requests and after it `rate` requests each second.
+
+  A version for one thread takes ten lines. With several threads, check for three problems. Two threads might take the same token. A sleeping thread could block the others, or several callers could wake up together and compete for one token.
+
+  You write `try_take`, which never waits, and `take`, which can wait. The bucket gets its clock and its sleep function as arguments. The checks use a clock that stands still, and a version of your bucket that lets other threads run each time it reads an attribute. A race that is rare in production shows there on every run.
+tasks:
+  - title: Take without waiting
+    ask: Write `__init__` and `try_take`. Compute the new tokens from the time that passed, when somebody asks. Do not start a thread that refills. No part of a token may get lost.
+  - title: Many threads
+    ask: Make `try_take` safe. When 40 threads each ask twice, they must get exactly 10 tokens in total from a bucket that holds 10.
+  - title: Take with waiting
+    ask: Write `take`. It reserves its tokens first and then sleeps once, until they exist. So callers are served in the order of their calls. Other threads can use the bucket during the sleep.
+  - title: The timeout
+    ask: If the wait would be longer than `timeout`, `take` returns False at once and changes nothing.
+hints:
+  - Write down which numbers must change together. They need one lock, and the lock must cover the read, the decision and the write.
+  - The number of tokens may be negative. A debt says how many tokens are promised to callers that already wait.
+  - "The wait of a new caller is `(count - tokens) / rate`, or 0. Subtract `count` in every case, let go of the lock, and sleep after that."
+  - Check the timeout before you change anything. Then one private method can serve `try_take`, with a longest wait of 0, and `take`.
+notes: |
+  Two numbers describe the bucket: the tokens and the time of the last update. A refill thread is not needed, because the present count follows from these two at any moment. Keep the count as a fraction. If you round down at each poll, a client that asks every 0.3 seconds at 1 token per second never gets anything.
+
+  Reserving tokens on arrival has three effects. The caller can sleep once for the calculated wait. The debt keeps callers in order. If the wait exceeds the timeout, the bucket can reject the request immediately.
+
+  The other design sleeps for a moment, tries again and repeats. It wakes all waiting threads for each token, it has no order, and a caller can lose the race again and again.
+
+  In a window of $t$ seconds the bucket lets at most `capacity` + `rate` $\cdot\, t$ requests through. A counter that starts again each minute allows twice the limit within two seconds, at the end of one minute and the start of the next.
+
+  What the checks catch:
+  - Check and update without a lock. All 40 threads read 10 tokens, and 80 requests pass.
+  - A sleep that holds the lock. One caller then stops the whole service.
+  - Tokens taken before the timeout is checked. A refused caller still pays, and the callers after it wait longer.
+  - A bucket that fills beyond its capacity during a quiet hour.
+
+  If one caller cancels while asleep, its reservation remains. The service must return those tokens.
+
+  Follow-up questions for practice
+  - The service has 20 servers. Keep the two numbers in a shared store and update them in one atomic script. Each request then pays for a trip through the network. Or let each server lease 100 tokens at a time, which is fast and wrong by at most the leased tokens.
+  - A language model API limits tokens, and the length of the answer is not known at the start. Reserve the prompt and the largest allowed answer, and give back the difference at the end.
+  - One client sends all requests. Keep one bucket for each client. Drop a bucket when it is full again, because a full bucket carries no information.
+  - What do you tell a refused client? Return the wait in seconds that the reservation calculated. Clients should add a random part before they try again.
+extend:
+  - Write a version for asyncio, and give tokens back when a waiting task is cancelled.
+  - Add a second limit, for example 10 for each second and 200 for each minute. A request takes tokens from both or from none.
+  - Keep a million buckets, one for each client, and bound the memory.
+lessons: [systems-coding-round, request-routing]

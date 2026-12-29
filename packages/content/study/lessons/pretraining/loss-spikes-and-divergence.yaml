@@ -1,0 +1,198 @@
+id: loss-spikes-and-divergence
+track: pretraining
+title: Loss spikes and divergence
+minutes: 23
+depth: advanced
+summary: Find the first bad value in a training step, replay a suspect batch and decide when to skip an update or restore an earlier checkpoint.
+requires: [mixed-precision-training, learning-rate-schedules, attention-math]
+outcomes:
+  - Separate a bad measurement, a difficult batch and a damaging update.
+  - Use controlled replays to locate a fault in data, arithmetic or state.
+  - Choose a recovery point and test a change to the optimizer or attention.
+sections:
+  - title: Find the first change in time
+    text: |
+      Each training step reports the loss for its starting weights before the optimizer updates them. Suppose the loss jumps at step 8,041. The rate applied at 8,041 cannot have caused that forward loss. Inspect the batch at 8,041 and the update at 8,040. Some dashboards attach both to the same wall time.
+
+      Start with unsmoothed loss, the sum of negative log probabilities and the valid target count per rank. Check whether the number on the screen is loss or perplexity. For example, a finite loss of 92 nats gives $e^{92}$ near $9\times10^{39}$. An FP32 display of perplexity can overflow while the training math stays finite.
+
+      Align the unscaled gradient norm before clipping, actual learning rate, overflow flags and ratio of update norm to weight norm by layer. Add source and shard IDs. Keep several steps on either side. Suppose 200 batches have equal target counts. If 199 average 2 nats per target and one averages 10, the overall mean is 2.04. A graph with 200 steps per point can hide the event.
+
+      Run a fixed validation batch on the states before and after the suspect update. A single high training loss with unchanged validation suggests a batch effect. Rising loss on unrelated inputs over several updates calls for a check of the state.
+  - title: Read three different traces
+    text: |
+      In the lab a scalar weight $x$ predicts a target $y$. Loss is $2(x-y)^2$ and the gradient is $4(x-y)$. For a fixed target, plain gradient descent multiplies the error by $1-4\eta$ per step. At rate 0.125 the error halves. At 0.5 it reverses sign without shrinking. At 0.65 it changes sign and grows by a factor of 1.6. The loss grows by a factor of 2.56. Skipping one step leaves the next multiplier unchanged.
+
+      Select the bad batch. Only step 5 changes the target to -20. The loss and norm jump before the update. Skipping it prevents the weight from moving toward the outlier. That choice makes sense for a confirmed data error. If the example is valid, repeated skips can remove a difficult source from training.
+
+      Select overflow. At step 5, $x=1/32$ and the raw gradient is 0.125. The large scale gives $0.125(2^{20})=131072$, above the FP16 limit. The weight stays fixed. Reduce the scale and the run moves again. A flat loss with failed steps needs a different response from a growing loss with successful steps.
+    lab: loss-spike
+  - title: Change one input to the replay
+    text: |
+      Keep the last verified checkpoint safe. On a separate copy, restore weights, optimizer, data position, random state and precision settings. Replay through the first bad step. Record the first nonfinite tensor by rank before communication. Once a sum distributes a NaN to all 64 ranks, the final gradient gives little evidence of its origin.
+
+      Try the suspect batch and a known good batch from the same starting state. Repeat both on a second device. A failure that follows one batch across devices points to its contents or a code path it selects. Inspect sequence lengths, masks, token bounds and the divisor. One rank can have zero targets even when the global count is positive. A local mean there can produce a NaN before the global sum.
+
+      A failure confined to one device on both batches warrants isolation and a check of hardware errors. If both devices fail, compare the fused and reference operations in the same precision. Reuse the same dropout masks if kernel order changes random draws. A shared seed alone may give different masks. Then repeat the first suspect operation in FP32. A change in the last bit alone is weak evidence. Look for a difference large enough to reproduce the loss jump.
+  - title: Decide whether the state is safe
+    text: |
+      If you catch a nonfinite gradient before any write, cancel the update on every rank. Clear the accumulation. Retry with a lower loss scale only if the first overflow arose in scaled arithmetic. For invalid data, record the affected IDs, correct the transform and replay. If a policy excludes a batch, advance its data position explicitly and record the lost targets.
+
+      A finite outlier can damage the optimizer for many steps. Suppose a raw second moment is 1, its retention is 0.99 and one gradient is 100. The new moment is $0.99+0.01(10000)=100.99$. If all later gradients have magnitude 1, the excess after 100 steps is $99.99(0.99)^{100}=36.60$. The root still exceeds 6. A normal loss on the next batch does not prove normal update sizes.
+
+      If a bad write reached any shard, stop the job. Restore all state from before the first affected update. A later checkpoint can have valid files and invalid moments. Keep its ID for diagnosis. Compare the repaired path with a control on the same next batches before resuming at scale.
+  - title: Match the change to the failure
+    text: |
+      For large finite gradients, test a tighter global clip limit in replay. Compare the spike with the usual distribution. A limit that cuts 950 of 1,000 healthy steps changes most of training. If a rate jump precedes growth on many sources, correct the schedule first.
+
+      Inspect the largest unmasked attention scores, query and key norms and attention entropy per head. Compare rows with the same number of visible keys. A row with one visible key always has zero entropy. For 64 keys the uniform entropy is $\ln 64=4.16$ nats. A fall toward zero together with growing norms can indicate saturation.
+
+      Query-key normalization (QK-norm) normalizes each query and key before the dot product. With unit root mean square, no learned gain and head width 64, each vector has norm 8. The absolute dot product divided by 8 is at most 8. Learned gains can raise that bound. Test the change on a branch. Adding normalization to trained weights changes their function immediately.
+
+      If unusually large relative updates occur only where Adam's denominator is small, test a larger epsilon. Suppose the square root of the corrected second moment is 0.000002. Add epsilon outside the root. Raising epsilon from 0.000001 to 0.000004 doubles the denominator and halves the adaptive step at fixed moments. Check the effect on rare rows too. The same change can slow their recovery.
+worked:
+  problem: |
+    A job saves every 250 updates. Step 5,120 first shows a jump in the output projection update. Validation fails at 5,140. A replay confirms the write at 5,120 was faulty. The job stops after 5,285. Saves through 5,000 passed a replay test. Each step takes 1.2 seconds on 400 GPUs. Restore takes 3 minutes. Compute the cost to return to 5,285.
+  steps:
+    - The save at 5,250 contains the faulty write. Select 5,000.
+    - Recompute steps 5,001 through 5,285 inclusive. That is 285 steps.
+    - Training takes $285(1.2)=342$ seconds. Restore adds 180 seconds.
+    - Total delay is 522 seconds. Multiply by 400 and divide by 3,600.
+  answer: The repair costs 58 GPU hours after the stop, excluding diagnosis. Restoring at 5,250 would keep the fault.
+exercise:
+  prompt: |
+    A loss spike follows a packing change. The global target count falls by 2 percent. One rank reports no targets. Its local mean is NaN. An engineer multiplies that mean by the local count before reducing it. Predict the result and design a test for the repair.
+  hint: Evaluate zero times a NaN. Check the case where every rank has zero targets too.
+  solution: |
+    The product remains NaN. Compute the local sum over valid entries without forming a local mean. Supply zero loss sum and zero gradient contribution on an empty rank. Keep that rank in the same required collective operations.
+
+    For a gradient sum across ranks, divide each local loss sum by the global target count before backpropagation. If the library averages gradients over two ranks, multiply each local loss sum by 2 before that division. Use the original sums to report loss. Compare one rank with the same batch split across two ranks, one empty. Loss and gradients should agree within arithmetic tolerance. If the global count is zero, reject the batch before division and verify that no optimizer state changes.
+questions:
+  - id: growth
+    kind: number
+    prompt: For $L=3x^2$, plain gradient descent uses a rate of 0.4. What is the ratio of the next loss to the present loss for nonzero $x$?
+    answer: 1.96
+    tolerance: 0.001
+    check: (1-6*0.4)^2
+    difficulty: 2
+    why: The gradient is $6x$. The weight multiplier is -1.4. Squaring it gives the loss multiplier.
+  - id: moment-tail
+    kind: number
+    prompt: A second moment exceeds its steady value by 80. Later squared gradients all equal the steady value. With retention 0.95, how much excess remains after 30 updates?
+    answer: 17.1711
+    tolerance: 0.001
+    check: 80*0.95^30
+    difficulty: 2
+    why: Each step retains 95 percent of the excess. Adding the steady value would give the full moment.
+  - id: bound
+    kind: number
+    prompt: Query and key vectors each have 144 entries and unit root mean square. With no gain, what is the largest absolute dot product after division by the square root of 144?
+    answer: 12
+    tolerance: 0
+    check: sqrt(144)*sqrt(144)/sqrt(144)
+    difficulty: 2
+    why: Parallel vectors reach a dot product of 144. The score divides this by 12.
+  - id: first-bad
+    kind: choice
+    figure:
+      kind: curve
+    prompt: "These are forward losses in nats. Each update runs after its forward pass. Which update produced the weights for the first step above 5 nats?"
+    choices:
+      - "91 · 2.43"
+      - "92 · 2.41"
+      - "93 · 5.80"
+      - "94 · 5.74"
+    answer: 1
+    difficulty: 2
+    why: "Update 92 produces the weights for the next forward pass. Update 93 occurs after the loss has jumped."
+  - id: machine
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The bars count runs with a nonfinite gradient before reduction. GPUs 5, 6, 7 and 8 ran 200, 20, 50 and 100 trials. Which had the highest failure rate?"
+    choices:
+      - "GPU 5 · 12"
+      - "GPU 6 · 4"
+      - "GPU 7 · 7"
+      - "GPU 8 · 16"
+    answer: 1
+    difficulty: 3
+    why: "GPU 6 failed 4 times in 20 trials, or 20%. The other rates are 6%, 14% and 16%. Replay a failed batch on a second device to check whether the fault follows the batch."
+  - id: after-write
+    kind: choice
+    prompt: One optimizer shard wrote a NaN to a moment before a global stop. No copy of the old shard remains in memory. What restores a consistent run?
+    choices:
+      - Restore all shards from one verified save before the write
+      - Reload the weights alone and resume with the current moments
+      - Replace the failed moment with zero and retain all other writes
+      - Clear all gradient buffers and retry the current microbatch
+    answer: 0
+    difficulty: 3
+    why: A matched checkpoint restores the lost history. Gradient buffers do not contain the previous moment.
+  - id: selection
+    kind: choice
+    prompt: Loss rises on a rare source. Its targets are valid and fixed probes remain stable. You skip the entire update on each such batch and advance the data cursor. Which effect must you account for?
+    choices:
+      - The skipped gradients still affect the next clipping norm
+      - Weight decay still shrinks the model on each skipped step
+      - The optimizer sees fewer targets from the rare source
+      - Adam stores the rejected gradients in its moments
+    answer: 2
+    difficulty: 3
+    why: Advancing the cursor removes those targets from training. Skipping the entire update also skips weight decay and the moment updates.
+  - id: entropy
+    kind: choice
+    prompt: A head has zero attention entropy at every first position of an isolated document. All later rows look normal. Which check comes first?
+    choices:
+      - Test larger epsilon on the output projection
+      - Check the document mask and count the visible keys
+      - Shorten warmup to move the query weights faster
+      - Compare the attention logits before and after loss scaling
+    answer: 1
+    difficulty: 3
+    why: A single visible key forces probability one. Loss scaling acts after the forward pass, so it cannot change those attention logits.
+cards:
+  - id: causality
+    kind: basic
+    front: Which is the latest update that can affect the forward loss at step $t$ in a sequential loop?
+    back: The most recent one is the update at $t-1$.
+  - id: first-rank
+    kind: basic
+    front: Where do you check ranks to locate the origin of a nonfinite gradient?
+    back: Before the sum across ranks.
+  - id: retry
+    kind: basic
+    front: What must be true to discard a failed accumulation without restoring optimizer state?
+    back: No rank has changed the weights, moments or optimizer counters.
+  - id: rewind
+    kind: basic
+    front: Which checkpoint is safe after a confirmed faulty update?
+    back: A verified complete checkpoint from before the first affected write.
+  - id: excess
+    kind: basic
+    front: What fraction of an isolated second moment excess remains after $k$ ordinary updates?
+    back: $\beta_2^k$ if later squared gradients equal the steady value.
+  - id: qk
+    kind: basic
+    front: What growth does QK-norm directly control before learned gains?
+    back: The lengths of queries and keys before their dot product.
+  - id: display
+    kind: basic
+    front: What do you inspect if perplexity becomes infinite?
+    back: The loss in nats before exponentiation.
+interview:
+  - id: repeated
+    level: staff
+    prompt: A job spikes again 300 steps after a rewind. The second spike occurs on different data. Decide what to stop, what to save and what to change.
+    strong:
+      - Pauses writes if any rank has invalid state. Preserves the last verified checkpoint and records batch IDs and per-rank traces.
+      - Checks whether the original rewind preceded the first bad write.
+      - Aligns the applied rate, moment history and head statistics with the first change.
+      - Runs the same control batches on different devices and compares values before reduction.
+      - Tests one repair on a branch and sets conditions for resuming.
+    weak:
+      - Skips the latest batch at each recurrence.
+      - Assumes that the latest readable checkpoint has healthy moments.
+    followUps:
+      - What would a flat loss with a rising skip count suggest?
+      - How could a single rare gradient still affect the next 300 updates?

@@ -1,0 +1,224 @@
+---
+import type { Lesson } from "@cogore/study";
+import { splitGaps } from "@cogore/study/review";
+import SiteFooter from "../../../components/SiteFooter.astro";
+import SiteHeader from "../../../components/SiteHeader.astro";
+import Root from "../../../layouts/Root.astro";
+import { messagesFor } from "../../../lib/i18n";
+import { labImage, pageImage } from "../../../lib/page-images";
+import Lab from "../../labs/Lab.astro";
+import GetCards from "../../review/GetCards.astro";
+import { studyContent } from "../content";
+import { studyHtml, studyInline } from "../markup";
+import { crumbs, describe, isoTime, provider, site } from "../seo";
+import CodeBlock from "./CodeBlock.astro";
+import { onward, pickNext } from "./next";
+import Quiz from "./Quiz.astro";
+import { relatedLinks } from "./related";
+import SourceLinks from "./SourceLinks.astro";
+import "../math.css";
+import "../study.css";
+import "./lesson.css";
+
+/** One lesson (`/lessons/{id}`): text, labs, a worked problem, an exercise, the quiz, the cards. */
+interface Props {
+  lesson: Lesson;
+}
+const { lesson } = Astro.props;
+const { t } = await messagesFor("en");
+const { lesson: byId, tracks, paths, courses } = studyContent();
+const track = tracks.find((item) => item.id === lesson.track);
+const path = `/lessons/${lesson.id}`;
+const options = onward([...paths, ...courses], lesson.id);
+const next = pickNext(options, null, () => false);
+const test = options[0] ? `${options[0].href}/test?lesson=${lesson.id}` : undefined;
+const needs = lesson.requires.flatMap((id) => byId.get(id) ?? []);
+const related = relatedLinks(lesson.related);
+const parts = [
+  ...lesson.sections.map((section, index) => ({ id: `part-${index + 1}`, title: section.title })),
+  { id: "worked", title: t("lessons.worked") },
+  { id: "exercise", title: t("lessons.exercise") },
+  { id: "quiz", title: t("lessons.quiz") },
+  { id: "cards", title: t("lessons.cards") },
+  { id: "interview", title: t("lessons.interview") },
+];
+const gap = "\uE002";
+const cloze = (front: string, open: boolean) =>
+  splitGaps(front)
+    .map(({ text, hidden }) => (hidden ? (open ? `**${text}**` : gap) : text))
+    .join("");
+const blank = (html: string) =>
+  html.replaceAll(
+    gap,
+    `<span class="study-gap" role="img" aria-label="${t("lessons.gap")}"></span>`,
+  );
+const description = describe(lesson.summary, [
+  t("lessons.fact1"),
+  t("lessons.fact2"),
+  t("lessons.fact3"),
+  t("lessons.fact4"),
+]);
+const json = JSON.stringify(options).replace(/</g, "\\u003c");
+const firstLab = lesson.sections.find((section) => section.lab)?.lab;
+---
+<Root title={t("lessons.metaTitle", { title: lesson.title })} description={description} canonicalPath={path} indexPolicy="index" alternates={{ en: path }} image={firstLab ? labImage(firstLab) : pageImage("lessons")} structuredData={[
+  {
+    "@context": "https://schema.org",
+    "@type": "LearningResource",
+    name: lesson.title,
+    description: lesson.summary,
+    url: site + path,
+    learningResourceType: "Lesson",
+    educationalLevel: t(`lessons.depth.${lesson.depth}`),
+    timeRequired: isoTime(lesson.minutes),
+    teaches: lesson.outcomes,
+    about: track?.title,
+    inLanguage: "en",
+    isAccessibleForFree: true,
+    interactivityType: "mixed",
+    provider,
+  },
+  crumbs([t("lessons.heading"), "/lessons"], [lesson.title, path]),
+]}>
+  <SiteHeader current="paths" />
+  <main id="main" class="page study lesson" data-lesson={lesson.id} data-take-back={t("study.studyAnyway")}>
+    <nav class="lesson-rail" aria-label={t("lessons.onThisPage")}>
+      <ul>
+        {parts.map((part) => <li><a href={`#${part.id}`} data-rail={part.id} set:html={studyInline(part.title)} /></li>)}
+      </ul>
+    </nav>
+    <article class="lesson-body">
+      <header class="lesson-head">
+        <h1>{lesson.title}</h1>
+        <p class="study-lead" set:html={studyInline(lesson.summary)} />
+        <p class="lesson-facts">{t("lessons.facts", { minutes: lesson.minutes, track: track?.title ?? "", depth: t(`lessons.depth.${lesson.depth}`) })}</p>
+        <h2 class="lesson-after">{t("lessons.after")}</h2>
+        <ul class="lesson-outcomes">
+          {lesson.outcomes.map((outcome) => <li set:html={studyInline(outcome)} />)}
+        </ul>
+        {needs.length > 0 && (
+          <p class="lesson-needs">{t("lessons.needs")} {needs.map((item, index) => <>{index > 0 && ", "}<a href={`/lessons/${item.id}`} data-step={`lesson:${item.id}`}>{item.title}</a></>)}</p>
+        )}
+        {test && (
+          <p class="lesson-test" data-lesson-test data-skipped={t("lessons.youSkipped")} data-done={t("lessons.youDone")}>
+            <a class="btn btn-secondary" href={test}>{t("lessons.testOut")}</a>
+            <span>{t("lessons.testOutWhy")}</span>
+          </p>
+        )}
+      </header>
+
+      {lesson.sections.map((section, index) => (
+        <section aria-labelledby={`part-${index + 1}`}>
+          <h2 id={`part-${index + 1}`} set:html={studyInline(section.title)} />
+          <Fragment set:html={studyHtml(section.text)} />
+          {section.code && <CodeBlock code={section.code} />}
+          {section.lab && <div class="lesson-lab"><Lab id={section.lab} level={3} /></div>}
+        </section>
+      ))}
+
+      <section aria-labelledby="worked">
+        <h2 id="worked">{t("lessons.worked")}</h2>
+        <Fragment set:html={studyHtml(lesson.worked.problem)} />
+        <div class="lesson-steps lesson-worked">
+          {lesson.worked.steps.map((step, index) => (
+            <details class="study-reveal">
+              <summary>{t("lessons.step", { number: index + 1, count: lesson.worked.steps.length })}</summary>
+              <div set:html={studyHtml(step)} />
+            </details>
+          ))}
+          <details class="study-reveal">
+            <summary>{t("lessons.answer")}</summary>
+            <div set:html={studyHtml(lesson.worked.answer)} />
+          </details>
+        </div>
+      </section>
+
+      <section aria-labelledby="exercise">
+        <h2 id="exercise">{t("lessons.exercise")}</h2>
+        <Fragment set:html={studyHtml(lesson.exercise.prompt)} />
+        <div class="lesson-steps">
+          <details class="study-reveal">
+            <summary>{t("lessons.hint")}</summary>
+            <div set:html={studyHtml(lesson.exercise.hint)} />
+          </details>
+          <details class="study-reveal">
+            <summary>{t("lessons.solution")}</summary>
+            <div><Fragment set:html={studyHtml(lesson.exercise.solution)} />{lesson.exercise.code && <CodeBlock code={lesson.exercise.code} />}</div>
+          </details>
+        </div>
+      </section>
+
+      <section aria-labelledby="quiz">
+        <h2 id="quiz">{t("lessons.quiz")}</h2>
+        <Quiz lesson={lesson} />
+      </section>
+
+      <section aria-labelledby="cards">
+        <h2 id="cards">{t("lessons.cards")}</h2>
+        <p>{t("lessons.cardsLead", { count: lesson.cards.length })}</p>
+        <GetCards lesson={lesson.id} />
+        <ul class="lesson-cards">
+          {lesson.cards.map((card) => (
+            <li>
+              <details class="lesson-card">
+                <summary><span set:html={card.kind === "cloze" ? blank(studyInline(cloze(card.front, false))) : studyInline(card.front)} /></summary>
+                <div set:html={card.kind === "cloze" ? `<p>${studyInline(cloze(card.front, true))}</p>${card.note ? studyHtml(card.note) : ""}` : studyHtml(card.back)} />
+              </details>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby="interview">
+        <h2 id="interview">{t("lessons.interview")}</h2>
+        <p>{t("lessons.interviewLead")}</p>
+        {lesson.interview.map((ask) => (
+          <div class="lesson-ask">
+            <div class="lesson-ask-prompt" set:html={studyHtml(ask.prompt)} />
+            <details class="study-reveal">
+              <summary>{t("lessons.compare")}</summary>
+              <div class="lesson-marks">
+                <h3>{t(ask.level === "staff" ? "lessons.strongStaff" : "lessons.strongSenior")}</h3>
+                <ul class="marks-yes">{ask.strong.map((mark) => <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" /></svg><span set:html={studyInline(mark)} /></li>)}</ul>
+                <h3>{t("lessons.weak")}</h3>
+                <ul class="marks-no">{ask.weak.map((mark) => <li><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg><span set:html={studyInline(mark)} /></li>)}</ul>
+                <h3>{t("lessons.followUps")}</h3>
+                <ul>{ask.followUps.map((mark) => <li set:html={studyInline(mark)} />)}</ul>
+              </div>
+            </details>
+          </div>
+        ))}
+      </section>
+
+      {related.length > 0 && (
+        <section aria-labelledby="related">
+          <h2 id="related">{t("lessons.related")}</h2>
+          <ul class="lesson-related">
+            {related.map((link) => <li><a href={link.href}>{link.title}</a><span>{t(link.kind)}</span></li>)}
+          </ul>
+        </section>
+      )}
+
+      <footer class="lesson-end" data-end data-finish={t("lessons.finish")}>
+        {next ? (
+          <>
+            <p class="lesson-next">{t("lessons.next")}<strong data-next-title>{next.title}</strong></p>
+            <a class="btn btn-primary btn-lg" href={next.href} data-finish-link>{t("lessons.finishNext")}</a>
+          </>
+        ) : (
+          <a class="btn btn-primary btn-lg" href="/lessons" data-finish-link>{t("lessons.finish")}</a>
+        )}
+        {next && <a class="study-link" href={next.back} data-path-link data-path-label={t("lessons.backToPath")} data-course-label={t("courses.back")}>{t(next.back.startsWith("/courses/") ? "courses.back" : "lessons.backToPath")}</a>}
+      </footer>
+      <SourceLinks source={{ kind: "lesson", id: lesson.id, track: lesson.track }} />
+      <script type="application/json" id="lesson-next" is:inline set:html={json} />
+    </article>
+  </main>
+  <SiteFooter />
+</Root>
+<script>
+  import { startLesson } from "./live";
+
+  const lesson = document.querySelector<HTMLElement>("[data-lesson]");
+  if (lesson) startLesson(lesson);
+</script>

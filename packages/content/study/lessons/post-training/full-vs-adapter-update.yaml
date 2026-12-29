@@ -1,0 +1,272 @@
+id: full-vs-adapter-update
+track: post-training
+title: Compare a full update with an adapter
+minutes: 23
+depth: advanced
+summary: Compute two updates on the same matrix and choose a tuning run that fits memory and preserves an old task.
+requires: [backpropagation, low-rank-adapters]
+outcomes:
+  - Calculate a full gradient and the two gradients of a rank-one adapter.
+  - Test a frozen base with a probe that separates the two methods.
+  - Compare equal trial budgets and reject runs that miss a required limit.
+sections:
+  - title: Predict which column will change
+    text: |
+      A model must learn a new output format and keep its old extraction skill. Check the update code on a layer small enough to compute by hand. Use column vectors. The layer has no bias. Its base weight $W$ is the two by two identity. Both methods see the same two examples in one step.
+
+      | Input $x$ | Target $y$ | Initial output | Output minus target |
+      |---|---|---|---|
+      | (1, 0) | (3, -1) | (1, 0) | (-2, 1) |
+      | (0, 1) | (2, 2) | (0, 1) | (-2, -1) |
+
+      Use half the sum of squared errors per example. Average over the two examples. Each initial error has squared length 5, so the mean loss is 2.5. Use plain SGD with rate 0.5 for both updates. Disable decay.
+
+      The adapter adds $BA$ with scale 1. Start the row $A$ at $[1,0]$ and the column $B$ at zero. Predict which input can show a difference after one step. The second input gives $Ax=0$. It tests whether the adapter can change the second column on this step.
+  - title: Compute the full step
+    text: |
+      A change in entry $W_{ij}$ changes output $i$ by the input component $x_j$ times that change. Multiply the output error by $x^T$ to form the gradient for one example. The first example puts its error in column one. The second puts its error in column two. Divide both columns by the batch size.
+
+      $$G=\begin{bmatrix}-1&-1\\0.5&-0.5\end{bmatrix}$$
+
+      Subtract half of $G$ from the identity. Read the result by columns. The first input now gives $(1.5,-0.25)$. The second gives $(0.5,1.25)$. The two new errors each have squared length 2.8125. The mean loss falls to 1.40625.
+
+      A trace reports $(1.5,0.5)$ on the first input. The first wrong number is 0.5 in the second output. That pair is the first row of the new weight. Check the matrix orientation before you change the rate. An error in a positive rate cannot change the sign here.
+  - title: Update both factors from the same state
+    text: |
+      Hold $W$ fixed. Apply the chain rule to the effective weight $W+BA$. The gradient for $B$ is $GA^T$, the first column of $G$. The gradient for $A$ is $B^TG$, which starts at zero. Compute both gradients before you change either factor.
+
+      With a fixed scale $s$, the weight is $W+sBA$. Multiply both factor gradients by $s$. With zero initial $B$, the first change in the effective weight is $-\eta s^2 GA^T A$ at rate $\eta$. One factor of $s$ comes from the gradient and one from the forward pass. This calculation assumes plain SGD and the same initial effective gradient.
+
+      At scale 1 the new $B$ is $(0.5,-0.25)$. The row $A$ stays at $[1,0]$. Their product adds the same first column change as full tuning and leaves the second column alone. The loss becomes $(2.8125+5)/4=1.953125$. If the second column moves, compare the saved base with its original copy. Then check whether the code used the new $B$ to compute the gradient of $A$.
+
+      Check a second path to the same output. First multiply the input by the merged matrix. Then run the base and add the separate adapter output. Use both input vectors for the comparison. A test on the first vector alone would miss an incorrect second column in the merge.
+
+      For $n$ inputs, $m$ outputs and rank $r$, $A$ has $rn$ entries and $B$ has $mr$. Here $1(2+2)=4$. The full layer also has four. This small test saves no trainable entries. It isolates the direction of the first change. After $B$ moves, $A$ can learn another direction. The change relative to the frozen base still has rank at most one for this adapter.
+    code:
+      lang: python
+      text: |
+        def transpose(m):
+            return list(zip(*m))
+
+        def product(m, n):
+            return [[sum(x*y for x,y in zip(row,col)) for col in transpose(n)]
+                    for row in m]
+
+        def add(m, d, scale=1):
+            return [[x+scale*y for x,y in zip(row,delta)]
+                    for row,delta in zip(m,d)]
+
+        base = [[1,0],[0,1]]
+        x = [[1,0],[0,1]]
+        y = [[3,2],[-1,2]]
+        a, b = [[1,0]], [[0],[0]]
+        error = add(product(base,x), y, -1)
+        g = [[v/2 for v in row] for row in product(error,transpose(x))]
+        full = add(base,g,-0.5)
+        db, da = product(g,transpose(a)), product(transpose(b),g)
+        b1, a1 = add(b,db,-0.5), add(a,da,-0.5)
+        merged = add(base,product(b1,a1))
+        assert base == [[1,0],[0,1]] and a1 == a
+        assert product(merged,x) == add(product(base,x),product(b1,product(a1,x)))
+        print(g, db, da)
+        for w in (base,full,merged):
+            errors = add(product(w,x),y,-1)
+            squares = [sum(v*v for v in col) for col in transpose(errors)]
+            print(w, squares, sum(squares)/4)
+      output: |
+        [[-1.0, -1.0], [0.5, -0.5]] [[-1.0], [0.5]] [[0.0, 0.0]]
+        [[1, 0], [0, 1]] [5, 5] 2.5
+        [[1.5, 0.5], [-0.25, 1.25]] [2.8125, 2.8125] 1.40625
+        [[1.5, 0.0], [-0.25, 1.0]] [2.8125, 5.0] 1.953125
+  - title: Spend the same trial budget
+    text: |
+      Now use an example run log from a larger model. Keep the base, training rows, order, template and target mask fixed. Each method gets two trials of 1,200 valid targets each. Each has its own pair of learning rates. The trials also vary the number of rows per micro-batch. They accumulate gradients to keep the same targets per update. A larger micro-batch can raise the peak memory use. Each method sees 2,400 targets across its two trials. Equal trial counts give each method two chances to fit the development set. Compute time can differ.
+
+      Select the trial with the most development passes among those that fit for each method. Set a peak training memory limit of 16 GiB before selection. Use measurements from a larger test device to rule out runs that would not fit. Measure the peak over the full step, including optimizer state and saved activations.
+
+      | Trial | Development passes out of 100 | Peak GiB |
+      |---|---|---|
+      | Full F | 91 | 15 |
+      | Full G | 94 | 18 |
+      | Adapter P | 89 | 10 |
+      | Adapter Q | 90 | 11 |
+
+      G wins on the development count and exceeds the limit by 2 GiB. Exclude it. Send F and Q to the held-out check. Do not return to P after you see the test results.
+  - title: Make the release decision
+    text: |
+      Each held-out task has 200 cases. Require at least 176 new format passes. The base passes 192 old cases. Allow a net loss of at most 4 old passes. Select the highest new count among eligible runs. If neither qualifies, keep the base and report which limit failed.
+
+      | Run | New format | Old extraction |
+      |---|---|---|
+      | Base | 150 | 192 |
+      | F | 184 | 186 |
+      | Q | 178 | 190 |
+
+      The net changes for F are +34 new passes and -6 old passes. For Q they are +28 and -2. Choose Q. The old floor is 188. The lower training loss in the matrix test cannot settle this decision. That test checked the implementation on two inputs.
+
+      Keep the paired case IDs. A net loss of 2 can hide many regressions if other cases improved. Inspect which old cases changed. A mandatory case may need its own veto. For example, 192 and 190 passes can mean 2 losses and no gains, or 10 losses and 8 gains. Both fit 200 cases. This suite selects the release. Use more independent cases before you claim that the methods differ on future requests.
+    code:
+      lang: python
+      text: |
+        runs = {"F": (91,15), "G": (94,18), "P": (89,10), "Q": (90,11)}
+        test = {"F": (184,186), "Q": (178,190)}
+        finalists = [max((r for r in group if runs[r][1] <= 16),
+                         key=lambda r: runs[r][0]) for group in ("FG","PQ")]
+        print(2*1200, runs["G"][1]-16, finalists)
+        for r in finalists:
+            new, old = test[r]
+            print(r, new-150, 192-old, new >= 176 and old >= 192-4)
+      output: |
+        2400 2 ['F', 'Q']
+        F 34 6 False
+        Q 28 2 True
+worked:
+  problem: |
+    Repeat the matrix step with A = [0, 2], B = 0 and scale 1. Keep the rate at 0.5. Compute the second column of the effective weight. Choose a rate that matches the full step on that column.
+  steps:
+    - Multiply the second column of G by 2. The gradient of B is (-2, -1). The gradient of A is zero.
+    - Subtract half the gradient. The new B is (1, 0.5).
+    - Multiply B by the second entry of A. The change is (2, 1). Add it to (0, 1) to get (2, 2).
+    - The full change was (0.5, 0.25). Each component of the adapter change is four times that large. Divide the rate by 4.
+  answer: At rate 0.5 the second column is (2, 2). At 0.125 it is (0.5, 1.25), the full update result. The first column still differs.
+exercise:
+  prompt: |
+    Keep the held-out counts. Decide again if the memory limit is 15 GiB and the allowed old loss is 6. Then set memory to 10 GiB with the original loss limit. You may deploy only a tested finalist.
+  hint: Check eligibility before ranking by new passes.
+  solution: |
+    At 15 GiB both finalists fit. F meets the old floor of 186 and wins on the new count. At 10 GiB neither tested finalist fits. Keep the base. P has no held-out result.
+  code:
+    lang: python
+    text: |
+      for rate in (0.5, 0.125):
+          b = [-rate*2*g for g in (-1,-0.5)]
+          print(b, [x+2*y for x,y in zip((0,1),b)])
+      for cap, loss in ((15,6),(10,4)):
+          rows = [(184,"F",15,186),(178,"Q",11,190)]
+          ok = [(n,r) for n,r,m,o in rows if m <= cap and o >= 192-loss and n >= 176]
+          print(max(ok, default=(0,"base"))[1])
+    output: |
+      [1.0, 0.5] [2.0, 2.0]
+      [0.25, 0.125] [0.5, 1.25]
+      F
+      base
+questions:
+  - id: first-column
+    kind: number
+    prompt: A rank-one adapter on a frozen base has scale 1, A = [1, 2] and B = 0. The first row of the effective gradient is [3, -1]. Use SGD with rate 0.2. What is the new first entry of B?
+    answer: -0.2
+    tolerance: 0.001
+    check: -0.2*(3*1-1*2)
+    difficulty: 2
+    why: Take the dot product with A to get 1. Using 3 alone ignores the second input direction.
+  - id: scaled
+    kind: number
+    prompt: The effective weight is W + 3BA with W frozen. A = [1, 0] and B starts at zero. The gradient of the first effective entry is 2. Use SGD with rate 0.1. What is the signed change of that effective entry?
+    answer: -1.8
+    tolerance: 0.001
+    check: 3*(-0.1*3*2)
+    difficulty: 3
+    why: The factor 3 enters the derivative for B and the forward product. Applying it once gives the change of B alone.
+  - id: frozen
+    kind: multi
+    prompt: A linear layer has weight W + BA. Only its rank-one adapter trains. Start with nonzero A and zero B. Use plain SGD without decay. Which checks must pass on step one?
+    choices:
+      - The base weight stays fixed.
+      - The loss gradient of A is zero.
+      - The effective change has rank exactly one.
+      - Every input with Ax = 0 keeps its output.
+      - The gradient of B must be nonzero.
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: The initial B blocks the gradient of A. A gradient orthogonal to A can also leave B at zero, so the change can have rank zero.
+  - id: winner
+    kind: choice
+    prompt: Require at least 80 new passes, at least 95 old passes and at most 12 GiB. Full gives 90, 94 and 11 GiB. The adapter gives 83, 97 and 13 GiB. Which release meets the rules?
+    choices:
+      - Full, because its peak fits the device
+      - The adapter, because it keeps the old skill
+      - Neither candidate meets all limits
+      - Full, because its total pass count is higher
+    answer: 2
+    difficulty: 3
+    why: Full misses retention. The adapter exceeds memory. A sum of passes cannot offset a failed requirement.
+  - id: order
+    kind: order
+    prompt: Order the checks for a single simultaneous SGD step on a frozen base with an adapter.
+    items:
+      - Run the forward pass with the initial factors
+      - Differentiate that loss with respect to the effective weight
+      - Compute both factor gradients from that derivative and the initial factors
+      - Apply both parameter changes
+      - Compare the new merged and separate outputs
+    difficulty: 2
+    why: Both gradients must use the same forward state. Using an updated B to differentiate A changes the step.
+  - id: trial-budget
+    kind: choice
+    prompt: You planned two rate trials per method on the same data. After you saw the development scores, you ran six more adapter trials. Which comparison preserves the original search budget?
+    choices:
+      - The two originally planned trials for each method
+      - The two best trials per method from the entire search
+      - The best held-out score for each method across all runs
+      - The mean of all eight adapter trials against the best full trial
+    answer: 0
+    difficulty: 3
+    why: Preselection removes the six extra chances to win on development data. Selecting the best two after the search retains that advantage.
+  - id: count
+    kind: number
+    prompt: A layer has 12 inputs and 8 outputs. A rank-2 adapter has no bias. How many trainable entries does it have?
+    answer: 40
+    unit: entries
+    tolerance: 0
+    check: 2*(12+8)
+    difficulty: 2
+    why: The factors hold 24 and 16 entries. The 96 base entries stay frozen.
+  - id: probe
+    kind: choice
+    prompt: Start with A = [0, 1] and B = 0. Only this adapter trains. After one plain SGD step without decay, input (1, 0) changes output. What should you inspect?
+    choices:
+      - Whether the second column of the full gradient was large
+      - Whether the adapter rate was lower than the full rate
+      - Whether the probes have equal Euclidean lengths
+      - Whether the base or the row A changed on the first update
+    answer: 3
+    difficulty: 3
+    why: A maps that probe to zero. No change in B alone can alter its output, even with a large gradient.
+cards:
+  - id: full
+    kind: basic
+    front: For output Wx and half squared error, what is one example's weight gradient?
+    back: The outer product of output minus target with the input.
+  - id: b
+    kind: basic
+    front: For W + BA and effective gradient G, what is the gradient of B?
+    back: G times the transpose of A.
+  - id: a
+    kind: basic
+    front: Why does A stay fixed on the first plain SGD step when B starts at zero?
+    back: Its loss gradient is the transpose of B times G. That product is zero.
+  - id: null-input
+    kind: basic
+    front: Which input tests for an unexpected first change with a zero initial B?
+    back: An input x with Ax = 0.
+  - id: retention
+    kind: basic
+    front: How do you turn an allowed loss in old passes into a floor?
+    back: Subtract the allowed loss from the base count on the same cases.
+  - id: search
+    kind: basic
+    front: When do you select the best rate for each tuning method?
+    back: Use development results before you inspect the held-out results.
+interview:
+  - id: compare
+    level: staff
+    prompt: An adapter fits in memory. Full tuning gives more new passes. How do you make a fair decision?
+    strong:
+      - Checks both factor gradients at initialization. Tests a nonzero input with Ax = 0 when B starts at zero.
+      - Matches data, target counts and search budgets and measures peak memory.
+      - Checks the old task against a preset floor. Counts lost and recovered cases separately and allows rejection of both runs.
+    weak:
+      - Chooses from training loss or trainable parameter count alone.
+    followUps:
+      - What changes when you double the adapter scale?
+      - How could two equal old scores hide different errors?

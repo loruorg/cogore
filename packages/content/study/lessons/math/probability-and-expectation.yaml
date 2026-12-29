@@ -1,0 +1,225 @@
+id: probability-and-expectation
+track: math
+title: Probability and expectation
+minutes: 17
+depth: foundation
+summary: Compute expectations of random variables, decide when to add or multiply them and detect bias in an estimator.
+requires: []
+outcomes:
+  - Use linearity of expectation without assuming independence.
+  - Tell a mean over requests from a mean over tokens, and a mean rate from a rate of means.
+  - Choose an unbiased estimator for a quantity such as success in k tries.
+sections:
+  - title: Random variables and expectation
+    text: |
+      A random variable is a number that depends on chance: the length of the next answer, the loss of a random token, 1 if a task passes and 0 if not. For a discrete variable, the distribution lists the values and their probabilities. The expectation is the average, weighted by probability:
+
+      $$\mathbb{E}[X] = \sum_x x \, P(X = x)$$
+
+      If 90 percent of requests produce 100 tokens and 10 percent produce 10,000, the expected length is $0.9 \cdot 100 + 0.1 \cdot 10000 = 1090$ tokens. No request is near this length. The expectation is right for the total load, because 1,000 requests need about 1.09 million tokens. It is wrong as a picture of a typical request. State what you will do with an average before you compute it.
+
+      A 0 or 1 variable has an expectation equal to its probability. So every pass rate is an expectation, and everything below applies to it.
+  - title: Expectations add without independence
+    text: |
+      For any random variables with finite means, related or not:
+
+      $$\mathbb{E}[aX + bY] = a\,\mathbb{E}[X] + b\,\mathbb{E}[Y]$$
+
+      This needs no independence, and that makes it the most useful rule in capacity planning. A job uses 10,000 GPUs, and each one fails on average once in 50,000 hours. The expected number of failures is $10000/50000 = 0.2$ for each hour, or one every 5 hours. If failures come in groups because of a shared power supply, the average is still 0.2. What changes is how they are spread in time.
+
+      For independent events, the probability of their intersection is the product of their probabilities. If failures follow a Poisson process at this constant rate, the chance that a 5-hour window has none is $e^{-1} = 0.37$. If Poisson events each cause 8 failures, the same average rate gives far fewer events, and the chance of a quiet window is $e^{-1/8} = 0.88$. The same mean gives very different plans for restarts.
+  - title: Condition on what you know
+    text: |
+      A conditional probability restricts the world to the cases that match: for $P(B)>0$, $P(A \mid B) = P(A \text{ and } B) / P(B)$. The expectation can be computed group by group and then averaged with the size of each group:
+
+      $$\mathbb{E}[X] = \sum_b P(B = b)\, \mathbb{E}[X \mid B = b]$$
+
+      Check what each average weights. In this example, the long requests are 10 percent of requests and hold $1000/1090 = 92$ percent of tokens. Short answers dominate the mean quality per request, while long answers dominate the mean per token. Both averages are correct for their respective questions.
+
+      The same effect makes a random sample by time biased. Look at a server at a random moment, and the request you see is more likely to be a long one. If you want the distribution of requests, sample from the log of finished requests and never from the ones that are active now.
+  - title: The mean of a function is not the function of the mean
+    text: |
+      In general $\mathbb{E}[f(X)] \ne f(\mathbb{E}[X])$. For a function that curves upward the left side is larger, and for one that curves downward it is smaller.
+
+      A training step takes 1 s half of the time and 3 s the other half. The mean time is 2 s, so the throughput is 0.5 steps per second. The mean of the individual rates is $(1 + 1/3)/2 = 0.67$, which is 33 percent too high. Average the times, then invert.
+
+      The same trap appears with many attempts. Assume independent attempts within each task. Half of your tasks have a pass rate of 0.6 for each attempt, and half have 0. The mean pass rate is 0.3. If you put 0.3 into $1 - (1-p)^4$ you expect 76 percent of tasks to pass in 4 attempts. The truth is $0.5 \cdot (1 - 0.4^4) = 48.7$ percent. The tasks at zero never pass, however often you try. Compute the function for each task, then average.
+  - title: Estimate from samples, without bias
+    text: |
+      In practice you draw samples and average them. The sample mean is unbiased: its expectation is the true value for any number of samples. For independent draws from the same distribution with finite variance, its standard error falls with $1/\sqrt{n}$, so half the error needs four times the samples.
+
+      A nonlinear function of a sample mean can be biased, even if the sample mean itself is unbiased. Suppose you make $n$ independent attempts at one task with the same success probability, see $c$ passes, and want the chance of at least one pass in $k$ tries. The plug-in value $1 - (1 - c/n)^k$ is too low on average for $k>1$ and a success probability strictly between zero and one. An unbiased estimator counts the subsets of $k$ runs that contain no pass:
+
+      $$\widehat{\text{pass@}k} = 1 - \binom{n-c}{k} \Big/ \binom{n}{k}$$
+
+      With $n = 10$, $c = 2$ and $k = 5$ it gives 0.778, and the plug-in gives 0.672. You need $n \ge k$ runs. No unbiased estimator works for all success probabilities at $k=100$ with only 10 runs. Its expectation would have degree at most 10 in the probability, but the target has degree 100.
+
+      Unbiased is not always better. An unbiased estimator with a large spread can be worse than a slightly biased one that is stable. For example, draw $x$ from $q$ and average $f(x)p(x)/q(x)$. This estimates the mean of $f$ under $p$ without bias if $q$ covers the support of $p$ and the mean exists. A few large weights can dominate. The decision is to ask which error hurts you. For a comparison that many teams repeat, remove the bias. For a control signal that steers training on every step, a small bias is often a good price for low spread.
+    code:
+      lang: python
+      text: |
+        import random
+        from math import comb
+
+        def unbiased(c, n, k):
+            return 1 - comb(n - c, k) / comb(n, k)
+
+        random.seed(0)
+        p, n, k, trials = 0.2, 10, 5, 100_000
+        a = b = 0.0
+        for _ in range(trials):
+            c = sum(random.random() < p for _ in range(n))
+            a += unbiased(c, n, k)
+            b += 1 - (1 - c / n) ** k
+        print(f"true {1 - (1 - p) ** k:.2f}")
+        print(f"unbiased {a / trials:.2f}, plug-in {b / trials:.2f}")
+      output: |
+        true 0.67
+        unbiased 0.67, plug-in 0.59
+worked:
+  problem: |
+    A coding benchmark has two groups. Group A holds 60 percent of the tasks, and each attempt passes with probability 0.5. Group B holds 40 percent, and each attempt passes with probability 0.05. Attempts are independent. Find the mean pass rate for one attempt, the share of tasks solved in 8 attempts, the value that the mean alone predicts, and the expected attempts until the first pass for a random task.
+  steps:
+    - "One attempt: $0.6 \\cdot 0.5 + 0.4 \\cdot 0.05 = 0.32$."
+    - "Group A in 8 attempts: $1 - 0.5^8 = 0.996$. Group B: $1 - 0.95^8 = 0.337$."
+    - "Average over groups: $0.6 \\cdot 0.996 + 0.4 \\cdot 0.337 = 0.732$."
+    - "The mean alone predicts $1 - 0.68^8 = 0.954$, which is 22 points too high."
+    - "Expected attempts until a pass are $1/p$ for each task: 2 in group A and 20 in group B. The average is $0.6 \\cdot 2 + 0.4 \\cdot 20 = 9.2$."
+    - "The mean alone gives $1/0.32 = 3.1$ attempts, three times too low."
+  answer: One attempt solves 32 percent and eight solve 73 percent. Using the mean pass rate would promise 95 percent and a third of the true cost. Group tasks by difficulty before you predict the value of more attempts.
+exercise:
+  prompt: |
+    A dashboard reports a mean generation speed of 85 tokens per second for each request, averaged over requests. Finance multiplies it by the total busy slot-seconds and finds 30 percent more tokens than the bill shows. Give two effects that can explain the gap, with a small numeric example for one of them, and the correct metric.
+  hint: Compare a mean of ratios with a ratio of sums. Then ask which requests hold most of the time.
+  solution: |
+    First effect: a mean of ratios. Request 1 makes 100 tokens in 1 s, so 100 tokens per second. Request 2 makes 1,000 tokens in 20 s, so 50 tokens per second. The mean of the rates is 75. The true rate for one busy slot is $1100/21 = 52$. Short, fast requests count as much as long, slow ones, but they use little time.
+
+    Second effect: the generation speed often leaves out the time before the first token and other work while a slot is reserved. The slot is occupied and makes no tokens.
+
+    The correct metric is a ratio of sums: all tokens in the window divided by all slot-seconds in the window, with the prefill time included. Keep the mean per request too, because it describes what a user feels. Label the two so that nobody multiplies the wrong one.
+questions:
+  - id: expected-tokens
+    kind: number
+    prompt: 80 percent of requests produce 200 tokens, 15 percent produce 2,000 and 5 percent produce 16,000. What is the expected number of tokens for one request?
+    answer: 1260
+    unit: tokens
+    tolerance: 0.005
+    check: 0.8*200 + 0.15*2000 + 0.05*16000
+    difficulty: 1
+    why: Weight each length by its probability. The plain average of the three lengths is 6,067 and ignores how rare the long requests are.
+  - id: share-of-long
+    kind: number
+    figure:
+      kind: share
+    prompt: "Of all requests, 80% have 200 tokens, 15% have 2,000 and 5% have 16,000. What percent of tokens come from the longest requests?"
+    answer: 63.5
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.05*16000 / (0.8*200 + 0.15*2000 + 0.05*16000)
+    difficulty: 2
+    why: The longest class gives 800 of the 1,260 expected tokens. A change that helps only 5 percent of requests can therefore cut most of the load.
+  - id: linearity-no-independence
+    kind: choice
+    prompt: Failures in a cluster often hit 8 GPUs of one node together. You compute the expected number of failed GPUs per day by adding the rates of single GPUs. Is this correct?
+    choices:
+      - No, because failures of one node are not independent
+      - Yes, because expectations always add
+      - No, because you must divide the sum by 8
+      - Yes, but only if nodes fail independently of each other
+    answer: 1
+    difficulty: 2
+    why: Linearity holds for any dependence. What the dependence changes is the number of separate interruptions. If every interruption takes out exactly 8 GPUs, divide by 8 to count interruptions.
+  - id: harmonic-throughput
+    kind: number
+    prompt: "A step takes 2 s with probability 0.8 and 10 s with probability 0.2. What is the long-run throughput in steps per second?"
+    answer: 0.2778
+    unit: steps per second
+    tolerance: 0.01
+    check: 1 / (0.8*2 + 0.2*10)
+    difficulty: 2
+    why: The mean time is 3.6 s, so the throughput is $1/3.6 = 0.28$. The mean of the rates is $0.8 \cdot 0.5 + 0.2 \cdot 0.1 = 0.42$. It gives the slow steps too little weight, because they last longer.
+  - id: pass-at-k-mix
+    kind: number
+    prompt: Half of the tasks pass with probability 0.8 for each attempt and half with 0.1. What share of tasks passes within 3 independent attempts?
+    answer: 0.6315
+    tolerance: 0.01
+    check: 0.5*(1 - 0.2^3) + 0.5*(1 - 0.9^3)
+    difficulty: 2
+    why: The groups give 0.992 and 0.271, with a mean of 0.63. The mean pass rate of 0.45 would predict 0.83, because it spreads the easy passes over the hard tasks.
+  - id: unbiased-pass-at-k
+    kind: number
+    prompt: You run one task 8 independent times at one fixed success rate and see 1 pass. What is the unbiased estimate of the chance of at least one pass in 4 attempts?
+    answer: 0.5
+    tolerance: 0.005
+    check: 1 - (7*6*5*4) / (8*7*6*5)
+    difficulty: 2
+    why: "Of the subsets with 4 of the 8 runs, exactly half contain the one pass, so the estimate is $1 - \\binom{7}{4}/\\binom{8}{4} = 0.5$. The plug-in formula gives $1 - (7/8)^4 = 0.41$, which is too low on average."
+  - id: sampling-active-requests
+    kind: choice
+    prompt: To learn the typical answer length, an engineer takes a snapshot of all requests that are active at noon and averages their final lengths. Traffic is steady and the log is complete. The result is 3 times the value from the log of finished requests. What do you tell them?
+    choices:
+      - The log loses long requests, so trust the snapshot
+      - The two differ because of a small sample, so take a larger snapshot
+      - The snapshot favors long requests, so use the log
+      - Noon traffic is special, so average snapshots over 24 hours
+    answer: 2
+    difficulty: 3
+    why: A request that lasts 10 times longer is 10 times more likely to be active at a given moment. A larger snapshot, or one at every hour, has the same bias. The snapshot is the right source for another question, such as the memory that is in use now.
+  - id: more-attempts-or-better-model
+    kind: choice
+    prompt: A mean pass rate of 0.30 rises to 0.42 with 4 attempts and to 0.44 with 16. Attempts are independent at a fixed rate for each task. The team wants to pay for 64 attempts. What do the numbers say?
+    choices:
+      - Attempts are independent, so 64 will reach almost 100 percent
+      - Test the hard tasks before paying for more attempts
+      - The estimator is biased, so repeat the measurement with 64 attempts first
+      - The pass rate of a single attempt is falling, so lower the sampling temperature
+    answer: 1
+    difficulty: 3
+    why: "Independent attempts at 0.30 on every task would give 76 percent after 4. The curve is flat instead, so a group of tasks is easy and many remaining tasks may have very low pass rates. If the rest passed with probability 0.01, 64 attempts would solve about 47 percent of it, so check a few hard tasks before you rule this out fully."
+cards:
+  - id: linearity
+    kind: basic
+    front: "When is $\\mathbb{E}[X + Y] = \\mathbb{E}[X] + \\mathbb{E}[Y]$ true?"
+    back: For finite means. Independence is unnecessary.
+  - id: indicator
+    kind: basic
+    front: "What is the expectation of a variable that is 1 on success and 0 on failure?"
+    back: "The probability of success. A pass rate is an expectation."
+  - id: jensen
+    kind: basic
+    front: "Why is the mean of $1/t$ not the throughput?"
+    back: "The mean of a function is not the function of the mean. Average the times first, then invert."
+  - id: total-expectation
+    kind: cloze
+    front: "The overall mean is the average of the group means, weighted by {{the probability of each group}}."
+  - id: pass-at-k
+    kind: basic
+    front: "Give the unbiased estimate of pass at $k$ from $c$ passes in $n$ independent runs with the same probability."
+    back: "$1 - \\binom{n-c}{k} / \\binom{n}{k}$, for $n \\ge k$."
+  - id: sample-error
+    kind: cloze
+    front: "For independent draws with the same finite variance, the standard error of a sample mean falls with {{$1/\\sqrt n$}}, so half the error needs {{4}} times the samples."
+  - id: mean-pass-trap
+    kind: basic
+    front: "Why does $1-(1-\\bar p)^k$ overestimate the tasks solved in $k$ tries?"
+    back: "It spreads the passes evenly. Tasks with a pass rate near zero stay unsolved. Compute it for each task, then average."
+  - id: snapshot-bias
+    kind: basic
+    front: "Why does a snapshot of active requests show long ones too often?"
+    back: "The chance to be active at a moment is proportional to the duration."
+interview:
+  - id: value-of-retries
+    level: senior
+    prompt: An agent solves 30 percent of tasks. Product wants to run it up to 5 times for each task and expects 83 percent. How do you check this claim before you build it?
+    strong:
+      - Says that 83 percent assumes the same pass rate on every task and independent attempts.
+      - Runs a sample of tasks several times, and looks at the distribution of the pass rate for each task.
+      - Uses an unbiased estimate of success in 5 tries, with an interval over tasks.
+      - Asks how the system knows that an attempt passed, because success in the set may differ from success of the selected answer.
+      - Compares the cost of the extra attempts with the cost of a better model.
+    weak:
+      - Accepts $1 - 0.7^5$ as a forecast.
+      - Runs one task many times and generalizes.
+    followUps:
+      - Your verifier accepts 5 percent of wrong answers. What happens to quality with 5 attempts?
+      - How many runs per task and how many tasks do you need?

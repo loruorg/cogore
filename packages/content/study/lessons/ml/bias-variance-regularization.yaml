@@ -1,0 +1,245 @@
+id: bias-variance-regularization
+track: ml
+title: Bias, variance and regularization
+minutes: 17
+depth: core
+summary: Split the error into bias, variance and noise, choose a penalty and interpret a double descent curve.
+requires: [linear-and-logistic-models, variance-and-intervals]
+outcomes:
+  - Compute bias, variance and the best amount of shrinkage for a simple estimator.
+  - Predict what L1, L2 and early stopping do to a weight.
+  - Diagnose a gap or a high floor and pick the remedy that fits.
+sections:
+  - title: Three parts of the error
+    text: |
+      Train the same recipe on many samples of $n$ rows. At one input $x$ the predictions scatter around their mean $\bar f(x)$. For squared error the expected loss on a new label splits into three parts:
+
+      $$E[(y - \hat f(x))^2] = \underbrace{(\bar f(x) - f(x))^2}_{\text{bias}^2} + \underbrace{E[(\hat f(x) - \bar f(x))^2]}_{\text{variance}} + \underbrace{\sigma^2}_{\text{noise}}$$
+
+      Here $f(x)$ is the conditional mean and $\sigma^2$ is the conditional variance. Bias is the error of the average model: the recipe cannot express the truth, or a penalty holds it back. Variance is the sensitivity to the sample. Noise stays when both are zero.
+
+      For least squares with a fixed design of rank $d$, $n$ rows and independent errors of equal variance, the average variance over the training inputs is $\sigma^2 d/n$. With $\sigma^2 = 1$, 50 features and 1,000 rows it is 0.05. A feature that lowers the squared bias by less than $\sigma^2/n = 0.001$ makes the prediction worse, even if its true weight is not zero.
+
+      The clean sum holds for squared error. For 0-1 loss the parts do not add up, because variance on the correct side of the threshold does no harm.
+  - title: How shrinkage reduces variance at the cost of bias
+    text: |
+      Measure a quantity with a true value of 2, a noise standard deviation of 6 and 9 independent readings. The mean has a variance of $36/9 = 4$ and no bias, so its squared error is 4. Multiply it by a factor $c$. The bias is $(c-1) \cdot 2$ and the variance is $4c^2$. The best factor is
+
+      $$c = \frac{\mu^2}{\mu^2 + \sigma^2/n} = \frac{4}{4+4} = 0.5$$
+
+      The error falls from 4 to $1 + 1 = 2$. The estimate that is wrong on purpose has half the error.
+
+      You do not know $\mu$, so the factor comes from a prior or from validation. This is the idea behind each penalty. It also says when to stop: at $n = 900$ the variance is 0.04, the best factor is 0.99, and a penalty tuned at $n = 9$ would do harm. The best penalty changes with the amount of data, so tune it again after the data grows.
+  - title: L2, L1 and early stopping
+    text: |
+      Ridge regression adds $\lambda \lVert w \rVert^2$ to the sum of squared errors. In the direction of a singular value $s$ of $X$ it multiplies the least-squares answer by $s^2/(s^2+\lambda)$. With $\lambda = 10$, a strong direction with $s^2 = 1000$ keeps 99 percent and a weak one with $s^2 = 1$ keeps 9 percent. Ridge shrinks the directions that the data hardly measures.
+
+      Lasso adds $\lambda \sum |w_j|$. With orthogonal unit-length columns and the loss $\frac12 \lVert y - Xw \rVert^2$, it moves each weight toward zero by $\lambda$ and stops at zero. Weights 3.0, 0.4 and -1.2 with $\lambda = 0.5$ become 2.5, 0 and -0.7. You get a sparse model, and large weights carry a constant bias. With two nearly equal columns lasso keeps one of them almost at random, so the chosen set is not stable. Elastic net adds some L2 to repair this.
+
+      Early stopping acts like ridge. After $t$ gradient steps of size $\eta$ from zero, a direction with curvature $h$ has reached $1-(1-\eta h)^t$ of its final value. The effect is close to an L2 penalty of about $1/(\eta t)$ on the same scale as $h$. With $\eta = 0.01$ and 1,000 steps that is 0.1. This penalty is free, and the validation curve gives all its values in one run.
+
+      Scale the features first. A penalty treats a weight per meter and a weight per kilometer very differently.
+  - title: Double descent
+    text: |
+      The classic curve shows test error falling and then rising as the model grows. This pattern holds until the model first has enough capacity to fit every training row. Beyond that point, error often falls again.
+
+      The code fits least squares with $p$ of 400 weak features on 100 rows and takes the solution with the smallest norm. The test error is 2.3 at $p = 50$, near 11 at $p = 90$ and $p = 110$, and 1.1 at $p = 400$. At $p = n$ there is exactly one way to fit the noise, and it needs huge weights. With $p$ far above $n$ there are many exact fits, and the one with the smallest norm spreads the noise thinly.
+
+      Three facts matter in practice:
+
+      - The peak occurs at the minimum capacity needed to fit the rows. Adding data moves that peak and can raise test error for a model near it.
+      - A tuned L2 penalty removes most of the peak.
+      - Networks rely on the optimizer in place of an explicit smallest-norm rule. The second descent is common in networks, but no rule promises it for your task.
+
+      A model with more parameters than rows may still generalize well. Check for overfitting on a held-out set.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def test_error(p, n=100, features=400):
+            rng, errors = np.random.default_rng(0), []
+            for _ in range(30):
+                w = rng.normal(size=features) / np.sqrt(features)
+                x = rng.normal(size=(n, features))
+                y = x @ w + 0.5 * rng.normal(size=n)
+                fit = np.linalg.pinv(x[:, :p]) @ y
+                errors.append(((w[:p] - fit) ** 2).sum() + (w[p:] ** 2).sum() + 0.25)
+            return np.median(errors)
+
+        for p in (20, 50, 90, 110, 200, 400):
+            print(p, round(float(test_error(p)), 1))
+      output: |
+        20 1.5
+        50 2.3
+        90 10.9
+        110 11.1
+        200 1.7
+        400 1.1
+  - title: Diagnose errors from the training and validation scores
+    text: |
+      Compare three numbers: the noise floor, the training error and the validation error.
+
+      | Floor | Training | Validation | Reading | First remedy |
+      |---|---|---|---|---|
+      | 2% | 9% | 10% | high bias | richer inputs, larger model, less penalty |
+      | 2% | 2.5% | 9% | high variance | more data, stronger penalty, ensemble |
+      | 2% | 0% | 3% | fits noise, still good | leave it, check on new data |
+      | 2% | 3% | 3.5%, live 9% | the data moved | a split by time or group |
+
+      The last row is the costly one. No penalty repairs a wrong split.
+
+      Averaging 5 fits of one recipe preserves mean prediction and cuts variance if their predictions are not perfectly correlated. If a seed change moves the predictions a lot, an ensemble helps. It costs 5 times the compute in production, so many teams train one student model on the mean of the five.
+
+      Pretraining of language models is a different regime. For example, a 70B model may see 15 trillion tokens once. Loss on each batch before its update measures prediction on that batch. It does not measure the final model. Check for repeated text and compare dropout settings on held-out data at equal compute. In fine-tuning on 5,000 examples the variance returns, and early stopping matters again.
+worked:
+  problem: |
+    You estimate the click rate of a new article. From 1,000 older articles you know that true rates have a mean of 4 percent and a standard deviation of 1 percent. The new article has 7 clicks from 100 views. Find the best linear shrinkage toward the mean, the estimate, and the expected squared error of the raw and the shrunk estimates.
+  steps:
+    - "The raw estimation error comes from binomial noise. Average over articles. Since $E[p(1-p)] = 0.04 \\cdot 0.96 - 0.01^2$, the variance is $0.0383/100 = 3.83 \\cdot 10^{-4}$, a standard deviation of 1.96 points."
+    - "The variance between articles is $0.01^2 = 1.0 \\cdot 10^{-4}$."
+    - "The weight on the data is $1.0/(1.0+3.83) = 0.207$."
+    - "The estimate is $0.04 + 0.207 \\cdot (0.07 - 0.04) = 0.0462$."
+    - "The raw estimate has an expected squared error of $3.83 \\cdot 10^{-4}$. The shrunk one has $0.207 \\cdot 3.83 \\cdot 10^{-4} = 0.79 \\cdot 10^{-4}$."
+    - "The root of the error falls from 1.96 to 0.89 points."
+  answer: The estimate is 4.6 percent. The raw rate is 7 percent. Shrinkage cuts the typical error from 1.96 to 0.89 points. The weight on the data reaches 0.5 at 383 views.
+exercise:
+  prompt: |
+    A classifier for legal documents has 1.5 percent training error, 8.0 percent validation error and a label noise near 1 percent. You have 3,000 labeled documents. The options are: (a) 3,000 more labels for USD 30,000, (b) an ensemble of 5 for 5 times the serving cost, (c) stronger regularization, (d) a larger model. Order them and defend the order.
+  hint: Compare the gap with the noise floor. Start with tests that need no new labels.
+  solution: |
+    The gap is 6.5 points and the training error is close to the floor, so variance dominates. A larger model (d) attacks bias and goes last. If the larger model is a better pretrained one, that is a different option, because it adds data from outside, and it is worth a cheap test.
+
+    Start with (c). A sweep of weight decay, dropout, early stopping and frozen layers costs a few GPU hours. Track the validation error, not the gap: strong regularization can close the gap by raising the training error.
+
+    Then predict the value of (a) before you pay. Train on 750, 1,500 and 3,000 documents. If the error falls as 13.0, 10.2 and 8.0, the gains are 2.8 and 2.2 points and the next doubling gives about 1.7 points for USD 30,000.
+
+    Train 5 seeds. They give the ensemble score (b) and the noise between seeds at the same time. If the ensemble gains 1.5 points, distill it into one model to avoid the serving cost.
+
+    Run the low-cost tests for (a) and (b) after (c). Try (d) last.
+questions:
+  - id: variance-of-fit
+    kind: number
+    prompt: A full-rank linear model with 40 coefficients is fitted by least squares on 800 rows. The noise variance is 2.0. What is the average variance of its predictions on the training inputs?
+    answer: 0.1
+    tolerance: 0.005
+    check: 2.0 * 40 / 800
+    difficulty: 1
+    why: The average variance is $\sigma^2 d / n = 0.1$. Half the features or twice the rows halves it.
+  - id: ridge-factor
+    kind: number
+    prompt: Ridge regression uses a penalty of 25. In a direction with a squared singular value of 75, what fraction of the least-squares answer remains?
+    answer: 0.75
+    tolerance: 0.005
+    check: 75 / (75 + 25)
+    difficulty: 1
+    why: The factor is $s^2/(s^2+\lambda) = 0.75$. A direction with $s^2 = 5$ keeps only 17 percent, so ridge acts mostly on weakly measured directions.
+  - id: lasso-weights
+    kind: number
+    prompt: Lasso with $\lambda = 0.8$ acts on orthogonal unit-length columns with the loss $\frac12\lVert y - Xw\rVert^2$. The least-squares weights are 2.0, -0.5 and -1.5. What is the sum of the absolute values of the new weights?
+    answer: 1.9
+    tolerance: 0.005
+    check: (2.0 - 0.8) + 0 + (1.5 - 0.8)
+    difficulty: 2
+    why: Each weight moves 0.8 toward zero and stops there. The result is 1.2, 0 and -0.7. The second weight does not cross to +0.3.
+  - id: best-shrinkage
+    kind: number
+    prompt: The true mean is 3, the noise standard deviation is 6 and you have 4 readings. By what factor should you multiply the sample mean to get the lowest expected squared error?
+    answer: 0.5
+    tolerance: 0.005
+    check: 3^2 / (3^2 + 6^2 / 4)
+    difficulty: 2
+    why: The variance of the mean is 36/4 = 9 and the squared signal is 9, so the best factor is 0.5. With 36 readings it is 0.9, so shrinkage matters less as data grows.
+  - id: gap-closed
+    kind: choice
+    prompt: |
+      You raise the weight decay. Training error goes from 1 to 7 percent, validation error from 8.0 to 8.2 percent. A teammate says that the overfitting is fixed because the gap is only 1.2 points. What is right?
+    choices:
+      - The teammate is right, because the gap measures overfitting
+      - The penalty is still too small, because the validation error did not fall
+      - The validation set is too small to compare 8.0 with 8.2, so keep the new value
+      - Validation did not improve. Training error rose
+    answer: 3
+    difficulty: 3
+    why: The gap closed because training error rose. The rise in validation error from 8.0 to 8.2 may be noise, but it gives no evidence of improvement.
+  - id: more-data-worse
+    kind: choice
+    prompt: |
+      A least-squares model has 1,000 features and no penalty. You go from 500 to 1,000 training rows, and the test error becomes five times larger. The data is clean. What do you do first?
+    choices:
+      - Add an L2 penalty and tune it on validation data
+      - Go back to 500 rows, because they are better rows
+      - Look for mislabeled rows in the new half
+      - Remove features until 500 remain
+    answer: 0
+    difficulty: 3
+    why: At 1,000 rows and 1,000 features the model has barely enough capacity to fit the noise and uses very large weights. A tuned L2 penalty removes most of this peak. Dropping to 500 features also moves away from the peak, but it throws signal away. A return to 500 rows only moves to the other side of the peak.
+  - id: seed-ensemble
+    kind: choice
+    prompt: Five networks that differ only in the seed each have 6.0 percent error. Their predictions agree on 99.8 percent of the test rows. What does an ensemble of the five give?
+    choices:
+      - About 1.2 percent error, because errors average out
+      - Almost the same error, because the networks share their mistakes
+      - A higher error, because averaging adds bias
+      - About 2.7 percent, because the error falls with the root of five
+    answer: 1
+    difficulty: 2
+    why: Averaging removes only what differs between the members. With 99.8 percent agreement almost all errors are shared bias or label noise. The rule with the root of five applies to independent errors of a mean, not to shared mistakes.
+  - id: pretraining-regime
+    kind: choice
+    prompt: A pretraining run reads each token about once. Training loss and held-out loss on the same source are equal. A teammate proposes dropout of 0.1 to improve generalization. What do you expect?
+    choices:
+      - A lower held-out loss, because dropout always lowers variance
+      - No change, because dropout has no effect when each token is read once
+      - No clear prediction. Test both at equal compute
+      - A lower training loss and a higher held-out loss
+    answer: 2
+    difficulty: 3
+    why: Equal losses give little evidence of a generalization gap. Dropout changes optimization even on the first pass. It may reduce useful capacity, but the gap alone cannot predict the effect on held-out loss.
+cards:
+  - id: three-parts
+    kind: cloze
+    front: "Expected squared error = {{bias squared}} + {{variance}} + {{noise}}."
+  - id: ols-variance
+    kind: basic
+    front: What is the average prediction variance for rank d and n rows with independent errors of equal variance?
+    back: "$\\sigma^2 d/n$ on the training inputs."
+  - id: ridge-keeps
+    kind: cloze
+    front: "Ridge multiplies the least-squares answer in a direction with singular value $s$ by {{$s^2/(s^2+\\lambda)$}}."
+  - id: lasso-does
+    kind: basic
+    front: What does lasso do to a weight when the columns are orthonormal?
+    back: It moves the weight toward zero by a fixed amount and sets it to zero if it would cross.
+  - id: stop-early
+    kind: basic
+    front: Early stopping after t steps of size eta is like which L2 penalty?
+    back: "About $1/(\\eta t)$, on the scale of the curvature."
+  - id: interpolation-peak
+    kind: basic
+    front: Where is the peak of double descent, and what removes it?
+    back: At the minimum capacity needed to fit all rows. A tuned L2 penalty removes most of it.
+  - id: retune-penalty
+    kind: basic
+    front: The training set grows 10 times. What happens to the best penalty?
+    back: Relative to the data term it shrinks, because variance falls. Tune it again.
+  - id: gap-trap
+    kind: basic
+    front: Why is a small gap between training and validation error not the goal?
+    back: You can close it by making training worse. The validation error is the target.
+interview:
+  - id: big-model-few-rows
+    level: senior
+    prompt: How can a network with 100 million parameters generalize from 50,000 images, when the classic view says that it must overfit?
+    strong:
+      - Says that parameter count alone does not set the variance, and that the optimizer prefers some solutions.
+      - Describes the peak near exact fit and the second descent, with the linear example of the smallest norm.
+      - Adds augmentation, weight decay and pretraining as real sources of constraint.
+      - States the limit of the theory and falls back on held-out tests, also under shift.
+    weak:
+      - Says only that dropout prevents overfitting.
+      - Claims that larger models always generalize better.
+    followUps:
+      - When did you see a larger model do worse, and why?
+      - How would you check that you are near the peak?

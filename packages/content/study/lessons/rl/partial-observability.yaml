@@ -1,0 +1,214 @@
+id: partial-observability
+track: rl
+title: Partial observability
+minutes: 16
+depth: advanced
+summary: Track your belief about a hidden state, value actions that only provide information and manage a language agent's history.
+requires: [markov-decision-processes, bayes-and-likelihood]
+outcomes:
+  - Update a belief about a hidden state from a noisy observation.
+  - Decide when it pays to look before you act.
+  - Say which history a language agent needs, and test if a shorter one is enough.
+sections:
+  - title: The agent sees an observation
+    text: |
+      In a partially observable process (POMDP) the world has a state $s$, but the agent gets only an observation $o$ with probability $O(o \mid s)$. A health check of a node, a page of a web shop and the output of `ls` are observations. The disk behind the node and the stock in the database are state.
+
+      Two different states can give the same observation and need different actions. A policy that maps the last observation to an action must then fail in one of them. A random policy can outperform a fixed choice. For example, an agent that always turns left at a wall can repeat the same route, while random turns can break the loop.
+
+      Include observed rewards in the observations and time in finite tasks. The full history $h_t = (o_0, a_0, o_1, \dots, o_t)$ is always enough. It is a Markov state by definition. Its problem is size, since it grows with each step.
+  - title: Belief, the short form of the history
+    text: |
+      The belief $b(s)$ is the probability of each hidden state, given the history. It holds everything from the past that matters for the future. After an action and a new observation, update it with Bayes:
+
+      $$b'(s') \propto O(o \mid s') \sum_s P(s' \mid s, a)\, b(s)$$
+
+      Take a node that is faulty with probability 0.02. The alarm fires with probability 0.9 on a faulty node and 0.05 on a good one. After one alarm the belief is $0.018/(0.018 + 0.049) = 0.27$. If the fault persists and checks are independent given the state, after a second alarm the belief is 0.87.
+
+      A problem with a finite number of states becomes an ordinary decision process over beliefs. The belief is a vector of real numbers, so tables fail, and exact solution costs depend on the horizon and the number of possible observations. Small cases are still worth the effort, because they show what information is worth.
+
+      The second update assumes independent checks given the state. Two checks that read the same broken sensor are one check. If you count them twice, the belief jumps to 0.87 on evidence that supports 0.27. This is a common fault in automatic repair: five alerts from one cause look like five witnesses.
+    code:
+      lang: python
+      text: |
+        def update(belief, alarm, hit=0.9, false_alarm=0.05):
+            faulty = belief * (hit if alarm else 1 - hit)
+            good = (1 - belief) * (false_alarm if alarm else 1 - false_alarm)
+            return faulty / (faulty + good)
+
+        belief = 0.02
+        for alarm in (True, True, False):
+            belief = update(belief, alarm)
+            print(round(belief, 3))
+      output: |
+        0.269
+        0.869
+        0.41
+  - title: Pay to look
+    text: |
+      Some actions change only what you know. Reading a log, asking the user and running a test do not solve the task, but they change the best next action. Their worth is the value of information: the expected cost of the best decision now, minus the expected cost after you look.
+
+      Continue with the node at a belief of 0.27. To drain it costs 10. To leave a faulty node in the job costs 50, and a good one costs 0. Leaving costs $(18/67) \cdot 50 \approx 13.4$ on average, so you drain for 10. The break-even belief is 10/50 = 0.2.
+
+      A second check costs 1 and has the same error rates. The alarm fires with probability $(18 \cdot 0.9 + 49 \cdot 0.05)/67 \approx 0.278$. Then you drain for 10. With probability 0.722 it is silent, the belief falls to 0.037, and you leave the node at an expected cost of 1.9. The total is $1 + 2.8 + 1.3 = 5.1$, half of the 10 for an instant drain. So you look.
+
+      At a belief of 0.9 the check cannot change the decision, since a silent check still leaves 0.49. It is worth nothing, and you act.
+  - title: A language agent keeps its history as state
+    text: |
+      A transformer with the full transcript in its context has the full history. Attention can select useful facts. Even when the transcript fits, test whether the model uses early observations.
+
+      It soon stops fitting. At 3,000 tokens per turn, a window of 200,000 tokens is large enough for 66 full turns before other overhead. Then you cut or summarize, and the state is no longer the full history. A typical failure: the agent repeats a command that failed 40 turns before, because the failure is gone from the summary.
+
+      Test compaction as you would test the Markov property. From the point where you cut the history, continue each transcript 8 times with the full history and 8 times with the short one. Compare the final success rate. For 200 tasks, compute the mean difference per task and an interval over 200 paired differences. The 1,600 runs per condition share tasks. Treating all runs as independent can understate uncertainty. If there is a gap, look for the facts that the summary lost: open file names, failed attempts, promises to the user. Move these into a fixed block that is never compacted.
+  - title: Train with more than the agent sees
+    text: |
+      In training you own the simulator, so you know the hidden state. The actor must not see it, because it will not have it later. The critic may. An asymmetric critic reads the true state, for example the hidden test results or the true intent of a simulated user. It gives a baseline with less noise.
+
+      It has one condition. The policy gradient needs a baseline that does not depend on the action. The hidden state before the action is allowed. A critic that replaces the return in one-step targets needs both the history and the state as input. With the state alone it can be biased, because the policy acts on its history.
+
+      Hidden state also leaks. A file with the expected answer, a test name that tells the bug, or a clock that shows the time limit makes the training task easier than the real one. The pass rate in training is then high, and it falls in use. Before a long run, list each channel from the state to the observation. Inspect 20 raw transcripts and test suspect fields by removing them. A small sample can miss rare leaks.
+worked:
+  problem: |
+    A user reports "the export fails". From past tickets the cause is a permission (0.6) or a size limit (0.4). The fix for the wrong cause costs 12 minutes. The right fix costs 4 minutes, and after a wrong one you also need the right one. A question to the user costs 3 minutes and names one of the two causes and is correct with probability 0.95 for either cause. Do you ask?
+  steps:
+    - "Act now on the likely cause: $4 + 0.4 \\cdot 12 = 8.8$ minutes."
+    - "The answer says permission with probability $0.6 \\cdot 0.95 + 0.4 \\cdot 0.05 = 0.59$. The belief in permission is then $0.57/0.59 = 0.966$."
+    - "The answer says size with probability 0.41. The belief in size is then $0.38/0.41 = 0.927$."
+    - "You follow the answer. The chance of a wrong fix is $0.59 \\cdot 0.034 + 0.41 \\cdot 0.073 = 0.05$."
+    - "Ask first: $3 + 4 + 0.05 \\cdot 12 = 7.6$ minutes."
+  answer: Ask, because 7.6 minutes is less than 8.8. The question is worth up to 4.2 minutes. If the likely cause had a prior of 0.8, acting would cost 6.4 minutes and the question would no longer pay.
+exercise:
+  prompt: |
+    A browser agent gets a screenshot per step and keeps only the last 3 in its context. It fails on tasks in which a price on page 1 must be compared with a price 10 steps later. The team proposes a larger model. Give a cheaper hypothesis, a test and a fix.
+  hint: Can any policy solve the task from the last three screenshots?
+  solution: |
+    The price has left the context after three steps. No policy of any size can compare it, because the information is not in its input. The failure belongs to the state and not to the model.
+
+    Test it by adding the lost fact by hand. Take 50 failed tasks, put the actual first price for each task into the context at the comparison step, and run again. If the pass rate jumps, the memory is the cause. Also check if tasks within 3 steps already pass at a high rate.
+
+    Fix it with a notes field. The agent writes facts into a short text that stays in the context, for example 500 tokens. A screenshot costs perhaps 1,500 tokens, so keeping 10 of them costs 15,000 tokens per step. The note takes 1/30 as many tokens as the 10 screenshots. Include the cost of the recent screenshots in both designs. Then train or prompt the agent to write the note when it sees the fact, because it cannot go back in time to do it.
+questions:
+  - id: belief-update
+    kind: number
+    prompt: A deploy is bad with probability 0.1. A check fails for 80 percent of bad deploys and 10 percent of good ones. The check fails. What is the probability that the deploy is bad?
+    answer: 0.471
+    tolerance: 0.01
+    check: 0.1 * 0.8 / (0.1 * 0.8 + 0.9 * 0.1)
+    difficulty: 2
+    why: Bad and failed is 0.08, good and failed is 0.09. The answer 0.8 is the hit rate of the check and ignores that bad deploys are rare.
+  - id: break-even-belief
+    kind: number
+    prompt: To restart a service costs 3 minutes. If you leave a stuck service alone it costs 40 minutes. A healthy one costs nothing. Above which probability of "stuck" do you restart?
+    answer: 0.075
+    tolerance: 0.01
+    check: 3 / 40
+    difficulty: 2
+    why: Restart when $p \cdot 40 > 3$. The limit depends on the ratio of the two costs. It is far below 0.5, because the mistakes have different prices.
+  - id: context-turns
+    kind: number
+    prompt: An agent has a window of 128,000 tokens. The system prompt and tools take 12,000, and 8,000 stay free for output. Each turn adds 2,400 tokens. After how many full turns must it compact?
+    answer: 45
+    unit: turns
+    tolerance: 0
+    check: floor((128000 - 12000 - 8000) / 2400)
+    difficulty: 2
+    why: 108,000 tokens remain for the history, which is exactly 45 turns. If you forget the fixed parts you plan with 53 and hit the limit in the middle of a task.
+  - id: worth-of-a-look
+    kind: choice
+    prompt: You have one final decision with a unique best action before and after each possible observation. When is the gross value of information zero?
+    choices:
+      - When its result is noisy
+      - When the belief is close to 0.5
+      - When it does not change the hidden state of the world in any way
+      - When no possible result would change your next decision
+    answer: 3
+    difficulty: 2
+    why: Its value is the gain from better decisions, so without a change of decision there is no gain. Noise lowers the value but rarely to zero. A belief near the break-even point is where a look helps most.
+  - id: bigger-model
+    kind: choice
+    prompt: An agent fails on 70 percent of the tasks in which it must use a fact from more than 50 turns ago. Its context keeps a summary of old turns. On short tasks it passes 90 percent. What do you do first?
+    choices:
+      - Check if the needed fact is still in the context
+      - Train with more long tasks, so that it learns to remember
+      - Raise the sampling temperature, so that it explores more
+      - Switch to a model with stronger reasoning
+    answer: 0
+    difficulty: 3
+    why: If the summary dropped the fact, no training or model can use it. Inspect 20 failed transcripts and repeat them with the missing facts restored. Training helps only when the fact is there or the agent writes its own notes.
+  - id: critic-sees-state
+    kind: choice
+    prompt: In training, a critic receives the hidden test results of the current repository state, before the next action. The actor does not. What is the right view?
+    choices:
+      - It is forbidden, because the policy will learn to depend on hidden tests
+      - It can serve as a fixed baseline before the action
+      - It is allowed only if the critic is also used in production
+      - It makes the policy gradient biased for every use of the critic
+    answer: 1
+    difficulty: 2
+    why: The actor gets no hidden test result when it selects the action. A baseline from the state before the action keeps the mean of the gradient. Bias can enter when you bootstrap from a critic that has the state but not the history.
+  - id: leak-or-skill
+    kind: choice
+    prompt: An agent passes 85 percent in the simulator and 40 percent on real tickets of the same type. Only the simulator has IDs such as "refund-017". Sampling settings match. Which test isolates a possible information leak?
+    choices:
+      - If the real tickets are harder, by letting three people solve both sets
+      - If the model is too small for real language, by a run with a larger one
+      - If the ID gives the answer away, by random IDs in the simulator
+      - If the sampling temperature differs between the two systems
+    answer: 2
+    difficulty: 3
+    why: The ID may reveal the hidden intent. Randomize only the ID and compare the same tickets. Human difficulty ratings do not isolate this channel.
+  - id: enough-state
+    kind: multi
+    prompt: In a stationary POMDP, which inputs are sufficient for an optimal decision? Include observed rewards in observations. Consider the true Markov state only if a simulator reveals it.
+    choices:
+      - The full history of observations and actions
+      - The last observation
+      - The belief over hidden states under a correct model
+      - The last ten observations
+      - The hidden state itself
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: History, belief and true state all make the future independent of the rest of the past. The true state is enough but the agent does not have it. A fixed window works only when nothing older matters.
+cards:
+  - id: pomdp
+    kind: basic
+    front: "What separates a POMDP from an MDP?"
+    back: "The agent gets an observation $O(o|s)$ and not the state. Different states can look the same."
+  - id: belief
+    kind: basic
+    front: "What is a belief state?"
+    back: "The probability of each hidden state given the history. It is sufficient for the best decision."
+  - id: value-of-information
+    kind: basic
+    front: "How do you price an action that only looks?"
+    back: "Expected cost of the best decision now, minus the expected cost of the best decision after the look, minus the price of the look."
+  - id: no-change-no-value
+    kind: cloze
+    front: "Information is worth nothing when no result would {{change the decision}}."
+  - id: break-even
+    kind: cloze
+    front: "Act against a fault when its probability is above {{cost of the action / cost of the unhandled fault}}."
+  - id: compaction-test
+    kind: basic
+    front: "How do you test if a summary of the history is enough?"
+    back: "Continue the same transcripts from the full history and from the summary, several times each. Compare the final success rates."
+  - id: asymmetric-critic
+    kind: basic
+    front: "May a critic see hidden state in training?"
+    back: "Yes. The actor may not. For bootstrapped targets give the critic both the state and the history."
+interview:
+  - id: long-agent-memory
+    level: staff
+    prompt: Your agent works on tasks of 300 turns, and the context holds 60. How do you decide what it keeps?
+    strong:
+      - Treats the context as a state that must be sufficient, and names facts that later decisions need.
+      - Splits it into a fixed block, notes that the agent writes, and a summary, each with a token budget.
+      - Tests paired continuations with and without retained facts. Uses short cases that fit as a control and states a sample size.
+      - Reads failures for lost facts before asking for a larger window.
+      - Gives the cost per turn of each option in tokens and cache misses.
+    weak:
+      - Asks for a longer context as the whole answer.
+      - Measures the quality of the summary by its style.
+    followUps:
+      - The agent forgets which commands already failed. What do you change?
+      - How would training change if the critic could see the true state?

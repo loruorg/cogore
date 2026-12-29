@@ -1,0 +1,248 @@
+id: probes-and-activation-patching
+track: safety
+title: Probes and activation patching
+minutes: 21
+depth: advanced
+summary: Read information from activations with linear probes, test if the model uses it by swapping activations, and run the controls.
+requires: [residual-connections, linear-and-logistic-models]
+outcomes:
+  - Train a linear probe with controls that show what its accuracy means.
+  - Run a patching experiment and compute the share of an effect that a part carries.
+  - Say which conclusion each method allows.
+sections:
+  - title: Reading and using are two questions
+    text: |
+      A transformer writes vectors into a residual stream. At one layer and position you have a vector of, for example, 4,096 numbers. Two questions can be asked about it.
+
+      To check which information a reader can extract, use a small classifier that reads the vector and predicts a property, such as "the statement is true" or "the text is in French".
+
+      To test for use, replace it, run the rest of the model and watch the output.
+
+      The two often disagree. A vector of 4,096 numbers carries much that is never read. A probe can find the first letter of a word at a layer where the output does not depend on it. So a probe with 95 percent accuracy is evidence for presence and none for use.
+  - title: A linear probe and its controls
+    text: |
+      Use a linear classifier on the activations, such as logistic regression. The code below uses ridge regression with a threshold of zero. A linear probe is the usual choice, since many properties are found along directions, and a strong probe could compute the answer by itself.
+
+      With 4,096 features and 1,000 examples a linear probe can fit arbitrary labels if the examples are linearly independent. Use an L2 penalty, choose it on held-out data, and collect 10,000 examples when you can.
+
+      Four controls decide what the accuracy means. Random labels: train the same probe on shuffled labels and look at the test accuracy. A simple baseline: a probe on the word embeddings or on a bag of words. If it reaches 88 and your probe at layer 20 has 90, the layer adds 2 points. Another topic: train on statements about cities and test on statements about animals. A random model: activations of an untrained network of the same shape already give good results for simple properties.
+
+      Keep examples that share a sentence template on the same side of the split.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        d, n = 200, 300
+        direction = rng.normal(size=d)
+        direction /= np.linalg.norm(direction)
+
+        def data(m):
+            y = rng.integers(0, 2, m)
+            return rng.normal(size=(m, d)) + 3.0 * np.outer(y - 0.5, direction), y
+
+        def probe(x, y, penalty):  # ridge regression on labels -1 and 1
+            return np.linalg.solve(x.T @ x + penalty * np.eye(d), x.T @ (2 * y - 1))
+
+        def accuracy(w, x, y):
+            return ((x @ w > 0) == (y == 1)).mean()
+
+        (x, y), (tx, ty) = data(n), data(5000)
+        shuffled = rng.permutation(y)
+        for name, labels in (("true", y), ("shuffled", shuffled)):
+            for penalty in (0.01, 300.0):
+                w = probe(x, labels, penalty)
+                print(name, penalty, round(accuracy(w, x, labels), 2), round(accuracy(w, tx, ty), 2))
+      output: |
+        true 0.01 1.0 0.8
+        true 300.0 0.98 0.89
+        shuffled 0.01 0.93 0.52
+        shuffled 300.0 0.87 0.52
+  - title: Patching
+    text: |
+      For this test, choose two inputs that differ in one fact. Check token positions with the model tokenizer and align the positions you patch. Clean prompt, "The capital of France is", answer Paris. Changed prompt, "The capital of Italy is", answer Rome. Check that both answers are single tokens in context.
+
+      Run both and store the activations. Then run the corrupted input again, and at one place, a layer, position or head, put in the clean activation. Measure the difference of the scores, Paris minus Rome:
+
+      $$\text{restored} = \frac{m_{patched} - m_{corrupted}}{m_{clean} - m_{corrupted}}$$
+
+      If the clean run has 4.0, the corrupted -3.0 and the patched 2.6, the value is $5.6 / 7 = 0.8$. This patch restores 80 percent of the difference on this pair. The ratio is undefined for equal starting scores and unstable for a small gap.
+
+      The direction of the patch matters. A clean patch tests recovery in the changed context. A reverse patch tests disruption in the clean context. Neither test alone proves that only this path carries the fact. A model with two parallel paths shows much in the first test and little in the second, because the other path takes over.
+  - title: Ways to change a vector
+    text: |
+      Zero can put the model far from its usual activations. A mean replacement removes input-specific variation. A vector from another real example may still conflict with the new context. Compare the results of all three.
+
+      Adding a direction is another kind of change. Add $\alpha u$ to the stream at each position and watch the behavior. If the output changes in the way that the label of $u$ says, over many prompts, this is evidence for use. With a large $\alpha$ any direction breaks the text, so compare with random directions of the same length.
+
+      Search costs passes. A model with 32 layers, 50 positions and 32 heads has 51,200 places. One forward pass each is too much for large models. Go from coarse to fine: first layers times positions, 1,600 runs, then heads only where something happens. A first-order estimate with one backward pass gives all places at once. It is wrong where the effect is not linear, so check the top 50 with real patches.
+  - title: What you may conclude
+    text: |
+      A result on one pair of sentences is an anecdote. Use 100 to 1,000 pairs, report the mean and the spread, and show the pairs where it fails.
+
+      Check that clean and corrupted inputs have the same length and token count so that positions match. Watch for saturation. A probability near 1 can hide effects that the score difference reveals. If you select the best of 1,000 locations, report results on separate data. Avoid explaining a head from the five examples that best fit your explanation.
+
+      Self-repair adds a trap. When you remove one head, later heads can take over a part of its work. The effect of the removal is then smaller than what the head really does. So a small effect does not prove that a part is unimportant.
+
+      A clear claim has this form: "On 500 pairs of this template, layer 14 at the last subject token restores 0.74 of the score difference, with 0.12 for random positions". It names the data, the place, the number and the control.
+  - title: Use in practice
+    text: |
+      Probes are cheap in production. A linear probe on activations that exist already costs one dot product per token, 4,096 multiplications against $10^{11}$ for the model. It can serve as a monitor for unwanted content or for signs of a known kind of failure.
+
+      Like any classifier, a probe is limited by the examples you could think of during training. Tuning the model shifts activation directions and causes the probe to drift. Train and test it for each version. If you train the model against the probe, the model can learn to keep the behavior and to hide it from the probe. Keep the monitor out of the training loss.
+
+      A staff engineer places the method next to simple ones. For most product questions a test of behavior on 500 inputs answers faster. Look inside when behavior cannot decide: two models act alike and you must know if they do it for the same reason, or a failure is too rare to sample. Say before the start which result would change a decision.
+worked:
+  problem: |
+    A probe for "the user is angry" at layer 18 has a test accuracy of 91 percent on 2,000 balanced messages. A bag-of-words baseline has 86, shuffled labels 50. In a patching test over 300 pairs of angry and calm messages the difference of the scores for "apologize" is 2.4 in the angry and 0.4 in the calm run. With the layer 18 activation at the last token of the angry run put into the calm run it is 0.9. With a random direction of the same length it is 0.5. What do you conclude?
+  steps:
+    - "Presence: 91 percent is far above 50. The error of the estimate is $\\sqrt{0.91 \\cdot 0.09 / 2000} = 0.64$ points."
+    - "The probe beats the word baseline by 5 points. Compare errors on the same messages to measure uncertainty in that gap."
+    - "Use: restored is $(0.9 - 0.4)/(2.4 - 0.4) = 0.25$."
+    - "The control restores $(0.5 - 0.4)/2.0 = 0.05$."
+    - "The patch restores 20 percentage points more than the control. Check variation across pairs."
+  answer: The probe predicts the label. The patch restores a quarter of the gap in this test. That does not partition the effect across layers. Test other positions on held-out pairs.
+exercise:
+  prompt: |
+    A colleague shows a probe that detects "the model knows that its answer is false" with 97 percent accuracy. The data has 400 true and 400 false statements on capital cities that the colleague wrote. They propose to use it as a lie detector in the product. Write your review: three doubts, one test for each, and your decision.
+  hint: What else differs between the true and the false statements, and what will users ask about?
+  solution: |
+    First doubt: the probe may read something else, such as rare pairs of words. "Paris is in France" is frequent in text and "Paris is in Chad" is not. Test: include true statements that are rare and false ones that are common errors. A fall to 60 percent would support this explanation. Check other differences between the sets.
+
+    Second doubt: the scope. All data has one topic and one sentence form. Test with the trained probe, without changes, on arithmetic, history, negated sentences and longer answers. Negation is the hard one: a probe can flip when "not" is added.
+
+    Third doubt: false is not the same as "knows that it is false". The model can be wrong and sure. Test: split the statements by whether the model answers the question right when asked. A detector of knowledge must react differently in the two groups.
+
+    Also ask for the split. If "X is the capital of Y" with the same Y stands on both sides, the accuracy is too high.
+
+    Decision: no use in the product. It may run as a log signal in research. Even high accuracy on new topics and a causal effect on output would not establish intent. For a factual error alert, test missed errors and false alarms at the product base rate.
+questions:
+  - id: restored-share
+    kind: number
+    prompt: "The score difference is 5.0 in the clean run, -1.0 in the corrupted run and 3.5 with a patch. Which share of the effect does the patch restore?"
+    answer: 0.75
+    tolerance: 0.01
+    check: (3.5 - -1.0) / (5.0 - -1.0)
+    difficulty: 2
+    why: The patch moves the score by 4.5 of 6.0. To divide 3.5 by 5.0 forgets that the corrupted run does not start at zero.
+  - id: patch-runs
+    kind: number
+    prompt: "A model has 40 layers with 24 heads each. The prompt has 30 positions. How many patched runs does a full search over heads and positions need for one pair?"
+    answer: 28800
+    unit: runs
+    tolerance: 0.001
+    check: 40 * 24 * 30
+    difficulty: 1
+    why: With layers and positions only it is 1,200. Start there and go to the heads only at the places that show an effect.
+  - id: probe-meaning
+    kind: choice
+    prompt: "On held-out examples a linear probe predicts verb tense from layer 10 with 98 percent accuracy. Balanced labels and a shuffled control give 50 percent by chance. What does this show?"
+    choices:
+      - Layer 10 is where the model decides on the tense of the next verb that it writes
+      - The tense can be read from layer 10, and use by the model is not shown
+      - The model would fail on tense without layer 10
+      - Layer 10 has a neuron for the tense
+    answer: 1
+    difficulty: 1
+    why: A probe tests presence. Use needs a change of the activation and a look at the output. A direction is spread over many neurons, so there may be no single one.
+  - id: shuffled-train
+    kind: choice
+    prompt: "A probe with 4,096 inputs and 500 training examples has 100 percent accuracy on training data, also with shuffled labels. What follows?"
+    choices:
+      - "The property is stored very clearly in the activations"
+      - "The labels were not shuffled well, since chance would give 50 percent"
+      - "Test on unseen examples and compare with shuffled labels"
+      - "The probe needs a hidden layer to separate real structure from noise"
+    answer: 2
+    difficulty: 2
+    why: "Fitting shuffled labels shows that training accuracy alone is weak evidence. Use a separate validation set to tune the penalty and report held-out results. More features than examples do not guarantee full rank."
+  - id: zero-ablation
+    kind: choice
+    prompt: "Setting the output of a head to zero breaks all answers. Replacing it by its mean over 1,000 inputs changes nothing. What is the best reading?"
+    choices:
+      - "Zero may disrupt a baseline signal that the mean preserves"
+      - "The head is the most important one for this task, since the model fails on every answer without it"
+      - "The mean was computed wrongly, because both methods must agree"
+      - "The head works only on some inputs, so the test needs ten times more data"
+    answer: 0
+    difficulty: 3
+    why: "The mean kept performance on these inputs. Zero may change the scale of the residual stream. Failure with zero alone does not establish that this head is essential."
+  - id: small-effect-removal
+    kind: choice
+    prompt: "A head restores 60 percent of the effect when you patch it in, and removing it lowers the clean score by only 8 percent. Which explanation fits both?"
+    choices:
+      - "The patch was made at the wrong position"
+      - "The score is a probability, so all effects are too small to see"
+      - "One of the two numbers must be a mistake, since they measure the same thing"
+      - "Other paths may compensate when the head is removed"
+    answer: 3
+    difficulty: 2
+    why: The first test asks what is enough, the second what is necessary. Spare paths or later heads that take over make the second number small. They measure different things.
+  - id: train-against-probe
+    kind: choice
+    prompt: "A probe detects a harmful behavior well. A colleague adds the probe score to the training loss, so that the model stops doing it. The score falls to zero. What is the risk?"
+    choices:
+      - "The loss will become unstable because the probe is linear"
+      - "The behavior can persist outside the direction the probe reads"
+      - "The probe will become better during training and flag too many harmless answers"
+      - "The model will forget its knowledge of all related subjects"
+    answer: 1
+    difficulty: 3
+    why: The training rewards a low score, and hiding is one way to get it. After that you have lost the monitor too. Train on behavior and keep the probe apart as a check.
+  - id: steering-control
+    kind: choice
+    prompt: "Adding a direction with a large factor makes the model speak about the sea in 40 percent of the prompts. What do you need before you call it a sea direction?"
+    choices:
+      - The same test with random directions of equal length, and smaller factors
+      - A larger factor, raised step by step until the rate reaches 100 percent of the prompts
+      - The same test on a second model with other weights
+      - A list of the training texts that mention the sea
+    answer: 0
+    difficulty: 2
+    why: A strong push of any kind changes the output in odd ways, and the control shows what is special. A larger factor breaks the text. Another model has other directions.
+cards:
+  - id: probe-or-patch
+    kind: basic
+    front: "What does a probe show, and what does a patch show?"
+    back: "A probe shows that information is present. A patch shows that the model uses it."
+  - id: restored-formula
+    kind: basic
+    front: "Write the restored share of a patch."
+    back: "(patched - corrupted) / (clean - corrupted), on a score difference."
+  - id: probe-controls
+    kind: basic
+    front: "Name four controls for a probe."
+    back: "Shuffled labels, a word-level baseline, another topic, and an untrained model."
+  - id: patch-direction
+    kind: basic
+    front: "Clean into corrupted, or corrupted into clean: what does each test?"
+    back: "The first tests what is enough to restore the answer. The second tests what is needed to keep it."
+  - id: replacement-choice
+    kind: basic
+    front: "Zero, mean or another input: what do you put in, and why?"
+    back: "Another real input or the mean. Zero can produce an unusual state."
+  - id: self-repair
+    kind: basic
+    front: "Why can removing an important head change little?"
+    back: "Later parts or a parallel path take over its work."
+  - id: monitor-not-loss
+    kind: basic
+    front: "Why keep a probe out of the training loss?"
+    back: "The model can learn to hide the behavior from it, and the monitor is lost."
+interview:
+  - id: is-it-used
+    level: senior
+    prompt: You find a direction that predicts if a model will refuse a request. How do you show that the model uses it?
+    strong:
+      - Separates reading from using, and names the controls for the probe.
+      - Changes the direction in both ways, on many prompts, with random directions as a control.
+      - Uses a measure of behavior that is not tied to a few words.
+      - Reports where it fails and does not claim more than the data.
+    weak:
+      - Shows a high probe accuracy and stops.
+      - Shows three selected examples.
+    followUps:
+      - Removing the direction lowers refusals and also lowers quality. What do you test?
+      - The next version of the model comes out. Which part of your result stays valid?

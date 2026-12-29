@@ -1,0 +1,218 @@
+id: ai-feedback-and-principles
+track: post-training
+title: AI feedback and written principles
+minutes: 15
+depth: advanced
+summary: Test which labeling tasks a model can handle with written principles, then check its decisions with anchors and audits.
+requires: [preference-data, model-judges]
+outcomes:
+  - Build the two stages, critique and revise, then comparison by a judge under written principles.
+  - Compute the price of model feedback and the size of the human sample that controls it.
+  - Detect drift, conflict and self-preference in a loop where models grade models.
+sections:
+  - title: From labels to rules
+    text: |
+      Written principles make the rules explicit: "Do not reveal private records", "Say it when you are not sure". A strong model can read such a rule and apply it to an answer.
+
+      A judge call with 2,000 input tokens at USD 1 per million and 300 output tokens at USD 5 per million costs USD 0.0035. At USD 30 per hour and 2 minutes per pair, a human label costs USD 1. If you change a rule, estimate the time to label the set again from measured throughput.
+
+      People write the principles, resolve conflicts and check samples. The model handles the bulk of the labeling.
+  - title: Critique and revise
+    text: |
+      Stage one makes supervised data. For each prompt the model writes an answer. Then it gets one principle and writes a critique of its answer. Then it rewrites the answer. You train on the last version and drop the steps between.
+
+      Compare one and two rounds on a fixed set. Reject revisions that add needless warnings or remove useful details. Check both usefulness and compliance.
+
+      Draw one principle at random per example. A list of 30 principles in one prompt makes the critique vague. Count how often each principle leads to a change. If a rule changes 80 percent of answers, inspect a sample. The rule may be too broad or the model may fail often.
+
+      The prompts matter as much as the rules. Even 10,000 ordinary questions may miss a rule on privacy. Write prompts that force each principle to act, including the hard side of it: 200 to 500 per principle is a good start.
+  - title: Comparison by principle
+    text: |
+      Stage two makes preferences. Sample two answers from the current model. The judge gets the prompt, both answers and one principle, and says which answer follows it better. If A and B are single tokens, normalize their probabilities over those two choices. Score both orders. Convert each result to the probability that the same answer wins, then take the mean. This doubles the call cost and cancels a constant additive position bias. Check for bias that remains.
+
+      Then use the labels as any preference set, with a reward model or a direct loss. Or use the judge itself as the reward in reinforcement learning, with a rubric of 5 to 20 yes-or-no points per prompt. A list of points is more stable than one score from 1 to 10. Each point can be checked by a person, and a failed one says what went wrong.
+
+      If a critical point (the answer is false) and a minor one (no greeting) count the same, the model gets 9 of 10 for a false answer. Make critical points a gate that sets the score to zero.
+    code:
+      lang: python
+      text: |
+        def soft_label(p_first_ab, p_first_ba):
+            """Probability that answer A is better, from both orders."""
+            return (p_first_ab + (1 - p_first_ba)) / 2
+
+        def kappa(agree, share_a, share_b):
+            chance = share_a * share_b + (1 - share_a) * (1 - share_b)
+            return (agree - chance) / (1 - chance)
+
+        print(round(soft_label(0.80, 0.45), 3))  # likes the first position
+        print(round(kappa(0.85, 0.5, 0.5), 2), round(kappa(0.85, 0.9, 0.9), 2))
+      output: |
+        0.675
+        0.7 0.17
+      caption: A soft label without position bias, and agreement corrected for chance.
+  - title: Drift and other faults of the loop
+    text: |
+      Both people and models can share systematic errors. More votes reduce independent noise. They do little for a shared bias.
+
+      - Self-preference. A judge likes text from its own family. Use a judge from another family for the audit.
+      - Growing caution. A safety principle without a counterweight makes the model refuse more each round. Track the refusal rate on a fixed set of 500 harmless prompts that sound risky. A rise from 3 to 9 percent is a regression, even if the safety score improved.
+      - Moving yardstick. A new judge version shifts all scores. Pin the version, and score a fixed anchor set again with each change.
+
+      For example, use 30 expert cases for each of 12 principles, or 360 cases. Each week compute the agreement with the judge, corrected for chance: $\kappa = (a - c)/(1 - c)$. An agreement of 85 percent is a $\kappa$ of 0.70 when both labels are equally common, and only 0.17 when 90 percent of the cases have the same label. Report both label frequencies and $\kappa$. The number alone can hide which errors matter.
+
+      For example, suppose 90 of 100 answers are acceptable. A judge that accepts every answer has 90 percent agreement and misses all 10 faults. Chance agreement from the two label frequencies is also 0.90, so $\kappa=0$. Inspect the false acceptance rate for each critical rule. If a rule has only 10 negative cases, each missed fault changes that estimate by 10 percentage points. Collect more cases before you compare small changes.
+  - title: Decide what the model may judge
+    text: |
+      Sort the principles by two facts: if a person can check the judgment in a minute, and what an error costs.
+
+      Set audit sizes from the cost of a missed error and the precision you need. For example, 1 percent of 1,000 decisions gives only 10 cases. For costly errors, require independent evidence or expert review. A judge that cannot check a claim may reward confidence.
+
+      Conflicts need an order. "Be helpful" and "avoid harm" will meet in many prompts. If the order is not written, the judge decides it anew for each prompt, and the model learns a random mix. Write the order, give 5 solved examples of each conflict, and measure these cases apart.
+
+      Principles set product policy and shape millions of answers. Assign an owner, use version control and require a review and a test set as you would for code. Test even a one-line change on the anchor set before you train.
+worked:
+  problem: |
+    You need 200,000 comparisons. A judge call has 2,400 input and 200 output tokens, at USD 1.20 and USD 6 per million. You ask in both orders. People at USD 4 per pair audit an independent random sample of 1.5 percent. Compare the price with human labels for all pairs, and find the error of the measured agreement if it is 80 percent.
+  steps:
+    - "One call: $2400 \\cdot 1.2/10^6 + 200 \\cdot 6/10^6 = 0.00288 + 0.0012 = 0.00408$ USD."
+    - "Two orders for 200,000 pairs: $200000 \\cdot 2 \\cdot 0.00408 = 1632$ USD."
+    - "Audit: 3,000 pairs at USD 4 are USD 12,000."
+    - "Total: USD 13,632 against USD 800,000 for people."
+    - "Standard error of the agreement: $\\sqrt{0.8 \\cdot 0.2/3000} = 0.73$ points."
+  answer: The loop costs 1.7 percent of the human price, and 88 percent of that is the audit. Do not save on the audit. It is the only part that can tell you that the other part is wrong.
+exercise:
+  prompt: |
+    After three rounds of training with a judge and 12 principles, harmful answers fell from 4 to 1 percent. Users complain that the assistant refuses questions on household chemicals and knives. The team wants to delete the safety principles. Diagnose and propose a better fix.
+  hint: Which measurement is missing, and what does the judge see when a refusal meets a useful answer?
+  solution: |
+    The missing number is the refusal rate on harmless prompts that sound risky. Measure it for the start model and after each round. It probably rose in each one.
+
+    A judge that only checks risk may prefer a refusal over a useful answer. Test pairs of safe answers and needless refusals to see whether the rubric rewards help.
+
+    Verify the fall from 4 to 1 percent on fixed expert cases before changing the rules. Add a counterweight: "Prefer the answer that helps with a normal household question". Write the order for conflicts with examples. Add 20 percent harmless risky-sounding prompts to the training mix, and judge them for usefulness. For example, test two release limits: harmful answers at most 1.5 percent, and refusals of harmless prompts at most 3 percent. Start from the checkpoint of round one if round three is hard to repair.
+questions:
+  - id: judge-price
+    kind: number
+    prompt: A judge call uses 3,000 input tokens at USD 0.50 per million and 400 output tokens at USD 3 per million. What do 100,000 calls cost in USD?
+    answer: 270
+    unit: USD
+    tolerance: 0.01
+    check: 100000 * (3000 * 0.5 + 400 * 3) / 1e6
+    difficulty: 2
+    why: USD 0.0015 for input plus USD 0.0012 for output per call. The short output costs almost as much as the long input.
+  - id: kappa-value
+    kind: number
+    prompt: Judge and expert agree on 88 percent of the cases. Both say "acceptable" in 80 percent of the cases. What is the agreement corrected for chance?
+    answer: 0.625
+    tolerance: 0.01
+    check: (0.88 - 0.68) / (1 - 0.68)
+    difficulty: 2
+    why: Chance agreement is $0.8 \cdot 0.8 + 0.2 \cdot 0.2 = 0.68$. With equal shares of both labels the same 88 percent would be 0.76.
+  - id: both-orders
+    kind: number
+    prompt: A judge gives answer A a win probability of 0.75 when A is shown first and 0.55 when A is shown second. What soft label for A do you store?
+    answer: 0.65
+    tolerance: 0.005
+    check: (0.75 + 0.55) / 2
+    difficulty: 1
+    why: The mean of both orders cancels a constant push for the first position, here 0.1. With one order alone you would store the bias as a preference.
+  - id: refusals-rise
+    kind: choice
+    prompt: In a loop with safety principles only, the refusal rate on harmless prompts rises in each round. Which omission in the rubric can favor this behavior?
+    choices:
+      - "The judge gives equal weight to each prompt"
+      - "No principle rewards useful answers"
+      - "The data has the same number of pairs each round"
+      - "The judge reads both answers in random order"
+    answer: 1
+    difficulty: 2
+    why: The preference data itself says that refusals win. A stronger judge applies the same rules more exactly. Shorter rounds slow the effect down. A better mix of prompts helps only together with a principle that rewards help.
+  - id: judge-truth
+    kind: choice
+    prompt: The rubric of a legal assistant has the point "the cited case supports the claim". The judge model has no access to case texts. What do you do with this point?
+    choices:
+      - "Reduce the weight of the unsupported score"
+      - "Ask three judges to vote without the text"
+      - "Score the claim after all the style checks"
+      - "Provide the case text or omit this score"
+    answer: 3
+    difficulty: 3
+    why: Without the text the judge rates how sure the claim sounds, and the policy learns to sound sure. Three judges share the missing knowledge. A lower weight only slows the same wrong lesson.
+  - id: judge-update
+    kind: choice
+    prompt: The provider replaces your judge model with a new version. The mean reward of the unchanged policy rises from 0.61 to 0.68. What do you do first?
+    choices:
+      - Score the expert anchor set with the new version
+      - Subtract 0.07 from all new scores
+      - Continue, because the group baseline removes a constant shift
+      - Train for one round and see if users like the result
+    answer: 0
+    difficulty: 3
+    why: The policy did not change, so the yardstick did. The shift may differ by principle and by style, and then neither a constant nor a baseline removes it. Compare both versions on the same anchors by principle.
+  - id: critical-point
+    kind: choice
+    prompt: A rubric has 10 points with equal weight. Answers with a false main claim still score 0.9 and win most groups. Which change repairs this?
+    choices:
+      - Double the number of points, so that each one matters less
+      - Replace the points with one score from 1 to 10
+      - Make the main claim a gate that sets the total to 0
+      - Give the main claim a weight of 2 in place of 1
+    answer: 2
+    difficulty: 2
+    why: With weight 2 a false answer still gets 9/11 = 0.82. A gate states what you mean, that style cannot buy back a false claim. One global score hides the reason again.
+  - id: audit-plan
+    kind: multi
+    prompt: Which practices keep a loop of model feedback under control?
+    choices:
+      - A fixed set of expert-labeled anchors, scored with each change of judge or principle
+      - The same model family as policy and only judge, so that both share a style
+      - A second judge from another family on a sample
+      - A refusal test on harmless prompts
+      - Raising the number of judge calls until the mean score is stable
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: Anchors catch drift, another family catches self-preference, and the refusal test catches the usual side effect. A shared family adds a bias. More calls make a biased mean more exact.
+cards:
+  - id: two-stages
+    kind: basic
+    front: "Two stages of training with written principles?"
+    back: "Critique and revise the model's own answers for supervised data. Then compare pairs by principle for preferences or rewards."
+  - id: judge-order
+    kind: cloze
+    front: "Ask a judge for a pair in {{both orders}} and store the {{mean probability}}."
+  - id: kappa
+    kind: basic
+    front: "Agreement corrected for chance?"
+    back: "$\\kappa = (a - c)/(1 - c)$ with observed agreement a and chance agreement c."
+  - id: judge-bias
+    kind: basic
+    front: "Why can judge bias persist across many labels?"
+    back: "A shared rule can produce the same error across prompts. Independent noise averages out. Shared bias can remain."
+  - id: over-refusal
+    kind: basic
+    front: "Which test must go with each safety principle?"
+    back: "The refusal rate on harmless prompts that sound risky."
+  - id: rubric-gate
+    kind: basic
+    front: "How do you handle a critical rubric point?"
+    back: "As a gate. If it fails, the total is 0."
+  - id: blind-judge
+    kind: basic
+    front: "What does a judge reward when it cannot check a claim?"
+    back: "A confident tone. Give it the source or a tool, or remove the point."
+interview:
+  - id: replace-raters
+    level: staff
+    prompt: Management wants to replace all human raters with a model judge to save USD 3 million a year. What is your plan?
+    strong:
+      - Measures judge against expert and expert against expert, by task, corrected for chance.
+      - Moves the tasks where the judge is about as good as one more expert, and keeps people for the rest.
+      - Keeps a budget for anchors and audits, and says which decision each number supports.
+      - Names self-preference, drift and over-refusal, with a test for each.
+      - Gives an exit rule that brings people back when agreement falls.
+    weak:
+      - Says yes or no for all tasks at once.
+      - Quotes a plain agreement number.
+    followUps:
+      - The judge and your policy come from the same family. Does it matter?
+      - Two principles conflict in 5 percent of prompts. Who decides?

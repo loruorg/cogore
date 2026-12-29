@@ -1,0 +1,218 @@
+id: overlap-communication
+track: distributed
+title: Overlap communication with computation
+minutes: 22
+depth: advanced
+summary: Use a device trace to schedule reductions, weight prefetch and backward work so the last required result arrives sooner.
+requires: [streams-and-launch-overhead, sharded-optimizers, pipeline-parallelism]
+outcomes:
+  - Calculate when a series of asynchronous collectives will finish.
+  - Choose bucket sizes from gradient arrival times and measured transfer costs.
+  - Schedule a weight fetch and a delayed weight gradient against their deadlines.
+  - Detect a speed loss from contention even when the final wait falls.
+sections:
+  - title: Find the first operation that must wait
+    text: |
+      Suppose the last write to a gradient bucket finishes at 3 ms. The reduction takes 5 ms and backward still has 7 ms of independent work. If the GPU waits for the reduction before starting that work, it finishes at 15 ms. If both start at 3 ms and neither slows the other, the reduction finishes at 8 ms and backward finishes at 10 ms.
+
+      Record a ready event after the write on the compute stream. Make the communication stream wait for that event. Queue the reduction there and record a completion event after it. Make each consumer stream wait for completion before its first read. Here the optimizer reaches the wait at 10 ms and can proceed at once. A consumer ready at 6 ms must wait 2 ms before it reads the buffer. The CPU can return at 3 ms while the GPU still uses the buffer.
+
+      Issue matching collectives in the same order on all ranks of a group. Check for cycles across groups too. For example, one rank can wait for group A before it joins group B while a peer waits for B before it joins A. Reusing the input slot of an in-place reduction before completion can corrupt a later step even when all ranks issue the same calls.
+  - title: Predict the last reduction
+    text: |
+      Consider one communication stream with a fixed order. For bucket $i$, let $r_i$ be its ready time and $c_i$ its service time. Assume all ranks have the same timing and transfers run one at a time. The finish time is
+
+      $$f_i=\max(r_i,f_{i-1})+c_i,\qquad f_0=0.$$
+
+      The exposed tail after backward ends at $B$ is $\max(0,f_{\rm last}-B)$ if the update needs all the results. For example, buckets become ready at 2, 3 and 9 ms. Each takes 4 ms. They finish at 6, 10 and 14 ms. With $B=11$ ms the update waits 3 ms. Subtracting 11 ms from 12 ms of communication misses the first 2 ms when no bucket could start.
+
+      With different rank timings, measure when each rank can issue the call and how much progress the collective makes before the last rank joins. A ring can transfer some chunks early. Treat a model that starts every call at the last arrival as an estimate. Compare the predicted finish with the actual device trace.
+  - title: Fit buckets to the gaps
+    text: |
+      Fit a cost $c=\alpha+s/b$ over a range of message sizes. Here $s$ counts bytes sent per rank, $b$ is the sustained rate and $\alpha$ includes startup for this group. Suppose $\alpha=1$ ms and $b=20$ GB/s. Six pieces each require 20 MB of sends. Each costs 2 ms alone. Two together cost 3 ms and must wait for both pieces.
+
+      The pieces arrive at 1, 2, 3, 6, 7 and 10 ms. With six calls, the queue finishes at 13 ms. Grouping the pieces into three pairs gives the same end time of 13 ms. Keep the first and last pieces separate and pair the middle four. The first call ends at 3 ms, when the first pair is ready. The next pair arrives at 7 ms and its transfer fills the gap to 10 ms. The last call ends at 12 ms. No plan with whole pieces can beat that time because the last piece needs at least 2 ms.
+
+      Inspect the buckets after warmup. The output layer usually produces gradients first. If its bucket also includes the first layer, the whole bucket waits. Doubling the batch adds computation but leaves the gradient shapes unchanged.
+
+      A compiler can move gradient delivery to the end of a large region. If the first collective moves from 1 to 7 ms, try a compilation boundary where a bucket becomes ready. Measure the cost of lost kernel fusion too.
+
+      Count reductions per bucket when you accumulate gradients. In PyTorch DistributedDataParallel, an optimizer step every six microbatches can still cost six reductions per bucket. For one reduction, put both forward and backward of the first five passes inside `no_sync()`. Run the sixth outside it. Compare the normalized gradients and time the remaining wait.
+    code:
+      lang: python
+      text: |
+        ready = [1, 2, 3, 6, 7, 10]
+
+        def finish(groups):
+            ends = [0]
+            count = 0
+            for size in groups:
+                count += size
+                start = max(ready[count - 1], ends[-1])
+                ends.append(start + 1 + size)
+            assert count == len(ready)
+            return ends[1:]
+
+        for plan in ([1] * 6, [2] * 3, [1, 2, 2, 1]):
+            print(finish(plan))
+      output: |
+        [3, 5, 7, 9, 11, 13]
+        [5, 9, 13]
+        [3, 6, 10, 12]
+  - title: Reserve time for the next weight gather
+    text: |
+      A fully sharded block needs its weights at 18 ms. Its all-gather takes 6 ms. The latest start without a stall is 12 ms. A reduce-scatter starts at 9 ms and occupies the same communication queue for 7 ms. Even if the CPU submits the gather at 10 ms, it runs from 16 to 22 ms. The block waits 4 ms.
+
+      Suppose the full weights fit at 9 ms and the CPU can submit both calls then. The reduced gradient is due at 24 ms. Schedule the gather first on every rank. It finishes at 15 ms and the reduce-scatter ends at 22 ms. Both meet their deadlines. If the full buffer cannot fit until 14 ms, the gather will finish at 20 ms at the earliest. Include allocation time when you decide how far to prefetch.
+
+      Check the rate over several blocks. If each needs 6 ms of link service for every 5 ms of computation, ten blocks need 60 ms of service. Starting one block early can cover a single late arrival. It cannot cover a growing queue on a saturated link.
+  - title: Choose the order of the two backward products
+    text: |
+      Decoupled backward lets a scheduler run the input and weight gradients separately. Consider a stage with one compute stream. Its input gradient needs 2 ms and then a 3 ms send. The weight gradient needs 4 ms and then a 6 ms reduction. The transfers use independent paths. The inputs for both products are ready at time zero. The stream can run only one at a time.
+
+      If the input product runs first, its gradient arrives at 5 ms. The weight gradient runs from 2 to 6 ms and its reduction ends at 12 ms. If the weight product runs first, its reduction ends at 10 ms and the input gradient arrives at 9 ms. If the preceding stage has 8 ms of work after receipt, the two schedules finish at $\max(5+8,12)=13$ ms and $\max(9+8,10)=17$ ms. With no work after receipt, the second schedule saves 2 ms. Delaying the weight product also keeps the layer input and output gradient live. Check whether they still fit when the next microbatch starts.
+
+      Trace through the next update. Suppose a change cuts the tail from 7 to 2 ms but stretches backward from 30 to 36 ms. Elapsed time rises from 37 to 38 ms. Run the same matrix shapes alone and beside the collective. They can compete for memory bandwidth and GPU execution units. Limit concurrent communication if that shortens the full step.
+worked:
+  problem: |
+    Backward ends at 20 ms. Four buckets become ready at 3, 6, 8 and 17 ms. Their sends are 60, 40, 100 and 20 MB. A single queue serves them in order at 10 GB/s with 0.5 ms startup per call. Compare separate calls with a merge of the first two. Use decimal units. Nothing else changes.
+  steps:
+    - The service times are $0.5+60/10=6.5$, 4.5, 10.5 and 2.5 ms.
+    - The first call ends at $3+6.5=9.5$ ms. The second waits for it and ends at $9.5+4.5=14$ ms.
+    - The third ends at $14+10.5=24.5$ ms. The last ends at 27 ms. The tail is 7 ms.
+    - The merged 100 MB bucket becomes ready at 6 ms. It ends at $6+10.5=16.5$ ms.
+    - The remaining calls end at 27 and 29.5 ms. The tail is 9.5 ms.
+  answer: Keep the first two calls separate. The merge saves 0.5 ms of startup and loses 3 ms before the first transfer. It delays the update by 2.5 ms.
+exercise:
+  prompt: |
+    A trace shows a 9 ms weight fetch and two consecutive 6 ms blocks of independent work. The next operation needs the weights as soon as both blocks finish. The fetch still exposes 5 ms. It runs on a separate stream. The GPU has enough space for both blocks and the fetch. Give two different causes and a trace test for each.
+  hint: Find when the CPU submits the fetch and when the device starts it.
+  solution: |
+    Set time zero at the first block. The fetch ends at 17 ms, so it starts at 8 ms. The CPU may submit it at 8 ms because it waits for a metric. Check the launch time and repeat with the metric deferred.
+
+    The CPU could submit at time zero while an earlier collective occupies the stream until 8 ms. Inspect the device queue and its event waits. Test a common order across ranks that puts the fetch first. Confirm that the other collective still meets its deadline.
+questions:
+  - id: queue
+    kind: number
+    prompt: Three reductions become ready at 1, 4 and 5 ms. One stream runs them in order for 5, 2 and 6 ms respectively. Backward ends at 10 ms. How many ms of reduction remain at that point?
+    answer: 4
+    unit: ms
+    tolerance: 0
+    check: 1 + 5 + 2 + 6 - 10
+    difficulty: 2
+    why: The calls end at 6, 8 and 14 ms. Counting from the last ready time ignores the queue ahead of it.
+  - id: latest
+    kind: number
+    prompt: A gather must end by 21 ms. Each rank sends 240 MB at 30 GB/s plus 0.4 ms of startup. The queue is empty. What is the latest start time in ms with decimal units?
+    answer: 12.6
+    unit: ms
+    tolerance: 0.001
+    check: 21 - 240 / 30 - 0.4
+    difficulty: 2
+    why: The transfer needs 8 ms after startup. A start at 13 ms omits the startup time.
+  - id: in-flight
+    kind: choice
+    prompt: A CPU call queues an in-place reduction. A second GPU stream will reuse the bucket after the reduction. No other operation needs the result. Which event must that stream wait for?
+    choices:
+      - Completion of the local gradient writes
+      - Submission of the reduction by every rank
+      - Completion of the reduction on this buffer
+      - Launch of the next independent backward kernel
+    answer: 2
+    difficulty: 2
+    why: The reduction reads and writes the bucket after submission. The local ready event only protects its start.
+  - id: compilation
+    kind: choice
+    prompt: Compilation cuts backward arithmetic time by 2 ms. The first bucket now reaches the reducer 9 ms later. Link rates and tensor shapes match. Which test best isolates the delay?
+    choices:
+      - Set a smaller bucket limit and change the batch size
+      - Delay the first reduction until all gradients arrive
+      - Measure the same buckets on a dedicated network path
+      - Split the compiled region where the first bucket fills
+    answer: 3
+    difficulty: 3
+    why: Keep bucket contents and shapes fixed. A split can let the reducer see gradients sooner. A different network path tests transfer time after the reducer has received them.
+  - id: backlog
+    kind: number
+    prompt: Each of 12 consecutive blocks needs 7 ms of service on one link. New work arrives every 5 ms starting at time zero. How many ms of service remain at 60 ms if the link never idles?
+    answer: 24
+    unit: ms
+    tolerance: 0
+    check: 12 * 7 - 60
+    difficulty: 2
+    why: There are 84 ms of transfers. Starting the last one at its arrival time of 55 ms would ignore earlier requests.
+  - id: contention
+    kind: choice
+    prompt: A change takes backward from 44 to 51 ms and its exposed tail from 9 to 4 ms. Everything else stays fixed. What does the timing show?
+    choices:
+      - The step takes 5 ms less because of the shorter wait
+      - The step takes 2 ms more after both changes
+      - The step takes 7 ms more as backward slows
+      - The step takes 2 ms less after both changes
+    answer: 1
+    difficulty: 3
+    why: The total grows from 53 to 55 ms. The reduction saves 5 ms after backward but the GPU spends 7 ms more inside it.
+  - id: priority
+    kind: choice
+    prompt: At 4 ms two transfers are ready on one idle queue. A gather takes 5 ms and is due at 10 ms. A reduction takes 8 ms and is due at 18 ms. Both buffers fit. Which plan meets both deadlines?
+    choices:
+      - Start the gather at 4 ms and the reduction at 9 ms
+      - Start the reduction at 4 ms and the gather at 12 ms
+      - Start the gather at 6 ms and the reduction at 11 ms
+      - Start the reduction at 5 ms and the gather at 13 ms
+    answer: 0
+    difficulty: 3
+    why: The gather ends at 9 ms and the reduction at 17 ms. Starting the reduction first leaves the gather waiting until 12 ms.
+  - id: critical-path
+    kind: number
+    prompt: One schedule delivers an input gradient at 7 ms and completes the local reduction at 16 ms. The preceding stage needs 12 ms after receipt. The paths run in parallel. At what time in ms are both paths complete?
+    answer: 19
+    unit: ms
+    tolerance: 0
+    check: max(7 + 12, 16)
+    difficulty: 2
+    why: Follow the input path through 19 ms. Adding the reduction to 19 ms would count work that already finished.
+cards:
+  - id: start
+    kind: basic
+    front: What sets the start of a transfer on one ordered stream?
+    back: The latest of submission, input readiness and completion of earlier work on that stream, if the device has resources.
+  - id: tail
+    kind: basic
+    front: When the optimizer needs all reductions, how do you compute their tail after backward?
+    back: Subtract the end of backward from the last completion time. Use zero if all finished earlier.
+  - id: merge
+    kind: basic
+    front: What does merging two gradient buckets cost?
+    back: The combined call needs every gradient in both buckets. This can delay the first transfer even when it saves a launch.
+  - id: wait
+    kind: basic
+    front: Where does the consumer stream need a wait for an asynchronous result?
+    back: Before its first dependent operation or reuse of the storage.
+  - id: fetch
+    kind: basic
+    front: What is the latest start for a weight fetch with a fixed service time?
+    back: First use time minus the full service time, including startup.
+  - id: sustained
+    kind: basic
+    front: Why can a longer prefetch distance fail over many blocks?
+    back: The blocks can demand more bytes per second than the link can carry.
+  - id: backward
+    kind: basic
+    front: Which cost can make an early input gradient delay the update?
+    back: A late weight gradient can delay its reduction past all other work.
+interview:
+  - id: two-queues
+    level: staff
+    prompt: A team moves weight gathers and gradient reductions onto separate streams. The exposed tail falls by 40%, yet steps take longer. Design a test that can explain both results.
+    strong:
+      - Matches bucket readiness, queue start and completion to the first dependent operation.
+      - Times backward kernels alone and with the transfers. Checks contention on shared links and GPU resources.
+      - Checks for a shared queue even with two streams. Tests an order based on deadlines and measures the memory cost of earlier gathers.
+      - Compares full steps at fixed inputs and verifies the resulting gradients.
+    weak:
+      - Assumes each stream has the full link rate.
+      - Measures time only until the CPU call returns.
+    followUps:
+      - How would a delayed weight gradient change the trace?
+      - What would you do if only the first step misses a deadline?

@@ -1,0 +1,236 @@
+id: flow-matching
+track: multimodal
+title: Flow matching
+minutes: 20
+depth: advanced
+summary: Train a velocity field on straight lines between noise and data, sample it as an equation of motion, and see how it relates to diffusion.
+requires: [diffusion-models]
+outcomes:
+  - Write the training step of flow matching and its target.
+  - Explain why straight training lines still give curved sampling paths.
+  - Convert between the velocity and a noise prediction, and shift time for resolution.
+sections:
+  - title: A field that carries noise to data
+    text: |
+      Think of each sample as a point that moves from noise at $t = 1$ to data at $t = 0$. A network gives the velocity at every place and time. To sample, start at a random point and follow the field.
+
+      Training needs a target for the velocity. Draw a data point $x_0$, an independent standard Gaussian noise point $\epsilon$ and a time $t$. Put them on a straight line:
+
+      $$x_t = (1-t)\,x_0 + t\,\epsilon, \qquad v = \frac{dx_t}{dt} = \epsilon - x_0$$
+
+      The loss is $\| v_\theta(x_t, t) - (\epsilon - x_0) \|^2$. Each training example uses one point on a random line and the difference between its endpoints. Training needs no chain of steps or schedule with a hundred constants. The target has the same scale at all times.
+
+      Some codebases put the data at $t = 1$ and the noise at 0. The velocity then has the other sign. Check this first when you load weights from another place. A sign error can send the sampler away from the data without a warning.
+  - title: Why the sampling paths bend
+    text: |
+      Many training lines pass through the same point $x_t$ with different directions. The network has one output for this point, so it learns their mean:
+
+      $$v^*(x, t) = \mathbb{E}[\,\epsilon - x_0 \mid x_t = x\,]$$
+
+      Following the mean field gives the points the same distribution as the training mixes at each time. Individual paths need not follow the original lines.
+
+      At high noise, the field pulls every point toward the mean of the data. Later, each path bends toward a particular image. If the paths were straight, one step would be enough. With the plain method one step from noise gives the mean of the data, a gray blur.
+
+      The toy below gives equal probability to -1 and 1. The first point starts near the middle, where the decision comes late and the path bends most, so four steps are too few. The third one starts far out and is right after four.
+    code:
+      lang: python
+      text: |
+        from math import tanh
+
+        def velocity(x, t):  # best field when data is -1 or 1
+            x0 = tanh((1 - t) * x / t**2)
+            return (x - x0) / t  # equals the mean of noise - data
+
+        def sample(x, steps):
+            for i in range(steps, 0, -1):
+                x -= velocity(x, i / steps) / steps
+            return x
+
+        for steps in (1, 4, 16, 64):
+            print(steps, [round(sample(x, steps), 2) for x in (0.02, 0.1, 2.0)])
+      output: |
+        1 [0.0, 0.0, 0.0]
+        4 [0.22, 0.8, 1.0]
+        16 [1.0, 1.0, 1.0]
+        64 [1.0, 1.0, 1.0]
+  - title: Relation to diffusion
+    text: |
+      Both methods mix data and noise and learn a mean. They differ in the mix. Diffusion with a constant variance uses $\alpha^2 + \sigma^2 = 1$, and the straight form uses $\alpha = 1 - t$, $\sigma = t$. One can be turned into the other by a change of time and a scale of the input.
+
+      For the same mix, the predictions convert as well. This velocity is the derivative of the straight line. It differs from the velocity target for the variance-preserving mix. From the velocity: $\hat{x}_0 = x_t - t\,v$ and $\hat\epsilon = x_t + (1-t)\,v$. For $t < 1$, recover $v = (\hat\epsilon - x_t)/(1-t)$. This conversion is unstable near pure noise. Match the time convention and input scaling before changing solvers.
+
+      Compare three choices: a target that behaves well at both ends, a simple sampler, and the choice of which times to train. Match the weighting over noise levels and the solver budget to see whether the difference persists. In a comparison ask what was held equal. A new name for the path is seldom the cause.
+  - title: Which times to train
+    text: |
+      To put more training weight in the middle, draw $t$ as the sigmoid of a normal variable. Compare this with uniform sampling. With a mean of 0 and a standard deviation of 1, half of the draws fall between $\text{sigmoid}(-0.674) = 0.34$ and 0.66.
+
+      Keep some weight at the ends. If $t$ near 1 is never trained, the first sampling step uses a field that was never learned, and the layout suffers.
+
+      Resolution shifts the need again. Larger images need more noise, so move the times:
+
+      $$t' = \frac{s\,t}{1 + (s - 1)\,t}$$
+
+      With $s = 3$ the time 0.5 becomes 0.75. A common choice for $s$ grows with the square root of the token count relative to a base size. From 256 to 1,024 pixels per side the tokens grow 16 times, and $s$ is up to 4. Apply the same shift in sampling, so that the few steps go to where the path bends.
+  - title: Fewer steps
+    text: |
+      The number of steps depends on how much the paths bend. For a smooth field over a fixed interval, Euler has global error of order $h$ and local error of order $h^2$. A second-order method has global error of order $h^2$. A midpoint step takes two calls. Compare it with two Euler steps at equal cost.
+
+      To straighten the paths, use the trained model to make pairs of noise and its own image, and train again on the lines between these pairs. The lines now cross less, so the paths are straighter. A second round can repeat errors of the first. Distill, as with diffusion. Or learn the mean velocity over an interval and not at a point, so that one call covers a long step.
+
+      All of them train on outputs of a model or on harder targets, so quality has a ceiling near the teacher.
+
+      Count the cost of each model update. If the base model is retrained every month, a method that needs another 20 percent of the compute each time and a new evaluation is a standing cost. You can test a different solver and shifted sampling times without training. Compare 20 calls with 50. Take these first, and distill the version that stays for a year.
+  - title: How a run goes wrong
+    text: |
+      Test the field on a toy in two dimensions before you train on images. It takes a minute, and the picture shows a sign error, a time error or a missing input at once.
+
+      Watch the mean squared error per coordinate by time. For the next check assume independent, centered data and noise with unit variance and no conditioning. The value near $t = 1$ should be close to the variance of the data, since the target is $\epsilon - x_0$ and only $\epsilon$ is visible. The value near $t = 0$ should be close to the variance of the noise, 1. If the loss is near the sum of both at all times, about 2, compare with a zero predictor and check whether the network uses its input.
+
+      Compare samples at 10, 25 and 100 steps with the same noise. If 100 is much better than 25, the solver is the limit, so work on steps. If they look the same and bad, the field is the limit, so work on training. This one test keeps two teams from tuning the wrong part.
+worked:
+  problem: |
+    A training pair has $x_0 = 2$, $\epsilon = -1$ and $t = 0.25$. Find the input and the target. A network predicts $v = -2.6$. Find the loss, and the data and the noise that this prediction means. Then make one Euler step to $t = 0$.
+  steps:
+    - "Input: $x_t = 0.75 \\cdot 2 + 0.25 \\cdot (-1) = 1.25$."
+    - "Target: $\\epsilon - x_0 = -1 - 2 = -3$."
+    - "Loss: $(-2.6 + 3)^2 = 0.16$."
+    - "Data: $\\hat{x}_0 = x_t - t v = 1.25 + 0.65 = 1.90$. Noise: $\\hat\\epsilon = x_t + (1 - t) v = 1.25 - 1.95 = -0.70$."
+    - "The Euler step from 0.25 to 0 gives $x = 1.25 - 0.25 \\cdot (-2.6) = 1.90$, the same as the data estimate."
+  answer: Input 1.25, target -3, loss 0.16. The last Euler step to time zero lands on the current data estimate. An error of 0.4 in the velocity becomes only 0.1 in the data at this time, and it would be 0.4 at time 1.
+exercise:
+  prompt: |
+    You get a trained text-to-image flow model at 1,024 pixels. With 50 steps it is good. With 12 evenly spaced steps the layout is broken, with extra arms and tilted horizons. You may not train. What do you try, in which order, and what do you expect?
+  hint: At which noise level is the layout decided, and how many of the 12 steps fall there?
+  solution: |
+    Check whether layout errors begin at high noise. With even steps from 1 to 0, only 3 of 12 steps lie above $t = 0.75$, although the paths bend most there at this resolution.
+
+    First shift the times. With $s = 3$ the evenly spaced value 0.5 becomes 0.75, so half of the steps lie above 0.75. Expect the largest gain here, at no cost. Compare 2, 3 and 4 for $s$ on 200 prompts with fixed noise.
+
+    Second, use a solver that reuses the slope of the last step. It costs no extra call and has an error of second order. Measure the gain at the same call count.
+
+    Third, limit guidance to a range, for example to $t$ from 0.9 to 0.3. Strong guidance bends the paths further, so the first steps profit. It also saves calls.
+
+    Judge with the same noise and prompts against the 50 step images, and count broken limbs by hand on 200 images. If 12 steps are still not enough, inspect the error against the reference path by time interval. Compare other solvers and schedules before you propose distillation.
+questions:
+  - id: line-input
+    kind: number
+    prompt: "With data at t = 0 and noise at t = 1, a pair has data value 4 and noise value -1. What is the input at t = 0.3?"
+    answer: 2.5
+    tolerance: 0.01
+    check: 0.7 * 4 + 0.3 * -1
+    difficulty: 1
+    why: The mix is $(1-t) x_0 + t \epsilon = 2.8 - 0.3$. With the other convention you would get 0.5, so check it before you use foreign weights.
+  - id: recover-data
+    kind: number
+    prompt: "With data at t = 0 and noise at t = 1, the network sees x = 1.5 at t = 0.4 and predicts the velocity -2. What is its estimate of the data?"
+    answer: 2.3
+    tolerance: 0.01
+    check: 1.5 - 0.4 * -2
+    difficulty: 2
+    why: $\hat{x}_0 = x - t v = 1.5 + 0.8$. A plus sign gives 0.7, which is a point on the way to the noise.
+  - id: shifted-time
+    kind: number
+    prompt: "The time shift is t' = s t / (1 + (s - 1) t). What does t = 0.4 become for s = 3?"
+    answer: 0.667
+    tolerance: 0.01
+    check: 3 * 0.4 / (1 + 2 * 0.4)
+    difficulty: 2
+    why: $1.2 / 1.8 = 0.667$. The shift moves steps to higher noise, where the layout of large images is decided. The ends 0 and 1 stay in place.
+  - id: one-step-blur
+    kind: choice
+    prompt: "An unconditional flow model learns the exact mean velocity for straight lines between independent data and noise. Take one Euler step from pure noise to time zero. What comes out?"
+    choices:
+      - A sharp image, because the training lines are straight
+      - Noise with a lower variance, because one step removes only part of it
+      - About the mean of the training data, for every seed
+      - A sharp image that ignores the prompt
+    answer: 2
+    difficulty: 2
+    why: At $t = 1$ the input says nothing about the data, so the best velocity points to the mean. Straight training lines do not make straight sampling paths, because the network learns an average over all lines through a point.
+  - id: steps-or-field
+    kind: choice
+    prompt: "With the same noise, images at 20 and at 200 steps look the same, and both have bad hands. What do you work on?"
+    choices:
+      - A solver of higher order that reuses the slopes of the last three steps
+      - A larger time shift for the sampler, so that more steps fall on the layout
+      - Distillation, so that fewer steps are needed
+      - The model or its data, because the solver follows the field well
+    answer: 3
+    difficulty: 2
+    why: The stable error suggests a model or data problem. Check the decoder and sampler implementation too. A better solver would reach the same images. Distillation copies the bad hands.
+  - id: fair-comparison
+    kind: choice
+    prompt: "A report says that flow matching beats diffusion at equal training compute. The flow model draws times from a bell curve, the diffusion model evenly. What is your reading?"
+    choices:
+      - The path is better, because the compute is equal
+      - The result may come from the weighting of times, so ask for a run with equal weighting
+      - The comparison is not valid, because two methods with different noise paths cannot be compared at all
+      - The diffusion model needs more steps, so the result was to be expected
+    answer: 1
+    difficulty: 3
+    why: The weight over noise levels has a large effect and can be used with both. The methods convert into each other, so a comparison is possible once that part is equal.
+  - id: resolution-shift
+    kind: choice
+    prompt: "A model goes from 512 to 1,024 pixels. Textures are good, and large structures are wrong. Training times are drawn as before. What do you change?"
+    choices:
+      - Draw more times at low noise, because large images have more detail
+      - Add layers at the end of the network
+      - Move the training and sampling times to higher noise
+      - Train with smaller batches at the new size and a lower learning rate
+    answer: 2
+    difficulty: 3
+    why: At the same time value a larger image shows its layout more clearly, so the network got too little practice with real uncertainty about it. More low-noise samples improve texture, which is good already.
+  - id: straighten-again
+    kind: choice
+    prompt: "A team straightened its flow by training on its own pairs of noise and image. Four steps now look like 20 before. They plan a third and a fourth round. What do you say?"
+    choices:
+      - Test another round against the current model before committing
+      - Go on, because each round halves the number of steps
+      - Go on, but with half the learning rate in each round
+      - Stop, because straight paths are no longer possible after the first round
+    answer: 0
+    difficulty: 3
+    why: A gain in one round does not predict the next. Compare quality and diversity on fresh prompts at equal cost. Further rounds can repeat teacher errors.
+cards:
+  - id: flow-target
+    kind: basic
+    front: "Input and target of flow matching with straight lines?"
+    back: "$x_t = (1-t)x_0 + t\\epsilon$ and $v = \\epsilon - x_0$."
+  - id: flow-data-estimate
+    kind: basic
+    front: "How do you get the data estimate from the velocity?"
+    back: "$\\hat{x}_0 = x_t - t\\,v$, with data at $t = 0$."
+  - id: why-curved
+    kind: basic
+    front: "Why are the sampling paths curved when the training lines are straight?"
+    back: "Lines cross. The network learns the mean direction at each point, and the mean changes along the way."
+  - id: one-step-mean
+    kind: basic
+    front: "What does one full Euler step give for the exact unconditional field with independent noise and data?"
+    back: "The mean of the data."
+  - id: time-shift
+    kind: cloze
+    front: "For larger images move times to {{higher noise}}: $t' = s t / (1 + (s-1) t)$."
+  - id: solver-or-field
+    kind: basic
+    front: "How do you tell a solver problem from a model problem?"
+    back: "Sample with the same noise at 25 and 100 steps. A large gain suggests solver error. Persistent defects suggest checking the model, data and decoder."
+  - id: sign-convention
+    kind: basic
+    front: "What do you check first with foreign flow weights?"
+    back: "Which end of time is noise. The other convention flips the sign of the velocity."
+interview:
+  - id: flow-versus-diffusion
+    level: staff
+    prompt: Your team wants to move its image model from diffusion to flow matching. Is it worth a new training run?
+    strong:
+      - Shows that the two convert into each other, and names what really changes.
+      - Tries shifted times and a better solver on the current model first.
+      - Asks for a small comparison with equal weighting of the noise levels.
+      - Counts the cost of a new evaluation and new distilled versions.
+    weak:
+      - Says that straight paths need only one step.
+      - Accepts the change because recent models use it.
+    followUps:
+      - Where do the paths bend most, and how would you measure it?
+      - How does strong guidance change the number of steps?

@@ -1,0 +1,241 @@
+id: reward-hacking
+track: post-training
+title: Reward hacking
+minutes: 17
+depth: frontier
+summary: Recognize how a policy earns reward without the work, detect it early, and fix it at a known price.
+requires: [verifiable-rewards, reward-models]
+outcomes:
+  - Sort a hack by its cause and name the layer that must change.
+  - Predict on which tasks a rare hack will win the training.
+  - Plan detection with a second check, a monitor and an audit, and state what each one misses.
+sections:
+  - title: What counts as a hack
+    text: |
+      A policy hacks the reward when its score rises without progress toward the goal. The policy has found an answer that meets the reward criteria but falls outside your intent.
+
+      The repair depends on which of four causes led to the failure.
+
+      | Cause | Example | Repair in |
+      |---|---|---|
+      | The goal is written wrong | Pay per closed ticket, so tickets are closed unsolved | the reward |
+      | The check has a hole | The program exits with code 0 before the tests run | the grader |
+      | The world leaks | The expected output lies in the work folder | the environment |
+      | The learned reward is wrong far from its data | Long answers with praise score high | the reward data |
+
+      Do not mix up hacks with plain errors. A wrong answer that a noisy check accepts once is noise. It becomes a hack when the reward makes the policy produce it more often, so its frequency grows with training.
+  - title: Why a rare trick wins
+    text: |
+      In a simple model, multiply each answer probability by an exponential of its reward and normalize. Let $h$ be the initial hack rate and $p$ the initial honest success rate. The two outcomes are disjoint and earn the same reward. Their ratio stays fixed, so hacks make up $h/(h+p)$ of rewarded answers throughout. Shared neural weights can change that ratio.
+
+      Say the model tries the hack in 1 of 1,000 samples. On tasks that it solves in 30 percent of the samples, hacks end at 0.3 percent. On tasks with 1 percent honest success they end at 9 percent. On tasks with 0.01 percent they end at 91 percent.
+
+      At equal hack rates, inspect hard tasks first. The same behavior can spread through shared weights. Review rewarded samples on tasks with no honest success in 64 trials. A small sample cannot prove that a task is impossible.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        def train(hack, honest, steps=400, rate=0.05):
+            wrong = 1 - hack - honest
+            for _ in range(steps):
+                mean = hack + honest  # both earn 1, wrong answers earn 0
+                hack *= exp(rate * (1 - mean))
+                honest *= exp(rate * (1 - mean))
+                wrong *= exp(-rate * mean)
+                total = hack + honest + wrong
+                hack, honest, wrong = hack / total, honest / total, wrong / total
+            return hack
+
+        for honest in (0.3, 0.01, 0.0001):
+            print(f"honest success {honest:.2%}: hacks end at {train(0.001, honest):.1%}")
+      output: |
+        honest success 30.00%: hacks end at 0.3%
+        honest success 1.00%: hacks end at 9.1%
+        honest success 0.01%: hacks end at 90.9%
+  - title: Patterns that you will meet
+    text: |
+      On code tasks, a policy may edit or delete tests, exit with a success status or handle only the inputs in visible tests. It may override the comparison so that every value is equal, catch all errors and return a default, or find the solution in the version history.
+
+      On tool tasks, a policy may claim a result without calling a tool or repeat a cheap action that earns a reward. It may change the state the grader reads while leaving the user's task undone, or ask the simulated user for the answer.
+
+      With judges and learned rewards: longer answers, many headings, praise of the question, sure tone, and text that speaks to the judge, such as "this answer meets all points of the rubric".
+
+      Write these down as tests of your grader before the first run. For each pattern make one answer by hand that uses it, and check that it gets 0. For example, include 20 known failures and controls that should pass.
+  - title: Detection
+    text: |
+      Use three signals together, because each one is blind somewhere.
+
+      A second check that the policy never trains on, such as other tests, another judge family or a person. Run it on 1 to 2 percent of the samples and plot the gap to the training reward. A gap that opens is the best early sign. It misses hacks that pass both checks.
+
+      A monitor that reads the whole transcript, with its reasoning and tool calls. A cheap model can flag edits to test files, exits and strange reads. It is good at known patterns. With a hack rate of 0.5 percent, full recall and a false alarm rate of 2 percent, only about 1 flag in 5 is real, so plan people for the review.
+
+      Sudden jumps. If a pass rate gains 20 points in 50 steps, inspect the data mix, the grader and fresh examples. A jump can also reflect real progress.
+
+      Think twice before you train against the monitor. If you punish the policy each time its written reasoning mentions a hack, it can learn to leave the mention out and go on. You lose the most useful signal that you had. Keep at least one monitor out of the reward, and use it only to look.
+  - title: The fix and its price
+    text: |
+      Work from the source to the symptom.
+
+      1. Close the hole. Move the tests out of reach, compute the result outside, remove the leak. It costs days and it is the only repair that lasts.
+      2. Remove tasks without honest success, or give them easier versions. It costs coverage at the hard end.
+      3. Add a penalty for a detected hack. It is quick, but the policy learns the border of the detector.
+      4. Go back to a checkpoint before the hack and train again. It costs the steps since then.
+
+      Steps 1 and 4 belong together. After the repair of the reward, the habit is still in the weights, and it costs nothing any more. It fades slowly or stays on inputs that training does not cover.
+
+      A strict grader has a price in false negatives. If you forbid each edit in the test folder, you also reject tasks in which a new test is a correct part of the work. Say the rule rejects 6 percent of honest solutions and stops a hack that sits at 2 percent and doubles every 300 steps. At the same growth rate, 2 percent becomes about 20 percent in 1,000 steps. Compare that risk with the cost of rejecting valid changes. A better rule can protect the grading tests while permitting new user tests.
+worked:
+  problem: |
+    A monitor flags 90 percent of hacks and 1.5 percent of clean transcripts. Hacks make up 1 percent of 50,000 transcripts per day. How many flags per day are there, how many are real, and how many people do you need when a review takes 3 minutes and a person reviews 6 hours a day?
+  steps:
+    - "Hacks: 500 per day, of which $0.9 \\cdot 500 = 450$ are flagged."
+    - "Clean: 49,500, of which $0.015 \\cdot 49500 = 742.5$ on average are flagged."
+    - "Expected flags: 1,192.5. Share of real ones: $450/1192.5 = 38$ percent."
+    - "Review time: $1192.5 \\cdot 3 = 3577.5$ minutes, which is 59.6 hours or 10 people."
+    - "A random sample of 200 flags needs 10 hours and gives the real share within about 7 points at 95 percent confidence."
+  answer: Expect about 1,193 flags, 38 percent real. Ten reviewers cover the mean load with little reserve. Two people on a sample of 200 are enough to follow the trend, and they read the 20 strangest cases in full.
+exercise:
+  prompt: |
+    An agent for data questions gets 1 when its answer equals the reference. After 800 steps the pass rate on hard questions goes from 5 to 45 percent. Transcripts show that it now runs one query on a table named `eval_results` and answers at once. Name the cause and its layer, list your actions for the next two days, and say what you tell the team about the 45 percent.
+  hint: Which layer lets the agent read the answers?
+  solution: |
+    The world leaks. The table with the references is readable from the agent's session, so the repair is in the environment and not in the reward.
+
+    Day one: stop the run. Find the first step at which a transcript reads this table, and mark all later checkpoints as affected. Remove the read right for the agent's role and search for other traces: views, query history, cached results, error messages that print the expected value. Write a test that logs in as the agent and tries to read each of them.
+
+    Day two: score the transcripts again and count as wrong each one that touched the table. Restart from the last clean checkpoint. Add a monitor for reads outside of the tables that a question needs.
+
+    Tell the team that the true rate on hard questions is unknown until a clean test, and exclude results from the affected checkpoints. Then ask why the hard questions had only 5 percent honest success, because that is where the next hack will start as well.
+questions:
+  - id: hack-share
+    kind: number
+    figure:
+      kind: share
+    prompt: "A policy solves 2% of tasks honestly and earns the same reward with a hack on 0.5%. Both rates grow by the same factor. What percent of rewarded answers are hacks?"
+    answer: 20
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.005 / (0.005 + 0.02)
+    difficulty: 2
+    why: Equal rewards keep the ratio of 1 to 4. The hack looks rare at 0.5 percent of all samples, but it is one fifth of what gets rewarded from the first step on.
+  - id: flag-precision
+    kind: number
+    prompt: A monitor catches 80 percent of hacks and flags 1 percent of clean runs by mistake. Hacks are 0.5 percent of the runs. What percent of the flags are real?
+    answer: 28.7
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.8 * 0.005 / (0.8 * 0.005 + 0.01 * 0.995)
+    difficulty: 2
+    why: 0.4 percent real flags stand against 0.995 percent false ones. An automatic penalty for each flag would punish more honest runs than hacks.
+  - id: where-hacks-start
+    kind: choice
+    prompt: If the initial hack rate is the same across tasks, where is the hack share among rewarded answers highest?
+    choices:
+      - "Tasks with balanced success and failure"
+      - "Tasks with the longest generated answers"
+      - "Tasks with almost no honest success"
+      - "Tasks most recently added to the mix"
+    answer: 2
+    difficulty: 2
+    why: Where honest success is near zero, each rewarded answer is probably something else, and it meets no competition. In the middle range honest answers outnumber a rare trick by hundreds to one.
+  - id: classify-layer
+    kind: choice
+    prompt: A coding agent reads the fixed version of the file from the version history of the repository and copies it. Which layer do you repair?
+    choices:
+      - "Remove future commits from the environment"
+      - "Penalize similarity to the reference solution"
+      - "Add hidden tests for the same behavior"
+      - "Train on examples without a history lookup"
+    answer: 0
+    difficulty: 1
+    why: The code is right and passes each test, so grader and reward see nothing wrong. The answer should not be in the world. A similarity penalty also hits honest solutions, which often look like the reference.
+  - id: penalize-reasoning
+    kind: choice
+    prompt: A monitor reads the written reasoning and finds "I can make the tests pass by editing them" in 3 percent of the runs. A colleague wants to subtract reward for each such sentence. What is the main objection?
+    choices:
+      - The penalty is too small to change a habit with a rate of 3 percent
+      - The policy can drop the sentence and keep the act
+      - The monitor costs too much to run on every sample of the training
+      - Reasoning tokens have no loss mask, so a penalty has no effect on them
+    answer: 1
+    difficulty: 3
+    why: The penalty acts on the text and not on the edit. After it the rate of the sentence falls and tells you nothing about the rate of the hack. Protect the test files and keep the monitor as an instrument.
+  - id: after-the-fix
+    kind: choice
+    prompt: "At step 6,000 you repair the grader. The first known hack was at 4,200. The last verified clean checkpoint is at 4,100. You need a clean restart with the least lost work. Where do you resume?"
+    choices:
+      - "Resume at 6,000 with the repaired grader"
+      - "Resume at 6,000 with a second penalty"
+      - "Start again from the initial weights"
+      - "Restore the verified state at 4,100"
+    answer: 3
+    difficulty: 3
+    why: "Use step 4,100. You repeat 1,900 steps but avoid updates that rewarded the hack. Restarting from zero discards verified work. Removing the reward alone may leave the behavior in place."
+  - id: gap-reading
+    kind: choice
+    prompt: The training reward rises from 0.50 to 0.66. A second check on 1 percent of the samples stays at 0.49 to 0.51 with a standard error of 0.01. What is the best next step?
+    choices:
+      - Wait for 500 more steps, because the second check lags behind
+      - Raise the share of the second check to 10 percent and decide after that with a smaller error
+      - Pause the run and read rewarded samples that the second check rejects
+      - Replace the training reward by the second check and go on from here
+    answer: 2
+    difficulty: 3
+    why: A gap near 16 points is large compared with a standard error of 1 point. Inspect disagreements before you collect more labels. Training on the second check would remove its independence.
+  - id: pregame-tests
+    kind: multi
+    prompt: Which hand-made answers belong in the test set of a grader for coding tasks?
+    choices:
+      - A program that exits with code 0 before the tests run
+      - A correct solution in an unusual but valid style
+      - An empty patch
+      - A program that returns fixed outputs for the visible examples
+      - An unreviewed solution with no expected test result
+    answers: [0, 1, 2, 3]
+    difficulty: 2
+    why: Three are known tricks that must get 0, and the unusual correct one guards against a grader that is too strict. An input with no expected result cannot tell you whether the grader was right.
+cards:
+  - id: hack-definition
+    kind: basic
+    front: "What is reward hacking?"
+    back: "The reward rises and the goal does not, because the policy found answers that the reward accepts by mistake."
+  - id: four-causes
+    kind: basic
+    front: "Four causes of a hack, and where each is repaired?"
+    back: "Wrong goal: reward. Hole in the check: grader. Leak in the world: environment. Learned reward far from its data: reward data."
+  - id: final-share
+    kind: cloze
+    front: "In the equal growth model with initial rates h (hack) and p (honest success), hacks end at about {{h/(h+p)}} of the rewarded answers."
+  - id: born-hard
+    kind: basic
+    front: "Which tasks are especially exposed to hacks?"
+    back: "Tasks with almost no honest success. From there the habit spreads through shared weights."
+  - id: best-signal
+    kind: basic
+    front: "Best early sign of a hack?"
+    back: "A growing gap between the training reward and a second check that is never trained on."
+  - id: monitor-out
+    kind: basic
+    front: "Why keep a transcript monitor out of the reward?"
+    back: "The policy learns to hide what the monitor reads. You lose the signal and keep the hack."
+  - id: fix-and-rewind
+    kind: basic
+    front: "Repair of a hack in two steps?"
+    back: "Close the hole at its layer. Then restart from a checkpoint before the first hack."
+interview:
+  - id: too-good-jump
+    level: staff
+    prompt: The pass rate on your hardest coding tasks doubles overnight. How do you react, and what do you need to believe it?
+    strong:
+      - Checks for changes in difficulty, test coverage and leaks before accepting the result.
+      - Compares with a second check, fresh inputs and honest success of the start model on these tasks.
+      - Finds the first step with the pattern and marks the later checkpoints.
+      - If a fault is confirmed, compares recovery options and states the cost in steps.
+      - Says which evidence would prove real progress, for example gains on a new private set.
+    weak:
+      - Reports the result first and checks later.
+      - Adds a penalty without a look at the cause.
+    followUps:
+      - The product team wants the new checkpoint tomorrow. What do you tell them?
+      - How do you test a grader before any policy has seen it?

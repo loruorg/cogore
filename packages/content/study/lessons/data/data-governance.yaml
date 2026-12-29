@@ -1,0 +1,227 @@
+id: data-governance
+track: data
+title: Control the use and removal of training data
+minutes: 22
+depth: advanced
+summary: Check consent and source permissions, measure gaps in personal data removal and trace a request through datasets and trained models.
+requires: [web-crawl-to-text, sql-and-dataframes]
+outcomes:
+  - Separate crawl rules from permission to train or redistribute data.
+  - Find documents that lack a current decision for a proposed use.
+  - Trace a removal through derived records and test that a restore cannot bring them back into use.
+sections:
+  - title: Record the purpose of each use
+    text: |
+      A service can collect a rating to measure answer quality. A second job wants to train on the conversation behind that rating. The rating, the message text and any attachment are separate inputs. Give each a source ID. Specify which fields the job needs, where it sends them and how long it will keep each copy. Have the people responsible for privacy and licensing review the proposed use under the applicable rules.
+
+      Suppose the project requires an explicit opt-in for training on support tickets. Record the choice, purpose, notice version and time in a restricted system. A missing choice gives no approval under this policy. Keep a withdrawal as a new decision with its effective time. A single Boolean on the current account cannot show which notice applied to an earlier export.
+
+      For example, 1,200 users send ratings. Of these, 480 permit training on the message text. Of those 480, 35 withdraw before the next export. At most 445 users qualify for that export. The permission says nothing about attachments. Check for quoted material from other people before you release the text. Consent is one possible basis for processing personal data. The basis and the response to a withdrawal depend on the use and jurisdiction.
+  - title: Check the crawler and the license separately
+    text: |
+      For a web source, check `/robots.txt` for the scheme, host and port you intend to crawl. Match the crawler's product token to the user-agent groups without regard to case. Combine the rules from matching groups. If none match, use the wildcard group if present. For literal ASCII paths, start at the first byte and respect case. Use the longest matching prefix in bytes. Prefer allow when the allow and disallow rules are equivalent.
+
+      Suppose the selected group disallows `/jobs/` and allows `/jobs/public/`. The prefixes have 6 and 13 bytes. Both match `/jobs/public/list`, so the longer allow rule wins. Only the first matches `/jobs/archive`. If the first request for the rules returns HTTP 503 and you have no cached rules, stop crawling that service and retry later. A 404 for the rules file permits the crawler to proceed under the robots protocol. Other access limits still apply. Save the response status, fetch time and rule version with the crawl decision.
+
+      An allow rule describes crawler behavior. It gives no license to train. Check the source terms, any separate reservation of training rights and the scope of the license at the selected revision. A collection can include items with their own terms. For a file copied into a repository, check its original terms too. Record the evidence and the decision for each proposed action. For example, an agreement can permit internal training and exclude redistribution of the raw text. Hold unclear cases for review. Keep the crawl decision separate so an approved license cannot silently override a blocked path.
+  - title: Reconcile decisions with the actual inventory
+    text: |
+      Start with every record in the planned release. A permission record needs a source version, a use and a time range. For an export at time $t$, a decision with start $a$ and exclusive end $b$ applies when $a \le t < b$. For example, an authorization ending at 12:00 cannot support a new export at 12:01. Recheck the decision when a queued job publishes its output.
+
+      Suppose a release has 10,000 distinct records. Of these, 120 have no decision and 40 have two conflicting decisions. The other 9,840 each have one approval. An inner join returns 9,920 rows. The difference of 80 hides half of the 160 records that need review.
+
+      Use a left join from the inventory. Match the version, purpose and time in the join condition. A later filter on the decision time can discard the unmatched records. Count non-null decision IDs for each input. Counting rows gives one even for an input with no match. Resolve conflicts before counting tokens. Include a record only if the effective decision approves this use.
+
+      Keep an audit trail with the release ID, policy version, decision ID, reviewer ID, time and reason code. Link to the restricted evidence where permitted. Keep message text and personal details out of logs. Even an indirect ID can identify someone through a lookup. Limit access and retention for the mapping and the audit records.
+  - title: Measure what remains after redaction
+    text: |
+      Remove fields you do not need before you create training files or vectors. A message body can still contain a signature or a quoted reply. Combine pattern checks for structured identifiers with a detector for names and locations. Map the detector output back to complete spans of the original text. If the detector works on chunks, test identifiers that cross each cut. Changing punctuation in an identifier can leave its value intact.
+
+      For example, insert 200 invented identifiers with 4 pieces each into a test corpus. Suppose the filter removes 790 of 800 pieces. The piece recall is 98.75 percent. If each missed piece belongs to a different identifier, only 190 of 200 identifiers disappear in full. Complete removal is 95 percent. Check the output after decoding stored tokens too. A correct result in the first text file cannot rule out a stale cache.
+
+      Inspect combinations of fields. A rare job title, location and shift time can identify a person even when no name remains. Sample both accepted and rejected records under restricted access. Measure residual disclosures by type and useful passages lost to false alarms. A test of invented strings checks known cases. It gives no estimate of the frequency of real disclosures without a representative sample.
+  - title: Follow a deletion through every version
+    text: |
+      Verify the request through the approved process. Establish its scope, deadlines and any exceptions. Block new use of affected records while you apply the decision. Keep a restricted removal record so a delayed worker cannot publish an old copy. Repeat the check on the next import.
+
+      Store links from each input version to each output version. This history is the data lineage. Follow it forward from a source to extracts, packed shards, indexes and exports. Count each version once even when several paths reach it. A shared shard with 9,999 unaffected records and one affected record needs a replacement. Build it from permitted inputs, switch the release manifest and retire old copies under the removal policy. Check caches and any downstream recipients separately.
+
+      Trace consumed batches to model versions. A checkpoint saved at update 600 can depend on a record first used at update 420. Removing the shard leaves the checkpoint unchanged. If the decision requires a model trained without the record, verify all earlier stages and resume from a clean checkpoint before 420, or retrain. Check whether the record also helped train the tokenizer. Trace later models that started from affected weights. Give the corrected input manifest a new ID so a restart cannot select the old shards by mistake.
+
+      Assign each store an owner and a deadline. Track pending work and approved exceptions. A deletion marker can hide a record while old files still hold it. Check storage after compaction and verify that each replica received the removal. If backup removal must wait for expiry, keep the copy out of use under the approved procedure. Test a restore in isolation. Apply current removal records before any reader can use the restored data. Record the result and verify expiry separately.
+    code:
+      lang: python
+      text: |
+        outputs = {
+            "record7": ["excerpt2", "excerpt5"],
+            "excerpt2": ["shard8", "index3"],
+            "excerpt5": ["shard8"],
+            "shard8": ["run4"],
+            "run4": ["model9"],
+        }
+        pending = ["record7"]
+        affected = set()
+        while pending:
+            item = pending.pop()
+            if item in affected:
+                continue
+            affected.add(item)
+            pending.extend(outputs.get(item, []))
+        print(len(affected), sorted(affected))
+      output: |
+        7 ['excerpt2', 'excerpt5', 'index3', 'model9', 'record7', 'run4', 'shard8']
+      caption: The search finds versions to review. The required action depends on the type of each result.
+worked:
+  problem: A removal covers 3 source records. Their derived passages occur in shard sets {2, 4, 7}, {4, 8} and {7, 8}. Each shard is 6 GB. A rebuild reads each affected shard once and writes a replacement of the same size. The first affected update is 1,090. The only clean checkpoints are at 900 and 1,050. The tokenizer never used the records. The run ended at 1,400. Find the rewrite traffic and the fewest updates needed to reach 1,400 from a clean checkpoint without those records.
+  steps:
+    - The shard lists have 3 + 2 + 2 = 7 entries. Shards 4, 7 and 8 each occur twice.
+    - The union has four shards, numbered 2, 4, 7 and 8. Read 4 times 6 = 24 GB.
+    - Write another 24 GB. Total read and write traffic is 48 GB before replicas or backups.
+    - The latest verified clean checkpoint is at 1,050. Its first new update is 1,051.
+    - Repeat updates 1,051 through 1,400. The count is 1,400 - 1,050 = 350.
+  answer: Rebuild four shards with 48 GB of traffic. Repeat 350 updates with the corrected inputs. Track removal of the old shards and affected model versions separately.
+exercise:
+  prompt: Release 18 excludes a withdrawn record. A worker started a new export from release 17 before the withdrawal. A backup also contains release 17. Design a test that checks both paths and leaves an audit trail without storing the original message in a log.
+  hint: A check at job start misses a decision that changes before publication.
+  solution: |
+    Use an invented record with a known ID and a derivative in each store. Pause a test export after it reads release 17. Apply the withdrawal and publish release 18. Resume the export. Require the publisher to check the current decision as part of publication. Reject or rebuild the stale output.
+
+    Restore the backup in isolation. Apply the removal register before enabling reads. Query the source, derivative IDs, index and export. Verify that an unrelated record survives. Repeat the removal to check that a retry has the same effect. Record the request ID, release IDs, policy version, times, counts and outcomes. Keep any pending backup expiry open.
+questions:
+  - id: prefix
+    kind: choice
+    prompt: A matching crawler group disallows `/parts/` and allows `/parts/spec/`. The path is `/parts/spec/a`. No license decision exists. The project requires one before training. What follows?
+    choices:
+      - The first matching rule blocks the entire path
+      - The longer rule allows crawling. Hold training use
+      - The longer rule approves both crawling and training
+      - The absent license makes the shorter rule take priority
+    answer: 1
+    difficulty: 2
+    why: Both prefixes match. The longer one determines the crawl rule. It supplies no decision about the proposed training use.
+  - id: effective
+    kind: number
+    prompt: A project requires a current opt-in for training on a message. Of 8,000 messages, 5,200 have an opt-in. Of these, 300 later have a withdrawal and 120 others have expired permission. How many meet this condition now?
+    answer: 4780
+    unit: messages
+    tolerance: 0
+    check: 5200 - 300 - 120
+    difficulty: 2
+    why: Both disjoint groups leave the approved set. Starting from 8,000 would include messages with no opt-in.
+  - id: redaction
+    kind: number
+    prompt: Of 600 sensitive spans in a test, exactly 27 have one or more pieces left after redaction. What percentage of spans did the filter remove in full?
+    answer: 95.5
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (600 - 27) / 600
+    difficulty: 2
+    why: Only 573 spans have no residual piece. A count of removed tokens uses a different denominator and can hide partial disclosures.
+  - id: matching-count
+    kind: choice
+    prompt: An inner join of proposed documents to permission rows returns as many rows as there are documents. Some documents can have multiple decisions. Which check flags documents with zero or multiple matches?
+    choices:
+      - Count rows per document after a left join
+      - Count distinct decision IDs per document in the inner join
+      - Require a valid source foreign key on each permission row
+      - Count non-null decision IDs per document after a left join
+    answer: 3
+    difficulty: 3
+    why: A left join keeps one row with null decision fields when a document has no match. In that case, the row count is one and the count of non-null decision IDs is zero. An inner join loses that document.
+  - id: restore
+    kind: choice
+    prompt: A record must stay out of service after an approved removal. A recovery image predates the removal. What should happen before the restored service accepts reads?
+    choices:
+      - Apply current removals and verify affected stores
+      - Rebuild all indexes from the original image and open reads
+      - Use the image's policy version until the next backup
+      - Check that the restored record count matches the image
+    answer: 0
+    difficulty: 3
+    why: A consistent image can include data that later became ineligible. Rebuilding from that image alone can restore the same record to every index.
+  - id: rewrite
+    kind: number
+    prompt: Two withdrawn sources affect 9 and 6 shards. Four shards are common to both lists. Each distinct affected shard needs one replacement of 3 GB. How many GB of new writes are necessary? Ignore reads and replicas.
+    answer: 33
+    unit: GB
+    tolerance: 0
+    check: (9 + 6 - 4) * 3
+    difficulty: 2
+    why: The two lists cover 11 distinct shards. A count of 45 GB would charge twice for each shared shard.
+  - id: inherited
+    kind: choice
+    prompt: The release policy excludes any training exposure to a withdrawn record, including in earlier model versions. A new run uses corrected data. The model that supplied its initial weights trained on the record. Which plan meets the policy?
+    choices:
+      - Keep the model after a test shows no exact recall of the record
+      - Reset the optimizer and repeat training from the same weights
+      - Restart from verified clean weights with clean inputs
+      - Keep the weights and replace the affected input shard
+    answer: 2
+    difficulty: 3
+    why: The starting weights already violate the rule. Resetting the optimizer leaves those weights intact. A failed recall test cannot establish that a model never used the record.
+  - id: robots-status
+    kind: choice
+    prompt: Two hosts have no cached crawl rules. One returns 404 for its rules file. The other returns 503. Which host does the robots protocol permit you to crawl now if all other access checks pass?
+    choices:
+      - The first host only. Wait on the second
+      - Both hosts until a disallow rule appears
+      - Neither host until both return rules files
+      - The second host only. Wait on the first
+    answer: 0
+    difficulty: 2
+    why: The first host reports a missing file. The second reports a service failure. That failure can hide a valid restriction, so the crawler must assume access is blocked there.
+  - id: fields
+    kind: choice
+    prompt: A participant permits training on a submitted answer. The export adds a quoted private thread outside that permission. The project has no other approval for the thread. What should the exporter do?
+    choices:
+      - Retain the thread if its author field is blank
+      - Exclude the thread and check for quotes in the answer
+      - Keep earlier replies that have no attached files
+      - Include the thread after replacing dates and subject lines
+    answer: 1
+    difficulty: 3
+    why: The approved scope covers the answer. Removing header fields cannot extend that scope or remove copies in the body.
+cards:
+  - id: crawl
+    kind: basic
+    front: What does an allow rule in robots.txt establish about permission to train?
+    back: Nothing. It concerns the crawler's access to the path.
+  - id: consent
+    kind: basic
+    front: Which record tells you what a person agreed to at the time of an opt-in?
+    back: The dated choice linked to its purpose and notice version.
+  - id: gaps
+    kind: basic
+    front: Which join keeps documents with no matching permission record?
+    back: A left join from the full inventory, with the decision filters in the join condition.
+  - id: span
+    kind: basic
+    front: What counts as a success in complete-span redaction recall?
+    back: Removal of every piece of the sensitive span.
+  - id: lineage
+    kind: basic
+    front: In which direction do you follow data lineage for a deletion request?
+    back: From affected inputs to every derived version and consumer.
+  - id: retry
+    kind: basic
+    front: When must a delayed export check for new withdrawals?
+    back: At publication, even if it already checked when the job started.
+  - id: recovery
+    kind: basic
+    front: What can prevent an old backup from restoring removed data to active use?
+    back: Apply the current removal register in isolation before enabling access.
+interview:
+  - id: removal
+    level: staff
+    prompt: A provider withdraws a source after a model release. The source fed a tokenizer, a search index and two training runs. How do you scope the work and verify the result?
+    strong:
+      - Checks the agreement, effective date and scope with reviewers. Names an owner and deadline for each affected version.
+      - Blocks new use and traces all derivatives, including shared shards and downstream model versions.
+      - Finds the first affected update in each run and checks the tokenizer training data before proposing a clean restart.
+      - Tests a delayed export and a restore, then records unresolved copies and deadlines.
+    weak:
+      - Deletes a source path and treats the request as complete.
+      - Promises that a model has forgotten the source after a small output test.
+    followUps:
+      - How do you check a derivative with two independent parents?
+      - What audit evidence can you keep without copying the original text?

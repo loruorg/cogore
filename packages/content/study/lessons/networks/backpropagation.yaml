@@ -1,0 +1,215 @@
+id: backpropagation
+track: networks
+title: Backpropagation
+minutes: 18
+depth: core
+summary: Run the reverse pass on a graph by hand, add gradients at each branch and estimate the time and memory the pass needs.
+requires: [neurons-and-layers, gradients-and-jacobians]
+outcomes:
+  - Compute every gradient of a small graph with one reverse pass.
+  - Say which values each operation must keep, and estimate the activation memory of a model.
+  - Choose between storing and recomputing activations from numbers.
+sections:
+  - title: One pass forward, one pass back
+    text: |
+      A network is a graph of simple operations. The forward pass computes the values from the inputs to the loss. The reverse pass starts with $\partial L / \partial L = 1$ and visits the operations in the opposite order. At each one it does the same thing: take the gradient of the output, multiply it by the local slope for each input, and add the result to the gradient of that input.
+
+      Take $a = xy$, $b = a + x$ and $L = ab$ at $x = 2$, $y = 3$. Forward: $a = 6$, $b = 8$, $L = 48$. Backward:
+
+      - $L = ab$: $b$ receives $a = 6$, and $a$ receives $b = 8$.
+      - $b = a + x$: a sum passes the gradient unchanged. $a$ receives 6 more, and $x$ receives 6.
+      - $a = xy$: the gradient of $a$ is now $8 + 6 = 14$. $x$ receives $14 \cdot 3 = 42$, and $y$ receives $14 \cdot 2 = 28$.
+
+      The results are $\partial L/\partial x = 48$ and $\partial L/\partial y = 28$. To check, write $L = x^2y^2 + x^2y$ and differentiate directly: $2xy^2 + 2xy = 48$.
+    lab: backward-pass
+  - title: Add at every branch
+    text: |
+      In the example, $a$ is used twice and $x$ is used twice. Each use sends back its own part, and the parts add. An operation may run its backward step only when all uses of its output have reported. In the example, $a$ must wait for both parts. If it runs after the first one, $x$ gets $8 \cdot 3 + 6 = 30$ in place of 48, and nothing in the program fails.
+
+      So the order must be a reverse topological order: every user of a value comes before the operation that made it.
+
+      The sum has three effects in real code. Tied weights, such as an embedding that is also the output matrix, collect gradients from both uses. In an engine that adds to gradient buffers, scale each micro-batch loss for the full batch. Clear the buffers between steps. Old gradients can change both the size and the direction of the update.
+  - title: The same rules with matrices
+    text: |
+      For whole layers the local slope is a product with a transposed matrix. Take one input $x = (1, 2)$ and
+
+      $$W_1 = \begin{pmatrix} 1 & -1 \\ 0.5 & 1 \end{pmatrix}, \quad w_2 = (2, 1), \quad L = \tfrac{1}{2}(y - 1.5)^2$$
+
+      Forward: $z = W_1 x = (-1, 2.5)$. ReLU gives $h = (0, 2.5)$. The output is $y = w_2 \cdot h = 2.5$, and the loss is 0.5.
+
+      Backward: $\partial L/\partial y = 1$. The gradient for $w_2$ is $1 \cdot h = (0, 2.5)$. The gradient for $h$ is $1 \cdot w_2 = (2, 1)$. ReLU passes only the active entry, so $g_z = (0, 1)$. The gradient for $W_1$ is the outer product
+
+      $$g_z x^\top = \begin{pmatrix} 0 & 0 \\ 1 & 2 \end{pmatrix}$$
+
+      The first row is zero, because the first neuron was silent. Each dense weight gradient for one example has this form: the error signal at the output of the layer times the input of the layer. If either is zero, nothing is learned.
+  - title: Time and memory for the reverse pass
+    text: |
+      The backward pass of a linear layer has two products of the same size as the forward one. When these products dominate, the forward and reverse passes together cost about three forward passes.
+
+      To compute the gradient for $W$, keep the layer input in memory until the reverse pass reaches that layer. Each operation determines which values to keep.
+
+      | Operation | Keeps for the backward pass |
+      |---|---|
+      | sum | nothing |
+      | product, matrix product | both inputs |
+      | ReLU | sign mask, one bit per entry if packed |
+      | exp, sigmoid, softmax | its own output |
+
+      Take a model with width 4,096, 60 layers and a sequence of 8,192 tokens. One tensor of this width takes $8192 \cdot 4096 \cdot 2 = 67$ MB in a 16-bit format. If a block keeps the equivalent of 10 such tensors, the model keeps 40 GB for one sequence. The exact count depends on the block and the kernels, so measure it.
+  - title: Store or recompute
+    text: |
+      You can drop the activations inside a block, keep only its input, and run the block forward again when the reverse pass arrives. Memory falls from 10 tensors to 1 for each block, here from 40 GB to 4 GB, plus one block in full while it is active. The cost is one extra forward pass: 4 units of work in place of 3, or 33 percent more FLOPs.
+
+      Take the choice in this order. First measure the peak and find what makes it. If the peak comes from the logits or the optimizer, check how much of that peak comes from saved activations first. Then drop only values that are large and cheap to compute again, for example the outputs of element-wise functions, and keep the results of large matrix products. This selective policy often gives most of the saving for a small part of the 33 percent. Full recomputation is the last step before you split the model over more devices.
+
+      A failure to know: the second forward pass must give the same values. Dropout needs the same random state, and an operation with a side effect, such as an update of running statistics, runs twice.
+worked:
+  problem: |
+    A model has 32 blocks, width 5,120 and sequences of 4,096 tokens. Each block keeps the equivalent of 12 tensors of this width in a 16-bit format. A GPU has 45 decimal GB free for activations. During recomputation, count 12 extra tensors for the active block. Assume the reverse pass costs twice the forward pass. Find the batch size without recomputation, with full recomputation of every block, and compare the training speed for each token.
+  steps:
+    - "One tensor: $4096 \\cdot 5120 \\cdot 2 = 41.9$ MB."
+    - "One block keeps $12 \\cdot 41.9 = 503$ MB. The model keeps $32 \\cdot 503 = 16.1$ GB for each sequence."
+    - "Without recomputation the batch is $45/16.1 = 2.8$, so 2 sequences."
+    - "With full recomputation each sequence keeps 32 block inputs, $32 \\cdot 41.9 = 1.34$ GB, plus one active block of 0.50 GB. That is 1.85 GB."
+    - "The batch is $45/1.8455 = 24.4$, so 24 sequences."
+    - "The FLOPs for each token rise by a factor of $4/3$. If the kernels run at equal efficiency in both cases, the speed falls by 25 percent."
+  answer: The batch grows from 2 to 24, and each token costs 33 percent more FLOPs. At the same token count, compare time with gradient accumulation at batch size 2. A larger batch must offset the extra work.
+exercise:
+  prompt: |
+    Compute all gradients of $u = w x$, $v = u + w$, $L = v^2$ at $w = 3$ and $x = 2$ with a reverse pass. Then show the wrong value that you get when the gradient of $w$ is overwritten at each use and not added, for the actual reverse order and for a reversed order of buffer writes.
+  hint: Write the uses of w first. There are two of them.
+  solution: |
+    Forward: $u = 6$, $v = 9$, $L = 81$.
+
+    Backward: $\partial L/\partial v = 2v = 18$. The sum passes 18 to $u$ and 18 to $w$. The product passes $18 \cdot x = 36$ to $w$ and $18 \cdot w = 54$ to $x$. The total for $w$ is $18 + 36 = 54$.
+
+    Check: $L = (wx + w)^2 = w^2(x+1)^2$, so $\partial L/\partial w = 2w(x+1)^2 = 6 \cdot 9 = 54$.
+
+    With overwriting, the last write wins. The sum is processed first in the reverse pass, so the product writes last and $w$ gets 36. If the engine buffered both contributions and wrote them in the opposite order, the result would be 18. Both have the right sign here. A loss that falls can hide this bug.
+questions:
+  - id: branch-sum
+    kind: number
+    prompt: "Let $a = x^2$ and $L = a \\cdot x + a$ at $x = 2$. What is $\\partial L/\\partial x$?"
+    answer: 16
+    tolerance: 0.001
+    check: 3 * 2^2 + 2 * 2
+    difficulty: 2
+    why: "The gradient of $a$ is $x + 1 = 3$, and it sends $3 \\cdot 2x = 12$ to $x$. The direct use of $x$ adds $a = 4$. If you forget the direct use you get 12."
+  - id: outer-product
+    kind: choice
+    prompt: "A linear layer $y = Wx$ has input $x = (0, 3)$ and output gradient $g = (2, -1)$. What is the gradient of $W$, row by row?"
+    choices:
+      - "$(0, 0)$ and $(6, -3)$"
+      - "$(0, 6)$ and $(0, -3)$"
+      - "$(2, 6)$ and $(-1, -3)$"
+      - "$(0, -3)$ and $(0, 6)$"
+    answer: 1
+    difficulty: 2
+    why: "Entry $(i, j)$ is $g_i x_j$. Row 1 is $2 \\cdot (0, 3)$ and row 2 is $-1 \\cdot (0, 3)$. The result with a zero first row is the transpose, which has the shape of $W$ only because $W$ is square."
+  - id: activation-memory
+    kind: number
+    figure:
+      kind: blocks
+      max: 80
+      step: 0.1
+    prompt: "Each of 40 blocks keeps 8 tensors of 16,384 tokens by 3,072 entries. Each entry takes 2 bytes. How many decimal GB do these tensors need?"
+    answer: 32.2
+    unit: GB
+    tolerance: 0.02
+    check: 40 * 8 * 16384 * 3072 * 2 / 1e9
+    difficulty: 2
+    why: One tensor is 100.7 MB, and there are 320 of them. The number grows in proportion to the tokens in the batch, while the weights stay the same. That is why long sequences run out of memory first.
+  - id: recompute-price
+    kind: number
+    prompt: All blocks cost the same and account for all FLOPs. The backward pass costs 2 forward passes. You recompute half of the blocks in full. By what percentage do the FLOPs of a step rise?
+    answer: 16.67
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.5 / 3
+    difficulty: 2
+    why: A step costs 3 units, and half of a forward pass adds 0.5. The value 50 percent compares the extra work with one forward pass and not with the whole step.
+  - id: forgot-to-clear
+    kind: choice
+    prompt: A run is stable for 50 steps, then the update size grows steadily and the loss explodes. The logged gradient norm grows almost in a straight line with the step number from the start. What do you check first?
+    choices:
+      - Whether the gradients are cleared after each step
+      - Whether the data contains a broken shard near step 50
+      - Whether the activations overflow in the last layer
+      - Whether the initialization is too small
+    answer: 0
+    difficulty: 2
+    why: Gradients that are never cleared add up, so their norm grows with the number of steps while they point in similar directions. A broken shard gives a sudden jump. An overflow gives infinity and not a line.
+  - id: reverse-order
+    kind: order
+    prompt: "Put the backward steps of $z = Wx$, $h = \\max(0, z)$, $y = w \\cdot h$, $L = (y - t)^2$ in order."
+    items:
+      - "Compute the gradient of $y$ from the error"
+      - "Multiply by $w$ to get the gradient of $h$"
+      - "Set the entries to zero where $z$ is zero or negative"
+      - "Take the outer product with $x$ to get the gradient of $W$"
+    difficulty: 1
+    why: The reverse pass starts at the loss and visits the operations in the opposite order. The mask of the ReLU acts on the gradient of $h$, before it reaches the linear layer.
+  - id: out-of-memory
+    kind: choice
+    prompt: "A step needs 78 GB on a 64 GB GPU. At the peak, 41 GB holds logits and their gradients, 8 GB holds block activations and 6 GB holds optimizer state. Which one change can save enough memory?"
+    choices:
+      - "Recompute every block in the reverse pass"
+      - "Offload both optimizer moments to the CPU"
+      - "Compute logits and loss in four token chunks"
+      - "Store the block activations in half as many bytes"
+    answer: 2
+    difficulty: 3
+    why: "You need 14 GB. Process each chunk through the output projection and its backward pass before the next. This can save about 31 GB. Even full block recomputation saves at most 8 GB here."
+  - id: frozen-layers
+    kind: choice
+    prompt: "You must save 30 percent of block FLOPs. You freeze the embedding and the first 20 of 40 equal blocks. Each backward pass costs twice a forward pass. What fraction of block FLOPs remains?"
+    choices:
+      - The same, because gradients must still flow through all blocks
+      - One half, because half of the blocks do no work
+      - One third, because only the forward pass stays
+      - Two thirds, because frozen blocks run only forward
+    answer: 3
+    difficulty: 3
+    why: "All 40 blocks run forward, 1 unit. The reverse pass stops after the first trainable block, because nothing below it needs a gradient, so it costs 1 unit and not 2. That is 2 of 3 units. If the frozen blocks were the last 20, gradients would have to pass through them."
+cards:
+  - id: reverse-rule
+    kind: basic
+    front: "What does each operation do in the reverse pass?"
+    back: "It multiplies the gradient of its output by its local slope for each input, and adds the result to the gradient of that input."
+  - id: branch-rule
+    kind: cloze
+    front: "A value with several uses gets {{the sum}} of the gradients of all uses, and its own backward step must {{wait for all of them}}."
+  - id: weight-gradient
+    kind: basic
+    front: "What is the weight gradient of $y = Wx$ for one example?"
+    back: "The outer product $g_y x^\\top$: error signal at the output times input."
+  - id: what-is-kept
+    kind: basic
+    front: "What do a sum, a product and a softmax keep for the backward pass?"
+    back: "A sum keeps nothing, a product keeps both inputs, and a softmax keeps its output."
+  - id: recompute-cost
+    kind: cloze
+    front: "Full recomputation of activations raises the FLOPs of a step by about {{33 percent}}."
+  - id: accumulate
+    kind: basic
+    front: "What happens when gradients are not cleared between steps?"
+    back: "They add up. If successive gradients align, their sum can grow with each step."
+  - id: peak-first
+    kind: basic
+    front: "Out of memory in training: what do you do before you turn on recomputation?"
+    back: "Find what makes the peak. Logits, optimizer state or fragmentation need another fix."
+interview:
+  - id: memory-of-training
+    level: senior
+    prompt: Inference with a model fits easily on one GPU. Training the same model on the same sequence does not. Explain where the memory goes, with numbers, and give your order of fixes.
+    strong:
+      - Separates weights, gradients, optimizer state and activations, with bytes for each parameter and each token.
+      - Explains that activations stay because the weight gradient needs the input of each layer.
+      - Uses the peak memory profile to choose between recomputation, smaller batches, a split over devices and a smaller loss buffer.
+      - Gives the price of each fix in FLOPs or communication.
+    weak:
+      - Says only that gradients need memory too.
+      - Turns on every memory option at once and does not measure the loss of speed.
+    followUps:
+      - Which activations would you never recompute?
+      - How does the answer change with a sequence that is 8 times longer?

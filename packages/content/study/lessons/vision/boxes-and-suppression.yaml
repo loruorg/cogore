@@ -1,0 +1,259 @@
+id: boxes-and-suppression
+track: vision
+title: Boxes and suppression
+minutes: 18
+depth: core
+summary: Convert box coordinates, compute overlap and measure how many workers a duplicate filter misses in a crowd.
+requires: [metrics-and-calibration]
+outcomes:
+  - Map a box from model pixels back to camera pixels and spot the signature of a wrong format.
+  - Compute IoU by hand and predict which boxes greedy suppression keeps.
+  - Measure recall before and after suppression on crowded frames.
+sections:
+  - title: Four numbers, three conventions
+    text: |
+      A warehouse has 12 loading docks with one camera each. Each camera sends 1920 x 1080 pixels at 15 frames per second. A detector must find workers, forklifts, pallets and trucks. For each candidate it gives a class, a score and four numbers.
+
+      Check the box format. It can be two corners $(x_1, y_1, x_2, y_2)$, one corner with a size $(x, y, w, h)$, or a center with a size $(c_x, c_y, w, h)$, often divided by the image size. Here the corners are edges in continuous pixels. Width is $x_2 - x_1$. Reject boxes with zero or negative width or height. If you read the second corner as width and height, the box grows toward the bottom right. The error grows with distance from the origin.
+
+      A 1920 x 1080 frame goes into a 640 x 640 input with a scale of 1/3. It becomes 640 x 360, with 140 rows of padding above and below. The way back is
+
+      $$x = 3x_m, \qquad y = 3(y_m - 140)$$
+
+      If you omit the padding correction, each box sits 420 pixels too low. A training loss can still fall with a wrong transform. After a change to the loader or export, draw boxes on 20 original frames. Include objects near each edge.
+  - title: Why a fixed shift reduces overlap more for small boxes
+    text: |
+      Intersection over union (IoU) compares the area shared by boxes A and B with their combined area.
+
+      $$\text{IoU} = \frac{|A \cap B|}{|A| + |B| - |A \cap B|}$$
+
+      Equal boxes give 1. Boxes that share no area give 0. Shift one of two equal boxes sideways by a distance $s$ up to the width $w$. The heights cancel.
+
+      $$\text{IoU} = \frac{w - s}{w + s}$$
+
+      A shift of 12 pixels on a pallet that is 300 pixels wide gives $288/312 = 0.92$. The same shift on a helmet of 40 pixels gives $28/52 = 0.54$. At a match threshold of 0.75, only the pallet passes.
+
+      For boxes with no shared area, IoU cannot distinguish a small gap from a large one. It can also be low for a box fully inside another. A helmet of 40 x 40 inside a worker of 80 x 200 scores $1600/16000 = 0.1$, although the worker contains it fully.
+  - title: Many boxes for one object
+    text: |
+      A dense detector with one box per cell, a 640 x 640 input and grids at strides 8, 16 and 32 makes $80^2 + 40^2 + 20^2 = 8400$ candidate boxes. Several cells fire on the same forklift. Use greedy non-maximum suppression. Sort by score, keep the best box, delete each later box that overlaps a kept box by more than the limit, and repeat.
+
+      Break score ties by input order. Keep that order fixed across runs. A kept box can suppress a later box with an equal score. It cannot suppress a higher score. Thus a single score threshold gives the same output before or after hard suppression. A wrong box with a high score can still remove a correct one.
+
+      In the worst case, suppression compares every pair. For 8,400 candidates, that takes 35,275,800 comparisons. Reducing the count to 300 cuts the work to 44,850 comparisons. A score floor of 0.01 in place of 0.25 can turn suppression into the slowest step on a busy frame. Benchmark with crowded frames at the production score floor. The lab uses center coordinates and a score floor. The code uses corner coordinates and takes all supplied boxes.
+    code:
+      lang: python
+      text: |
+        def iou(a, b):
+            w = min(a[2], b[2]) - max(a[0], b[0])
+            h = min(a[3], b[3]) - max(a[1], b[1])
+            if w <= 0 or h <= 0:
+                return 0.0
+            area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+            return w * h / (area(a) + area(b) - w * h)
+
+        def suppress(found, limit, per_class=True):
+            kept = []
+            for box in sorted(found, key=lambda d: -d[1]):
+                if all((per_class and box[0] != k[0])
+                       or iou(box[2], k[2]) <= limit for k in kept):
+                    kept.append(box)
+            return kept
+
+        frame = [  # class, score, corners in frame pixels
+            ("person",   0.91, (400, 300, 480, 500)),
+            ("person",   0.84, (404, 304, 486, 506)),   # the same worker
+            ("person",   0.78, (424, 302, 504, 502)),   # a second worker
+            ("forklift", 0.88, (900, 400, 1200, 700)),
+            ("pallet",   0.63, (900, 460, 1200, 700)),  # on the forks
+        ]
+        for limit in (0.4, 0.6, 0.9):
+            kept = suppress(frame, limit)
+            print(limit, [f"{name} {score}" for name, score, _ in kept])
+        print("one list", len(suppress(frame, 0.6, per_class=False)))
+      output: |
+        0.4 ['person 0.91', 'forklift 0.88', 'pallet 0.63']
+        0.6 ['person 0.91', 'forklift 0.88', 'person 0.78', 'pallet 0.63']
+        0.9 ['person 0.91', 'forklift 0.88', 'person 0.84', 'person 0.78', 'pallet 0.63']
+        one list 3
+      caption: At 0.6 both workers have one box each. A single list for all classes removes the pallet.
+    lab: suppress-boxes
+  - title: Per class or one list
+    text: |
+      Per-class suppression compares only boxes of the same class. Class-agnostic suppression compares all boxes in one list. Choose the rule based on which objects can overlap in the scene.
+
+      - A pallet on the forks and its forklift overlap by 0.8 in the example. Both exist. Per class keeps both.
+      - At a dock with space for one vehicle, the same truck can get two labels, "empty truck" and "loaded truck". If the boxes overlap above the limit, a shared list keeps one.
+
+      Group classes only if they describe alternative labels for the same object. Check for loss on nearby objects of different classes. One implementation shifts each group by a different multiple of an offset larger than the coordinate range. Use enough precision to preserve small boxes after the shift.
+  - title: The price in a crowd
+    text: |
+      Suppression assumes that two boxes with a high overlap show one object. At a busy dock this is false. From the shift formula, two workers with equal boxes at the same height both survive a limit $t$ only when
+
+      $$\frac{s}{w} \ge \frac{1 - t}{1 + t}$$
+
+      At $t = 0.5$ the centers must be at least a third of a box width apart. For an 80 pixel box, the smallest whole shift is 27 pixels. At $t = 0.7$ the minimum is about 14.12 pixels, so use 15 whole pixels. More duplicates can pass.
+
+      Run suppression on the labels to find scenes at risk. A loss of 6 percent in this test gives no fixed limit on recall. Change the order of three boxes in a chain and the middle box can remove both neighbors. Predicted boxes can also differ from the labels. Match the same candidates to labels before and after suppression to measure the actual loss.
+
+      Test a higher limit for workers. Or reduce the score after each overlap and sort again. A factor of $e^{-\text{IoU}^2/0.5}$ takes a score of 0.80 to about 0.44 at IoU 0.55. Check duplicates at the new score threshold.
+
+      A detector trained with one match per object can run without suppression. Check its output limit. For example, 300 slots with one box per slot can cover at most 75 percent of 400 objects. The slot count depends on the model.
+  - title: Choose the threshold per class
+    text: |
+      The score threshold is a cost decision, and each class has its own. A missed worker behind a forklift costs more than a false one. A false truck opens a wrong time record.
+
+      Do not carry a threshold to another model. A score of 0.5 has no fixed meaning. A new training run, another input size or 8-bit weights can move the whole distribution. Fix the target in place of the number, for example "recall 0.95 for workers", and compute the threshold again on the same validation frames for each release.
+
+      The floor decides which boxes leave the detector, and the threshold decides which boxes raise an alarm. A tracker can use the weak boxes between them. A pipeline that deletes everything under 0.5 at the first step cannot get them back.
+worked:
+  problem: |
+    A detector gives three person boxes in corner coordinates. They are A (100, 100, 180, 300) with score 0.90, B (110, 100, 190, 300) with 0.80 and C (140, 100, 220, 300) with 0.70. The limit is 0.5. Which boxes survive greedy suppression, and what changes if B scores 0.95?
+  steps:
+    - "All boxes are 80 wide and equal in height, so $\\text{IoU} = (80 - s)/(80 + s)$."
+    - "A and B are shifted by 10 pixels, so IoU is $70/90 = 0.778$. B and C are shifted by 30 pixels, so IoU is $50/110 = 0.455$. A and C are shifted by 40 pixels, so IoU is $40/120 = 0.333$."
+    - "With the first scores, A is kept. B overlaps A by 0.778 and is deleted. C overlaps A by 0.333 and is kept. A removed box cannot suppress C."
+    - "With B at 0.95, B comes first. A overlaps B by 0.778 and is deleted. C overlaps B by 0.455 and is kept."
+  answer: A and C survive first, then B and C. Both orders give two boxes. With a limit of 0.4 the second case deletes C as well, so the count would depend on small changes of the scores. This makes counts flicker between frames.
+exercise:
+  prompt: |
+    After an export to another runtime, the boxes for trucks near the top left look correct, but workers at the bottom of the frame have boxes that reach past the image border, even when the workers are fully visible. The mean score did not change. Name a likely fault, a test that proves it, and a guard for the release process.
+  hint: Which error grows with the distance from the origin?
+  solution: |
+    Test whether the reader takes the second corner as width and height. Near the origin $x_2 \approx w$ and the error is small. At the bottom right the box gets far too large. The trucks look right because they start near the top left corner of this view.
+
+    Compare the exported values and the rendered edges with a known box such as (1500, 700, 1580, 900). As corners it is 80 x 200. As a corner with a size it ends at (3080, 1600), outside the frame.
+
+    For example, keep outputs for 50 frames. Match boxes one to one by class. Require IoU of at least 0.95 and score differences below 0.02 for 99 percent of reference boxes. Count extra boxes too. Set the limits from repeated good exports. Check bounds after clipping if the contract requires clipped boxes.
+questions:
+  - id: iou-by-hand
+    kind: number
+    figure:
+      kind: share
+    prompt: "Box A has corners (0, 0, 100, 100). Box B has corners (50, 20, 150, 120). What is their IoU?"
+    answer: 0.25
+    tolerance: 0.01
+    check: (50 * 80) / (2 * 100 * 100 - 50 * 80)
+    difficulty: 2
+    why: The intersection is 50 x 80 = 4,000. The union is 20,000 - 4,000 = 16,000. If you divide by the sum of the areas you get 0.2 and count the shared part twice.
+  - id: pad-back
+    kind: number
+    prompt: A 1920 x 1080 frame is scaled by 1/3 into a 640 x 640 input with equal padding above and below. The model puts the feet of a worker at y = 410. What is y in the frame?
+    answer: 810
+    unit: pixels
+    tolerance: 0.005
+    check: (410 - 140) * 3
+    difficulty: 2
+    why: The image takes 360 rows, so the padding is 140 on each side. Subtract it, then multiply by 3. Without the padding step you get 1,230, below the end of the frame.
+  - id: crowd-distance
+    kind: number
+    prompt: Two workers have boxes of equal size, 90 pixels wide, at the same height. Suppression deletes a box when the IoU is above 0.6. What is the minimum horizontal distance between their centers? Allow fractions of a pixel.
+    answer: 22.5
+    unit: pixels
+    tolerance: 0.005
+    check: 90 * (1 - 0.6) / (1 + 0.6)
+    difficulty: 2
+    why: Solve (90 - s)/(90 + s) = 0.6 for s. A limit of 0.6 needs a quarter of the box width. The guess of 40 percent of the width (36 pixels) forgets that the union grows with the shift.
+  - id: raise-floor-order
+    kind: choice
+    prompt: "Hard greedy suppression uses a fixed order for ties. You move a single score threshold of 0.5 from after suppression to before it. Which result follows?"
+    choices:
+      - Duplicates appear, because weak boxes no longer delete strong ones
+      - "The same boxes remain because lower scores are processed last"
+      - Crowded frames gain boxes, because fewer candidates compete there
+      - "Recall falls, because low scores change the sort order"
+    answer: 1
+    difficulty: 2
+    why: "No box below 0.5 can suppress one at or above 0.5. Weak boxes cannot protect stronger ones either. Earlier filtering can save comparisons."
+  - id: pallet-vanishes
+    kind: choice
+    prompt: "The score floor is 0.5. A single suppression list uses an IoU limit of 0.6. Pallets at 0.7 vanish when they overlap a forklift at 0.9 by IoU 0.8. Which change keeps both classes and still removes duplicates within each class?"
+    choices:
+      - "Lower the score floor for pallets from 0.5 to 0.3"
+      - "Raise the IoU limit for all classes to 0.9"
+      - "Keep only the higher score in each overlapping pair"
+      - "Keep a separate suppression list for each class"
+    answer: 3
+    difficulty: 2
+    why: "The pallet already passes the floor. The forklift removes it in the shared list. A limit of 0.9 also lets duplicates of the same class through at IoU 0.8. Keep the 0.6 limit within each class."
+  - id: ceiling-first
+    kind: choice
+    prompt: "Crowd recall is 0.81. At the same score floor it is 0.94 before suppression. Running suppression on labels keeps 85 percent. You need 0.90 recall without increasing duplicate alarms. Which test should guide the next change?"
+    choices:
+      - "Set 0.85 as the maximum and compare larger detectors at that limit"
+      - "Lower the floor and compare candidate recall before suppression"
+      - "Sweep the overlap limit and measure final recall and duplicates"
+      - "Raise the limit until 90 percent of the labeled boxes survive"
+    answer: 2
+    difficulty: 3
+    why: "The current step loses 13 percentage points on predictions. Label order and geometry can differ. A 90 percent survival rate on labels cannot establish final recall or the duplicate rate. Check both on held-out predictions."
+  - id: one-to-one-head
+    kind: choice
+    prompt: "A new detector has one output per labeled worker in a pilot. In crowded frames, pairs of correct boxes have IoU 0.65. The old service applies hard suppression at 0.5. How do you test whether to keep that step?"
+    choices:
+      - "Compare crowd recall and duplicate counts with the step on and off"
+      - "Compare the mean score of surviving boxes before and after the switch"
+      - "Keep the step and lower the score floor until the worker count recovers"
+      - "Compare the number of output slots with the mean count per frame"
+    answer: 0
+    difficulty: 3
+    why: "The old step removes one box from each isolated pair. A lower floor cannot restore a removed box. Test both recall and duplicate counts on held-out crowds before removing the step."
+  - id: agnostic-or-not
+    kind: multi
+    prompt: "The label guide gives each truck and pallet one load state. Which pairs describe competing labels for one object and can share a suppression list?"
+    choices:
+      - "Empty truck and loaded truck"
+      - Worker and helmet
+      - Empty pallet and loaded pallet
+      - Forklift and its driver
+    answers: [0, 2]
+    difficulty: 2
+    why: "A load state applies to one object. A worker can wear a helmet and a forklift can carry a driver. A shared list can remove a valid box in these pairs."
+cards:
+  - id: iou-shift
+    kind: cloze
+    front: "Two equal boxes of width $w$, shifted sideways by $0 \\le s \\le w$, have IoU = {{$(w-s)/(w+s)$}}."
+  - id: contained-box
+    kind: basic
+    front: "Why does IoU miss a small box that lies fully inside a large one?"
+    back: "The union is the large box, so IoU is the ratio of the areas. A 40 x 40 box inside an 80 x 200 box scores 0.1."
+  - id: hard-order
+    kind: basic
+    front: "Does it matter whether the score threshold comes before or after hard greedy suppression?"
+    back: "With a single floor and fixed tie order, the result is the same. Lower scores come later and cannot suppress higher scores."
+  - id: crowd-gap
+    kind: cloze
+    front: "With a suppression limit of 0.5, two equal boxes at the same height need a horizontal gap between centers of at least {{one third}} of a box width."
+  - id: label-ceiling
+    kind: basic
+    front: "Does suppression on labels give a recall ceiling?"
+    back: "No. It shows risk. Scores change the order and predictions change the overlaps. Measure recall before and after suppression on the same candidates."
+  - id: format-signature
+    kind: basic
+    front: "Boxes look right near the top left and far too large at the bottom right. Which format error fits?"
+    back: "Corners are read as a corner with width and height."
+  - id: candidates
+    kind: cloze
+    front: "A dense detector with one box per cell, a 640 x 640 input and strides 8, 16 and 32 makes {{8,400}} candidates."
+  - id: shared-list
+    kind: basic
+    front: "When do two classes share one suppression list?"
+    back: "When one real object can have only one of the two labels, such as empty truck and loaded truck."
+interview:
+  - id: crowded-dock
+    level: staff
+    prompt: Your people counter is right with three people in view and 20 percent low with fifteen. The team asks for a larger model. What do you do?
+    strong:
+      - Checks how people were counted and how hidden workers were labeled. Separates missing, low-score and suppressed candidates.
+      - Matches saved candidates before and after suppression on the same frames. Checks counts, misses and duplicates separately.
+      - Tests a higher limit for the person class and reports the duplicates it adds together with the recall.
+      - Compares the cost and recall of a detector without suppression on the crowded slice and checks its output limit per image.
+      - Names what stays unsolved, such as people who are fully hidden, and offers another camera angle or a tracker.
+    weak:
+      - Trains a larger model before anyone looks at the deleted candidates.
+      - Lowers the score threshold for all classes and reports only recall.
+    followUps:
+      - The labels lose 7 percent under suppression at 0.5. What limit would you try, and what do you watch?
+      - How do you stop the count from flickering between frames?
+related:
+  concepts: [model-quality]

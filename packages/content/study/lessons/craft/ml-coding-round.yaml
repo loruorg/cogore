@@ -1,0 +1,383 @@
+id: ml-coding-round
+track: craft
+title: The ML coding round
+minutes: 28
+depth: core
+summary: Write attention, sampling, BPE, k-means and a backward pass from memory, with the tests that catch the usual bugs.
+requires: [attention-masks, backpropagation, embeddings-clusters-pca]
+outcomes:
+  - Write masked multi-head attention in under 15 minutes and prove that it is causal.
+  - Implement nucleus sampling, byte-pair merges and k-means with their edge cases.
+  - Check a hand-written gradient with finite differences and read the size of the error.
+sections:
+  - title: The habits that carry the round
+    text: |
+      The task is small: 30 to 60 lines of numpy or PyTorch in 30 to 40 minutes. Most failures come from shapes, axes and missing tests, and few come from the math.
+
+      Start with the signature and put the shapes in a comment. Choose a small input whose answer you know, then write and run the plain version. Only then make it faster or more general.
+
+      Three kinds of test find most bugs in this field:
+
+      - An invariant. Attention rows sum to 1. A causal model does not change at position 2 when you edit token 3.
+      - A degenerate case. Top-p with $p = 1$ keeps every token. K-means with $k = n$ has zero error.
+      - A second method. A finite difference checks a gradient, and a loop checks a vectorized version.
+
+      Use sizes that are all different, such as batch 2, time 5, heads 4 and width 16. With batch = time = 4 a wrong transpose gives a valid shape and wrong numbers, and you will not see it.
+  - title: Masked multi-head attention
+    text: |
+      Say the shapes aloud: input $(B, T, D)$, after the split $(B, H, T, D/H)$, scores $(B, H, T, T)$. Divide by $\sqrt{D/H}$, the square root of the width of one head, and not by $\sqrt{D}$. With $D = 16$ and $H = 4$ the wrong divisor makes every score half as large, and the code still runs.
+
+      Put $-\infty$ in the masked scores before the softmax. A mask that multiplies the weights by zero after it leaves rows that no longer sum to 1. In the transpose back, move the head axis before the reshape. A reshape alone mixes heads with time.
+
+      The last lines are the test that matters: change token 3 and see which outputs move.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def softmax(x):
+            x = np.exp(x - x.max(axis=-1, keepdims=True))
+            return x / x.sum(axis=-1, keepdims=True)
+
+        def attention(x, wq, wk, wv, wo, heads):  # x: (B, T, D)
+            b, t, d = x.shape
+            split = lambda y: y.reshape(b, t, heads, d // heads).transpose(0, 2, 1, 3)
+            q, k, v = split(x @ wq), split(x @ wk), split(x @ wv)
+            scores = q @ k.transpose(0, 1, 3, 2) / np.sqrt(d // heads)  # (B, H, T, T)
+            past = np.tril(np.ones((t, t), dtype=bool))
+            out = softmax(np.where(past, scores, -np.inf)) @ v
+            return out.transpose(0, 2, 1, 3).reshape(b, t, d) @ wo
+
+        rng = np.random.default_rng(0)
+        w = [rng.normal(size=(16, 16)) / 4 for _ in range(4)]
+        x = rng.normal(size=(2, 5, 16))
+        edited = x.copy()
+        edited[:, 3] += 1.0
+        move = np.abs(attention(edited, *w, heads=4) - attention(x, *w, heads=4))
+        print(move.max(axis=(0, 2)) > 1e-9)
+      output: |
+        [False False False  True  True]
+  - title: Sampling from scores
+    text: |
+      The order of operations is part of the answer: divide the scores by the temperature, softmax, sort, cut, renormalize, draw. Treat temperature 0 as a separate branch that selects a token with the largest score, because the division fails.
+
+      Nucleus sampling keeps the smallest set of top tokens whose probabilities add up to at least $p$. The token that crosses the line stays in. If you drop it, a single token with probability 0.9 and $p = 0.8$ leaves an empty set. The example returns a distribution. Draw from it before rounding.
+
+      Say the cost. A full sort of 128,000 scores is $n \log_2 n \approx 2.2$ million comparisons per token. A top-k cut to 64 first is linear in $n$, and the sort after it is almost free. The two cuts together are not the same as top-p alone when the nucleus holds more than 64 tokens.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        def nucleus(scores, p, temperature=1.0):
+            if temperature == 0:
+                return {max(range(len(scores)), key=scores.__getitem__): 1.0}
+            top = max(scores)
+            weights = [exp((s - top) / temperature) for s in scores]
+            total = sum(weights)
+            kept, mass = [], 0.0
+            for i in sorted(range(len(scores)), key=lambda i: -weights[i]):
+                kept.append(i)
+                mass += weights[i] / total
+                if p < 1 and mass >= p:
+                    break
+            return {i: weights[i] / total / mass for i in kept}
+
+        def display(weights):
+            print({i: round(v, 3) for i, v in weights.items()})
+
+        scores = [2.0, 1.0, 0.0, -1.0]
+        display(nucleus(scores, 0.6))
+        display(nucleus(scores, 0.8))
+        display(nucleus(scores, 0.8, temperature=2.0))
+        display(nucleus(scores, 0.8, temperature=0))
+      output: |
+        {0: 1.0}
+        {0: 0.731, 1: 0.269}
+        {0: 0.506, 1: 0.307, 2: 0.186}
+        {0: 1.0}
+  - title: Byte-pair merges
+    text: |
+      The example merges characters within words and omits whitespace and byte encoding. At each training step, count adjacent pairs and replace the most frequent pair everywhere. Count each unique word once and weight it by its frequency instead of scanning the raw text. A corpus of 1 GB can hold 200 million words and only a few million unique ones, so this alone saves a factor of 50 or more.
+
+      Two details decide if the result matches a reference. Fix the tie rule, for example the pair that is smallest in sort order. Replace from left to right without overlap, so that `a a a` with the pair `(a, a)` becomes `aa a`.
+
+      Encoding is another function. It applies the learned merges in the order of training, lowest rank first. A greedy match of the longest token gives other splits, and a model trained with one gets worse input from the other.
+    code:
+      lang: python
+      text: |
+        from collections import Counter
+
+        def merge(word, pair):
+            out, i = [], 0
+            while i < len(word):
+                if word[i : i + 2] == pair:
+                    out.append(word[i] + word[i + 1])
+                    i += 2
+                else:
+                    out.append(word[i])
+                    i += 1
+            return tuple(out)
+
+        def train(text, steps):
+            words = Counter(tuple(w) for w in text.split())
+            merges = []
+            for _ in range(steps):
+                pairs = Counter()
+                for word, n in words.items():
+                    for pair in zip(word, word[1:]):
+                        pairs[pair] += n
+                if not pairs:
+                    break
+                best = min(pairs, key=lambda p: (-pairs[p], p))
+                merges.append(best)
+                words = Counter({merge(w, best): n for w, n in words.items()})
+            return merges
+
+        print(train("low low low lower lower newest newest newest newest", 4))
+        print(merge(("a", "a", "a"), ("a", "a")))
+      output: |
+        [('w', 'e'), ('l', 'o'), ('e', 'we'), ('ewe', 's')]
+        ('aa', 'a')
+  - title: K-means and a backward pass
+    text: |
+      K-means alternates two steps, assign and average. Compute squared distances as $\|x\|^2 - 2x \cdot c + \|c\|^2$. That is one matrix product and needs $n \times k$ numbers of memory. The broadcast version needs $n \times k \times d$. For a million points, 1,000 centers and 128 dimensions in fp32 it is 4 GB against 512 GB. Handle the empty cluster, or the mean of zero rows gives NaN and spreads.
+
+      For a backward pass write the forward line by line, then walk it from the end. Each gradient has the shape of its variable. For $y = xW$ the rules are $dW = x^\top dy$ and $dx = dy\, W^\top$, and the shapes leave no other choice.
+
+      Check with a central difference $(f(w+h) - f(w-h)) / 2h$ in 64-bit floats and $h = 10^{-5}$. A relative error below $10^{-6}$ is right. An error near 1 means a missing term. An error of exactly the batch size as a ratio means a sum where the loss has a mean.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def loss_and_grads(x, y, w1, w2):
+            h = x @ w1
+            a = np.maximum(h, 0)
+            z = a @ w2
+            p = np.exp(z - z.max(1, keepdims=True))
+            p /= p.sum(1, keepdims=True)
+            rows = np.arange(len(y))
+            shifted = z - z.max(1, keepdims=True)
+            loss = (np.log(np.exp(shifted).sum(1)) - shifted[rows, y]).mean()
+            dz = p.copy()
+            dz[rows, y] -= 1
+            dz /= len(y)
+            da = dz @ w2.T
+            return loss, x.T @ (da * (h > 0)), a.T @ dz
+
+        rng = np.random.default_rng(1)
+        x, y = rng.normal(size=(6, 4)), np.array([0, 2, 1, 1, 0, 2])
+        w1, w2 = rng.normal(size=(4, 5)), rng.normal(size=(5, 3))
+        _, g1, g2 = loss_and_grads(x, y, w1, w2)
+
+        def numeric(w):
+            out = np.zeros_like(w)
+            for i in np.ndindex(*w.shape):
+                old = w[i]
+                w[i] = old + 1e-5
+                up = loss_and_grads(x, y, w1, w2)[0]
+                w[i] = old - 1e-5
+                out[i] = (up - loss_and_grads(x, y, w1, w2)[0]) / 2e-5
+                w[i] = old
+            return out
+
+        for g, w in ((g1, w1), (g2, w2)):
+            print(g.shape, np.abs(g - numeric(w)).max() / np.abs(g).max() < 1e-6)
+      output: |
+        (4, 5) True
+        (5, 3) True
+  - title: Speed, and what staff adds
+    text: |
+      Aim for these times without notes: softmax and cross-entropy 4 minutes, attention 12, nucleus sampling 8, BPE training 15, k-means 10, a two-layer backward pass 15. If you need more, the gap is recall, and repetition over days closes it.
+
+      When the core works, say what breaks at scale before anyone asks. The $(B, H, T, T)$ score tensor at batch 1, 32 heads and 32,768 tokens holds 34 billion numbers, 69 GB in 16-bit. Real kernels compute it in tiles and never store it. The BPE loop above counts all pairs again for each merge. A real trainer updates only the pairs next to a merge.
+
+      The staff decision in this round is where to stop. A correct plain version with two tests and one sentence on the bottleneck beats a half-finished fast version. Give up generality first, then speed, and never the test.
+worked:
+  problem: |
+    Your attention code runs and the model trains, but it is worse than a reference with the same weights. Batch is 4, time 4, heads 4 and width 64. Head inputs match a reference loop. Attention rows sum to 1 and all nonzero unmasked scores are half the reference values. Which single fault fits: scale by the full width, a wrong transpose, or a mask after the softmax.
+  steps:
+    - "The batch, time and head counts are equal. Test batch 2 and time 5. Compare each head against a loop. Matching shapes alone cannot exclude a wrong transpose."
+    - "Print the row sums of the weights. With a mask after the softmax the first row would sum to well below 1. Here all rows sum to 1.0, so the mask is in the right place."
+    - "Compare scores with the reference. They are smaller by a constant factor of 2.0."
+    - "The right divisor is $\\sqrt{64/4} = 4$ and the wrong one is $\\sqrt{64} = 8$. The ratio is 2, which matches."
+  answer: The code divides by the square root of the model width. Each score is half as large, so the softmax is too flat. Three tests of one line each found it without reading the code again.
+exercise:
+  prompt: |
+    Write k-means in numpy with a function `kmeans(x, k, steps, rng)`. Use the matrix form of the distance, handle an empty cluster, and print a check that the total squared error never rises from step to step. Give yourself 10 minutes.
+  hint: The error can only fall in the assign step and in the average step. If you move an empty center to a data point, does the error rise?
+  solution: |
+    Start from $k$ distinct data points. In each step compute the $n \times k$ distances, take the closest center per point, record the error, then replace each center with the mean of its points.
+
+    For an empty cluster keep the old center or move it to the point with the largest distance. Neither can raise the error at the next assign step, because a center with no points adds nothing, and a new option can only lower the minimum.
+
+    State the limits. The result depends on the start, so run it 5 to 10 times and keep the lowest error, or choose spread-out starts. The cost is $O(nkd)$ per step.
+  code:
+    lang: python
+    needs: [numpy]
+    text: |
+      import numpy as np
+
+      def kmeans(x, k, steps, rng):
+          x = np.asarray(x, dtype=float)
+          c = x[rng.choice(len(x), k, replace=False)].copy()
+          errors = []
+          for _ in range(steps):
+              d = (x**2).sum(1)[:, None] - 2 * x @ c.T + (c**2).sum(1)[None]
+              near = d.argmin(1)
+              errors.append(d[np.arange(len(x)), near].sum())
+              for j in range(k):
+                  if (near == j).any():
+                      c[j] = x[near == j].mean(0)
+          return c, errors
+
+      rng = np.random.default_rng(0)
+      x = np.concatenate([rng.normal(m, 0.3, size=(50, 2)) for m in (-3, 0, 3)])
+      c, errors = kmeans(x, 3, 8, rng)
+      print(c.shape, all(b <= a + 1e-9 for a, b in zip(errors, errors[1:])))
+    output: |
+      (3, 2) True
+questions:
+  - id: head-scale
+    kind: number
+    prompt: "An attention layer has a model width of 1,024 and 16 equal heads with standard scaled dot-product attention. By which number do you divide the raw scores of one head?"
+    answer: 8
+    tolerance: 0.001
+    check: sqrt(1024 / 16)
+    difficulty: 1
+    why: Each head has a width of 64, and $\sqrt{64} = 8$. The root of the full width is 32 and makes the softmax too flat by a factor of 4 in the scores.
+  - id: score-tensor
+    kind: number
+    prompt: "How many GB does the full score tensor of one layer take for batch 2, 16 heads and 8,192 tokens in 16-bit floats? Use 1 GB = 1e9 bytes."
+    answer: 4.29
+    unit: GB
+    tolerance: 0.02
+    check: 2 * 16 * 8192 ^ 2 * 2 / 1e9
+    difficulty: 2
+    why: The tensor has $B \cdot H \cdot T^2 = 2.15 \cdot 10^9$ entries of 2 bytes. The common slip is to forget the heads, which gives 0.27 GB.
+  - id: distance-memory
+    kind: number
+    prompt: "You compute k-means distances with a broadcast of shape (n, k, d) in fp32 for 100,000 points, 256 centers and 64 dimensions. How many GB does that temporary tensor take?"
+    answer: 6.55
+    unit: GB
+    tolerance: 0.02
+    check: 100000 * 256 * 64 * 4 / 1e9
+    difficulty: 2
+    why: The broadcast stores $nkd$ numbers of 4 bytes. The matrix form stores only $nk$, which is 0.1 GB, a factor of $d = 64$ less.
+  - id: nucleus-line
+    kind: choice
+    prompt: "Sorted probabilities are 0.55, 0.25, 0.15 and 0.05, and top-p is 0.7. Which tokens can be drawn?"
+    choices:
+      - "Only the first, because adding the second passes 0.7"
+      - "The first two, whose mass reaches 0.80"
+      - "The first three, because the set must have more than 0.9"
+      - "All four, with probabilities scaled by 0.7"
+    answer: 1
+    difficulty: 2
+    why: The set is the smallest one with a mass of at least 0.7, so the second token belongs to it. If you cut before the token that crosses, a first token above $p$ leaves nothing to draw from.
+  - id: silent-reshape
+    kind: choice
+    prompt: "After attention, a colleague turns (B, H, T, D/H) into (B, T, D) with one reshape and no transpose. What happens?"
+    choices:
+      - "An error of shape, because the axes do not match"
+      - "The correct result, because the element count is the same"
+      - "Positions mix without a shape error"
+      - "The correct result for causal attention only"
+    answer: 2
+    difficulty: 2
+    why: "The first head stores consecutive positions before the next head begins. A reshape groups those positions as if they were heads at one position. The element count matches. A causal mask cannot repair the layout."
+  - id: gradient-ratio
+    kind: choice
+    prompt: "Your gradient for a batch of 32 is exactly 32 times the finite difference in every entry. What is wrong?"
+    choices:
+      - "The step size of the finite difference is too large"
+      - "The sign of the target term is wrong"
+      - "The ReLU mask is missing in the backward pass"
+      - "The gradient sums a loss that the forward pass averages"
+    answer: 3
+    difficulty: 2
+    why: One constant factor in all entries is a scale error, and 32 is the batch size. A missing ReLU mask changes only some entries. A large step size gives small and uneven errors.
+  - id: equal-sizes
+    kind: choice
+    prompt: "You have two minutes left for a test of your attention code. Which test gives the most information?"
+    choices:
+      - Batch 1, time 1, and compare the output with the value vector
+      - Different sizes on each axis, edit one token, and check which positions change
+      - Batch 4, time 4, heads 4, and check that the output has the right shape and type
+      - A large random input, and check that no value is NaN
+    answer: 1
+    difficulty: 3
+    why: It catches wrong transposes, a wrong reshape and a leaking mask in one run. With time 1 there is no mask to test. Equal sizes hide transposes, and a NaN check passes for almost every bug.
+  - id: bpe-encode
+    kind: choice
+    prompt: "A candidate encodes text with trained BPE merges by taking the longest vocabulary entry that matches at each position. Tests against the reference fail on 3 percent of words. What is the fix?"
+    choices:
+      - Apply the merges in training order, lowest rank first, inside each word
+      - Take the shortest entry that matches
+      - Train more merges, so that the long entries exist
+      - Break ties between tokens by their frequency in the text that you encode
+    answer: 0
+    difficulty: 3
+    why: "BPE defines a split by the order of its merges. The longest match often agrees and sometimes does not, which gives the small error rate. More merges change the vocabulary, not the rule."
+  - id: writing-order
+    kind: order
+    prompt: Put the steps of a good answer in this round in order.
+    items:
+      - State the signature with the shape of each argument
+      - Write one tiny input with a known answer
+      - Write the plain version and run it on that input
+      - Add an invariant test with different sizes on each axis
+      - Name the bottleneck at scale and improve it
+    difficulty: 1
+    why: The shapes define the task, the known answer makes the first run useful, and the invariant test guards the fast version. Speed comes last, because fast wrong code has no value.
+cards:
+  - id: attention-shapes
+    kind: basic
+    front: "Give the shapes in multi-head attention: input, after the split, scores."
+    back: "$(B, T, D)$, then $(B, H, T, D/H)$, then $(B, H, T, T)$."
+  - id: causal-test
+    kind: basic
+    front: "What is the one-minute test for a causal mask?"
+    back: "Edit token $k$. Outputs before $k$ must not change. Check for a change at or after $k$ as a positive control."
+  - id: nucleus-cut
+    kind: cloze
+    front: "Top-p keeps the smallest set of top tokens with mass {{at least}} $p$. The token that crosses the line {{stays in}}."
+  - id: linear-backward
+    kind: basic
+    front: "For $y = xW$, give $dW$ and $dx$ from $dy$."
+    back: "$dW = x^\\top dy$ and $dx = dy\\, W^\\top$."
+  - id: central-difference
+    kind: basic
+    front: "How do you check a gradient by hand?"
+    back: "Central difference $(f(w+h) - f(w-h))/2h$ in fp64 with $h = 10^{-5}$. A relative error under $10^{-6}$ passes."
+  - id: distance-form
+    kind: basic
+    front: "Which form of the squared distance saves memory in k-means?"
+    back: "$\\|x\\|^2 - 2x \\cdot c + \\|c\\|^2$. It stores $nk$ numbers and not $nkd$."
+  - id: bpe-order
+    kind: basic
+    front: "In which order does BPE encoding apply merges?"
+    back: "In training order, lowest rank first. The longest match can give another split."
+  - id: odd-sizes
+    kind: basic
+    front: "Which test sizes do you use for tensor code, and why?"
+    back: "A different size on each axis, such as 2, 4, 5 and 16. Equal sizes hide a wrong transpose."
+interview:
+  - id: attention-live
+    level: senior
+    prompt: Write causal multi-head attention with a KV cache for decoding. Then show me that the cached version gives the same output as the full one.
+    strong:
+      - States the shapes and what the cache holds before the first line of code.
+      - Builds the full version first and uses it as the reference.
+      - Feeds one token at a time and compares with the full pass to about 1e-6, with different sizes per axis.
+      - Notes that a single new query needs no mask, and that a chunk of several new tokens does.
+      - Gives the cache size, two tensors of (B, H, T, D/H) per layer.
+    weak:
+      - Writes from memory without a run and says that it should work.
+      - Tests only the shape.
+    followUps:
+      - Position encoding is rotary. What must change when you decode from a cache?
+      - The two versions differ by 1e-3 in 16-bit floats. Is that a bug?

@@ -1,0 +1,37 @@
+pub mod account;
+pub mod admin_guard;
+pub mod auth;
+pub mod boards;
+pub mod challenges;
+pub mod coach;
+pub mod code;
+pub mod daily;
+pub mod daily_admin;
+pub mod daily_html;
+pub mod discord;
+pub mod export;
+pub mod friends;
+pub mod game_reads;
+pub mod github;
+pub mod learning;
+mod marks;
+pub mod moderation;
+pub mod notices;
+pub mod passkey;
+pub mod privacy;
+pub mod profile_html;
+pub mod progress;
+pub mod recovery;
+pub mod rivals;
+pub mod rooms;
+pub mod runs;
+pub mod security;
+pub mod stars;
+pub mod study;
+pub mod telegram;
+
+pub mod duels;
+pub mod room_control;
+
+pub mod shares;
+pub mod unsubscribe;

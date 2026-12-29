@@ -1,0 +1,206 @@
+id: chat-service-50k-users
+title: A chat service for 50,000 users
+area: inference
+kind: design
+minutes: 55
+summary: Size a streaming chat service from active sessions, set a latency target and keep the service available when one zone fails.
+prompt: |
+  We want to open a text assistant to 50,000 users next month. They type a question, see the answer as it arrives and can stop it to ask a follow-up. The model team has approved one 8B model. We run it in one region with three zones.
+
+  Design the path from a user pressing Send to the last word of a reply. Give me a launch budget and a test that tells me whether we can open the service on Monday.
+clarify:
+  - ask: Does 50,000 count daily users, open sessions or simultaneous generations?
+    answer: At the busy hour 50,000 users have a connection open. Each sends one turn every 250 seconds on average. A ten-minute peak reaches 1.5 times that rate. We have a trace of arrivals and lengths.
+  - ask: What lengths reach the model after we add history?
+    answer: Without early stops the peak mix averages 1,200 input and 180 output tokens. The limits are 3,072 in and 1,024 out. Count the full input every turn. No prompt reuse is in the budget.
+  - ask: What makes a reply fast enough?
+    answer: In each ten-minute peak, at least 95 percent of valid turns must finish and meet both limits. The client must show text within 800 ms. Later text tokens must have a mean gap of at most 40 ms. Count errors and refusals as misses. Exclude confirmed user stops and report them separately.
+  - ask: What can one model worker do?
+    answer: Assume one H100 SXM per replica. In a ten-minute test at 5, 6 and 7 offered turns per second, 99, 97 and 89 percent pass. Queues stay stable at 5 and 6 but grow at 7. All turns at 5 reach a slot. Tests include the full path, the peak mix and no user stops.
+  - ask: How many streams can a worker hold?
+    answer: The GPU has 32 GiB for keys and values after all other allocations. The model has 32 layers, 8 KV heads per layer, width 128 and 2 bytes per value. At 5 turns per second a stream holds a slot for 6 seconds on average.
+  - ask: Which failure must we cover and how long does startup take?
+    answer: Sustain the peak after the loss of any one zone. We can tell users about interrupted streams. New replicas need 4 minutes before they take traffic. A gateway can sustain 5,000 connected sessions under this load.
+  - ask: What are the costs and the rules for chat history?
+    answer: Peaks can start without notice. Use our contract rate of USD 2 per allocated GPU-hour. Allow USD 18,000 for all other costs in a 30-day month. Store the user's conversation in the region. Keep text out of operational logs.
+plan:
+  - phase: Service target
+    minutes: 6
+    aim: Define a turn, an eligible request and the latency that the user sees.
+    cue: "What's a turn here? When does the clock start for the user?"
+  - phase: Demand and memory
+    minutes: 9
+    aim: Convert sessions to work and check the slot limit against the length cap.
+    cue: "How much work do those sessions create? Will it fit in memory?"
+  - phase: Capacity and price
+    minutes: 10
+    aim: Select a rate from the load test and size the service for one lost zone.
+    cue: "One zone goes down. Which load test would you use to size what's left?"
+  - phase: One turn
+    minutes: 12
+    aim: Trace admission, scheduling, streaming, user stops and retries.
+    cue: "I'm sending a message now. Walk me through the reply. What if I press Stop?"
+  - phase: Launch test
+    minutes: 10
+    aim: Exercise the full path during a burst and a zone failure. Decide when to stop.
+    cue: "Traffic surges during a zone failure. When would you call off the launch?"
+  - phase: Changed conditions
+    minutes: 8
+    aim: Revise the design for new lengths, a lower budget or a change in usage.
+    cue: "Now I'll change one of the limits. Tell me what you'd have to redo."
+numbers:
+  - label: Busy hour arrival rate before the peak
+    value: 200
+    unit: turns/s
+    check: 50000 / 250
+  - label: Peak arrival rate
+    value: 300
+    unit: turns/s
+    check: 50000 / 250 * 1.5
+  - label: Peak input work
+    value: 360000
+    unit: tokens/s
+    check: 50000 / 250 * 1.5 * 1200
+  - label: Peak output work
+    value: 54000
+    unit: tokens/s
+    check: 50000 / 250 * 1.5 * 180
+  - label: KV space per token
+    value: 128
+    unit: KiB
+    check: 2 * 32 * 8 * 128 * 2 / 1024
+  - label: Maximum full reservations per GPU
+    value: 64
+    unit: streams
+    check: floor(32 * 1024^3 / ((3072 + 1024) * 2 * 32 * 8 * 128 * 2))
+    note: Use the stated net KV pool. A full reservation is exactly 4,096 tokens.
+  - label: Mean occupied slots per worker at the planned limit
+    value: 30
+    unit: streams
+    check: 5 * 6
+  - label: Workers required in each of three zones
+    value: 30
+    unit: GPUs/zone
+    check: ceil((50000 / 250 * 1.5) / (5 * (3 - 1)))
+    note: Plan at 5 turns per second per worker after failure. The last stable test at 6 leaves room for uneven load.
+  - label: Minimum gateways per zone after allowing for one lost zone
+    value: 5
+    unit: gateways/zone
+    check: ceil(50000 / (5000 * (3 - 1)))
+  - label: Time to display the last of 180 text tokens at both latency limits
+    value: 7.96
+    unit: seconds
+    check: (800 + (180 - 1) * 40) / 1000
+  - label: Monthly cost with all replicas warm
+    value: 147600
+    unit: USD
+    check: 3 * ceil(300 / (5 * 2)) * 2 * 24 * 30 + 18000
+  - label: Minimum successful replies in a ten-minute peak with no user stops
+    value: 171000
+    unit: turns
+    check: 300 * 10 * 60 * 0.95
+walkthrough:
+  - title: Define the two clocks
+    text: |
+      I start the clock when the client submits a valid turn. I stop the first timer when it renders the first visible text. A keepalive, an empty event or a token that contains only a control code cannot stop it. For the mean gap I divide the time from first to last text by the number of text tokens minus one. I count tokens, even when several arrive in one event. For 180 text tokens there are 179 gaps. At both limits the last token arrives after 0.8 plus 179 times 0.04, or 7.96 seconds. A one-token answer needs only the first check.
+
+      I put one pass or fail on each turn. A fast start on 95 percent and a fast stream on 95 percent could give only 90 percent that meet both. An interrupted reply that never finishes fails even if all visible tokens arrived on time. I also record the longest pause per reply. A one-second freeze can hide inside a good mean.
+
+      I count each valid turn ID once, before admission. I separate explicit user stops and compare stop rates by wait time. After a disconnect I require a confirmed stop or a successful resume. The original clock keeps running.
+  - title: Convert connections to work
+    text: |
+      The gateways hold 50,000 connections. The workers take 50,000 / 250, or 200 new turns per second, rising to 300 at the peak. The input rate reaches 360,000 tokens per second. The output rate reaches 54,000. The prompt count includes the conversation so far. Multiplying it again by the number of past turns would charge twice.
+
+      One worker at 5 turns per second faces an average of 6,000 input and 900 output tokens per second together. I check those rates against a mixed test. An isolated input test lets the worker spend all its time reading prompts. An isolated output test spends that same time on generation.
+
+      Each position holds a key and a value. Two arrays times 32 layers times 8 heads times 128 elements times 2 bytes gives 131,072 bytes. At the maximum length of 4,096, each stream can hold 512 MiB. The net pool fits 64 such streams. I start with full reservations and enforce that limit at the worker.
+
+      With 5 admissions per second and 6 seconds in a slot, the mean is 30 occupied slots. This is a check on the plan. It gives no bound on the busiest second. I measure peak occupancy and refusals during long replies. I test how much capacity I could recover by reserving the actual input length plus the output cap.
+  - title: Pick a launch rate and place the replicas
+    text: |
+      | Offered turns/s per worker | Meet both | Timely turns/s | Queue |
+      |---|---|---|---|
+      | 5 | 99 percent | 4.95 | Stable |
+      | 6 | 97 percent | 5.82 | Stable |
+      | 7 | 89 percent | 6.23 | Growing |
+
+      The last row gives 6.23 timely turns per second in this short test. It misses the 95 percent target and the queue grows. I cannot use that row to predict sustained throughput. I plan for 5 per worker after a failure. The test at 6 gives a margin of one turn per second for uneven routing. I need 60 serving replicas in the two surviving zones. I put 30 in each of the three zones. I use all 90 during normal service. Peak load then averages 3.33 per worker.
+
+      Each pair of zones also needs 10 gateways. Five in each zone would leave every gateway at its limit after an outage. I choose six per zone within the stated allowance and test reconnection with all 50,000 clients. I run a router in each zone. I use a replicated log with one voter in each zone. A leader needs two votes to commit a write. The surviving pair can elect a leader and accept turns. I include that write time in the launch test.
+
+      The 90 GPUs cost 90 times 720 hours times USD 2, or USD 129,600 per month. The full estimate is USD 147,600. Keeping the extra 30 workers ready costs USD 43,200 of that. Waiting 4 minutes for cold workers would leave a gap during a ten-minute peak.
+    lab: load-latency
+  - title: Follow a turn through the queue
+    text: |
+      The gateway checks the signed-in user and the conversation owner. It records a client turn ID with a unique constraint inside that conversation. I bind the ID to the submitted input and the parent turn. A matching retry returns the current status. I reject the same ID with a changed input. The gateway reads the selected history, applies the approved template and counts tokens. If the input exceeds 3,072, I return a clear request to shorten it or start another chat. I report those limits separately from overload.
+
+      For the 800 ms start I budget 120 ms for transport and rendering, 80 for history and tokenization, 200 for waiting and 400 for prefill and the first text. These are planning limits. I measure the entire duration on one client clock. I pass the remaining time downstream so a slow history read leaves less time for the queue.
+
+      The router compares two healthy workers by queued prompt tokens, active decode work and free slots. A worker reserves its own slot atomically. A stale router view cannot commit memory. I cap pending work by estimated wait and limit each user to one active generation per conversation. If no worker can start in time, I return a busy response with a delay before retry. I count that turn as a miss.
+
+      At each decode step the worker replaces completed streams. It gives active streams their next token and uses the remaining step time for chunks of new prompts. I test the largest chunk that keeps the observed gaps inside target. Smaller chunks can shorten pauses and still delay the first text beyond 800 ms.
+  - title: Keep the displayed answer and saved history consistent
+    text: |
+      Before sending the first text, the gateway records that this attempt can send. It numbers text events in order within the turn. A conditional write for the active attempt saves the final answer and marks the turn complete. A client that reconnects sends its last displayed sequence number. For a finished turn the client replaces the partial text with the stored answer. For an active turn I replay missing events from a bounded buffer. If the stream or the needed events are gone, I return an interrupted status and offer a new generation.
+
+      If the user stops after token 70, the client sends the last event number it displayed. Stop and completion each require an active turn. Only the first update can succeed. If completion wins, I return the stored answer. If the stop wins, I save the displayed text through that event, cancel the worker and reject later events. The worker releases its pages after the last in-flight step stops using them. I count tokens produced after cancellation to detect wasted work.
+
+      On a zone loss I remove its workers from routing. I spread reconnect attempts over time. I can retry only if time remains and the log shows that no attempt received permission to send. I advance the attempt number with that condition in the same write. A late worker cannot then obtain permission to send. If the log granted permission, I assume the client may have seen text. If I cannot resume the same stream, I report an interruption. Capacity for new turns does not recover the state of a lost stream.
+  - title: Decide on Monday's launch
+    text: |
+      I replay the joint trace of arrivals, input lengths and output lengths. I keep sending on schedule when a reply slows down. I run a normal hour, a ten-minute peak, and another peak with one zone removed while replies are in flight. I include history reads, real streaming and slow clients. I inspect the longest input group on its own.
+
+      In a peak with 180,000 eligible turns and no voluntary stops, at least 171,000 must finish inside both limits. I wait for every submitted turn to finish or expire. I count refusals and interrupted turns against the same limit. That leaves 9,000 misses. For example, if 1,800 other turns fail, only 7,200 misses remain for the outage. At 300 new turns per second, 24 seconds of complete failure would use that entire allowance before counting interrupted streams. I test the time to restore service against that limit. I require the queue to drain and memory to return to its starting range. A rising queue at the end of the test blocks launch even if the ten-minute score passes.
+
+      I open to a small group first. I watch client delays, missing final events, active slots and cancellations by worker and zone. If the target fails, I stop adding users and send new turns back to the last tested version. I keep the warm capacity during that change.
+turns:
+  - ask: The product lead meant 50,000 simultaneous generations. Each active stream needs 25 output tokens per second.
+    answer: |
+      Output demand alone is 1.25 million tokens per second. The old fleet had 90 times 64, or 5,760 full reservations before a failure. With full reservations I need at least 50,000 / 64 rounded up, or 782 surviving GPUs, for memory alone. At the old mixed rate of 900 output tokens per second the estimate is 1,389 surviving GPUs, or 695 per zone. That rate depends on new turns and history length. I need the new arrival mix and a full load test before I quote a price.
+  - ask: Double the maximum total context to 8,192 tokens. The mean lengths stay the same.
+    answer: |
+      A full reservation grows to 1 GiB and the pool falls to 32 slots. If slot time stays at 6 seconds, the mean of 30 leaves only two free. At 5 admissions per second, a mean above 32 / 5, or 6.4 seconds, cannot fit. I would reserve the actual prompt plus its permitted output in pages and test a burst of maximum inputs. I keep a hard memory check and limit long work separately. The old rate test no longer proves that the new queue meets the delay target.
+  - ask: Finance caps the monthly bill at USD 120,000. The other costs stay fixed. Can we keep the promise?
+    answer: |
+      USD 102,000 buys at most 70 whole GPUs for the month. A balanced split of 24, 23 and 23 leaves 46 after the worst loss. Even at 6, that gives 276 turns per second. To cover 300 I need a stable rate of at least 300 / 46, or about 6.52 per second, before any margin. The tests do not establish that rate. At the planned rate of 5 I can open to 230 turns per second, or about 38,300 connected users at the same usage. I would offer a smaller launch or test a faster worker before cutting the reserve.
+  - ask: One turn in ten stops after 20 tokens. The GPU still produces the full 180. What changes first?
+    answer: |
+      With those lengths, 30 stopped turns per second waste 160 tokens each, or 4,800 output tokens per second at peak. Immediate cancellation would cut output work from 54,000 to 49,200 tokens per second. I trace the stop event through the gateway to the worker and check the release of slots. I keep the original fleet until a mixed test measures the recovered capacity. Prompt work and the need for a spare zone remain.
+rubric:
+  - id: demand
+    criterion: Turns connected users into a peak workload
+    weight: 0.2
+    weak: Allocates one model slot per open connection.
+    senior: Computes 300 turns per second and separates input from output work.
+    staff: Checks the mixed rates against the trace and distinguishes gateway connections, occupied slots and generation demand.
+  - id: latency
+    criterion: Defines and tests the delay a user sees
+    weight: 0.2
+    weak: Gives average model latency or output tokens per second alone.
+    senior: Times the first text and later gaps and rejects the unstable rate of 7.
+    staff: Scores both limits on each offered turn, accounts for stops and errors, and checks for freezes and an accumulating queue.
+  - id: placement
+    criterion: Sizes the fleet and the monthly bill for a zone loss
+    weight: 0.2
+    weak: Sizes to the daily mean or waits for cold workers after a failure.
+    senior: Checks KV capacity and spreads enough workers across zones.
+    staff: Prices the 30 extra GPUs, checks the surviving gateways and gives a traffic limit after the worst zone loss under the lower budget.
+  - id: stream
+    criterion: Keeps a turn consistent across stops and retries
+    weight: 0.2
+    weak: Retries any broken stream from the start.
+    senior: Uses turn IDs, ordered events and worker cancellation.
+    staff: Prevents a second attempt after permission to send. Resolves a race between stop and completion and checks that canceled work releases memory.
+  - id: launch
+    criterion: Gives a launch test with a decision rule
+    weight: 0.2
+    weak: Runs a short test of the model in isolation.
+    senior: Tests the peak mix against the client targets.
+    staff: Replays scheduled arrivals through a zone loss. Budgets for interrupted streams within the 9,000 misses and blocks launch on backlog or memory growth.
+pitfalls:
+  - Adding peak prefill and decode rates from two tests that each used the whole GPU.
+  - Sizing for the average number of occupied slots and omitting the memory limit on admission.
+  - Sending the next test request only after the last reply ends. The load then falls during a slowdown.
+  - Counting a first byte that contains no text or dropping failed turns from the denominator.
+  - Treating an interrupted stream as a clean new request after the client already displayed words.
+lessons: [prefill-and-decode, kv-cache-memory, continuous-batching, chunked-prefill, latency-and-goodput, request-routing, load-a-model-fast, cost-per-token]

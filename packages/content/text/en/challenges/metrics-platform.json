@@ -1,0 +1,84 @@
+{
+  "title": "Metrics platform",
+  "brief": "Take in 500,000 samples/s, keep 90 days within the disk, downsample in the background, isolate a noisy team and answer alert queries fast.",
+  "focus": "Time-series ingestion",
+  "burnIn": "A team's labels explode: its samples rise x40 for 20 s while the rest rises x1.2. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Ingest 500,000 samples/s",
+      "brief": "Exporters write 500,000 samples/s of 16 bytes over 7.5 million series. At 0:20 the load rises x1.3 for 20 s. One vCPU of the time-series store takes 10,000 writes/s. Keep p99 under 100 ms and errors under 0.1 percent. Budget: 330 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the CPU of the time-series node when the load rises.",
+        "A write costs 0.1 ms of CPU: 10,000 writes/s per vCPU. The burst needs 650,000 writes/s.",
+        "Use one time-series node with about 70 vCPU, and send every exporter to it."
+      ],
+      "explanation": "500,000 writes/s need 50 vCPU, and the burst of 650,000/s needs 65. With 60 vCPU the node refuses 2.8 percent of the writes in the burst. A node of 8 vCPU refuses 86 percent. With 70 vCPU the node has a few vCPU spare and costs 280 USD/mo.",
+      "concept_card": "Ingest cost follows the sample rate: one vCPU takes 10,000 writes/s. 500,000 samples/s need 50 vCPU, and a x1.3 burst needs 65. Size for the burst, not for the average: 60 vCPU refuse 2.8 percent of the writes. A node of 70 vCPU costs 280 USD/mo.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Keep 90 days in the disk",
+      "brief": "Dashboards need full detail for 7 days and totals of 5 minutes or finer up to 90 days. A raw point takes 32 bytes with its metadata, so 90 days of raw data are 124 TB. Keep all data below 45 TB, with errors under 0.1 percent. Budget: 330 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk of the node. It grows by 58 GB every hour.",
+        "Old points can be merged into one point per series and interval. Keep raw for 7 days. Totals may not be coarser than 300 s.",
+        "Set downsample after to 604,800 s, the interval to 300 s, and the node disk to 20,000 GB."
+      ],
+      "explanation": "Raw points for 90 days are 124 TB, and a 100 TB disk is full on day 72, then writes fail. 7 days of raw points are 9.7 TB. Older points become one total per series every 300 s: 25,000 totals/s, 5.8 TB for 83 days. The whole store is 15.4 TB. A 10 GB disk fails at once. Merging after 1 day loses the 7 days of detail, and 60 s totals use 38 TB.",
+      "concept_card": "Retention is a policy: raw for the window that people look at, totals for the rest. 90 days of raw points are 124 TB. 7 days raw plus 5-minute totals are 15.4 TB, 8 times less. Merge too early and dashboards lose detail. Merge too coarse and you break the rule.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Downsampling needs CPU",
+      "brief": "Incident review now needs 1-minute totals for the 90 days. Downsampling reads every old raw point and writes the totals, on the CPU that ingest uses. Keep all data below 45 TB, with errors under 0.1 percent. Budget: 380 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Check the disk after day 30. Does it level off, or does it keep growing?",
+        "The merge reads 500,000 points/s and writes 125,000 totals/s. If the CPU is short, raw points pile up.",
+        "Set the interval to 60 s and give the node about 85 vCPU: 50 for ingest and about 30 for the merge."
+      ],
+      "explanation": "The merge reads each raw point once, 1 vCPU per 30,000 points, and writes 125,000 one-minute totals/s, 1 vCPU per 10,000. That is about 29 vCPU on top of 50 for ingest. With 70 vCPU the merge falls behind and the disk reaches 69 TB. With 88 vCPU it keeps up and stays at 38 TB. A 300 s interval breaks the 60 s rule.",
+      "concept_card": "Background work needs headroom. Merging 500,000 points/s into 1-minute totals needs about 29 vCPU on top of 50 vCPU of ingest. With 70 vCPU the disk grows to 69 TB. With 88 vCPU it stays at 38 TB. Size the node for ingest plus the merge.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Limit a noisy team",
+      "brief": "Team labs sends 20,000 samples/s into the shared node. At 0:20 a bad release makes it x25 for 20 s. Main exporters: p99 under 100 ms, errors under 0.1 percent. Labs may lose its excess, but under 95 percent of all. Earlier targets stay. Budget: 460 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the errors of the main exporters when labs rises.",
+        "One team's flood takes the CPU of the shared node. A limit on that team keeps its excess out.",
+        "Put a rate limiter between labs and the node: 120,000/s in total, split over 2 classes, 60,000/s each."
+      ],
+      "explanation": "At x25 labs sends 500,000 samples/s on top of the 500,000 of the main exporters. The node cannot take it, and the main exporters lose 15 percent of their writes. A limiter on the labs path caps labs at 60,000/s, three times its normal 20,000/s. The limiter only refuses, so a small one is enough. Labs loses its excess and nobody else is hurt.",
+      "concept_card": "One tenant can take a shared store. A limit per tenant caps its samples at 60,000/s, 3 times its normal rate. A flood of 500,000/s is then refused at the door by a small limiter. Without the limit the main exporters lose 15 percent of their writes.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Alert queries",
+      "brief": "Alert rules run 200 queries/s. Each scans the last 10 minutes: 2 million rows for 100 results. Keep alert p99 under 150 ms and keep ingest healthy. Earlier targets stay. Budget: 460 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk bandwidth of the node that answers the alerts.",
+        "A store that is not split by time reads every old point on each scan. Split by time and a query reads one partition.",
+        "Add a store partitioned by time for the alert rules and send the alert queries there."
+      ],
+      "explanation": "On the time-series node each alert query scans 2 million rows. 200 queries/s use all the disk bandwidth, and 94 percent of the writes of the main exporters fail. A wide-column store partitioned by time reads only the newest partition: p99 14 ms. A table with hash partitions or a Postgres table scans everything and fails.",
+      "concept_card": "A time-range query is cheap only when the store is split by time. 200 alert queries/s over 2 million rows each overload an unpartitioned node and also stop its writes: 94 percent fail. A store partitioned by time answers in 14 ms and leaves ingest alone.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

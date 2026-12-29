@@ -1,0 +1,215 @@
+id: multi-token-prediction
+track: architecture
+title: Multi-token prediction
+minutes: 20
+depth: advanced
+summary: Build targets for several future offsets, measure the gradients they send to a shared decoder and test the extra heads as draft generators.
+requires: [attention-masks, backpropagation, entropy-and-kl]
+outcomes:
+  - Construct the labels and valid counts of each prediction head in a packed row.
+  - Distinguish independent predictions from a chain that receives intervening tokens.
+  - Check whether extra heads help training or reduce the time per generated token.
+sections:
+  - title: Predict several offsets from one row
+    text: |
+      A causal decoder gives a hidden state $h_t$ after reading through token $x_t$. During ordinary training, 1,024 hidden rows can predict 1,024 next tokens at once if the last row has a target. Each row still has only one prediction offset. Multi-token prediction (MTP) attaches more targets to that same row.
+
+      For example, take the state after ID 71. The next three IDs are 18, 42 and 9. From the same state, the main head predicts 18 and two extra heads predict 42 and 9. Each head produces a distribution over the vocabulary. The target IDs are ordinary tokens from the training data. The loss on ID 9 sends a gradient directly to the state after 71. That state cannot yet use IDs 18 or 42.
+
+      The three labels overlap with the targets of later rows. ID 9 also appears as the second target from 18 and the first target from 42. Counting these as three independent training tokens would overstate the amount of new text. Record the number of input tokens and the valid predictions per head separately.
+  - title: Mask the end of each document
+    text: |
+      With no external labels, a document of length $n$ supplies $\max(0,n-j)$ targets at offset $j$. In a packed row with lengths 4, 2 and 5, the first head has $3+1+4=8$ targets. The second has $2+0+3=5$. The third has $1+0+2=3$. Shifting the entire row by three gives eight apparent pairs. Five of them cross a boundary.
+
+      Match the document IDs of the source and target and check both positions for padding. This assumes one contiguous segment per ID in the row. If a document has an explicit end token, include it in the length and allow predictions of that token. Exclude positions beyond it. An attention mask can isolate the input perfectly while a shifted label still comes from the next document.
+
+      Test the first and last pair for each offset with distinct token IDs. Include a document shorter than the offset. A circular shift can wrap a target from the start into the last rows. The error can survive a check of tensor shapes and total input length.
+    code:
+      lang: python
+      text: |
+        def targets(lengths, gap):
+            start = 0
+            pairs = []
+            for size in lengths:
+                stop = start + size
+                pairs.extend((i, i+gap) for i in range(start, stop-gap))
+                start = stop
+            return pairs
+
+        for gap in (1, 2, 3):
+            pairs = targets([4, 2, 5], gap)
+            print(len(pairs), pairs[0], pairs[-1])
+      output: |
+        8 (0, 1) (9, 10)
+        5 (0, 2) (8, 10)
+        3 (0, 3) (7, 10)
+      caption: Each pair gives a zero-based source row and the position of its target.
+  - title: Choose the information each head receives
+    text: |
+      An independent head at offset two estimates $p(x_{t+2}\mid x_{\le t})$. It has to average over possible intervening tokens. Suppose a prefix permits three continuations. The pair A X has probability 0.40, B Y has 0.35 and C Y has 0.25. A is the most likely first token. Y is the most likely second token with probability 0.60. The two marginal winners form A Y, which has zero probability in this example.
+
+      A sequential design feeds the embedding of the true next token into an extra module during training. For example, join a normalized state of width 2,048 and a normalized embedding of width 2,048. Project the 4,096 coordinates back to 2,048 and run a causal block to predict the second token. That module can now learn that A implies X. A deeper module can receive the true second token and predict the third.
+
+      This use of true intermediate inputs is teacher forcing. Keep these embeddings out of the main head. Apply the document mask inside each extra block too. At offset two, the block can read through $x_{t+1}$. A read of the next row would reveal its target $x_{t+2}$. During generation, use the proposed or selected intermediate IDs. A good score with true inputs can overstate performance after a wrong proposal. Evaluate the chain on its own drafts too.
+  - title: Measure the effect of the extra gradient
+    text: |
+      Let $L_j$ be the mean negative log probability of valid targets at offset $j$. One training objective is $L=L_1+0.2L_2+0.1L_3$. Accumulate a loss sum and count per head over the whole update. Skip an offset with zero valid targets in that update. Dividing all sums by the first count would reduce the effective weight of later offsets on short documents.
+
+      At a shared parameter, the gradient is the same weighted sum of the three gradients. For scalar gradients 0.3, $-2$ and 0.5, the result is $0.3-0.4+0.05=-0.05$. A plain gradient descent step now moves this parameter in the opposite direction from a step on the main loss alone. Measure gradient norms and the dot product with the main gradient on the same batch. Track next-token validation loss separately from the combined objective.
+
+      Separate the training goals. To improve the decoder, let the extra losses update the shared layers. Compare with a main-only run at equal training FLOPs. For a draft head on a fixed model, freeze all original weights, including any shared output table. Cutting the gradient at $h_t$ alone leaves a path through that table.
+
+      With 2,048 rows and a vocabulary of 65,536, a full array of logits at two bytes each takes 256 MiB per head. Sharing the output matrix still requires a product for each head. For independent heads, process one head at a time if the logits set peak memory. Accumulate the gradients on the shared state and release each head's logits before computing the next.
+  - title: Verify proposals against the chosen prefix
+    text: |
+      You can remove the auxiliary modules after training and decode with the main head alone. To use them for speculative decoding, treat their outputs as proposals. Suppose the main head chooses A and two extra heads propose Y and Z. The main decoder can check the continuation in a causal pass. If it chooses X after A, emit A and X under greedy decoding. Discard the state for Y and every later proposal that used Y. Process X before extending that prefix.
+
+      A tree can test alternatives together. Each node reads itself, its ancestors and the original prefix to predict the next token. Siblings use the same position ID and cannot read each other. Six candidate nodes at two depths can provide at most two accepted draft tokens on one path.
+
+      A greedy check can bias random sampling. For one chain, use the actual draft and target probabilities $q$ and $p$ after any temperature or vocabulary filters. Evaluate $p$ on the accepted prefix. For an independent head, $q$ still comes from the original prefix. Accept a draw $x$ from $q$ with probability $\min(1,p(x)/q(x))$. For example, if the draft samples an ID with probability 0.5 and the target gives it 0.3, accept it with probability $0.3/0.5=0.6$. On rejection, discard the rest of the chain. Normalize $\max(p-q,0)$ across the vocabulary and sample a correction. For each ID, accepted draws supply $\min(p,q)$ of the probability mass. Corrections supply the rest of $p$. This preserves the distribution. Individual samples can differ.
+
+      For a chain of two drafts without early stops, count the accepted drafts plus one token. That token corrects a rejection or follows two accepted drafts. Suppose the first draft passes 90 percent of the time. The second passes in two thirds of those rounds. The mean output is $1+0.9+0.9(2/3)=2.5$ tokens. At 15 ms per round this costs 6 ms per token. This beats an 8 ms step and loses to a 5 ms step. Test at the intended batch size.
+worked:
+  problem: |
+    A packed batch has three documents of lengths 7, 4 and 2. No label lies outside the batch. The sums of negative log probabilities at offsets 1, 2 and 3 are 18, 17.5 and 15 nats. Compute $L_1+0.2L_2+0.1L_3$. Find the error if all heads divide by the first count.
+  steps:
+    - Offset 1 has $6+3+1=10$ valid pairs. Its mean is $18/10=1.8$ nats.
+    - Offset 2 has $5+2+0=7$ pairs. Its mean is $17.5/7=2.5$ nats.
+    - Offset 3 has $4+1+0=5$ pairs. Its mean is $15/5=3$ nats.
+    - Combine the means to get $1.8+0.2(2.5)+0.1(3)=2.6$.
+    - The common divisor gives $(18+0.2(17.5)+0.1(15))/10=2.3$.
+  answer: The objective is 2.6. The common divisor lowers it by 0.3 and halves the intended weight of the third head. The next-token loss remains 1.8 nats.
+exercise:
+  prompt: |
+    An offset-two module receives the true intervening token during training. Its validation score improves. The main head also reports almost zero loss on fresh random IDs. Design a test that distinguishes a future input leak from a target shift error.
+  hint: Change the intervening token at a fixed position. Compare the main logits before inspecting either loss.
+  solution: |
+    Use independent random IDs with a fixed prefix through position 10. Change only the token at position 11 and run with dropout off. The main logits at 10 must stay fixed. The sequential offset-two logits at 10 may change because the module reads position 11. If the main logits change, trace the first state that changes. Check the causal mask and any path from the extra module into the main head.
+
+    If the main logits stay fixed, inspect target indices. At position 10 the main label must be $x_{11}$ and the extra label must be $x_{12}$. Scoring $x_{10}$ on the main head rewards copying. Repeat at a document end where only offset one is valid.
+questions:
+  - id: packed-labels
+    kind: number
+    prompt: Documents of lengths 8, 1, 6 and 3 share one row. With no external labels, how many offset-three targets are valid?
+    answer: 8
+    tolerance: 0
+    check: max(0,8-3)+max(0,1-3)+max(0,6-3)+max(0,3-3)
+    difficulty: 2
+    why: Only the first and third documents contribute. Subtracting three once from the row length permits cross-document pairs.
+  - id: objective
+    kind: number
+    prompt: Head one has 20 valid targets and total loss 32 nats. Head two has 12 and total loss 30 nats. What is the first mean plus 0.3 times the second mean?
+    answer: 2.35
+    tolerance: 0.001
+    check: 32/20+0.3*30/12
+    difficulty: 2
+    why: The two means are 1.6 and 2.5. Dividing both sums by 20 would give only 0.45 from the second head.
+  - id: independent
+    kind: choice
+    prompt: Which distribution does an independent offset-three head learn from the state after token t with cross-entropy?
+    choices:
+      - The next token after reading the true tokens at t plus 1 and t plus 2
+      - The joint distribution of all three tokens after t
+      - The token at t plus 3 given only the prefix through t
+      - The token at t plus 3 given the first two greedy choices
+    answer: 2
+    difficulty: 2
+    why: The head sees only the original prefix. Conditioning on the true intervening tokens requires extra inputs.
+  - id: chain-leak
+    kind: choice
+    prompt: In a sequential training design, module two receives the true next ID. You change that ID with the prefix fixed. Which result proves an illegal path in a deterministic run?
+    choices:
+      - The main logits at the end of the prefix change
+      - The offset-two prediction changes for the same prefix
+      - The main loss on the new next ID changes
+      - The embedding input of the second module changes
+    answer: 0
+    difficulty: 3
+    why: At this row the extra module may read the new ID. The main logits must depend only on the fixed prefix. The main loss can change because its target changed.
+  - id: shared-table
+    kind: choice
+    prompt: You want to keep a decoder fixed while training a draft head. You detach the draft input. The main logits still change on a fixed test after each update. Both heads use the same output matrix. What should you inspect first?
+    choices:
+      - Whether the draft loss uses its own valid target count
+      - Whether the optimizer updates the shared output table
+      - Whether teacher forcing changes the draft input
+      - Whether the extra head predicts the second or third token
+    answer: 1
+    difficulty: 3
+    why: The draft loss can train a shared matrix directly even with detached states. Changing a divisor cannot move a fully frozen decoder.
+  - id: gradient
+    kind: number
+    prompt: A shared scalar receives gradients 0.8 from the main mean loss and minus 3 from an extra mean loss before weighting. What is its gradient for main plus 0.4 times extra?
+    answer: -0.4
+    tolerance: 0.001
+    check: 0.8-0.4*3
+    difficulty: 2
+    why: The extra contribution is minus 1.2. The gradients add with their signs, so the combined direction reverses.
+  - id: correct-prefix
+    kind: choice
+    prompt: The main head has emitted M. Extra heads suggest N, P and Q. Greedy verification agrees on N and selects R after N. What is the valid prefix at that point?
+    choices: ["M N P Q", "M R", "M N R Q", "M N R"]
+    answer: 3
+    difficulty: 2
+    why: Keep the accepted N and correct P to R. The check of Q used P and cannot validate Q after R.
+  - id: correction
+    kind: choice
+    prompt: A draft assigns probabilities (0.5, 0.3, 0.2) to A, B and C. The target gives (0.2, 0.4, 0.4). The verifier uses the acceptance rule $\min(1,p/q)$ and rejects A. Which distribution gives the correct replacement?
+    choices: ["(0, 1/3, 2/3)", "(0, 1/2, 1/2)", "(0.2, 0.4, 0.4)", "(0, 3/5, 2/5)"]
+    answer: 0
+    difficulty: 3
+    why: Accepted draws already supply (0.2, 0.3, 0.2). The missing mass is 0.1 for B and 0.2 for C. Removing A from the target and splitting equally would give B too much mass.
+  - id: time-limit
+    kind: number
+    prompt: Ordinary decoding takes 7 ms per token. A speculative round emits 2.4 tokens on average, including corrections and bonus tokens. At what total mean round time in ms do the methods tie?
+    answer: 16.8
+    unit: ms
+    tolerance: 0.001
+    check: 7*2.4
+    difficulty: 2
+    why: The baseline needs 16.8 ms for that many tokens. Adding another bonus token would count it twice.
+cards:
+  - id: offset-count
+    kind: basic
+    front: How many targets at offset j does a document of length n supply without extra labels?
+    back: $\max(0,n-j)$.
+  - id: same-prefix
+    kind: basic
+    front: What information does an independent offset-two head lack?
+    back: The identity of the intervening token.
+  - id: teacher-input
+    kind: basic
+    front: What does teacher forcing supply to a sequential offset-two module?
+    back: The true next token from the training data.
+  - id: offset-mean
+    kind: basic
+    front: Which divisor gives each offset its own mean loss?
+    back: Its valid target count over the whole update.
+  - id: freeze-table
+    kind: basic
+    front: Why can a detached draft input still allow the draft loss to change the main logits?
+    back: The draft can update a shared output matrix.
+  - id: reject-tail
+    kind: basic
+    front: What happens to later draft states after the first rejection in a chain?
+    back: Discard them. They used the wrong prefix.
+  - id: deployed-cost
+    kind: basic
+    front: How do you measure decode time per emitted token with extra heads?
+    back: Divide total time including drafting and checking by total tokens emitted.
+interview:
+  - id: keep-heads
+    level: staff
+    prompt: Two extra heads reduce the combined training loss. The team wants to keep them for both pretraining and generation. What evidence do you need for each decision?
+    strong:
+      - Checks target offsets and counts at document ends and tests for leaks into the main prediction.
+      - Compares main-head validation loss with a matched-compute baseline.
+      - Distinguishes independent heads from a chain trained with true intermediate tokens.
+      - Matches greedy output against the main decoder. For sampling, checks the output frequencies on a known distribution.
+      - Measures acceptance at each offset and elapsed time per emitted token at the target load.
+    weak:
+      - Treats a lower combined loss as proof of better next-token prediction.
+      - Multiplies the ordinary decode rate by the number of heads.
+    followUps:
+      - What if the main validation loss improves but the drafts slow generation?
+      - How would you keep the original decoder fixed while training the extra heads?

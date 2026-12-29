@@ -1,0 +1,84 @@
+{
+  "title": "Stripe: payments",
+  "brief": "Charge cards once with idempotency keys, post double entries on a hot account, deliver signed webhooks, reconcile a bank file, and ride out a card network outage.",
+  "focus": "Idempotency and ledgers",
+  "burnIn": "The card network answers 80 s late for 15 s while charges rise x1.5. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Idempotency keys",
+      "brief": "Merchants send 2,000 charges/s for 60 s. A charge waits in a queue, then a worker asks the card network. At 0:20 the network answers 40 s late for 20 s. No charge may reach the network twice or be lost. Finish within 200 s. Budget: 120 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the duplicates and at the queue when the network slows.",
+        "A queue message that outlives its lease is delivered again. The queue cannot know that the first copy still runs.",
+        "Put a store of charge keys that ignores a repeat between the worker and the network."
+      ],
+      "explanation": "The network takes 40 s but the default lease is 30 s. The queue delivers each charge in flight a second time, and 200 charges reach the network twice. A key store that remembers each charge key and ignores a repeat makes the call idempotent. A lease of 45 s or heartbeats also stop it, but only while the delay stays under the lease.",
+      "concept_card": "A retry is a possible second charge. 200 charges were sent twice when the network slowed to 40 s against a 30 s lease. A store of charge keys turns repeats into no-ops, for any delay. A longer lease only moves the limit.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Double-entry ledger",
+      "brief": "Each posting writes 2 entries that sum to zero: 4,000 postings/s are 8,000 entries/s over 5,000 accounts. The platform account takes 61 percent of the entries. Keep post p99 under 60 ms and errors under 0.1 percent. A balance may be 2 s old. Budget: 160 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the hot key cause of the ledger. Does more CPU help?",
+        "One row cannot take the writes of the platform account. Split its balance into parts and merge them on a timer.",
+        "Use a Postgres ledger with a sharded counter: 2 or more parts, a merge interval of 2 s or less, 4 vCPU or more."
+      ],
+      "explanation": "Double entry doubles the writes: 8,000/s. The platform account takes 61 percent, all on one row. A plain ledger refuses 38 percent of the postings and p99 passes 8 s, even with 16 vCPU. A sharded counter splits that balance into parts and merges them every second: p99 17 ms and balances up to 1 s old. A 5 s merge breaks the 2 s limit.",
+      "concept_card": "A hot account limits a ledger, not its CPU. 61 percent of 8,000 entries/s on one row fail 38 percent of postings, with 16 vCPU. Split the balance into parts and merge them each second. The price is a balance that is up to 1 s old.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Webhooks to merchants",
+      "brief": "Each charge sends a webhook to its merchant: 3,000/s for 60 s. Merchant endpoints reject 20 percent of the calls. Sign every call. Keep each event until it is delivered or stored as failed. Finish within 250 s. Earlier targets stay. Budget: 200 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the lost writes. Which events disappear?",
+        "A queue stops after 5 tries. 20 percent rejections exhaust 1 event in 3,000 on all 5 tries. A dead-letter list keeps them.",
+        "Use a durable queue with dead letters on, and a sender that signs its requests."
+      ],
+      "explanation": "Each call fails 1 time in 5, so 5 tries all fail for 1 event in 3,125: 58 of 180,000 events disappear when the queue just drops them. A dead-letter list keeps every exhausted event for a later retry, and nothing is lost. A signature on every call identifies the sender. Without it the security target fails.",
+      "concept_card": "At-least-once delivery needs a place for what fails. 5 tries against a 20 percent reject rate drop 1 event in 3,125: 58 of 180,000. A dead-letter list keeps them, so no event vanishes. Sign every call: the merchant must know who sent it.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Reconciliation",
+      "brief": "The bank sends its settlement file: 3,000,000 records. Match each one with the books. About 0.5 percent will not match. Keep each mismatch for review. Finish within 3,000 s. A match takes about 6 ms of a consumer. Earlier targets stay. Budget: 260 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Check how long the run takes with the consumers you have.",
+        "3,000,000 matches of about 6 ms are 18,000 s of work. Consumers share it: time = work / consumers.",
+        "Put the file in a queue with dead letters on, and run 8 consumers that match against the books."
+      ],
+      "explanation": "The file needs about 18,000 consumer-seconds, so 8 consumers take 2,210 s, 7 take 2,530 s, 6 take 2,950 s, 5 take 3,540 s and miss the limit. About 15,000 records do not match. With dead letters on they wait in the review list. Without dead letters the queue drops all 15,000.",
+      "concept_card": "A batch job is parallel work with a deadline. 3,000,000 matches at about 6 ms are 18,000 s, so 8 consumers finish in 2,210 s and 5 miss 3,000 s. Mismatches go to a dead-letter list: 15,000 stay for review, none vanish.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Card network outage",
+      "brief": "At 0:20 the card network is down for 25 s, and charges keep coming at 2,000/s. Lose no charge and send none twice. Finish within 200 s. Earlier targets stay. Budget: 260 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the lost writes at the end of the outage.",
+        "A queue stops after 5 tries, which take 1.5 s. A 25 s outage outlasts them. More tries, or a dead-letter list, keep the charges.",
+        "Raise the tries of the charge queue to 20, or turn dead letters on."
+      ],
+      "explanation": "With 5 tries and waits that double from 0.1 s, a charge gives up after 1.5 s. In a 25 s outage 400 charges are lost. With 20 tries the waits reach 25 s and every charge goes through after the outage. A dead-letter list also keeps them. The key store from stage 1 stops repeats from becoming second charges.",
+      "concept_card": "A retry budget must outlast the outage. 5 tries last 1.5 s, so a 25 s outage loses 400 charges. 20 tries, or a dead-letter list, lose none. Retries repeat calls, so the key store keeps each charge to one.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

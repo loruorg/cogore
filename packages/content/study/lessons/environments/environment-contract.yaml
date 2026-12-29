@@ -1,0 +1,287 @@
+id: environment-contract
+track: environments
+title: The contract of an environment
+minutes: 20
+depth: core
+summary: Specify reset, step and close so that retries, faults and new versions cannot change what a reward means.
+requires: [what-an-environment-is]
+outcomes:
+  - Write the guarantees of reset, step and close, with the errors each one may return.
+  - Separate a mistake of the agent from a fault of the world, and compute the bias when you mix them.
+  - Choose between an in-process world and a service from the time of one step.
+  - Decide which change needs a new version and what that does to a running job.
+sections:
+  - title: Three calls and what they promise
+    text: |
+      The trainer knows nothing about tickets. It knows three calls, and each one makes a promise.
+
+      | Call | Returns | Promise |
+      |---|---|---|
+      | `reset(task, seed)` | first observation, tool schemas | The same task, seed and version give the same state, byte for byte |
+      | `step(action)` | observation, reward, terminated, truncated, info | Changes the state once, and raises an error after the end |
+      | `close()` | nothing | Frees all resources, and a second call does no harm |
+
+      `terminated` means that the world reached a real end: the ticket is closed. `truncated` means that a limit from outside stopped the episode. Keep two flags, because a value estimate treats the two cases differently. One flag called `done` loses this fact and nobody can restore it later.
+
+      `info` is for people and logs: check names, timings, the wanted end state. It must never reach the model. The usual accident is an agent loop that prints the whole result of `step` into the context. Put the text for the model in one field, `observation`, and let the loop read only that field.
+
+      A step after the end must fail with an error. A world that accepts it lets a slow client change a state that the grader has already scored.
+  - title: Agent mistakes and world faults
+    text: |
+      Three things can go wrong in a step, and they need three answers.
+
+      | Class | Example | Answer |
+      |---|---|---|
+      | Mistake of the agent | unknown order, missing field | An observation with the error text. The episode goes on |
+      | Fault of the world | container lost, database timeout | `EnvironmentFault`. Drop the episode, give no reward, run the task again |
+      | Fault of the grader | the check crashes | Drop the episode and alert the owner. Never return 0 |
+
+      A reward of 0 for a fault can bias the policy. Suppose the policy passes 60 percent of short episodes and 60 percent of long ones. A container dies with a chance of 1 percent in a short episode and 10 percent in a long one. When a fault counts as 0, short episodes earn $0.99 \cdot 0.60 = 0.594$ and long ones earn $0.90 \cdot 0.60 = 0.54$. The update sees a gap of 5.4 points in favor of short work. The policy learns to stop early, and the cause is your cluster.
+
+      Dropping failed episodes reduces the bias but still leaves fewer long episodes. Retry the same task and seed on another host up to 2 times, then drop it and count it. Raise an alarm when more than 1 percent of episodes fault. Check both the mean fault rate and the rate by episode length.
+  - title: A step that is safe to retry
+    text: |
+      A network call has three outcomes: it worked, it failed, or you do not know. In the third case the client tries again. A refund that runs twice pays USD 96 for a lamp of USD 48, and the grader fails an agent that did everything right.
+
+      Serialize calls within each session. Commit the action, request and result together. Use the same key for external effects. This in-memory example covers a lost reply while the process stays alive. Give each step a number. The server keeps the number and the answer of the last step. An exact repeat returns the stored answer. A changed request with the same number fails. A number that skips ahead is a fault, because a step got lost. One stored answer is enough, since an episode has one step in flight at a time.
+    code:
+      lang: python
+      text: |
+        class Orders:
+            """The part of the ticket world that a retry can hurt."""
+            def __init__(self):
+                self.refunded = 0
+
+            def step(self, action):
+                self.refunded += action["cents"]
+                return {"text": "refunded", "reward": 0.0, "terminated": False, "truncated": False}
+
+        class Session:
+            def __init__(self, world):
+                self.world, self.index, self.last = world, 0, None
+
+            def step(self, index, action):
+                if type(index) is not int or type(action) is not dict:
+                    raise ValueError("invalid step")
+                if action.keys() != {"tool", "order", "cents"} or action["tool"] != "refund":
+                    raise ValueError("invalid action")
+                if type(action["order"]) is not str or type(action["cents"]) is not int or action["cents"] <= 0:
+                    raise ValueError("invalid refund")
+                if index == self.index and self.last and action == self.action:
+                    return self.last.copy()
+                if index != self.index + 1:
+                    raise ValueError(f"got step {index} after step {self.index}")
+                if self.last and (self.last["terminated"] or self.last["truncated"]):
+                    raise RuntimeError("the episode is over")
+                self.last = self.world.step(action)
+                self.index, self.action = index, action.copy()
+                return self.last.copy()
+
+        refund = {"tool": "refund", "order": "O2", "cents": 4800}
+
+        plain = Orders()
+        plain.step(refund)
+        plain.step(refund)  # the client lost the first answer and tries again
+        print("no index:", plain.refunded)
+
+        world = Orders()
+        session = Session(world)
+        session.step(1, refund)
+        session.step(1, refund)
+        print("with index:", world.refunded)
+        try:
+            session.step(5, refund)
+        except ValueError as error:
+            print("fault:", error)
+      output: |
+        no index: 9600
+        with index: 4800
+        fault: got step 5 after step 1
+  - title: In-process or service
+    text: |
+      For a first estimate, assume a function call costs 1 microsecond. A call through a local socket costs 50 to 100. A call to another host in the same building costs 0.5 to 2 ms with encoding.
+
+      For an agent with turns of 7 s, 2 ms is 0.03 percent, so a service costs nothing you can see. It buys three things: the world runs on cheap CPU hosts, a crash does not kill the trainer, and each world keeps its own packages. For a board game with a small network, a step takes 20 microseconds and the policy wants 100,000 steps/s. A remote call of 1 ms for each step is then 50 times the work itself. Run such a world in the process of the actor and step 1,000 copies as one batch.
+
+      As a starting point, when a step of the policy takes less than about 10 ms, stay in the process or batch the calls. Above that, use a service.
+
+      Many vector wrappers reset a finished copy by themselves. In one mode the observation after the end already belongs to the next episode, and the true last observation sits in `info`. In the other mode the next call ignores the action and returns the first observation with reward 0. That filler step must get a zero in the loss mask. Read which mode is on before you compute a single advantage.
+  - title: Versions
+    text: |
+      A reward has a meaning only together with the code that made it. Log one version for each of four parts: world, tools, task set, grader. The loop that drives the agent is a fifth if it is a separate package.
+
+      Any change that can move a reward is a new version, even a repair. This includes a new error text, another row order and a new library in the image. Pin images by digest, because a tag can move.
+
+      Say that at step 300 the grader team fixes a check that wrongly failed 5 percent of the episodes. The reward curve jumps by up to 5 points and the policy did not change. Three choices are open:
+
+      - Finish the run on the old version. The curve stays comparable and the policy goes on learning around the bad check.
+      - Switch at once. You lose the comparison with the first 300 steps.
+      - Switch, and grade the stored end states of the last 20 steps with both versions. This costs CPU minutes when the grader reads only the state, and it gives you the size of the jump.
+
+      The third choice is right in most cases, and it is possible only if you store the end states. At 20 KB each, 512 episodes per step are 10 MB per step. Keep them.
+worked:
+  problem: |
+    A run has 512 episodes per step. An episode makes 10 tool calls. Each call attempt is lost independently with a chance of 0.2 percent. The policy truly passes 40 percent. A full rollout takes 70 s. Assume all generation is charged even for a lost result. Compare three clients: one returns reward 0 after a lost call, one drops the episode, one retries each lost call up to 2 times on a world with step numbers. Find the measured pass rate and the lost episodes per step for each.
+  steps:
+    - "The chance that an episode has no lost call is $0.998^{10} = 0.980$. So 2.0 percent of the episodes are hit, about 10 of 512."
+    - "Reward 0: the measured pass rate is $0.980 \\cdot 0.40 = 0.392$. No episode is dropped, and 4 good ones per step are punished."
+    - "Drop: the measured pass rate stays 0.40, because losses do not depend on the result here. The price is 10 episodes per step, each about 70 s long: 12 minutes of one rollout stream."
+    - "Retry: a call fails for good only after 3 losses, $0.002^3 = 8 \\cdot 10^{-9}$. Per step that is $5{,}120 \\cdot 8 \\cdot 10^{-9} = 0.00004$ lost episodes."
+  answer: Reward 0 reads 39.2 percent and teaches a false lesson. Dropping reads 40 percent and wastes 2 percent of the generation. Retries read 40 percent and lose almost no episodes, but only because the step number stops a second refund.
+exercise:
+  prompt: |
+    Your help desk runs as a service. After a release, mean reward falls from 0.52 to 0.47 within one training step. The policy, the task set and the grader have the same versions as before. The fault counter shows zero. Find the likely cause and design the check that would have caught it before the release.
+  hint: A new world version can change what the model reads without any error.
+  solution: |
+    A sudden drop after a release suggests a change to the world. Zero reported faults does not exclude a logging failure or random variation. Check a paired replay before assigning a cause.
+
+    To find it, take 200 stored episodes of the last good version. Send their actions to the new version with the same task and seed, and compare the observations as text. The first difference names the tool. Then look at the end reasons before and after the release for a rise in truncated episodes.
+
+    The check before a release is the same replay: a fixed set of recorded action lists, with the expected observations and rewards, on each change of the world. A difference is allowed only when the change has a new version number and a person signed the new expected text.
+questions:
+  - id: fault-as-zero
+    kind: number
+    prompt: A policy truly passes 70 percent of its episodes. Each episode needs 15 calls. Each fails with probability 0.5 percent, independently of the other calls and the policy. A failed call ends the episode with reward 0. What pass rate do you measure, in percent?
+    answer: 64.9
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.7 * (1 - 0.005) ^ 15
+    difficulty: 2
+    why: An episode survives with $0.995^{15} = 0.928$, and $0.995^{15} \cdot 0.70 \approx 0.649$. Subtracting 0.5 percent once forgets that each of the 15 calls can fail.
+  - id: truncated-flag
+    kind: choice
+    prompt: The wall-clock limit of the service stops an episode while the agent still works. What must `step` return?
+    choices:
+      - An error for the agent to read, and the episode goes on
+      - terminated true, truncated false, reward 0
+      - terminated true, truncated true, reward minus 1
+      - terminated false, truncated true
+    answer: 3
+    difficulty: 1
+    why: A limit from outside stopped the episode, so the world did not reach an end. With terminated true the value estimate treats the last state as worth nothing more, which is false here.
+  - id: retry-design
+    kind: choice
+    prompt: The client did not get an answer to step 6 within 30 s. The world may or may not have run it. What is the safest protocol?
+    choices:
+      - The client sends step 6 again, and the world returns the stored answer if it ran
+      - The client drops the episode after each slow answer
+      - The client sends the action again as step 7, and the world runs it
+      - The client reads the state and decides from the text of the order if the action ran
+    answer: 0
+    difficulty: 2
+    why: The step number makes the repeat safe in both cases. Sending it as step 7 pays the refund twice. Dropping each slow episode removes the episodes with slow tools, and the policy never learns them.
+  - id: in-process-choice
+    kind: choice
+    prompt: A card game needs 15 microseconds per step. A small policy evaluates 2,048 games in one batch every 4 ms. Where do you run the games?
+    choices:
+      - In a microVM per game, forked from a snapshot
+      - In the actor process, stepped as one batch by native code
+      - In a shared service with one call per game and step
+      - One container per game, called over HTTP, so that a crash stays local
+    answer: 1
+    difficulty: 2
+    why: The 2,048 steps take 31 ms on one core, so even local work needs about 8 cores to keep up with the 4 ms. At 1 ms per call, one remote call per game adds about 2 s of total call time per batch. Parallel calls can overlap, at a cost in connections and load.
+  - id: rule-of-version
+    kind: multi
+    prompt: Which changes need a new world version?
+    choices:
+      - The error text for an unknown order is shorter
+      - The dashboard shows the fault rate per tool
+      - Orders now come sorted by date and no longer by ID
+      - The base image has a new minor release of the database
+      - The service logs the client address
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: The model reads the error text and the row order, and a new database can change sorting, rounding or timing. A dashboard and a log line do not reach the model or the grader.
+  - id: call-share
+    kind: number
+    prompt: A remote step adds 2 ms. The policy needs 40 ms to choose an action and the world needs 10 ms to run it. By what percentage does the remote call make each step longer?
+    answer: 4
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 2 / (40 + 10)
+    difficulty: 1
+    why: The step takes 50 ms without the call and 52 ms with it. Compared with the 10 ms of the world alone it would be 20 percent, but the policy is part of each step.
+  - id: grader-fix-mid-run
+    kind: choice
+    prompt: At step 400 of 1,000 you find that the grader fails 6 percent of correct episodes, all of them with a partial refund. The run costs USD 12,000 in total. What is the best plan?
+    choices:
+      - Finish on the old grader and correct the final pass rate by 6 percent in the report
+      - Switch now, lower the learning rate for 50 steps, and compare the curve before and after
+      - Switch now, and grade the stored end states of recent steps with both versions
+      - Stop and restart from step 0 with the new grader, so that the curve has one meaning
+    answer: 2
+    difficulty: 3
+    why: The old grader teaches the policy to avoid partial refunds for 600 more steps. A restart costs USD 4,800 of finished work, and the first 400 steps are mostly sound. Grading stored states with both versions gives the size of the jump for CPU minutes. A lower learning rate tells you nothing about the grader.
+  - id: fault-correlation
+    kind: choice
+    prompt: The fault rate is 0.8 percent and below the alarm. Faults are dropped. Over 200 steps the mean number of turns falls from 11 to 7 and the pass rate stays level. What do you look at first?
+    choices:
+      - The fault rate by number of turns
+      - The learning rate schedule
+      - The number of tasks per step
+      - The entropy of the policy
+    answer: 0
+    difficulty: 3
+    why: A mean of 0.8 percent can hide 0.2 percent for short episodes and 6 percent for long ones, which can bias the sample against longer work. Entropy and learning rate can also change the length, but they take a run to test and this takes one query.
+cards:
+  - id: reset-promise
+    kind: basic
+    front: "What does reset promise?"
+    back: "The same task, seed and version give the same state, byte for byte."
+  - id: two-flags
+    kind: cloze
+    front: "`terminated` means {{the world reached a real end}}. `truncated` means {{a limit from outside stopped the episode}}."
+  - id: three-errors
+    kind: basic
+    front: "How do you answer an agent mistake, a world fault and a grader fault?"
+    back: "Mistake: an error text as observation. World fault: retry on another host, then drop. Grader fault: drop and alert. Never reward 0 for a fault."
+  - id: survive-calls
+    kind: cloze
+    front: "With a fault chance $f$ per call and $n$ calls, an episode survives with {{$(1-f)^n$}}."
+  - id: step-number
+    kind: basic
+    front: "How do you make a step safe to retry?"
+    back: "Number each step and store the last answer. Check that the action matches. Store the effect and response together."
+  - id: in-process-rule
+    kind: cloze
+    front: "Keep the world in the process of the actor when the policy needs less than about {{10 ms}} per step."
+  - id: info-leak
+    kind: basic
+    front: "Which field of a step result must never reach the model?"
+    back: "`info`. It holds check names and the wanted state. The loop must read only `observation`."
+  - id: autoreset
+    kind: basic
+    front: "What goes wrong when a vector wrapper resets a finished copy by itself?"
+    back: "The next observation belongs to another episode, or a filler step with reward 0 appears. Mask it and take the true last observation from `info`."
+interview:
+  - id: write-the-interface
+    level: senior
+    prompt: Write the interface between a trainer and an environment service on the board. Then tell me what happens when the network drops one answer.
+    strong:
+      - Gives reset, step and close with types, two end flags and a separate field for the text that the model reads.
+      - Adds a session and a step number, and shows that a repeat returns the stored answer.
+      - Keeps agent mistakes inside the episode and sends world faults to a retry path without a reward.
+      - Mentions a lease or timeout that frees sessions of a dead client.
+    weak:
+      - Returns reward 0 when anything fails.
+      - Makes the client decide if the action ran.
+    followUps:
+      - The service restarts in the middle of 300 episodes. What do you lose?
+      - Which of these guarantees would you drop for a board game at 100,000 steps/s?
+  - id: version-policy
+    level: staff
+    prompt: Three teams change the world, the tasks and the grader while long training runs use them. Set the rules.
+    strong:
+      - Defines a version for each part, pins images by digest and logs all versions in every trajectory.
+      - Says that a change which can move a reward is a new version, and gives small examples such as an error text.
+      - Lets a running job stay on its version, and gives the run owner the decision to switch.
+      - Uses replay of recorded actions as the release test and double grading of stored end states to measure a jump.
+    weak:
+      - Relies on announcements in a chat channel.
+      - Forbids all changes during a run.
+    followUps:
+      - A security fix must go out today and it changes one tool result. What do you do with the runs?
+related:
+  levels: [agent-17]
+  concepts: [idempotency-key, api-versioning]

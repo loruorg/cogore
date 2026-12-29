@@ -1,0 +1,210 @@
+id: sharded-optimizers
+track: distributed
+title: Sharded optimizers and fully sharded training
+minutes: 21
+depth: advanced
+summary: Calculate memory and network traffic for each ZeRO stage and decide when to keep a full block, fetch it again or move the update to the CPU.
+requires: [data-parallelism, adamw]
+outcomes:
+  - Account for the training state that each rank owns at stages 0 through 3.
+  - Trace a fully sharded block through forward, backward and update.
+  - Estimate the peak during prefetch and the time that offload adds to a step.
+sections:
+  - title: Give each parameter one owner
+    text: |
+      Take a model with 7 billion parameters and 8 data replicas. Suppose the forward pass reads BF16 weights and the gradient buffer also uses BF16. AdamW maintains a separate FP32 master weight and two FP32 moments per parameter. Before sharding, each rank needs $2+2+4+4+4=16$ bytes per parameter, or 112 GB. All sizes here use decimal GB.
+
+      Once the replicas agree on a gradient, the update for one parameter uses only its own state and common values such as the learning rate. Give each rank 875 million parameters to update. It needs $0.875 \cdot 12=10.5$ GB for its master weights and moments. Other ranks need the new BF16 weights for the next forward pass. For this update, only the owner needs its moments. A restart needs every shard from the same step.
+
+      A global operation still needs coordination. For example, to clip gradients after you divide them among owners, sum the squared entries of each shard. All-reduce those sums and take one square root. If two shard norms are 3 and 4, the full norm is 5. With a limit of 2.5, both owners apply a factor of 0.5.
+  - title: Which copies the ZeRO stages remove
+    text: |
+      For $P$ parameters and $D$ equal shards, divide only the terms that have an owner. The table shows storage per rank with a full set of accumulated gradients. It excludes activations and temporary buffers.
+
+      | Stage | Weights | Gradients | Master and moments | GB at 7B, 8 ranks |
+      |---|---|---|---|---|
+      | 0 | $2P$ | $2P$ | $12P$ | 112 |
+      | 1 | $2P$ | $2P$ | $12P/D$ | 38.5 |
+      | 2 | $2P$ | $2P/D$ | $12P/D$ | 26.25 |
+      | 3 | $2P/D$ | $2P/D$ | $12P/D$ | 14 |
+
+      Stage 1 divides optimizer state. Stage 2 also lets a rank release gradients for parameters it does not own as backward proceeds. Stage 3 stores only a shard of the weights between uses. At 24 GB per rank, only stage 3 leaves room in this example. The remaining 10 GB must cover everything else.
+
+      Check the actual data types. Changing accumulated gradients to FP32 adds 14 GB at stage 1 and 1.75 GB at stage 2. An optimizer that updates low precision weights directly may omit the master copy. Subtract its 4 bytes only if no other buffer holds that copy.
+    lab: optimizer-shards
+  - title: Follow a block through FSDP
+    text: |
+      Fully sharded data parallelism (FSDP) can use the stage 3 layout. Group parameters by block. An all-gather builds the full weights for one block on each rank. The rank computes on its own input rows. It can then release the full buffer and keep its shard.
+
+      If the block needs those weights to compute input gradients, gather them again before backward. Reduce-scatter the weight gradients so each owner gets its part of the sum. Check whether the reducer divides by the group size. Apply the same target weighting as in replicated training. Owners update their shards. The next forward gather will supply the new values.
+
+      With 8 ranks, a 1.6 GB block has a 0.2 GB shard. A separate full buffer costs another 1.6 GB even though only 1.4 GB arrives from peers. If the next block has the same size, prefetch can raise the extra peak to 3.2 GB. Check whether the implementation reuses storage.
+
+      Keeping the full weights through backward saves the second gather. For 20 such blocks, keeping every buffer adds 32 GB by the end of forward. Try keeping the last block first. Its backward pass starts before other blocks can hide its gather.
+  - title: Count sends for one update
+    text: |
+      Assume one forward and one backward pass per update. Let $W$ and $G$ be the full weight and gradient sizes on the wire. A ring all-gather or reduce-scatter sends a fraction $f=(D-1)/D$ of the full tensor per rank. Count sends only.
+
+      - Replicated training uses a gradient all-reduce. It sends $2fG$.
+      - At stage 1, all ranks can reduce the full gradient buffer to its owners. Each owner updates and shares its weights. A reduce-scatter and a weight all-gather send $f(G+W)$. Stage 2 can do the reduction in buckets as gradients arrive. If stage 1 uses a full gradient all-reduce followed by a weight all-gather, it sends $2fG+fW$.
+      - Stage 3 with a second gather sends $f(2W+G)$. For $W=G=14$ GB and $D=8$, this is 36.75 GB against 24.5 GB for replication.
+
+      At 49 GB/s outbound, the extra 12.25 GB needs at least 250 ms on the link. Measure how much of this time delays the step.
+
+      Count each gather during accumulation. With four microbatches and two gathers per block per microbatch, each rank sends $8fW=98$ GB for weights alone. If you defer gradient synchronization in FSDP, full gradients can accumulate on each rank. At BF16 that takes 14 GB instead of 1.75 GB. A job can run out of memory on the second microbatch.
+  - title: Choose where the state lives
+    text: |
+      Suppose a job has four servers with eight GPUs each. Full sharding over 32 ranks puts 3.5 GB of the 112 GB state on each GPU. Shard within each server instead and that rises to 14 GB. In this hybrid layout, gathers use local links. After a local reduce-scatter, the four owners of the same shard must still reduce their gradients across servers. Compare the saved network time with the cost of a smaller local batch.
+
+      CPU offload moves another part of the cost. Keep the master and moments on the CPU and run the update there. For 8 owners, one GPU sends 1.75 GB of BF16 gradients and receives 1.75 GB of updated weights. At 25 GB/s each way, one transfer takes 70 ms. With no overlap, allow 140 ms plus the CPU update. Count contention if several GPUs share a link.
+
+      If you also move weights out of GPU memory, time each fetch against its deadline. A 600 MB read at 25 GB/s takes 24 ms. Starting it 15 ms before use leaves at least 9 ms of waiting. A deeper prefetch needs another live buffer. Compare valid targets per second at the largest batch that fits each option.
+worked:
+  problem: |
+    A 12B model uses 2 bytes each for weights and gradients and 12 bytes for Adam state. Eight GPUs have 48 GB each. Allow 10 GB per GPU for activations and all other costs except full weight buffers. Stage 3 needs two extra 2 GB buffers at peak. Choose between stages 2 and 3. Find the added ring sends per rank with one forward and one backward gather.
+  steps:
+    - The full weights and full gradients cost 24 GB each. The optimizer costs $12 \cdot 12=144$ GB.
+    - Stage 2 costs $24+(24+144)/8=45$ GB. Add 10 GB to reach 55 GB.
+    - Stage 3 costs $(24+24+144)/8=24$ GB. Add 10 GB and both full buffers to reach 38 GB.
+    - Stage 2 sends $7/8 \cdot (24+24)=42$ GB with a reduce-scatter and a weight all-gather.
+    - Stage 3 sends $7/8 \cdot (24+24+24)=63$ GB. The difference is 21 GB.
+  answer: Stage 3 leaves 10 GB free. Its extra gather sends 21 GB per rank per step. Stage 2 exceeds capacity by 7 GB.
+exercise:
+  prompt: |
+    Each rank has 6 GB free before a gather. A block needs a separate 3.5 GB full buffer. The next block needs 3 GB in two equal groups. Its gather takes 18 ms and the current block computes for 22 ms. Can you hide the gather? Propose a change if the two groups can run in order.
+  hint: Check the peak before you compare the times. Assume the shard storage already fits.
+  solution: |
+    The two full buffers need 6.5 GB. The original prefetch exceeds capacity by 0.5 GB even though 22 ms exceeds 18 ms.
+
+    Split the next block into two 1.5 GB groups. Prefetch only the first during the current block. The peak extra storage is 5 GB. Release the 3.5 GB buffer before fetching the second group. Measure whether the first group computes long enough to hide the second gather. Two smaller calls pay startup twice.
+questions:
+  - id: stage-one
+    kind: number
+    figure:
+      kind: blocks
+      max: 128
+      step: 1
+    prompt: An 8B model has 2 bytes of weights, 2 bytes of gradients and 12 bytes of optimizer state per parameter. With ZeRO stage 1 and 16 ranks, how many decimal GB of these arrays does each rank hold?
+    answer: 38
+    unit: GB
+    tolerance: 0
+    check: 8 * (2 + 2 + 12 / 16)
+    difficulty: 2
+    why: Weights and gradients take 32 GB together. The optimizer adds 6 GB. Dividing gradients by 16 would assume stage 2.
+  - id: mixed-wire
+    kind: number
+    prompt: Stage 3 gathers 10 GB of weights twice and reduce-scatters 20 GB of gradients once. With 4 ranks in a ring, how many GB does one rank send?
+    answer: 30
+    unit: GB
+    tolerance: 0
+    check: (2 * 10 + 20) * 3 / 4
+    difficulty: 2
+    why: Each phase sends three quarters of its full array. Three equal 10 GB transfers would miss the wider gradients.
+  - id: prefetch-delay
+    kind: number
+    figure:
+      kind: blocks
+      max: 48
+      step: 1
+    prompt: A 900 MB host read starts 16 ms before use. Assume 30 GB/s in that direction, decimal units and no startup cost. How many ms must the consumer wait?
+    answer: 14
+    unit: ms
+    tolerance: 0
+    check: 900 / 30 - 16
+    difficulty: 2
+    why: The read takes 30 ms. Only 16 ms overlap with useful work. Using the sum of both directions would incorrectly predict no wait.
+  - id: ownership
+    kind: choice
+    prompt: Which state first becomes sharded in the move from ZeRO stage 1 to stage 2?
+    choices:
+      - The FP32 master weights
+      - The two moment buffers
+      - The accumulated gradients
+      - The forward weight copies
+    answer: 2
+    difficulty: 1
+    why: Stage 1 already distributes the master and moments. Stage 2 changes gradient ownership. Forward weights remain replicated until stage 3.
+  - id: reshard
+    kind: choice
+    prompt: A block needs its weights in backward. The job has room to keep its full buffer. Which change removes the second all-gather for this block?
+    choices:
+      - Keep the full weights until backward uses them
+      - Fetch the block one layer earlier in backward
+      - Delay its gradient reduction until the update
+      - Store the optimizer moments in host memory
+    answer: 0
+    difficulty: 2
+    why: Backward can read the full weights from the first gather. Earlier prefetch can hide the second gather but still sends its bytes.
+  - id: peak
+    kind: choice
+    prompt: A fully sharded job fails on the first forward gather. Each rank has 9 GB free. One group covers 14 blocks of 2 GB each. Local inputs take 0.2 GB. What should you test first?
+    choices:
+      - Double the number of shards in the same group
+      - Halve the input length to free more memory
+      - Delay the gradient reduction until the update
+      - Gather each block separately and check the peak
+    answer: 3
+    difficulty: 3
+    why: One block needs 2 GB. The original gather builds all 28 GB on each rank. More ranks can shrink the stored shard but leave the 28 GB output unchanged. The input is too small to close the gap.
+  - id: hybrid
+    kind: choice
+    prompt: Four servers each shard the same model locally over eight GPUs. Different servers read different data. After a local reduce-scatter, what must happen before a synchronous update?
+    choices:
+      - Gather all weights again within each server
+      - Reduce the same gradient shard across servers
+      - Average the eight different shards on each server
+      - Broadcast the largest local norm across servers
+    answer: 1
+    difficulty: 3
+    why: Each local owner has a contribution from only one server. Combining different shards mixes unrelated parameters. Combine the same indices and normalize over the full data group.
+  - id: norm
+    kind: number
+    prompt: Two disjoint shards of the normalized gradient have norms 6 and 8. Clip the global norm to 4. What multiplier applies to each shard?
+    answer: 0.4
+    tolerance: 0.001
+    check: 4 / sqrt(6^2 + 8^2)
+    difficulty: 2
+    why: The squared norms sum to 100. The common multiplier is 4/10. Clipping each shard to 4 would leave a full norm above 4.
+cards:
+  - id: stage-one
+    kind: basic
+    front: What does ZeRO stage 1 divide among owners?
+    back: The optimizer state, including any master weights and moments.
+  - id: stage-two
+    kind: basic
+    front: At stage 2, what storage remains replicated for the full model?
+    back: The working weights for forward and backward.
+  - id: stage-three
+    kind: basic
+    front: What is the stage 3 state per rank for $P$ parameters at 16 bytes each and $D$ equal shards?
+    back: $16P/D$ bytes before activations and temporary storage.
+  - id: second-fetch
+    kind: basic
+    front: When must a fully sharded block gather weights again for backward?
+    back: When forward released the full weights and backward needs them.
+  - id: gradient-owner
+    kind: basic
+    front: Which collective sends each owner its part of the gradient sum?
+    back: Reduce-scatter.
+  - id: double-buffer
+    kind: basic
+    front: Why can prefetch cause a memory failure even when each gather fits?
+    back: The current full buffer can still be live when the next one arrives.
+  - id: hybrid-sync
+    kind: basic
+    front: Which ranks communicate between servers in a locally sharded, replicated job?
+    back: The ranks that own the same parameter indices on different servers.
+interview:
+  - id: fit-or-time
+    level: staff
+    prompt: Eight GPUs must process 128 rows per update. Stage 2 fits one row per GPU. Stage 3 fits four rows and gathers each block before forward and backward. Design a fair comparison.
+    strong:
+      - Lists stored arrays by data type and measures live buffers at the worst gather.
+      - Uses 16 microbatches at stage 2 and 4 at stage 3. Counts eight gathers per block at stage 3. Checks whether deferred reductions keep full gradients in memory.
+      - Replays the same rows and checks the gradient scale. Compares time spent waiting and valid targets per second. Tests keeping selected blocks through backward.
+    weak:
+      - Picks stage 3 from the state table alone.
+      - Assumes a fixed traffic ratio independent of accumulation and precision.
+    followUps:
+      - Which part of the comparison changes if the network between servers is slow?
+      - What would you measure before moving the optimizer to the CPU?

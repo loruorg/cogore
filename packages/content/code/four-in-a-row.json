@@ -1,0 +1,202 @@
+{
+  "id": "four-in-a-row",
+  "title": "Four in a Row",
+  "difficulty": "easy",
+  "minutes": 35,
+  "concepts": [
+    "data-models",
+    "consistency",
+    "idempotency",
+    "log-replay"
+  ],
+  "relatedLevels": [
+    "quorum-16",
+    "queue-04",
+    "queue-09"
+  ],
+  "brief": "Two night operators play drop-four on a break-room tablet while backups run. Build the game: drop discs, keep turns, find four in a row. Then add house rules and a second tablet that sends moves twice.",
+  "story": "The night shift at a small data center has one break-room tablet and one game: drop a disc in a column, make four in a row. The old app scans the whole grid after each move, and last week it called a win on a diagonal that wrapped off the right edge. Backups take 40 minutes, so the operators play a lot. They need a game that calls wins correctly.",
+  "requirements": [
+    "The grid has 6 rows and 7 columns. Row 0 is the bottom row.",
+    "Two players take turns. Player 1 moves first.",
+    "A move names a column. The disc lands in the lowest empty cell of that column.",
+    "Reject a move to a full column, to a column outside the grid, out of turn, or after the game ends. A rejected move changes nothing.",
+    "Each move returns a result: the cell it filled and the new status (in progress, won or draw), or an error kind with a reason.",
+    "A win is 4 or more discs of one player in a line: in a row, in a column, or on either diagonal.",
+    "A draw is a full grid with no win.",
+    "Print the grid as text for tests and logs."
+  ],
+  "outOfScope": [
+    "A computer opponent.",
+    "Graphics, sound and animation.",
+    "Accounts, ratings and history across games.",
+    "A network layer. In stage 3, moves arrive as method calls with extra fields."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Core game",
+      "ask": "Build the game for two players on a 6 x 7 grid. Expose one call to make a move and one call to read the state. Return a clear result or a typed error for each move.",
+      "checks": [
+        "A disc in an empty column lands in row 0. The next disc in that column lands in row 1.",
+        "A move to a full column fails with an error that names the column. The turn does not change.",
+        "A move out of turn, or after a win or a draw, fails and changes nothing.",
+        "The win check starts from the last disc and counts in 4 directions. It does not scan the full grid.",
+        "Tests cover a win in a row, in a column and on both diagonals.",
+        "A line does not wrap from the right edge to the left edge. A test places 2 discs at the right edge and 2 at the left edge of one row and gets no win.",
+        "A full grid with no line of 4 gives a draw.",
+        "Game status is one value (in progress, won or draw), not two booleans that can disagree."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "House rules",
+      "ask": "The operators want variants: any grid from 4 x 4 to 12 x 12, a line length from 3 to 6, and 2 to 4 players. Make the rules a value that you pass in when a game starts. Callers of the default game must not change.",
+      "checks": [
+        "Rows, columns, line length and player count come from one rules value. No 6, 7 or 4 stays in the game logic.",
+        "Turn order cycles through the player list. A 3-player game goes 1, 2, 3, 1.",
+        "Rules that cannot work fail at game start, for example a line length longer than both sides of the grid.",
+        "The win check reads the line length from the rules.",
+        "All stage 1 tests still pass with the default rules."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Two tablets",
+      "ask": "A second tablet joins the game over a weak link. Each move now carries a move id and the move number that the sender expects. The link can deliver a move twice or deliver an old move late. A tablet that wakes from sleep must catch up from the move list.",
+      "checks": [
+        "The game keeps an ordered move list. A grid rebuilt from that list equals the live grid in a test.",
+        "A move with an id that is already applied returns the first result again and adds no disc.",
+        "A move with an old move number fails as stale and returns the current move number.",
+        "A move with a move number ahead of the game fails. The game does not guess missing moves.",
+        "A tablet can ask for the moves after number N and reach the same grid and status.",
+        "A test sends each move twice and some moves late, and the final grid is the same as with a clean link."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      {
+        "name": "Rules",
+        "role": "Rows, columns, line length and players. Checked once when a game starts."
+      },
+      {
+        "name": "Grid",
+        "role": "Cells and the height of each column. Knows where a disc lands. Knows nothing about turns."
+      },
+      {
+        "name": "Game",
+        "role": "Owns the grid, the turn, the status and the move list. The only object that accepts a move."
+      },
+      {
+        "name": "Move",
+        "role": "Player, column, move number and move id. One accepted drop."
+      },
+      {
+        "name": "Status",
+        "role": "One value: in progress with the next player, won with the player and the cells, or draw."
+      },
+      {
+        "name": "MoveResult",
+        "role": "The filled cell and the new status, or an error kind with a reason."
+      }
+    ],
+    "approach": "Start with ownership. `Game` is the only object that accepts a move. It owns the grid, the turn, the status and the move list. `Grid` knows cells and column heights and nothing about players.\n\nA move runs in two steps:\n\n1. Check: the game is in progress, the player has the turn, the column is inside the grid and is not full.\n2. Apply: drop the disc, add the move to the list, run the win check, set the new status.\n\nNothing changes until every check passes, so a rejected move cannot leave a disc behind. Keep a height for each column. A drop is then one read and one write, with no scan up the column.\n\n### Win check from the last disc\n\nAny new line must pass through the disc that just landed. For each of 4 direction pairs (row, column and the two diagonals), count matching discs forward until the edge or another color, then backward, and add 1 for the disc itself. If a count reaches the line length, the player wins. On a 6 x 7 grid this reads at most 24 cells. A full scan checks 69 lines of 4 after every move, and its diagonal bounds are easy to get wrong.\n\n### Status is one value\n\nUse a sum type or a small sealed family: in progress (with the next player), won (with the player and the winning cells), or draw. Then no code can see a winner while the game still takes moves.\n\n### Stage 2\n\nMove the numbers into a `Rules` value. Check it once in the constructor and fail fast on rules that cannot work. The turn becomes an index into the player list, modulo its length. The grid and the win check read the rules. They hold no constants.\n\n### Stage 3\n\nThe move list becomes the source of truth. Each accepted move gets a number (its place in the list) and keeps the id from the sender.\n\n- Keep a map from move id to result. A repeat id returns the stored result and changes nothing.\n- Compare the expected move number with the length of the list. A lower number is stale: reject it and send back the current number, so the tablet can catch up. A higher number means a lost move: reject it too. A guess would let two tablets disagree.\n- A tablet that wakes asks for the moves after number N and replays them on a fresh grid. The game has no clock and no random input, so a replay gives the same grid every time.\n\nA test that rebuilds the grid from the list and compares it with the live grid finds most bugs in this stage.",
+    "patterns": [
+      "One owner for game state",
+      "Sum type for status",
+      "Value object for rules",
+      "Check, then apply",
+      "Move log as the source of truth",
+      "Idempotent command with a request id",
+      "Version check on write (expected move number)"
+    ],
+    "pitfalls": [
+      "A full-grid scan after each move. It works, but it hides which disc made the line and costs more as the grid grows.",
+      "Index math that lets a diagonal wrap across the grid edge.",
+      "A change to the grid before all checks pass, so a rejected move leaves a disc behind.",
+      "Two flags, such as isOver and winner, that can disagree.",
+      "A hard-coded 4 or 7 in the win loop, so stage 2 touches every method.",
+      "Duplicate checks by column and player instead of a move id. Two real moves in the same column then look like one."
+    ],
+    "tradeoffs": [
+      "Column heights next to the cells: a little extra state for a drop with no scan.",
+      "Grid plus move list, or the list only: the grid is fast to read, and the list alone is simpler to keep correct. Keep both and test that a rebuild matches.",
+      "Keep all applied move ids, or only the last few: all ids are safe and cheap for a 42-cell game. A long-lived service would cap them.",
+      "Reject a move that is ahead of the game, or hold it until the gap fills: a reject is simpler, and a buffer can hide a lost message."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "correctness",
+      "criterion": "Moves, turns, wins and draws follow the rules, and a rejected move changes nothing.",
+      "weight": 0.3,
+      "signals": {
+        "weak": "A win in one direction is missed, a rejected move changes state, or a diagonal wraps across the edge.",
+        "solid": "All 4 directions, draws, full columns and turn errors work, with a test for each.",
+        "strong": "Also, the win check runs from the last disc and reads at most 2 x (line length - 1) cells for each direction. Every check runs before any change."
+      }
+    },
+    {
+      "id": "modeling",
+      "criterion": "Grid, game, rules and status are separate, and the status cannot hold a bad combination.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "One class holds the grid, turns, rules and printing, with flags that can disagree.",
+        "solid": "Grid, game and move are separate types. Status is one value.",
+        "strong": "Also, the grid knows cells only, the game owns turn and status, and rules are a checked value. A winner with an open turn cannot be built."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "House rules and the second tablet fit in with small, local changes.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Stage 2 edits many methods to change the size or the player count.",
+        "solid": "One rules value drives size, line length and players.",
+        "strong": "Also, stage 3 adds the move list, ids and move numbers with no change to the grid or the win check."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests prove the rules and the duplicate handling, not only the happy path.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Few tests, or tests that only print the grid.",
+        "solid": "Tests for each win direction, a draw, a full column, an edge wrap and a move out of turn.",
+        "strong": "Also, tests build games from move lists, send duplicate and stale moves, and compare a replayed grid with the live grid."
+      }
+    },
+    {
+      "id": "communication",
+      "criterion": "Debrief answers explain choices and their cost.",
+      "weight": 0.1,
+      "signals": {
+        "weak": "Answers repeat the code line by line.",
+        "solid": "Answers explain the win check and the rule for duplicate moves.",
+        "strong": "Also, answers name what stays in memory, why a stale move fails, and what changes for a long-lived service."
+      }
+    }
+  ],
+  "debrief": [
+    "Walk through your win check for the last disc. How many cells does it read on a 6 x 7 grid?",
+    "How does your code stop a rejected move from changing the grid or the turn?",
+    "Which files did stage 2 change? Which parts did you not have to touch?",
+    "A tablet sends move 12 twice and then an old move 9. Trace what your game does with each one.",
+    "Can your status type hold a winner and an open turn at the same time? How do you know?"
+  ],
+  "hints": [
+    "Ask which object owns the turn and the status. Only that object should accept a move.",
+    "The last disc is part of any new line. Count outward from it, and check every rule before you change anything.",
+    "For each of 4 direction pairs, count matching discs forward, then backward, stop at the edge, and add 1. For repeats, keep a map from move id to the first result."
+  ],
+  "selfReview": [
+    "A rejected move leaves the grid, the turn and the status unchanged, and a test proves it.",
+    "The win check reads only the cells around the last disc.",
+    "No grid size or line length is a literal in the game logic.",
+    "Game status is one type with one value at a time.",
+    "A grid rebuilt from the move list equals the live grid in a test.",
+    "A repeated move id adds no disc and returns the first result.",
+    "Each public method has a test for its error path."
+  ]
+}

@@ -1,0 +1,238 @@
+id: gpu-memory-hierarchy
+track: hardware
+title: The GPU memory hierarchy
+minutes: 18
+depth: core
+summary: Learn the size, bandwidth and latency of each memory level on current parts, and use them to predict the speed of a step.
+requires: [gpu-execution-model]
+outcomes:
+  - Compare the capacities and transfer rates of the main memory levels of an H100.
+  - Compute how many bytes must be in flight to use the full memory bandwidth.
+  - Predict which level limits a decode step, a weight load or an offload plan.
+sections:
+  - title: Five levels of GPU memory
+    text: |
+      In this H100 SXM example, SM capacities use binary units and transfer rates use decimal units.
+
+      | Level | Size | Bandwidth | Example latency |
+      |---|---|---|---|
+      | Registers | 256 KiB per SM, 33 MiB total | depends on instruction mix | depends on instruction |
+      | L1 and shared memory | 256 KiB per SM, 33 MiB total | about 31 TB/s for shared reads at 128 bytes per cycle per SM | 20 ns |
+      | L2 | 50 MB | assume 7 TB/s | 150 ns |
+      | HBM3 | 80 GB | 3.35 TB/s | about 350 ns |
+      | Host memory over PCIe 5 x16 | TB range | about 63 GB/s each way before packet overhead, assume 55 | 1 µs and more |
+
+      The cache rates and all access times are estimates for this example. They are not fixed limits. The shared memory estimate assumes 32 banks, one 4-byte word per bank per cycle and a clock of 1.83 GHz. To measure load latency, time a chain of dependent reads. Vary the working set and check cache hit rates. Repeat under load before you size a queue.
+
+      The register file matches the combined capacity of L1 and shared memory. HBM can transfer about 61 times as many bytes per second as the example host link at 55 GB/s.
+  - title: Who owns each level
+    text: |
+      Registers belong to one thread. Shared memory belongs to one block, and you address it yourself. L1 uses the same 256 KiB, so a kernel that takes 200 KiB of shared memory leaves little cache. One H100 SM gives at most 228 KiB as shared memory.
+
+      Each SM has its own L1. L2 serves the whole chip. Concurrent reads and writes of one location with plain loads and stores can cause a data race. To publish data, use a device-wide atomic flag with a release store and an acquire load. `volatile` does not synchronize threads. Also check that the producer can run.
+
+      The programmer controls three things: what goes to shared memory, how work maps to blocks, and the layout. L2 has no address of its own. You get reuse there when blocks that run at the same time read the same data. A matrix multiply that assigns nearby block IDs to the same rows can serve one HBM read to many SMs.
+  - title: Bandwidth needs bytes in flight
+    text: |
+      To keep a memory pipe full, the number of bytes in flight must be bandwidth times latency:
+
+      $$3.35 \text{ TB/s} \times 350 \text{ ns} = 1.17 \text{ MB}$$
+
+      That is 8.9 KB for each of 132 SMs, or about 70 full-warp reads of 128 bytes. With 64 warps per SM, one read at a time per warp falls slightly short, even if all warps do nothing but read. Kernels that stream from HBM issue two or more independent reads per warp, or load the next tile while they compute on the present one.
+
+      This is also why a small job cannot show the full bandwidth. A read of 1 MB takes 0.3 µs of pure transfer and 0.35 µs of latency. To measure HBM, use a buffer larger than L2. Check the HBM byte counts.
+    code:
+      lang: python
+      text: |
+        parts = {  # HBM in decimal GB (192 GiB is about 206 GB), TB/s, dense BF16 PFLOP/s
+            "H100": (80, 3.35, 0.989),
+            "B200": (180, 8.0, 2.25),
+            "MI355X": (288, 8.0, 2.5),
+            "TPU7x": (206, 7.38, 2.307),
+            "Rubin": (288, 19.2, 4.0),
+        }
+        for name, (size, speed, peak) in parts.items():
+            sweep = size / speed
+            ratio = peak * 1e3 / speed
+            print(f"{name:7} sweep {sweep:4.0f} ms, {ratio:3.0f} FLOP per byte")
+      output: |
+        H100    sweep   24 ms, 295 FLOP per byte
+        B200    sweep   22 ms, 281 FLOP per byte
+        MI355X  sweep   36 ms, 312 FLOP per byte
+        TPU7x   sweep   28 ms, 313 FLOP per byte
+        Rubin   sweep   15 ms, 208 FLOP per byte
+      caption: Time to read all of HBM once, and the balance of compute and memory
+  - title: Current parts
+    text: |
+      These are dense peak rates per chip. Both compute columns use PFLOP/s.
+
+      | Part | HBM | Bandwidth | BF16 | FP8 |
+      |---|---|---|---|---|
+      | H100 SXM | 80 GB | 3.35 TB/s | 0.99 PFLOP/s | 1.98 |
+      | B200 | 180 GB | 8 TB/s | 2.25 | 4.5 |
+      | MI355X | 288 GB | 8 TB/s | 2.5 | 5 |
+      | TPU7x | 192 GiB | 7.38 TB/s | 2.31 | 4.61 |
+      | Rubin in NVL72 | 288 GB | 19.2 TB/s | 4 | 17.5 |
+
+      Check the exact product and precision. For example, the Rubin entry uses the dense FP8 training peak for the NVL72 configuration. A peak that assumes structured sparsity can be twice the dense rate. Use the dense rate for dense matrices.
+
+      The BF16 ratio stayed near 200 to 315 FLOP per byte over these generations. For FP8 on Rubin the ratio is about 911. So a move to lower precision often changes a compute limit into a memory limit.
+  - title: Decide what may leave the chip
+    text: |
+      Check PCIe time before you move weights to the host. Say an 8B model in BF16 has 16 GB of weights. One sweep from HBM takes $16 / 3.35 = 4.8$ ms. The same sweep from host memory at 55 GB/s takes 291 ms. Generation for one user falls from at most 209 tokens per second to at most 3.4.
+
+      Offload works when the data is touched seldom. Optimizer state is touched once per step. With 2 TB of state over 64 GPUs, each GPU moves 31 GB in and 31 GB out, about 0.6 s in each direction at 55 GB/s. If a step takes 8 s and the copy overlaps with the backward pass, this can be free. A 0.8 s step cannot fit both transfers in sequence. It may fit them if you overlap reads and writes of different pieces.
+
+      Compute bytes touched per second for each tensor, then place the tensor on the cheapest level that delivers this rate with a margin for contention. A coupled CPU and GPU changes the numbers but not the rule. A Grace Hopper Superchip connects them at 450 GB/s in each direction, 7 times PCIe 5, and the same optimizer copy takes 70 ms.
+worked:
+  problem: |
+    You serve a 70B model in FP8 (70 GB of weights) on one B200 with 8 TB/s and 180 GB. KV cache is 160 KB per token in total. One user has a context of 32,000 tokens. Assume one full weight and cache read per step. Ignore other traffic. Find the bandwidth limit for this user, then the speed for each user with 12 such users in one batch.
+  steps:
+    - "Each step reads all weights once: 70 GB / 8 TB/s = 8.75 ms."
+    - "Each step also reads the full KV cache of the user: $32{,}000 \\times 160 \\text{ KB} = 5.12$ GB, which takes 0.64 ms."
+    - "One user: 9.39 ms per token, at most 106 tokens per second."
+    - "Twelve users share the weight read but not the cache: $8.75 + 12 \\times 0.64 = 16.43$ ms per step."
+    - "Each user gets 61 tokens per second, and the batch gives 730 tokens per second."
+    - "Check the size: $70 + 12 \\times 5.12 = 131.44$ GB fits in 180 GB."
+  answer: One user gets at most 106 tokens per second. Twelve users get 61 each and 730 together. The cache read takes 47 percent of the step at that point, so further users add less and less. Measure the actual memory traffic and step time.
+exercise:
+  prompt: |
+    A kernel copies 64 MB with 1,024 blocks, one block of 128 threads each. Every thread loads 4 bytes, stores them and goes on to its next element, which depends on nothing. On an H100 it reaches 1.1 TB/s of HBM reads and the same rate of writes. Host and clocks are fine. Which two calculations do you make, and what do you change?
+  hint: A copy also writes. Then count the bytes in flight per SM.
+  solution: |
+    First count all traffic. A copy reads and writes, so 1.1 TB/s of reads is 2.2 TB/s on the memory bus, 66 percent of the peak. The gap is a factor of 1.5 and not 3.
+
+    Then count bytes in flight. For equal read and write traffic, target 1.675 TB/s of reads. At 350 ns that needs about 4.44 KB of reads per SM. A block of 128 threads is 4 warps. 1,024 blocks over 132 SMs are about 8 blocks per SM, so an SM has 32 warps with one 128-byte read each, or 4 KB in flight. This estimate assumes one outstanding read per warp. Check the load instructions and stalls before you infer a limit.
+
+    If reads stall, test more bytes in flight. Give each thread 16 bytes per load (a vector type), which makes 512 bytes per warp and 16 KB per SM. Or unroll the loop so that each warp starts 4 independent reads. Try 2,112 blocks, enough for 16 per SM if resources permit. Compare with a library copy.
+questions:
+  - id: in-flight
+    kind: number
+    prompt: A GPU has 8 TB/s of HBM bandwidth and a loaded latency of 600 ns. How many megabytes must be in flight to use the full bandwidth?
+    answer: 4.8
+    unit: MB
+    tolerance: 0.01
+    check: 8e12 * 600e-9 / 1e6
+    difficulty: 2
+    why: "Bandwidth times latency gives $8 \\times 10^{12} \\times 6 \\times 10^{-7} = 4.8$ MB. Dividing the two, a frequent slip, gives a value with no meaning."
+  - id: weight-sweep
+    kind: number
+    prompt: A model has 40 GB of weights in HBM at 3.35 TB/s. Each step reads all weights once for one token. Ignore other traffic. What is the upper limit in tokens per second for plain decoding?
+    answer: 83.75
+    unit: tokens/s
+    tolerance: 0.01
+    check: 3350 / 40
+    difficulty: 1
+    why: Each new token needs one read of all weights, 11.9 ms. This is a bandwidth limit. Compute time can only lower the rate.
+  - id: offload-time
+    kind: number
+    prompt: Each GPU keeps 24 GB of optimizer state in host memory. It must read and write all of it once per step over PCIe at 50 GB/s in each direction, and both directions can run at the same time. What is the shortest time in seconds for this traffic?
+    answer: 0.48
+    unit: s
+    tolerance: 0.01
+    check: 24 / 50
+    difficulty: 2
+    why: PCIe moves data both ways at once, so the time is 24 / 50 = 0.48 s. In one direction after the other it takes 0.96 s. In practice the update sits between read and write, so you stream it in pieces.
+  - id: shared-memory-price
+    kind: choice
+    prompt: A kernel on an H100 uses 100 KiB of shared memory per block. A colleague raises this to 120 KiB to fit a larger tile, and throughput falls. The SM offers at most 228 KiB. Other resources permit two blocks. Which change follows from the capacity limit alone?
+    choices:
+      - Only one block fits on an SM now, where two fit before
+      - The shared memory moved from L1 to L2
+      - More than 100 KiB of shared memory forces each access through HBM
+      - The larger tile has more bank conflicts per access
+    answer: 0
+    difficulty: 3
+    why: "Two blocks need 240 KiB, more than 228, so each SM drops from 2 blocks to 1 and holds half of the warps. Shared memory never moves to L2. Bank conflicts depend on the access pattern and not on the size."
+  - id: stale-read
+    kind: choice
+    prompt: Block A writes a value to global memory. In the same launch block B on another SM polls it with plain loads and never sees the change, although A finished long ago. Which fault makes this code invalid?
+    choices:
+      - Writes of a block go to HBM only when the whole launch ends
+      - The plain loads race with the write in block A
+      - Global memory is read-only while a kernel runs
+      - Block B needs a barrier for its own threads before each load
+    answer: 1
+    difficulty: 2
+    why: A data race gives undefined behavior. A barrier in B cannot order the write from A. Use release and acquire operations on a device-wide atomic flag, or launch the reader after the writer finishes.
+  - id: place-tensors
+    kind: multi
+    prompt: A training step takes 6 s. PCIe gives 50 GB/s each way and overlaps with compute. Check each option alone. Which transfers fit in the step with full overlap and no reuse on the GPU?
+    choices:
+      - Optimizer state, 40 GB per GPU, read and written once per step
+      - Weights, 20 GB per GPU, read once in the forward pass and once in the backward pass of each of 16 micro-batches
+      - A frozen teacher model of 140 GB that runs once for each of 16 micro-batches
+      - Activations of 60 GB, written once and read once per step
+    answers: [0, 3]
+    difficulty: 3
+    why: "The optimizer state needs 0.8 s each way and the activations 1.2 s, both well below 6 s. The weights need $20 \\times 32 = 640$ GB of reads, 12.8 s. The teacher needs 2.24 TB, 45 s."
+  - id: sheet-reading
+    kind: choice
+    prompt: A data sheet lists 3,958 TFLOP/s of FP8 with 2 out of 4 weights nonzero and twice the dense rate. You plan a dense FP8 training run. Which peak do you use, and why?
+    choices:
+      - 3,958, because FP8 is the format of the run
+      - 989, because training always runs in BF16
+      - 7,916, because FP8 multiply-add counts as two operations
+      - 1,979, because the stated rate assumes sparsity
+    answer: 3
+    difficulty: 2
+    why: The value with sparsity needs weights where half of the entries are zero in a fixed pattern. Dense work gets half. Dividing by two again to get 989 would apply the sparsity adjustment twice.
+  - id: ladder-order
+    kind: order
+    prompt: Assume 100 TB/s for registers, 31 TB/s for shared memory and 7 TB/s for L2. Order these paths by decreasing bandwidth on an H100 SXM.
+    items:
+      - Register file
+      - Shared memory
+      - L2 cache
+      - HBM
+      - NVLink to other GPUs, one direction
+      - PCIe 5 x16 to the host, one direction
+    difficulty: 1
+    why: The values are about 100, 31, 7, 3.35, 0.45 and 0.063 TB/s. Here NVLink is about 7 times as fast as PCIe.
+cards:
+  - id: h100-hbm
+    kind: cloze
+    front: "An H100 SXM has {{80 GB}} of HBM at {{3.35 TB/s}}."
+  - id: b200-hbm
+    kind: cloze
+    front: "A B200 has {{180 GB}} of HBM at {{8 TB/s}} and {{2.25}} PFLOP/s of dense BF16."
+  - id: sm-memory
+    kind: cloze
+    front: "One H100 SM has {{256 KiB}} of registers and {{256 KiB}} of L1 and shared memory together."
+  - id: bytes-in-flight
+    kind: basic
+    front: "How many bytes must be in flight to fill a memory pipe?"
+    back: "Bandwidth times latency. At 350 ns on an H100 about 1.2 MB, or 9 KB per SM."
+  - id: decode-limit
+    kind: basic
+    front: "What is the upper limit of decode speed at batch 1?"
+    back: "HBM bandwidth divided by the bytes of weights and KV cache read per token."
+  - id: pcie-speed
+    kind: cloze
+    front: "PCIe 5 x16 moves about {{63 GB/s}} in each direction, {{55 GB/s}} in this example. That is about {{60}} times slower than the HBM of an H100."
+  - id: sparsity-star
+    kind: basic
+    front: Which peak applies if the quoted rate assumes 2:4 sparsity at twice the dense rate?
+    back: Use half the quoted rate for dense work.
+  - id: l1-coherence
+    kind: basic
+    front: "Is L1 coherent between SMs?"
+    back: No. Use device-wide release and acquire operations with a progress guarantee, or separate kernels in one stream.
+interview:
+  - id: buy-memory-or-flops
+    level: staff
+    prompt: You can buy parts with 2 times the FLOP rate or parts with 2 times the HBM bandwidth at the same price. You run training by day and chat serving by night. How do you decide?
+    strong:
+      - Splits the load into matrix work in training and prefill, which can be compute bound, and decode, which reads weights and KV cache.
+      - Computes FLOP per byte for each kernel and compares it with the ratio of each part.
+      - Asks for the hours and value of each load, and for the context length, because the KV cache decides the decode limit.
+      - Checks whether a lower precision changes both the compute peak and the number of bytes per step.
+      - Asks for a test on the real parts before a large order.
+    weak:
+      - Picks the part with the higher FLOP value in the data sheet.
+      - Talks about memory size and never about bandwidth.
+    followUps:
+      - Your contexts grow from 8,000 to 100,000 tokens next year. Does the answer change?
+      - What would make you split the fleet into two part types?
+related:
+  concepts: [memory-hierarchy]

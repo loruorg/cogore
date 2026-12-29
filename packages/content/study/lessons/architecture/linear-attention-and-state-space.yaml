@@ -1,0 +1,213 @@
+id: linear-attention-and-state-space
+track: architecture
+title: Linear attention and state space models
+minutes: 24
+depth: frontier
+summary: Derive a recurrent attention update, compute how long a gate keeps a signal and choose a mix of recurrent and full attention layers.
+requires: [attention-math, convolution-and-recurrence]
+outcomes:
+  - Calculate a normalized attention output from a fixed-size state.
+  - Compose gated updates and explain when a training scan can run in parallel.
+  - Select a hybrid layer ratio under a memory limit and test recall at long distances.
+sections:
+  - title: Write the past into two sums
+    text: |
+      A causal attention head gives each visible value a weight. Suppose the unnormalized weight for key $k_j$ and query $q_t$ is a nonnegative dot product $\phi(q_t)^\top\phi(k_j)$. The feature map $\phi$ returns $m$ coordinates. Use column vectors and values of width $v$. Start with a zero matrix $S$ of shape $[m,v]$ and a zero vector $z$ of width $m$.
+
+      $$S_t=S_{t-1}+\phi(k_t)v_t^\top,\qquad z_t=z_{t-1}+\phi(k_t).$$
+
+      Read the state after the update to include the current token. The output row is
+
+      $$y_t=\frac{\phi(q_t)^\top S_t}{\phi(q_t)^\top z_t}.$$
+
+      Expand the sum in the numerator. Each value gets exactly the dot product of its key features with the query features. The denominator adds those same dot products. For key features $(1,2)$ and $(2,0)$ with scalar values 4 and 10, the sums are $S=(24,8)^\top$ and $z=(3,2)^\top$. Query features $(1,1)$ give $32/5=6.4$. Direct weights of 3 and 2 give the same answer.
+
+      Even with nonnegative features, the denominator can be zero. For example, a query of $(1,0)$ has zero overlap with keys that all have features $(0,1)$. Define the empty case or use strictly positive features and check for underflow. A denominator floor changes the result for small positive sums. Test it with all values equal to 1. A normalized nonempty row should return 1.
+  - title: Identify what the state loses
+    text: |
+      The update and read take work proportional to $mv$ per token. At fixed widths the sequence cost grows linearly with length. A head with 96 features and 128 value coordinates keeps $96(128+1)=12{,}384$ numbers. At four bytes each the state takes 48.375 KiB per sequence. A conventional head with 128 key and 128 value coordinates at two bytes each reaches that size after about 97 tokens.
+
+      The two sums are exact for this kernel. They cannot reproduce softmax for all inputs. Take $m+1$ queries that can all see the same $m+1$ earlier keys. With $m$ features, their matrix of dot products has rank at most $m$. For scalar queries $i=0,\ldots,m$ and distinct scalar keys $k_j$, the softmax weights before normalization are $(e^{k_j})^i$. The rows are independent. A linear dependence would give a nonzero polynomial of degree at most $m$ with $m+1$ distinct roots. Dividing each row by its sum preserves rank.
+
+      Changing the kernel can change the result even for two keys. Take scaled dot products 2 and $-2$. Squaring gives both entries a weight of 4 before normalization. Softmax gives odds of $e^4$ to 1, about 54.6 to 1.
+
+      Two writes to the same feature direction add together. With identical key features, values 3 and 9 give the same final sums as 5 and 7. A later query cannot distinguish those histories from these sums alone. Earlier layers can encode position or context into the keys. Test recall with repeated keys and changed values as well as unique keys.
+  - title: Control retention with a gate
+    text: |
+      A gated linear recurrence updates one state coordinate across time as $h_t=a_t h_{t-1}+b_t$. A gate sets how much old state passes through. For example, choose $a_t$ with a sigmoid of the current input and let $b_t=(1-a_t)u_t$ for candidate $u_t$. At $a_t=0.8$, state 5 and candidate 15 give $4+3=7$. An independent write gate could add a new signal without reducing the old one.
+
+      Along the direct state path, a write from 50 steps ago retains a factor of $0.98^{50}=0.364$ at constant gate 0.98. At 0.998 the factor is about 0.905. The same product scales the direct backward path for fixed coefficients. For a gap of 1,000 steps with gate 0.998, only $0.998^{1000}\approx 0.135$ remains.
+
+      Gated linear attention can multiply each row of its matrix state by a different retention factor before adding the new outer product. In a normalized version, decay the corresponding entries of $z$ too. Otherwise a constant value of 1 can decay toward zero as old mass remains in the denominator. Other designs omit the denominator and normalize the head output separately.
+  - title: Make a state space model selective
+    text: |
+      A discrete state space model updates a hidden vector and reads it through an output map. One form for an input $x_t$ is
+
+      $$h_t=\bar A_t h_{t-1}+\bar B_t x_t,\qquad y_t=C_t h_t.$$
+
+      A selective model lets the input set the write and read maps and the time step $\Delta_t$. For a continuous decay rate of $-2$, a diagonal transition gives $a_t=\exp(-2\Delta_t)$. For a step of 0.01, the factor is about 0.980. Increasing the step to 1 reduces it to 0.135. Small steps preserve more of a record through filler. A large step can suppress it at a boundary. The same step can also change the write. For example, if $\dot h=-2h+x$ and $x$ stays constant during a step, the write is $(1-a_t)x/2$. With $x=10$ the two steps add about 0.099 and 4.32, respectively.
+
+      With a fixed transition and fixed maps, the coefficient on an input from $j$ steps ago is $C\bar A^j\bar B$. It depends only on the lag. From a zero initial state, a fixed convolution can compute the output. Input-dependent transitions make that contribution depend on the intervening tokens. A scan can still combine two scalar updates in order. Apply $(a_1,b_1)$ first and $(a_2,b_2)$ second to obtain
+
+      $$(a_2a_1,\ a_2b_1+b_2).$$
+
+      The operation is associative in exact arithmetic. If the input rows determine all coefficients in advance, a scan can combine groups in parallel. Compare its outputs with a serial run within a numerical tolerance. If a gate needs the previous hidden state to produce its coefficients, this scan no longer applies directly. At generation time the next sampled input is still unknown.
+    code:
+      lang: python
+      text: |
+        def then(left, right):
+            a, b = left
+            c, d = right
+            return c*a, c*b+d
+
+        first = (0.5, 3)
+        second = (0.25, 1)
+        reset = (0, 7)
+        print(then(first, second), then(second, first))
+        print(then(then(first, second), reset))
+        print(then(first, then(second, reset)))
+      output: |
+        (0.125, 1.75) (0.125, 3.5)
+        (0.0, 7.0)
+        (0.0, 7.0)
+      caption: You can regroup the updates. Reversing them changes the write.
+  - title: Budget the full layers in a hybrid
+    text: |
+      Full attention lets a query return to a particular earlier token. A hybrid can put one full layer after every five recurrent layers. In 36 layers this gives 6 full and 30 recurrent. At 16,384 tokens and 2 KiB per cached token per full layer, the KV payload is 192 MiB. Add 30 MiB if each recurrent layer needs 1 MiB of state. Include any short convolution history in that state.
+
+      With only 128 tokens, a full layer takes 0.25 MiB in the same example. Replacing it with a 1 MiB state increases memory. Each remaining full layer also retains a quadratic prompt cost. Measure prompt and generation time separately. The fixed state limit applies to ongoing generation. Training can save intermediate states for the backward pass.
+
+      Compare, for example, one full layer in six with one in three at equal training compute. Test exact retrieval as you increase both the delay and the number of competing writes. Check two placements at the same ratio. A full layer near the end leaves fewer layers to combine a retrieved record with later evidence. Between independent documents, isolate the attention layers and reset all recurrent states, including convolution history. Test that the next document matches a fresh run.
+worked:
+  problem: |
+    A 30-layer hybrid must fit 400 MiB of state per sequence at 32,768 tokens. Each full layer stores 2 KiB per token. Each recurrent layer keeps 2 MiB in total. Find the largest count of full layers that fits. Compare regular layouts with one full layer in five and one in six.
+  steps:
+    - One full layer needs $32768\times2/1024=64$ MiB.
+    - A fully recurrent stack needs $30\times2=60$ MiB.
+    - Replacing one recurrent layer by a full layer adds $64-2=62$ MiB.
+    - Divide the remaining 340 MiB by 62. The quotient is about 5.48, so at most five full layers fit.
+    - One in five gives six full layers and $60+6\times62=432$ MiB.
+    - One in six gives five full layers and $60+5\times62=370$ MiB.
+  answer: Five full layers fit. The one-in-six layout leaves 30 MiB. The one-in-five layout exceeds the limit by 32 MiB.
+exercise:
+  prompt: |
+    A normalized linear attention layer sees three scalar values, all 1. Each query and key feature is 1. The layer halves S before every write but adds to z without decay. Find the third output, fix the rule and specify a reset test for a packed row.
+  hint: Compute the two sequences of partial sums separately.
+  solution: |
+    S takes values 1, 1.5 and 1.75. The denominator takes values 1, 2 and 3. The third output is $1.75/3=0.5833$. Halve z before each write too. Then the numerator and denominator match and every output is 1.
+
+    Start a second document with value 7 and feature 1. Clear both states before the write. Its first output must be 7. Compare with a separate run after several different first documents. Keeping either old sum can change the result.
+questions:
+  - id: state-size
+    kind: number
+    prompt: A normalized linear attention head has 80 features and values of width 96. How many scalars does it keep for its matrix and normalizer together?
+    answer: 7760
+    tolerance: 0
+    check: 80*(96+1)
+    difficulty: 2
+    why: The outer product needs 7,680 entries. The denominator needs one running sum per feature. Using the value width would add 96 entries.
+  - id: read-sum
+    kind: number
+    prompt: For scalar values a head has S = (8, 15), z = (2, 3) and query features (2, 1). What is its normalized output?
+    answer: 4.42857
+    tolerance: 0.001
+    check: (2*8+15)/(2*2+3)
+    difficulty: 2
+    why: The query gives a numerator of 31 and a denominator of 7. Dividing by the unweighted sum of z misses the query weights.
+  - id: decay
+    kind: number
+    prompt: A scalar state passes through 30 updates with fixed retention 0.95 and no new writes. What fraction of the initial signal remains?
+    answer: 0.21464
+    tolerance: 0.001
+    check: 0.95^30
+    difficulty: 2
+    why: Retention multiplies across steps. Subtracting 0.05 of the initial value each time would assume a fixed absolute loss.
+  - id: scan-order
+    kind: choice
+    prompt: Apply $h\gets 0.5h+4$ and then $h\gets 0.2h+3$. Which single update gives the same state for all starting values?
+    choices: ["$0.1h+5.5$", "$0.7h+7$", "$0.1h+3.8$", "$0.1h+7$"]
+    answer: 2
+    difficulty: 2
+    why: The second gate scales the first write, so the constant is $0.2(4)+3=3.8$. In reverse order it is $0.5(3)+4=5.5$.
+  - id: gate-input
+    kind: choice
+    prompt: A training implementation computes one affine update per position before a parallel prefix scan. Which change breaks that precomputation in general?
+    choices:
+      - Compute a different decay for each channel from the current input
+      - Compute the gate from the previous state of this recurrence
+      - Set the transition to zero at known document boundaries
+      - Compute the write map from the previous layer at this position
+    answer: 1
+    difficulty: 3
+    why: The preceding recurrent state is itself a scan result. Channel-specific gates still permit a scan when their inputs are available in advance.
+  - id: kernel-change
+    kind: choice
+    prompt: A head replaces the exponential of a score by its square. On which pair of scores does the new rule give equal weights while softmax does not?
+    choices: ["-2 and -2", "-1 and 2", "0 and 3", "-3 and 3"]
+    answer: 3
+    difficulty: 2
+    why: Squaring loses the sign. Two scores of minus 2 tie under both rules.
+  - id: short-memory
+    kind: choice
+    prompt: Each full layer caches 4 KiB per token. Its replacement keeps 1 MiB per sequence. A server handles lengths of 128 and 512 tokens. Which choice minimizes state memory for each length if other costs are equal?
+    choices:
+      - Use full attention at 128 and recurrence at 512
+      - Use recurrence at 128 and full attention at 512
+      - Use recurrence at both lengths to cap the state
+      - Use full attention at both lengths to avoid fixed state
+    answer: 0
+    difficulty: 3
+    why: Full attention uses 512 KiB at 128 tokens and 2 MiB at 512. The fixed 1 MiB state saves memory only above 256 tokens.
+  - id: ratio
+    kind: number
+    prompt: In 24 layers use one full layer in every four. Each full layer needs 32 MiB per request and each other layer needs 0.5 MiB. How many MiB does one request need?
+    answer: 201
+    tolerance: 0
+    check: 6*32+18*0.5
+    difficulty: 2
+    why: Six full layers need 192 MiB. The 18 recurrent layers still need 9 MiB.
+cards:
+  - id: two-sums
+    kind: basic
+    front: Which two sums does normalized causal linear attention maintain?
+    back: The sum of key feature and value outer products and the sum of key features.
+  - id: read-order
+    kind: basic
+    front: When must a recurrent attention head read the state to include the current token?
+    back: After writing the current key and value.
+  - id: old-write
+    kind: basic
+    front: What scales an old write along the direct path of a gated linear recurrence?
+    back: The product of the subsequent retention gates.
+  - id: selective
+    kind: basic
+    front: What makes a state space update selective?
+    back: The current input controls quantities such as the time step and the write map.
+  - id: compose
+    kind: basic
+    front: How do you compose affine steps $(a,b)$ then $(c,d)$ in a scan?
+    back: $(ca,cb+d)$.
+  - id: hybrid-cost
+    kind: basic
+    front: What prompt cost remains quadratic in a hybrid with even one full attention layer?
+    back: The full layer's query and key comparisons and weighted value sums.
+  - id: reset
+    kind: basic
+    front: Which histories must a recurrent decoder reset between independent documents?
+    back: All recurrent sums, normalizers and any local convolution history.
+interview:
+  - id: hybrid-mix
+    level: staff
+    prompt: A recurrent decoder fits the target length but confuses old and new values for the same key. You can afford a few full attention layers. How do you select their number and position?
+    strong:
+      - Shows how collisions or decay can erase a distinction in the state.
+      - Computes the extra bytes of replacing a recurrent layer at each target length.
+      - Varies distance, repeated keys and competing writes independently.
+      - Compares placements at fixed ratio and ratios at matched training compute.
+      - Measures prompt cost and decode time separately. Picks the lowest cost layout that meets the recall and memory limits.
+    weak:
+      - Uses the maximum accepted length as a recall score.
+      - Assumes that any mix with recurrent layers has linear prompt cost.
+    followUps:
+      - How would you detect leakage across packed documents?
+      - When can a parallel scan replace a serial training loop?

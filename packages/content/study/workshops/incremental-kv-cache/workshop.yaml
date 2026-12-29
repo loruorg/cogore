@@ -1,0 +1,52 @@
+id: incremental-kv-cache
+title: An incremental KV cache that matches the full pass
+minutes: 50
+level: interview
+summary: Cache keys and values so a small decoder processes each new token once and returns the same logits as a full pass.
+needs: [numpy]
+brief: |
+  You get a small decoder with three attention layers and rotary positions, and a function `full_pass` that computes everything again on each call. Make it incremental: the cache keeps the keys and values of all old tokens, and a pass computes only the new ones.
+
+  The cached passes must give the same logits as the full pass however you split the text. A prompt can come in one part, in blocks of 512 or token by token.
+
+  Three bugs are common: positions that start at 0 again, a mask with the wrong shape, and a length that moves at the wrong time. Do not change the model. It counts the tokens that it reads, and one check uses this number.
+tasks:
+  - title: The store
+    ask: Write `KVCache.__init__` and `write`. Reserve the full capacity at the start. `write` puts new keys and values behind the old ones of a layer and returns all of them. Text that does not fit raises `ValueError`.
+  - title: The cached pass
+    ask: Write `cached_pass` for one or more new tokens. It returns the logits of the new tokens only. Move the length of the cache once, after the last layer.
+  - title: Generate
+    ask: Write `generate` with the largest logit at each step. Read the prompt in one pass and then each new token once. The last new token needs no pass.
+  - title: Go back
+    ask: Write `rollback`. It forgets all positions from a given length on, for example when draft tokens are rejected.
+  - title: The size
+    ask: Write `cache_bytes` for the keys and values of a model.
+hints:
+  - Copy `full_pass` and mark each line that depends on the number of old tokens. There are three.
+  - New tokens have positions that start at the old length. The mask has one row for each new token and one column for each old or new token.
+  - "Use `np.arange(past, past + new)` for the positions, and `np.tril(np.ones((new, past + new)), k=past)` for the mask. With one new token the mask is a row of ones."
+  - Do not clear anything in `rollback`. The length says what is valid, and the next write covers the rest.
+notes: |
+  In a causal model the keys and values of a token depend only on that token and the ones before it. New tokens cannot change them, so you can keep them. The queries of old tokens are not needed again.
+
+  For a prompt of 1,000 tokens and 1,000 new ones, a decoder without a cache reads 1,499,500 tokens. With a cache it reads 1,999, which is 750 times less. Each new token still reads the whole cache from memory. That is why decode is limited by memory bandwidth, and prefill by arithmetic.
+
+  One sequence of $T$ tokens needs $2 \cdot L \cdot H \cdot s \cdot T$ numbers, for $L$ layers and $H$ key-value heads of size $s$. With 32 layers, 8 heads of size 128 and 2 bytes for each number, 8,192 tokens take 1 GiB. If 40 GiB are free after the weights, 40 such sequences fit. This often sets the largest batch.
+
+  What the checks catch:
+  - Positions that start at 0 in each part. One full prefill gives the right result, so the error appears only in later tokens.
+  - A mask with `k=0` for a part in the middle. The new tokens see the start of the text and not themselves.
+  - A length that moves after each layer. With one layer this works, so test with more than one.
+  - A pass for the last token, whose logits nobody reads.
+
+  In float32 the cached and the full pass differ in the last digits, because the arrays have other shapes and the sums run in another order. Two tokens with almost equal logits can then change places. Compare logits with a tolerance, and do not demand equal text over thousands of tokens.
+
+  Follow-up questions for practice
+  - Requests have different lengths. A reserve of the full capacity for each wastes most of the memory. Cut the cache into pages and give each request the pages it needs.
+  - A thousand requests share a system prompt. Share its pages, count the users of each page, and copy a page when one of them wants to write to it.
+  - The cache must be smaller. Share keys between heads, store 8-bit numbers, or keep a window. Measure long-context tasks after each of these.
+extend:
+  - Let two heads of queries share one head of keys and values, and compare the size with `cache_bytes`.
+  - Support rows with different lengths in one batch, with padding on the left.
+  - Keep only the last 256 positions, as a ring. Which positions must the rotation use?
+lessons: [kv-cache-memory, prefill-and-decode, rotary-positions, chunked-prefill, attention-masks]

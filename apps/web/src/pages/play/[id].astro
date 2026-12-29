@@ -1,0 +1,109 @@
+---
+import { catalogForLevel } from "@cogore/content";
+import { playArtwork } from "../../features/play/artwork";
+import Play from "../../features/play/Play";
+import { solutionSettings } from "../../features/play/solution-settings.server";
+import { tutorials } from "../../features/play/tutorials";
+import Root from "../../layouts/Root.astro";
+import { readContent } from "../../lib/content";
+import { corePath, nextOnPath } from "../../lib/core-path";
+import { levelDescription } from "../../lib/metrics";
+import { pageImage } from "../../lib/page-images";
+import { readPathContent } from "../../lib/path-content";
+import { worldName } from "../../lib/worlds";
+
+export function getStaticPaths() {
+  const { core, text } = readContent();
+  const levels = Object.values(core.levels);
+  const pathLevels = readPathContent(core);
+  const all = [...levels.map((level) => level.spec), ...pathLevels.map((item) => item.level.spec)];
+  const chapters = corePath(new Set(all.map((spec) => spec.id)));
+  const coreIds = chapters.flatMap((chapter) => chapter.levels);
+  // The same label the levels page shows: the core path number, else world and number.
+  const whereFor = (id: string, world: string, order: number) =>
+    coreIds.includes(id)
+      ? `Level ${coreIds.indexOf(id) + 1} of ${coreIds.length}`
+      : `${worldName(world)} ${String(order).padStart(2, "0")}`;
+  // Next on the core path for core levels; else the next level in the same world.
+  // The short place for the top bar: "1 / 41" on the core path, else world and number.
+  const positionFor = (id: string, world: string, order: number) =>
+    coreIds.includes(id)
+      ? `${coreIds.indexOf(id) + 1} / ${coreIds.length}`
+      : `${worldName(world)} ${String(order).padStart(2, "0")}`;
+  const nextFor = (id: string, world: string, order: number) =>
+    nextOnPath(chapters, id) ??
+    all
+      .filter((spec) => spec.world === world && spec.order > order)
+      .sort((a, b) => a.order - b.order)[0]?.id ??
+    null;
+  const ordinary = levels.map((level) => {
+    const words = text.levels[level.spec.id];
+    const prices = core.prices[level.spec.priceTable];
+    if (!words || !prices) throw new Error(`Level data is missing: ${level.spec.id}`);
+    const types = new Set(
+      [
+        ...level.spec.given.parts,
+        ...Object.values(level.boards).flatMap((board) => board.parts),
+      ].map((part) => part.type),
+    );
+    const catalog = catalogForLevel(core, level.spec);
+    const controls = solutionSettings(level.spec, catalog);
+    for (const type of [...level.spec.limits.allowedParts, ...controls.suggestedParts])
+      types.add(type);
+    return {
+      params: { id: level.spec.id },
+      props: {
+        level,
+        words,
+        prices,
+        ...controls,
+        catalog: Object.values(catalog.parts).filter((part) => types.has(part.id)),
+        next: nextFor(level.spec.id, level.spec.world, level.spec.order),
+        where: whereFor(level.spec.id, level.spec.world, level.spec.order),
+        position: positionFor(level.spec.id, level.spec.world, level.spec.order),
+      },
+    };
+  });
+  return [
+    ...ordinary,
+    ...pathLevels.map((props) => ({
+      params: { id: props.level.spec.id },
+      props: {
+        ...props,
+        next: nextFor(props.level.spec.id, props.level.spec.world, props.level.spec.order),
+        where: whereFor(props.level.spec.id, props.level.spec.world, props.level.spec.order),
+        position: positionFor(props.level.spec.id, props.level.spec.world, props.level.spec.order),
+      },
+    })),
+  ];
+}
+const props = Astro.props;
+// The play screen is noindex, follow with its own canonical (never pair noindex
+// with a canonical to another page). The indexed page of a level is /l/{id}.
+// The board picture for the first paint and for JavaScript off (EXP-16). Answer puzzles
+// show their question instead of a board.
+const art = playArtwork(props.level, props.catalog, props.prices);
+// A guided level shows its coach card in the first paint. When this device already finished
+// the guide, a small script hides that card before the first paint.
+const tutorialId = tutorials[props.level.spec.id] ? props.level.spec.id : null;
+---
+<Root title={Astro.props.words.title} description={levelDescription(Astro.props.words.title, Astro.props.words.brief)} canonicalPath={`/play/${Astro.props.level.spec.id}`} indexPolicy="noindex" image={pageImage("home")}><main id="main">{tutorialId && <script is:inline define:vars={{ tutorialId }}>
+  try {
+    if (localStorage.getItem("cogore.tutorial." + tutorialId) === "done")
+      document.documentElement.setAttribute("data-tutorial-done", "");
+  } catch {}
+  const queue = (event) => {
+    const tray = document.querySelector(".game[data-static] .tray-part");
+    if (!tray) {
+      document.removeEventListener("click", queue);
+      document.removeEventListener("keydown", queue);
+      return;
+    }
+    if (event.type === "keydown") {
+      if (event.code !== "Digit1" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat) return;
+    } else if (!tray.contains(event.target)) return;
+    document.documentElement.setAttribute("data-place-cache", "");
+  };
+  document.addEventListener("click", queue);
+  document.addEventListener("keydown", queue);
+</script>}<Play client:load {...Astro.props}>{art && <Fragment set:html={art} />}</Play></main></Root>

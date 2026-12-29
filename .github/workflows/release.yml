@@ -1,0 +1,224 @@
+name: Release
+# Release record (docs/release.md, docs/deploy.md). Production deploys do not run here:
+# deploy.yml deploys each push to main.
+#   tag v*: version check -> prod image (GHCR, SBOM, provenance). No deploy.
+#   by hand with deploy on: also the staging image, then staging and production deploys
+#   of an image stack (docker-compose.prod.yml) with smoke tests and a manual approval
+#   (GitHub environment "production"). tools/release-deploy.mjs refuses the service of deploy.yml.
+# Secrets live in the GitHub environments, never in this repository.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      allow_partial_content:
+        description: Ship the partial development content pack to production
+        type: boolean
+        default: false
+      deploy:
+        description: Deploy the images to an image stack (staging, then production)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  # Telemetry stays off.
+  WRANGLER_SEND_METRICS: 'false'
+  WRANGLER_VERSION: ${{ vars.WRANGLER_VERSION || '4.42.0' }}
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag, manifests and changelog agree
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          grep -Eq "^version = \"$version\"" Cargo.toml || { echo "::error::Cargo.toml is not $version"; exit 1; }
+          if [ "$REF_TYPE" = tag ]; then
+            [ "$REF_NAME" = "v$version" ] || { echo "::error::Tag $REF_NAME is not v$version"; exit 1; }
+            grep -Eq "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no $version section"; exit 1; }
+          fi
+      - run: node tools/workflow-check.mjs
+
+  build-staging:
+    needs: version
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      target: staging
+
+  build-prod:
+    needs: version
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      target: prod
+      allow_partial_content: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_partial_content }}
+
+  staging:
+    needs: build-staging
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: staging
+      url: https://staging.cogore.com
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build-staging.outputs.image }}
+      DIGEST: ${{ needs.build-staging.outputs.digest }}
+      SITE_URL: https://staging.cogore.com
+      API_URL: https://staging-api.cogore.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      # The API sends mail through this Worker, so the Worker goes first. The Worker secret
+      # stays in Cloudflare (docs/deploy.md, "Email"); a deploy does not change it.
+      - name: Deploy the email Worker (Cloudflare Workers, staging)
+        if: vars.COGORE_DEPLOY_API != 'off' && vars.COGORE_DEPLOY_EMAIL != 'off'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy --config infra/cloudflare/email/wrangler.jsonc \
+            --env staging
+      - name: Deploy the API stack (Dokploy)
+        if: vars.COGORE_DEPLOY_API != 'off'
+        env:
+          DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
+          DOKPLOY_COMPOSE_ID: ${{ vars.DOKPLOY_COMPOSE_ID }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          COGORE_IMAGE_REPOSITORY: ${{ needs.build-staging.outputs.image }}
+          COGORE_IMAGE_SHA256: ${{ needs.build-staging.outputs.digest }}
+        run: node tools/release-deploy.mjs
+      - name: API smoke test
+        if: vars.COGORE_DEPLOY_API != 'off'
+        run: node tools/release-smoke.mjs api --api "$API_URL" --revision "$GITHUB_SHA" --wait 900
+      - name: Site files from the release image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          container="$(docker create "$IMAGE@sha256:$DIGEST")"
+          docker cp "$container:/app/web" "$RUNNER_TEMP/site"
+          docker rm "$container"
+          node tools/release-check.mjs --dist "$RUNNER_TEMP/site" --allow-partial-content
+      - name: Deploy the site (Cloudflare Workers, staging)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_API: ${{ vars.COGORE_DEPLOY_API }}
+        run: |
+          # A static-only release: the Worker sends no path to the API.
+          api=()
+          if [ "$DEPLOY_API" = off ]; then api=(--var API_ORIGIN:off); fi
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy --config infra/cloudflare/wrangler.jsonc \
+            --env staging --assets "$RUNNER_TEMP/site" "${api[@]}"
+      - name: Site smoke test
+        run: node tools/release-smoke.mjs site --site "$SITE_URL" --api "$API_URL" --revision "$GITHUB_SHA" --wait 300
+
+  production:
+    needs: [staging, build-prod]
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Required reviewers on this environment give the manual approval.
+    environment:
+      name: production
+      url: https://cogore.com
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build-prod.outputs.image }}
+      DIGEST: ${{ needs.build-prod.outputs.digest }}
+      SITE_URL: https://cogore.com
+      API_URL: https://api.cogore.com
+      ALLOW_PARTIAL: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_partial_content }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - name: Site files from the release image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          container="$(docker create "$IMAGE@sha256:$DIGEST")"
+          docker cp "$container:/app/web" "$RUNNER_TEMP/site"
+          docker rm "$container"
+          if [ "$ALLOW_PARTIAL" = true ]; then
+            node tools/release-check.mjs --dist "$RUNNER_TEMP/site" --allow-partial-content
+          else
+            node tools/release-check.mjs --dist "$RUNNER_TEMP/site"
+          fi
+      # The API sends mail through this Worker, so the Worker goes first. The Worker secret
+      # stays in Cloudflare (docs/deploy.md, "Email"); a deploy does not change it.
+      - name: Deploy the email Worker (Cloudflare Workers, production)
+        if: vars.COGORE_DEPLOY_API != 'off' && vars.COGORE_DEPLOY_EMAIL != 'off'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy --config infra/cloudflare/email/wrangler.jsonc \
+            --env production
+      # The API goes first: migrations are expand-only, so the old site keeps working.
+      - name: Deploy the API stack (Dokploy)
+        if: vars.COGORE_DEPLOY_API != 'off'
+        env:
+          DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
+          DOKPLOY_COMPOSE_ID: ${{ vars.DOKPLOY_COMPOSE_ID }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          COGORE_IMAGE_REPOSITORY: ${{ needs.build-prod.outputs.image }}
+          COGORE_IMAGE_SHA256: ${{ needs.build-prod.outputs.digest }}
+        run: node tools/release-deploy.mjs
+      - name: API smoke test
+        if: vars.COGORE_DEPLOY_API != 'off'
+        run: node tools/release-smoke.mjs api --api "$API_URL" --revision "$GITHUB_SHA" --wait 900
+      - name: Deploy the site (Cloudflare Workers, production)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_API: ${{ vars.COGORE_DEPLOY_API }}
+        run: |
+          # A static-only release: the Worker sends no path to the API.
+          api=()
+          if [ "$DEPLOY_API" = off ]; then api=(--var API_ORIGIN:off); fi
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy --config infra/cloudflare/wrangler.jsonc \
+            --env production --assets "$RUNNER_TEMP/site" "${api[@]}"
+      - name: Site smoke test
+        run: node tools/release-smoke.mjs site --site "$SITE_URL" --api "$API_URL" --revision "$GITHUB_SHA" --wait 300
+      - name: Release summary
+        run: |
+          {
+            echo "### Production release"
+            echo ""
+            echo "- revision: \`$GITHUB_SHA\`"
+            echo "- image: \`$IMAGE@sha256:$DIGEST\`"
+            echo "- rollback: docs/runbooks/rollback.md"
+          } >> "$GITHUB_STEP_SUMMARY"

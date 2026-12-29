@@ -1,0 +1,206 @@
+id: payment-ledger-migration
+title: Move a payment ledger without losing a transfer
+area: infrastructure
+kind: design
+minutes: 60
+summary: Replace a balance store with a journal of transfers, reconcile a live copy and define the last safe point to switch back.
+prompt: |
+  Our payment service stores account balances and a history of transfers. We want a new ledger that can explain every balance. The service runs all day. Design the migration. Tell me what you would do if one cent is missing during the switch.
+clarify:
+  - ask: What moves money? Can we limit the scope to one kind of transaction?
+    answer: One transfer moves a positive integer number of cents between two accounts in the same currency. No overdrafts. The transfer, both balance changes and the request result already commit together. Refunds are new transfers linked to the original. Their sum cannot exceed its amount. Payment calls belong to another service.
+  - ask: Can the same transfer cross the unit we move?
+    answer: We have 100 independent merchant groups. An account belongs to one group. Transfers never cross groups. We can route one whole group at a time. Start with a group that has 2 percent of data and 4 percent of peak traffic.
+  - ask: How much history exists and what anchors the balances?
+    answer: There are 6 billion committed transfers at 400 bytes each in the copy stream. We have an audited opening balance per account at the start of that history. Account creation and opening entries are available. Budget history separately from these smaller records.
+  - ask: What is the live rate and retry window?
+    answer: Peak is 12,000 transfers/s across all groups. Use 600 bytes of log per transfer, including the average cost of account and refusal records. A client can retry an operation for 7 days. The old store keeps keys, inputs and outcomes, including refusals, for that period. A server-issued key has a fixed expiry.
+  - ask: What does the source support for a consistent copy?
+    answer: A snapshot with a matching commit position, a stream of committed transactions in order per group and a fence that drains active writes. The log retains 8 hours. The old service can reject writes by group and generation inside the transaction.
+  - ask: How fast can we copy and replay without hurting the existing service?
+    answer: Across all groups copy at 160 MB/s of source history, then replay at 30,000 transfer changes/s. For a fenced pilot group alone replay can sustain 2,000/s at the same mix. Assume constant peak load for estimates. The rates include the related balance and key work.
+  - ask: What limits apply during the move and after a return?
+    answer: No acknowledged transfer may disappear or post twice. Normal commit p99 must stay below 250 ms. We can pause writes to one group for 3 s, including 1.2 s for fencing, final checks and routing. Keep a tested way back for 48 hours.
+  - ask: What storage and transfer costs should we use?
+    answer: Budget 160 bytes per new posting including its share of indexes. Store two postings per transfer in three copies. Use USD 0.15 per GB-month per copy and USD 0.02 per decimal GB for moving source data and changes.
+plan:
+  - phase: Accounting contract
+    minutes: 8
+    aim: Define what a balance means, what can repeat and what cannot.
+    cue: "What does the balance include? Which operations can we safely repeat?"
+  - phase: Copy budget
+    minutes: 9
+    aim: Size history, live growth, storage and the retention margin.
+    cue: "Can we copy the history and still keep up with new transfers? Check the storage budget."
+  - phase: Writers and readers
+    minutes: 11
+    aim: Define transaction boundaries, ordering and compatibility during the move.
+    cue: "Who owns a transfer during the move? Where does the transaction end?"
+  - phase: Reconciliation
+    minutes: 12
+    aim: Find a missing cent and a duplicated transfer that totals cannot reveal.
+    cue: "Say we lost a cent and counted a transfer twice. Could the totals still look right?"
+  - phase: Pilot and return
+    minutes: 12
+    aim: Fence the group, change ownership and test reverse replay.
+    cue: "Move one group for me. How would you hand it back if the pilot fails?"
+  - phase: Changes
+    minutes: 8
+    aim: Rework the migration when a premise fails.
+    cue: "Which assumption could force you to stop the migration?"
+numbers:
+  - label: Source history
+    value: 2400
+    unit: GB
+    check: 6e9 * 400 / 1e9
+  - label: Source copy time
+    value: 15000
+    unit: s
+    check: 6e9 * 400 / 160e6
+  - label: Changes accumulated before replay
+    value: 180000000
+    unit: transfers
+    check: 6e9 * 400 / 160e6 * 12000
+  - label: Peak backlog in the source log before replay
+    value: 108
+    unit: GB
+    check: 15000 * 12000 * 600 / 1e9
+  - label: Time to catch up while peak traffic continues
+    value: 10000
+    unit: s
+    check: 180e6 / (30000 - 12000)
+  - label: Total initial copy and catch-up duration
+    value: 6.9444
+    unit: hours
+    check: (15000 + 180e6 / (30000 - 12000)) / 3600
+  - label: Three copies of the historical postings
+    value: 5760
+    unit: GB
+    check: 6e9 * 2 * 160 * 3 / 1e9
+  - label: Monthly price of historical postings only
+    value: 864
+    unit: USD
+    check: 6e9 * 2 * 160 * 3 / 1e9 * 0.15
+  - label: Initial history and change transfer bill through catch-up
+    value: 51.6
+    unit: USD
+    check: (2400 + (15000 + 10000) * 12000 * 600 / 1e9) * 0.02
+  - label: Pilot copy time at the full rate
+    value: 300
+    unit: s
+    check: 6e9 * 0.02 * 400 / 160e6
+  - label: Pilot peak rate
+    value: 480
+    unit: transfers/s
+    check: 12000 * 0.04
+  - label: Maximum pilot backlog at the completed fence without margin
+    value: 3600
+    unit: changes
+    check: (3 - 1.2) * 2000
+walkthrough:
+  - title: Define the records that have to agree
+    text: |
+      I would move one merchant group as a unit. Both accounts of every transfer then share one writer and one transaction. If an account belongs to two groups, I stop and correct that boundary before copying. I confirm that refunds, manual corrections, account creation and the retry endpoint all use the same owner check. A forgotten repair job can write after the switch.
+
+      I give each transfer its original ID, group, currency, amount, source and destination. A posted transfer has exactly two entries. For a move of 725 cents from A to B they are minus 725 on A and plus 725 on B. The unique key for a posting is the group, original transfer ID and side. Both postings share one transfer ID. I require different accounts, the same currency, positive amounts and matching absolute values. I link corrections to the original transfer. I lock its remaining refundable amount before posting a refund. Two distinct request keys cannot be allowed to refund the same 725 cents twice. I never edit the two original entries to hide a mismatch.
+
+      For each account and currency the opening balance plus all signed changes must equal the current balance. The opening state has an audit reference and a defined first log position. If the target needs a balanced opening journal, I use identified opening entries against an explicit opening account per group and currency. I check those amounts separately. The regular transfer totals alone cannot tell me how much money was present before the first transfer.
+
+      A debit of 725 and a credit of 725 sum to zero even if I send the credit to the wrong person. I need equality by transfer and by account. The total per currency is a third check. I never combine unlike currencies to get a zero.
+  - title: Keep one decision for each transfer
+    text: |
+      Consider a transfer of 725 cents from an account with 900 cents. At 0 ms the old service commits it. At 2 ms the worker stops before writing the second store. If the new store starts taking writes at 50 ms, a second transfer of 725 cents to another account can succeed there. Each store shows 175 cents left. Together they have promised 1,450 cents from a balance of 900.
+
+      In the new service a transaction checks the active group generation and claims the pair of caller ID and operation key within that group. On a duplicate I compare both accounts, currency, amount, action and original transfer reference. Changed inputs fail. A matching retry returns the original transfer ID or the original refusal. I preserve the expiry and reject expired keys before checking for a new transfer. If a client loses the response at the switch, the result must move with the money.
+
+      For a refund, I lock the original transfer first and check the remaining amount. I then lock the two balance records in sorted account order. I check the debit against the current available balance under the lock. A failure stores a stable refusal with the key and no postings. Success commits the pair, balance updates, any reduction in the refundable amount and the request result together. I verify that no other path can insert one side by itself. The service returns success after the required copies commit. A serialization abort permits a bounded retry of this whole transaction.
+
+      During the copy, both old and new clients submit through the current owner. I keep the old API response shape and currency rules. The other store receives committed facts through the change stream. It does not reauthorize a payment or run today's balance check against a historical transfer. I disable external publication from the copy path. I keep the old relay responsible for events through the final source position until all have durable receipts. The new relay starts with the first native target commit. Each downstream consumer filters repeats by the original transfer ID and action.
+  - title: Size the move before it starts
+    text: |
+      The full history is 2,400 GB. At 160 MB/s the first pass takes 15,000 s, or 4 hours 10 minutes. The source adds 180 million transfers in that time, about 108 GB of changes. Replay can use 30,000 - 12,000 = 18,000 changes/s for the backlog. It takes another 10,000 s. The combined estimate is 6 hours 56 minutes 40 seconds before detailed checks.
+
+      The log retains 8 hours. At the end of the copy the oldest needed change is 4 hours 10 minutes old. If replay stalls at its first position I have at most 3 hours 50 minutes before it expires. Once replay progresses, I measure the age of the oldest unapplied commit per group. Comparing total project duration with 8 hours is misleading. A single stuck group can lose its start even when the fleet catches up.
+
+      Three copies of the historical posting pairs need 5,760 GB or USD 864 per month for history. Live work adds another 300 million transfers through catch-up. At 960 bytes per transfer across copies, those add 288 GB. The transfer bill for 2,400 GB of history plus 180 GB of log traffic is USD 51.60. I budget separately for balances, key results, reverse changes and the old service during the return period.
+
+      I would start with the pilot. The fleet estimate assumes one continuous copy. Separate pilots, checks and halts add time. The pilot has 120 million transfers or 48 GB. At the full rate it takes 300 s. It receives 480 transfers/s, so it builds a backlog of 144,000 changes. I measure its live replay rate separately. The stated 2,000/s applies after fencing. I do not promise a live catch-up time from a test with the source stopped.
+  - title: Find the missing cent before admitting a writer
+    text: |
+      I take a snapshot with a matching commit position for the group. I retain every later transaction and copy the history in restartable ranges. Each range has its key bounds, count and checksum over a canonical row format. I import each posting pair together. I compare contents on a repeated ID and stop on a conflict. I build balances from the audited opening and the imported pairs. The snapshot balance is a comparison target. I do not load it as an opening balance and then add all the history again.
+
+      After the snapshot is complete I apply changes in source commit order. The event includes the original transaction ID. I lock the replay cursor and require the next source position. A unique claim, both entries, the balance changes, the request result and progress commit together. A repeat must match its stored contents. I reject gaps even if a later change balances. At 0 ms a worker applies transfer T19. At 8 ms the target commits it and at 9 ms the worker stops before acknowledging the stream. A replacement receives T19 at 50 ms. It finds the completed transaction and acknowledges it without adding another pair. I follow commit order for refusals, account changes and key expiry records too. They can matter even without postings.
+
+      I compare a source snapshot at position P with the target stopped exactly at P. I check for missing or extra IDs on either side. I compare accounts, amounts, currencies, refund links and remaining refundable amounts. For every live key I also compare the caller, input, result and expiry at the same cutoff. Then I independently sum the signed postings from the audited opening for each account. I compare that result with both balance stores. I check that a transfer has two sides and that no committed source ID appears twice under different target IDs.
+
+      If A is short by one cent, I block the switch for that group. I check whether the snapshots cover the same position and currency. I narrow the difference to the first unequal range and inspect the original records. A sign error, an omitted opening adjustment and a stale read require different repairs. I fix the import or rebuild from a verified point and rerun the checks. I do not add a balancing cent. I save the verified position and compare later changes as they arrive. If a range check could exceed log retention, I spool changes durably before that check.
+  - title: Spend the three seconds once
+    text: |
+      During normal operation I mirror a sample of balance reads without exposing the target result. I compare at matching versions. I run full range checks before the short pause and maintain incremental checks on the remaining changes. I include rejected requests and simulate a client retry with a key issued six days earlier. The slowest final check must fit the pause in a rehearsal.
+
+      The fence, verification and routing take 1.2 s. That leaves 1.8 s at 2,000 changes/s or 3,600 changes. I would start with a much smaller gap. Suppose the drain uses 1 s of that 1.2 s. A gap of 1,500 changes can grow by 480 to 1,980 during the drain. Replay then takes 0.99 s. With the other stages that is 2.19 s. I check the actual final position since arrivals can burst.
+
+      I stop new submissions for the group. Normal writes hold a shared lock on the ownership row until commit. The fence takes that lock exclusively and changes the generation to reject stale writes. I drain earlier commits and mark F. The target must have a complete prefix through F and equal normalized data. I fence the forward importer at F so a late worker cannot change live balances. I start reverse capture from that state. I grant the target a fresh generation on a shared, strongly consistent ownership record only after proof of the old fence. Then I route reads and writes to it. A stale request to the old owner fails the generation check and can repeat with the same key.
+
+      If the pause is running out before the grant, I cancel the pending transfer of ownership with a conditional update on the same record used for the grant. I reopen the old writer under a new generation only if cancellation wins. If the grant result itself is unknown I stop and resolve it. One missed pause target costs availability. Two active ledgers can cost money.
+  - title: Return after real writes
+    text: |
+      For 48 hours I limit the new writer to transfers the old format can represent. I apply its changes to the fenced old store through a dedicated path. Each replay transaction checks the migration ID and generation. I close that path before the old store takes live writes. I preserve original IDs, refusals and results. Replicated writes cannot emit fresh payment commands or loop back as new transfers. I measure reverse lag and check the return time at peak. A copy that never catches up does not meet the return contract.
+
+      I run a test transfer between designated pilot accounts, lose its reply, then fence the new writer and drain it to a final position. I verify the old store through that position. I start forward capture again before granting the old store a fresh generation. Then I repeat the request there. I require one transfer, the original pair of postings on the new ledger and the same result on the old service. I repeat with insufficient funds and with a refund. I compare the downstream record of external actions as well as the ledger.
+
+      I expand by group only after a successful return rehearsal, no accounting differences and normal p99 below 250 ms. I stop expansion if the oldest unapplied change reaches 6 hours or reverse replication falls behind. At 6 hours I have 2 hours to save the remaining log or resume replay. A full copy needs more than 4 hours. I cannot count on it to preserve the return window. After the return window I retain the audit evidence and the required history. I retire the old write route only after deployed clients and repair tools use the new one.
+turns:
+  - ask: Replay slows to 10,000 transfers/s under peak load. Can a longer retention period save the plan?
+    answer: |
+      The backlog grows by 2,000 changes/s during replay. Another hour adds 7.2 million transfers or 4.32 GB of log data. More retention buys time. I must raise sustained apply capacity, reduce arrival rate or move smaller independent groups with enough capacity per group. I retest under live load before I schedule another fence.
+  - ask: Total money matches in each currency. Two accounts differ by 100 cents in opposite directions. Should the pilot continue?
+    answer: |
+      I stop that group's switch. A missing transfer, a duplicated transfer or a credit to the wrong account can conserve the total. I compare both accounts at the same prefix, check the first differing transfer and its request key, then inspect the posting sides. I also check that account IDs are scoped by group. I repeat the full comparison after repair because a mapping defect can affect other accounts.
+  - ask: The team adds transfers between groups halfway through the move.
+    answer: |
+      The ownership boundary no longer contains both accounts. I would defer that feature or move the connected groups under one writer before enabling it. If the product must separate them, I need a new contract for funds in transit, durable reservations and recovery of a partial transfer, or a transaction spanning both owners. I cannot use the previous per-group return test to certify that design.
+  - ask: The new writer accepted 8,000 transfers after the switch. Reverse replay handled 6,000. Its fenced rate is 800/s. Can we return within the same 3 s pause if other work still takes 1.2 s?
+    answer: |
+      The gap is 2,000 changes. At 800/s replay needs 2.5 s, so the pause would take 3.7 s. The final gap can be at most 1,440 changes. If the drain adds 480, I need fewer than 960 before fencing to keep a margin. If the new writer is unsafe, I stop writes at once and accept a longer outage while I verify the records. I cannot drop the last 560 changes to meet the time limit.
+  - ask: A buyer repeats a six-day-old refusal after a deposit. Should the transfer now succeed?
+    answer: |
+      The same operation key returns the recorded refusal throughout the seven-day contract. A fresh transfer with a new key can use the deposit. I check that refusal records without postings reached the new store and that the move preserved their original expiry. A balance comparison cannot catch this error.
+rubric:
+  - id: accounting
+    criterion: Defines the unit of correctness
+    weight: 0.25
+    weak: Compares global totals or row counts alone.
+    senior: Stores paired integer entries and verifies each account from its opening balance.
+    staff: Catches a balanced transfer to the wrong account. Tests two refund keys against one debit and preserves refusals with their original expiry.
+  - id: capacity
+    criterion: Checks whether replay can finish
+    weight: 0.15
+    weak: Divides history by copy speed and stops.
+    senior: Computes peak backlog, net replay rate and transfer cost.
+    staff: Monitors the oldest unapplied position by group, distinguishes live from fenced throughput and sets a stop condition.
+  - id: ownership
+    criterion: Keeps one writer and one result per transfer
+    weight: 0.2
+    weak: Lets the client write to two stores.
+    senior: Uses a consistent snapshot, replay and a generation check.
+    staff: Fences old writers and replay workers. Resolves a lost ownership reply at the shared record and assigns each external event to exactly one live relay.
+  - id: proof
+    criterion: Diagnoses a one-cent discrepancy
+    weight: 0.2
+    weak: Rounds the error or adds an unexplained adjustment.
+    senior: Stops the move and compares records at the same position.
+    staff: Narrows the first unequal range, rebuilds the affected state and verifies the tail within the measured pause.
+  - id: return
+    criterion: Proves a return after writes
+    weight: 0.2
+    weak: Redirects traffic to the old snapshot.
+    senior: Maintains reverse replication and drains it before returning.
+    staff: Bounds the final gap including the drain. Tests a committed transfer and a refusal across the full return, with the original retry keys.
+pitfalls:
+  - Loading current balances as opening balances and then replaying all previous transfers.
+  - Accepting balanced totals as evidence that the right accounts received money.
+  - Omitting refused requests from a copy because they have no posting rows.
+  - Running payment calls during a replay of recorded transfers.
+  - Starting reverse capture after the first new transfer commits.
+lessons: [move-a-live-partition, reserve-stock-under-retries, consistency-across-services, replication-and-reads, objectives-and-alarms]

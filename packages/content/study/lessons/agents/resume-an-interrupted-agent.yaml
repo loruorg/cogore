@@ -1,0 +1,183 @@
+id: resume-an-interrupted-agent
+track: agents
+title: "Resume an interrupted agent"
+minutes: 21
+depth: advanced
+summary: "Restore a pending approval after a restart and stop an old decision from authorizing a changed plan."
+requires: [planning-loops, tool-calling]
+outcomes:
+  - "Rebuild a pending request from a saved revision."
+  - "Reject a late approval when the target or the terms have changed."
+  - "Recover a tool result without repeating the effect."
+sections:
+  - title: "What the operator approved"
+    text: |
+      An operator opens a request on a phone. The agent proposes moving 12 crates from store A to store B. While the operator reads the request, a planner learns that B has space for only 8 crates. It proposes sending the other 4 to C. The original approval arrives after the planner has saved the change.
+
+      Both plans move 12 crates from A. The difference matters to the driver. Approval of the first route gives no permission to unload at C. A copy of the word "approved" in the chat history cannot tell the dispatcher which plan the operator saw.
+
+      Give the transfer a stable request ID. Give each proposal a revision. Store the exact stops and quantities for revision 6 before you ask for approval. The split route becomes revision 7. Show the operator the saved terms for one revision. The reply identifies that revision and the pending decision.
+
+      Keep the permission to prepare a proposal separate from permission to dispatch a truck. A planner that can suggest a third stop need never have the right to send a driver there.
+  - title: "Save a point the worker can return to"
+    text: |
+      A checkpoint records enough state to continue after the process loses its memory. For request 81 it might say that branch B is waiting for decision 53 on revision 6. The stock lookup is complete. The truck reservation has not started. One of the 3 allowed route searches remains. Record which searches have spent the other 2 slots.
+
+      Save the waiting state and the request to notify the operator in one transaction. A separate sender can then deliver the notice. Use the decision ID to recognize repeat deliveries. If the process stops after the save and before delivery, the next sender still has work to do. If it stops after delivery, the operator may see the notice twice. Both copies must refer to the same decision.
+
+      On restart, load the request within the operator's workspace and validate the checkpoint for this step. A waiting step needs an immutable plan revision and a pending decision. A completed step needs a result. A missing branch ID is a reason to stop and repair the record. Loading the latest branch can give a reply to the wrong plan.
+
+      Rebuild the view from the saved terms. Calling the planner again can change a route even when the input text is identical.
+  - title: "Accept a decision once"
+    text: |
+      In a restart test, two workers receive approval 53 at the same time. Both read revision 6 as current. A separate read followed by an unconditional update lets both workers schedule a dispatch.
+
+      Make the state change conditional. In one transaction, require that the request still points to this branch and revision, that decision 53 remains open and that the caller can approve it. Check the expiry against the service clock. Consume the decision and create one pending dispatch with a unique operation ID. Only one transaction can change the open decision. A duplicate reply reads the stored outcome.
+
+      A plan edit must compete for the same state. If revision 7 wins, close the old decision and show the operator the new route. If the approval wins, freeze revision 6 for dispatch. Handle a later change as a separate cancellation or amendment. Overwriting the route under a queued dispatch changes the terms after approval.
+
+      At the point of action, enforce current authority and the resource conditions. The store may have filled since review. Have the service reserve the required space conditionally. If it refuses, stop. A smaller delivery needs a new decision under this rule.
+  - title: "Recover a missing result"
+    text: |
+      The dispatch service accepts operation 92 and creates trip 405. Its reply never reaches the worker. The checkpoint still shows a pending dispatch. An empty result field also describes a crash before the first send. The worker cannot distinguish these cases from local state alone.
+
+      Ask the service for the outcome of operation 92. If it reports trip 405, save that trip against the original dispatch and continue. If it allows safe retries, send the same operation ID with exactly the same terms. The service must recognize concurrent copies and return the original trip for a repeat. A fresh ID could create another trip.
+
+      Suppose the service retains operation IDs for 24 hours. A worker resumes after 30 hours. An empty lookup can now mean that the record expired. Check the permanent trip register or have an operator resolve the transfer. Do not issue a new trip while the first one remains possible.
+
+      A search limit cannot settle an uncertain write. If the last permitted lookup fails, mark the operation unresolved and send it for review.
+  - title: "Test each place a crash can occur"
+    text: |
+      Start with 2 parallel checks, one for space at B and one for stock at A. Save the stock result and stop the worker. Restart with the space reply first and then a duplicate stock reply. Match each result to its call ID. Require exactly one pending decision after both checks pass.
+
+      Repeat with a new route while the old notice is in flight. Submit the old approval twice. Expect zero dispatches for either route until the operator approves the current revision. On a fresh run deliver a valid approval twice, lose the first dispatch reply and restart. Expect one trip in the service and one matching result in the checkpoint.
+
+      Check the remaining budget too. If the worker already made 2 of 3 searches, the next process may start only one more. Reserve the attempt in durable state before it leaves the process. A crash before the send may spend a slot without a search. That loss is the price of a strict upper limit when you cannot prove whether the send occurred.
+worked:
+  problem: "A queue has 60 distinct approvals. Nine refer to replaced plans. Six others expired. All remaining approvals are valid and select a single trip each. Four valid messages arrive twice. For 3 valid approvals, the service already has a trip but the worker lost the reply. How many new trips are needed?"
+  steps:
+    - "Remove the 9 stale and 6 expired decisions. That leaves 45 valid approvals."
+    - "The 4 extra deliveries refer to decisions already counted. They add no trips."
+    - "Match the 3 existing trips by operation ID. Subtract them from 45."
+  answer: "Create 42 new trips. The final register must show 45 trips for the valid decisions."
+exercise:
+  prompt: "After a restart the worker loads request 81, revision 9, for 6 crates. A delayed approval names revision 8, also for 6 crates. Revision 8 used a different destination. The checkpoint has no dispatch result, but a send for revision 8 may have left the worker. What can the worker do?"
+  hint: "Separate the authority for a future trip from the evidence of an earlier trip."
+  solution: |
+    The reply approves revision 8. It cannot authorize revision 9. Recover the operation ID for the possible earlier send and check the trip register. Hold dispatch until the service resolves that operation. If a trip exists, arrange a cancellation or an amendment under the applicable rule. If no trip can still appear, ask for approval of revision 9. Check how the system allowed an edit during a possible dispatch.
+questions:
+  - id: branch
+    kind: choice
+    prompt: "A reply names decision 12 for revision 3. Revision 4 has replaced it with the same quantity and a new destination. The operator approved only revision 3. What may the worker dispatch from this reply?"
+    choices:
+      - "The new route with the approved quantity"
+      - "The old route from the archived decision"
+      - "Neither route while revision 4 is current"
+    answer: 2
+    difficulty: 3
+    why: "Revision 3 is no longer current. Revision 4 has different terms. A matching total cannot authorize a new stop."
+  - id: remaining
+    kind: number
+    prompt: "A worker may start 6 searches per request. It saved 4 attempts, including one whose reply is missing. How many more searches may it start under a strict cap?"
+    figure:
+      kind: blocks
+      max: 10
+      step: 1
+    answer: 2
+    unit: "searches"
+    tolerance: 0
+    check: "6-4"
+    difficulty: 2
+    why: "The missing reply does not rule out a send. Counting only completed searches could permit a seventh call."
+  - id: race
+    kind: choice
+    prompt: "Two workers read the same open approval before either schedules work. Which operation prevents two dispatch records?"
+    choices:
+      - "Consume the open decision and queue its dispatch atomically"
+      - "Read the latest decision again on both workers immediately before sending"
+      - "Record the first successful trip after both workers finish their calls"
+    answer: 0
+    difficulty: 3
+    why: "Only one worker can consume the open decision. A second read can still occur before either worker writes."
+  - id: trips
+    kind: number
+    prompt: "A worker gets 32 messages. Five are extra deliveries. Of the distinct decisions, 4 expired. The rest each authorize one trip. Seven of these trips already exist. How many new trips remain?"
+    figure:
+      kind: blocks
+      max: 32
+      step: 1
+    answer: 16
+    unit: "trips"
+    tolerance: 0
+    check: "32-5-4-7"
+    difficulty: 2
+    why: "There are 27 distinct decisions and 23 valid ones. Save the 7 existing results and create the other 16 trips."
+  - id: expiry
+    kind: choice
+    prompt: "The service remembers operation IDs for 12 hours. After 16 hours a lookup returns no record. The service has finished all pending work. Where can you verify whether the trip exists?"
+    choices:
+      - "Retry under the original operation ID"
+      - "Check the permanent trip register"
+      - "Create a fresh ID for the same route"
+    answer: 1
+    difficulty: 3
+    why: "The service may have forgotten the old ID. Reuse no longer guarantees that the first trip will suppress another one."
+  - id: checkpoint
+    kind: choice
+    prompt: "A worker has two branches for one request. A saved waiting step lost its branch ID. What should the restart do before it can apply an approval?"
+    choices:
+      - "Select the branch with the newest checkpoint"
+      - "Use the first branch with a matching quantity"
+      - "Recover the exact branch from durable records"
+    answer: 2
+    difficulty: 2
+    why: "Neither recency nor quantity proves which proposal the operator saw. Stop if the link cannot be recovered."
+  - id: effect
+    kind: choice
+    prompt: "A trip exists for the saved operation ID and the exact approved terms. The local step still says pending. What is the next state change?"
+    choices:
+      - "Record that trip as the result"
+      - "Reopen the decision for another approval"
+      - "Start a second operation to finish the step"
+    answer: 0
+    difficulty: 3
+    why: "The service proves the effect. Another approval or operation would start new work for a completed trip."
+cards:
+  - id: approval
+    kind: basic
+    front: "What must an approval identify when a plan can change?"
+    back: "The pending decision and the exact plan revision the operator saw."
+  - id: restart
+    kind: basic
+    front: "Why save the proposed terms before asking for approval?"
+    back: "A new planner call can produce different terms after a restart."
+  - id: race
+    kind: basic
+    front: "What must commit together when an approval schedules work?"
+    back: "Consumption of the open decision and creation of the pending operation."
+  - id: timeout
+    kind: basic
+    front: "What does a missing dispatch reply tell you about the trip?"
+    back: "The local result is unknown. Check the service by operation ID."
+  - id: expiry
+    kind: basic
+    front: "When can reusing a previous operation ID still create a duplicate?"
+    back: "When the service no longer retains the first result or cannot suppress concurrent copies."
+  - id: budget
+    kind: basic
+    front: "When should a worker charge an attempt against a strict durable limit?"
+    back: "Before it sends the call. A lost reply must still count."
+interview:
+  - id: resume-an-interrupted-agent-round
+    level: staff
+    prompt: "A worker restarts during approval. Another operator has changed the route and the dispatch service timed out. How do you recover?"
+    strong:
+      - "Reconstructs the exact branch and proposal from stored state."
+      - "Makes an edit and an approval compete for the same open decision."
+      - "Resolves the earlier operation before permitting another effect."
+    weak:
+      - "Accepts any approval on the same request ID."
+      - "Assumes a timeout proves no trip exists."
+    followUps:
+      - "What happens if a worker dies after queuing a notice?"
+      - "How do you test a reply after the service forgets an operation ID?"

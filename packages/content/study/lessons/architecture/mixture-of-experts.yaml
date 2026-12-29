@@ -1,0 +1,212 @@
+id: mixture-of-experts
+track: architecture
+title: Mixture of experts
+minutes: 20
+depth: advanced
+summary: Trace a token through a sparse feed-forward layer and compare the weights stored with those used by one token or a whole batch.
+requires: [feed-forward-and-gating, probability-and-expectation]
+outcomes:
+  - Compute the output and router gradient for a fixed set of selected experts.
+  - Count active and stored weights with shared and routed experts.
+  - Choose an expert width and estimate how many experts a batch will use.
+sections:
+  - title: Route one hidden row
+    text: |
+      A mixture of experts (MoE) can replace the feed-forward branch of a decoder block. Each expert is a feed-forward network with its own weights. The router reads the same hidden row $x$ as the experts. For a row of width $D$, a matrix of shape $[D,E]$ gives one score per routed expert. A top-$k$ router selects the $k$ largest scores. The next block can make a different choice for the same token.
+
+      Take four scores $(\ln 6,0,\ln 3,\ln 2)$ in order A through D. Top two selects A and C. One rule takes a softmax over the selected set $S$ only. The routed output is
+
+      $$r=\sum_{i\in S}g_i F_i(x),\qquad g_i=\frac{\exp(z_i)}{\sum_{j\in S}\exp(z_j)}.$$
+
+      The two gates are $6/9$ and $3/9$. If the experts return $(3,0)$ and $(0,9)$, the branch returns $(2,3)$ before the residual addition. A softmax over all four followed by selection without a second normalization would give $(1.5,2.25)$. Both rules choose the same experts. Check the gate sum when a new implementation matches the selected IDs and misses the output.
+  - title: Follow the gradient into the router
+    text: |
+      Away from a tie at the cutoff, a small change in a score leaves the selected set fixed. With softmax over the winners, the derivative of the routed output with respect to a selected score is
+
+      $$\frac{\partial r}{\partial z_i}=g_i(F_i(x)-r).$$
+
+      This follows by differentiating the numerator and the common denominator. In the example, raising A's score moves the output toward $(3,0)$. The derivative is $(2/3,-2)$. If the loss gradient on the output is $(0,1)$, the gradient on A's score is $-2$. A descent step on this score alone would raise it. The unselected scores get zero gradient from this expression.
+
+      With top one, a softmax over the single winner gives exactly 1. Its derivative is zero. The discrete choice supplies no ordinary gradient either. One alternative uses the winner's probability from a softmax over all experts. A winner with probability 0.7 then has gate slope $0.7(1-0.7)=0.21$ with respect to its score. The output scale changes too.
+
+      If the experts are deterministic copies of a dense layer, a normalized mix reproduces its output when all selected routes run. The score gradient above starts at zero even for top two. Different token assignments can still train the copies in different directions. Compare assignment counts and expert outputs after the first updates. Identical outputs can hide a router that always sends the same two experts all the work.
+  - title: Pay for the shared path on every token
+    text: |
+      A shared expert runs on every row. One design adds its output directly to $r$. Shared experts can learn features that many tokens need. This leaves the router free to choose other features. To test that idea, compare the effect of removing the shared output on several kinds of text. A high selection rate alone cannot establish what an expert learned.
+
+      Let each expert have $P$ weights. With $s$ shared experts and $E$ routed ones, store $(s+E)P+DE$ weights in this branch. Use $(s+k)P+DE$ per token when all selected routes run. These counts assume that a linear router without bias scores all $E$ candidates. Count experts of different widths separately.
+
+      For example, give each expert 5 million weights. With 30 routed experts, 2 shared experts and top three, the expert matrices alone contain 160 million weights. Each token uses 25 million. Multiplying 160 million by $3/30$ gives 16 million because it discounts the shared path too. At two bytes per weight, keeping all these experts resident takes 320 MB. Add the router and the rest of the decoder separately.
+  - title: Split a wide expert into smaller choices
+    text: |
+      Suppose a layer chooses 2 of 8 SwiGLU experts of inner width 1,536. Replace each expert with three narrower ones of width 512. Choose 6 of 24. The total inner width stays at 12,288 and the active width at 3,072. With no biases the expert matrices contain the same total number of weights. The router needs three times as many columns.
+
+      Fine-grained routing lets one part of a wide expert run without the other two. The number of possible sets rises from $\binom{8}{2}=28$ to $\binom{24}{6}=134{,}596$. The count assumes every set is legal. A rule that limits the devices a token can visit can remove many sets. More choices give no guarantee that training will use them.
+
+      Even an exact split of a trained expert needs care. Split the gate and up matrices by columns and the down matrix by matching rows. The three partial outputs sum to the old output. For a conversion test, replace each router column with three copies and keep each group together. Softmax divides each original gate by three. The group now contributes only a third of the old result. Multiply each partial down matrix by three to compensate. Compare outputs before you allow independent choices.
+  - title: Estimate the work of a batch
+    text: |
+      Dispatch collects rows for each selected expert. Save the original token index and gate with each assignment. After the experts run, add each weighted result into its original row. With 18 tokens and top two this gives 36 assignments. Writing the last result into each row instead of adding both loses half the contributions.
+
+      Suppose tokens choose independent, uniform sets of $k$ distinct experts. One expert misses a token with probability $1-k/E$. The probability it misses all $T$ tokens is $(1-k/E)^T$. Sum the probabilities of at least one visit over experts. The expected number of distinct experts used is
+
+      $$E[1-(1-k/E)^T].$$
+
+      With 12 experts, top two and 18 tokens, expect about 11.55 experts. On average each expert gets only 3 rows. The batch can read nearly every matrix for very little arithmetic per weight. Repeated inputs can concentrate the work on two experts. Count rows by expert and device on actual inputs. One grouped matrix operation can process many experts. The number of kernel calls cannot tell you how many experts ran.
+
+      Before splitting experts, time dispatch, the expert products and the return of the results. Going from two to six choices triples the number of assignments. If moving rows already takes most of the time, compare a wider expert at the same active width.
+    code:
+      lang: python
+      text: |
+        def batch(experts, k, tokens):
+            used = experts * (1 - (1 - k / experts)**tokens)
+            return round(used, 2), k * tokens / experts
+
+        for size in (3, 18, 72):
+            print(batch(12, 2, size))
+      output: |
+        (5.06, 0.5)
+        (11.55, 3.0)
+        (12.0, 12.0)
+      caption: Expected distinct experts and mean assignments per expert, including idle experts.
+worked:
+  problem: |
+    A branch at width 2,048 has 24 routed experts and one shared expert. All use SwiGLU with inner width 1,024. A linear router chooses three experts per token. No layer uses bias. Find the stored weight count, the resident size at two bytes each and the forward matrix FLOPs per token.
+  steps:
+    - Each expert has $3 \times 2048 \times 1024=6{,}291{,}456$ weights.
+    - The router has $2048 \times 24=49{,}152$ weights. The shared expert needs no score.
+    - Store $25 \times 6{,}291{,}456+49{,}152=157{,}335{,}552$ weights.
+    - Multiply by 2 bytes and divide by $2^{20}$ to get 300.09375 MiB.
+    - Each token uses $4 \times 6{,}291{,}456+49{,}152=25{,}214{,}976$ matrix weights.
+    - Count a multiply and add as two FLOPs. The products cost $2 \times 25{,}214{,}976=50{,}429{,}952$ FLOPs.
+  answer: Store 157,335,552 weights in about 300.09 MiB. Each token needs about 50.43 million matrix FLOPs. Selection, activation and mixing cost extra.
+exercise:
+  prompt: |
+    A new dispatch kernel sorts four assignments by expert. Token 0 uses B with gate 0.8 and C with 0.2. Token 1 uses A with 0.25 and B with 0.75. A returns 4, B returns 10 for token 0 and 6 for token 1, and C returns 20. Design a test for a wrong inverse permutation or a lost addition.
+  hint: Keep each gate with its token and expert ID. Change the order of the two B rows as a second test.
+  solution: |
+    The sorted records can be (A,1,0.25), (B,0,0.8), (B,1,0.75), (C,0,0.2). Their weighted outputs are 1, 8, 4.5 and 4. Group by token to get 12 and 5.5. Adding adjacent sorted pairs gives 9 and 8.5. Keeping only the last write gives 4 and 4.5.
+
+    Reverse the two B records together with their results. The two correct sums stay fixed. If either changes, inspect the saved row indices and the order of the gate array.
+questions:
+  - id: selected-sum
+    kind: number
+    prompt: Router scores have exponentials 8, 5, 3 and 4. The expert outputs in that order are 2, 15, 7 and 9. What does top two return with a softmax over the winners?
+    answer: 7
+    tolerance: 0.001
+    check: (8*2+5*15)/(8+5)
+    difficulty: 2
+    why: Divide the weighted sum of 91 by the selected mass of 13. The full mass of 20 would leave the gates below a total of 1.
+  - id: zero-slope
+    kind: choice
+    prompt: A top-one router always returns a gate of 1. The expert weights learn, but the router has zero task gradient. Which change can give the router a nonzero task gradient away from ties?
+    choices:
+      - Increase the number of experts before the top-one step
+      - Use the winning probability from softmax over all experts
+      - Raise the temperature of the single selected score
+      - Copy a trained expert into each of the unused slots
+    answer: 1
+    difficulty: 3
+    why: The full denominator depends on competing scores. A softmax of one entry stays constant at every positive temperature.
+  - id: active-branch
+    kind: number
+    prompt: A branch has 40 routed experts, two shared experts and top four. Each expert has 1,500,000 weights. The router has 80,000. How many weights does one token use if all routes run?
+    answer: 9080000
+    tolerance: 0
+    check: (2+4)*1500000+80000
+    difficulty: 2
+    why: Both shared experts and the entire router run each time. Counting only four experts misses 3 million weights.
+  - id: batch-union
+    kind: number
+    prompt: Ten tokens independently choose uniform sets of three distinct experts out of 15. How many distinct routed experts does the batch use in expectation?
+    answer: 13.3894
+    tolerance: 0.002
+    check: 15*(1-(1-3/15)^10)
+    difficulty: 2
+    why: Each expert misses the whole batch with probability $0.8^{10}$. The 30 assignments include repeat visits.
+  - id: copied-weights
+    kind: choice
+    prompt: Three deterministic experts are exact copies. The first two win with normalized gates 0.7 and 0.3. There are no other losses. Which task gradient must be zero on this token away from ties?
+    choices:
+      - The gradient on the first expert's down matrix
+      - The gradient on the input row of the layer
+      - The gradient on the second expert's gate matrix
+      - The gradient on the selected router scores
+    answer: 3
+    difficulty: 2
+    why: Each selected output equals the mixture. The score derivative vanishes. The two expert networks still receive different shares of the output gradient.
+  - id: finer-choice
+    kind: choice
+    prompt: A linear router selects among SwiGLU experts of equal width. You halve each inner width and double the expert count and top k. Model width and batch size stay fixed. All routes run. Which quantity doubles?
+    choices:
+      - Stored expert matrix weights
+      - Mean assignments per expert
+      - Router matrix weights
+      - Active expert matrix weights
+    answer: 2
+    difficulty: 2
+    why: The router needs twice as many output columns. Both active and total expert widths stay fixed, and the ratio of k to expert count stays fixed.
+  - id: dispatch-limit
+    kind: choice
+    prompt: A change from top two to top eight preserves active expert width. Time in expert products stays fixed. Dispatch and return time triple. Which comparison tests the most direct remedy at fixed expert FLOPs?
+    choices:
+      - Try fewer choices with proportionally wider experts
+      - Double the number of choices and halve each width
+      - Add more experts of the same width with top eight
+      - Lower the softmax temperature while keeping top eight
+    answer: 0
+    difficulty: 3
+    why: Each selected expert needs the input row. Fewer choices reduce assignments. A change of temperature preserves the order and count of the selected scores.
+  - id: gradient-sign
+    kind: number
+    prompt: A selected expert returns 9. Its gate from softmax over the winners is 0.4. The routed sum is 6. The incoming scalar loss gradient is minus 2. What is the gradient on that expert's router score?
+    answer: -2.4
+    tolerance: 0.001
+    check: -2*0.4*(9-6)
+    difficulty: 2
+    why: The local slope is $0.4(9-6)=1.2$. Multiply by $-2$ to get $-2.4$. Using 9 alone would ignore the effect on the other gates.
+cards:
+  - id: score-count
+    kind: basic
+    front: How many weights does a linear router need at width D with E candidates and no bias?
+    back: $DE$, even if it selects only one expert.
+  - id: winner-slope
+    kind: basic
+    front: What is the derivative of a softmax over only one winner?
+    back: Zero. Its gate is always 1.
+  - id: gate-derivative
+    kind: basic
+    front: For a selected softmax, how does the mixture r change with selected score i?
+    back: $g_i(F_i(x)-r)$ while the selected set stays fixed.
+  - id: shared-work
+    kind: basic
+    front: How many experts run per token with s shared experts and top k, without drops?
+    back: $s+k$.
+  - id: batch-miss
+    kind: basic
+    front: For independent uniform top-k sets from E candidates, what is the chance one expert misses T tokens?
+    back: $(1-k/E)^T$.
+  - id: partial-outputs
+    kind: basic
+    front: How do you reconstruct an expert's weighted contribution after splitting its inner features across several experts?
+    back: Sum the matching partial down projections and apply the original gate once.
+  - id: restore-order
+    kind: basic
+    front: What must the combine step do when several expert outputs belong to one token?
+    back: Weight the outputs and add them at the original token index.
+interview:
+  - id: equal-work
+    level: staff
+    prompt: A sparse decoder has the same active feed-forward width as a dense decoder. It needs more memory and runs slower at batch size 16. How do you decide whether to keep it?
+    strong:
+      - Counts resident and active expert weights, shared work and router scores separately.
+      - Estimates the union of experts and checks actual row counts on diverse and repeated inputs.
+      - Measures dispatch, product shapes and return time at the intended batch size.
+      - Compares validation quality at a matched training budget and tests fewer wider experts.
+      - Sets limits for latency and memory. States how much quality gain would cover the extra cost.
+    weak:
+      - Budgets memory for the active weights of one token.
+      - Infers latency from the active width alone.
+    followUps:
+      - How would you test a conversion that starts all experts from one dense checkpoint?
+      - Which cost changes when every token chooses the same pair?

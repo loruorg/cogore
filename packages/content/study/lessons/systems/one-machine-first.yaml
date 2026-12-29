@@ -1,0 +1,219 @@
+id: one-machine-first
+track: systems
+title: Find the limit of one machine
+minutes: 20
+depth: core
+summary: Size a parcel tracker on one host and find the queue that delays scans while the machine still has spare capacity.
+requires: [requirements-to-numbers]
+outcomes:
+  - Convert a traffic mix into CPU, memory, disk and connection demand.
+  - Estimate the delay at one serial step and test the estimate under load.
+  - Decide when to move the database off the host.
+sections:
+  - title: Trace one scan and one lookup
+    text: |
+      A parcel depot runs one API and one database on a host with 4 cores and 32 GiB of RAM. It uses a 500 GB network SSD for data and local NVMe storage for the recovery log. A scan inserts an event and updates the parcel state in one transaction. A customer lookup reads that state by parcel ID. Each scan also updates one depot counter. The shift supervisor reads it once a minute.
+
+      Suppose the peak is 700 scans/s and 2,800 lookups/s. Require 99% of scans to commit and return within 50 ms. Set a separate target of 100 ms for lookups. Replay the two operations together. A test of lookups alone never touches the counter lock.
+
+      Assume a lookup uses 0.6 ms of CPU and a scan uses 1.6 ms across the API and database. The two loads need $2800 \times 0.0006 + 700 \times 0.0016 = 2.8$ core-seconds per second. That is 70% of four cores. Use CPU time from a profile. A transaction that waits 20 ms for a lock does not spend 20 ms on a core.
+  - title: Check the working set and disk separately
+    text: |
+      Reserve 6 GiB for the operating system, API and connection memory. Allow 4 GiB for sorts, maintenance and short peaks. That leaves 22 GiB for cached pages. Count a page held in two caches twice against RAM. Suppose active index pages use 6 GiB and recent parcel rows use 12 GiB. The working set fits with 4 GiB to spare. A report that reads 40 GiB of old events can evict these pages.
+
+      Assume each lookup touches one leaf and one data page. The upper index pages stay in RAM. If 2% of those two accesses miss all caches, the database issues $2800 \times 2 \times 0.02 = 112$ disk reads/s. At 8 KiB per read the volume is 896 KiB/s. If misses rise to 20%, the disk must serve 1,120 reads/s. Suppose the volume allows 3,000 operations/s and writes use 2,100/s. The remaining 900/s fall short by 220/s. Check the volume queue and read latency during the report.
+
+      Each scan adds 500 bytes of retained data including indexes and writes 2 kB of recovery log in this example. The peak log rate is 1.4 MB/s. At a daily mean of 200 scans/s, 30 days of retained data take 259.2 GB. Reserve space for maintenance and for log records that the database still needs. A local log can disappear with the host. Test recovery from an independent copy. Measure the time to flush a commit under load.
+  - title: Count occupied connections
+    text: |
+      A database pool holds a connection from checkout through commit or rollback. At a stable rate, mean occupied slots equal completions per second times mean hold time in seconds. This is Little's law. Suppose a lookup holds its slot for 3 ms and a scan for 8 ms. Mean demand is $2800 \times 0.003 + 700 \times 0.008 = 14$ slots.
+
+      A pool of 24 can cover that mean. Check the wait at checkout during bursts. If scans start holding connections for 30 ms, demand at the target rate becomes $8.4 + 21 = 29.4$. The pool cannot sustain the target. Measure time waiting for a slot separately from time inside the database.
+
+      A common fix is to double the pool. First find where the 22 extra milliseconds went. If a client holds a transaction open while it calls a printer, commit the scan and release the connection before the call. Save the print request in the transaction if it must survive a crash. If scans wait for one row, a larger pool puts more waiters on that row. Reserve database access for recovery and cap the time each caller can wait.
+  - title: Calculate the queue at the depot counter
+    text: |
+      Every scan holds the same row lock through commit. Suppose the mean time from acquiring it to release is 1 ms. That step can pass at most 1,000 scans/s. At 700 scans/s its utilization is 0.70, independent of the host CPU reading.
+
+      Isolate the lock for this estimate. Give every arrival a connection and model the lock as an M/M/1 queue. Assume Poisson arrivals, independent exponential service times, arrival order and a steady rate below capacity. With mean service time $s$ and utilization $\rho$, the mean time through the step is $s/(1-\rho)$. Subtract $s$ for the mean wait. The 99th percentile of total time at this step is $\ln(100)$ times its mean.
+
+      | Scans/s | Utilization | Mean wait | Mean total | p99 total |
+      |---|---|---|---|---|
+      | 700 | 70% | 2.33 ms | 3.33 ms | 15.35 ms |
+      | 900 | 90% | 9 ms | 10 ms | 46.05 ms |
+      | 990 | 99% | 99 ms | 100 ms | 460.52 ms |
+
+      At 900 scans/s, even a fixed 5 ms of work outside the lock would put the modeled p99 at 51.05 ms. At 990/s the lock alone exceeds the target. The model puts $990 \times 0.1 = 99$ scans at the lock on average. With only 24 connections many requests must wait earlier. Measure both queues. The table cannot predict their combined p99.
+
+      At 990 scans/s and 2,800 lookups/s the estimated CPU load is still only $(1.68 + 1.584)/4 = 81.6\%$. The four cores can work in parallel. Only one scan can hold the counter lock. Replay the actual arrival times. Compare the lock hold time with the time to flush each commit. A few slow flushes can delay many scans.
+
+      Use the board exercise "Safe load limit" to set an admission rate for 6,000 requests/s. Check CPU use and p99, then count the requests you had to reject.
+  - title: Remove work or split the host
+    text: |
+      If a minute of delay is acceptable, count committed events in a background job. At 700/s that means 42,000 events per minute. Give each interval a stable key. Recompute it on retry and account for late commits. Keep an exact lookup for a single parcel.
+
+      If the supervisor needs an exact total on demand, try eight counters. Assign each scan to one by parcel ID. Update it in the scan transaction. At 990/s, an even split gives about 124 updates/s per counter. Sum all eight in one database snapshot. This costs seven extra row reads per report. Check the busiest counter if a batch contains many scans of the same parcel.
+
+      Suppose the current host costs USD 180 per month. A separate database host costs another USD 140 and adds 0.8 ms per serial round trip. Four trips add 3.2 ms. A split leaves the same counter lock. Fix that first. Then repeat the load test while the report runs. If the API and database still compete for RAM, compare more RAM on one host with a split. Measure page reads and scan p99 on both.
+
+      A host loss stops both paths. A full 260 GB restore at 130 MB/s takes at least 2,000 s before log replay. For a 10 minute recovery limit, test a ready copy on another host. Time the API restart, database promotion and client reconnection. Moving the only database still leaves a restore on database failure.
+worked:
+  problem: |
+    A second depot has one serial scan step with 2 ms mean service. It receives 450 scans/s. Use the M/M/1 assumptions. Each scan holds a connection through that step and another 6 ms. Lookups use 12 slots on average. The pool has 22 slots. Does the estimated mean demand fit before the pool starts to limit arrivals?
+  steps:
+    - The serial step has capacity 1 / 0.002 = 500 scans/s.
+    - Its utilization is 450 / 500 = 0.90. Mean time through the step is 2 / 0.10 = 20 ms.
+    - Each scan would hold a connection for 20 + 6 = 26 ms on average.
+    - Scans require 450 times 0.026 = 11.7 slots. Total demand is 23.7 slots.
+  answer: The estimate exceeds 22 slots. Expect a queue at checkout. Limiting arrivals there can change the lock wait. With unrestricted arrivals the serial step has an estimated p99 of 92.1 ms. Fix that step before promising 50 ms.
+exercise:
+  prompt: |
+    After a release, scan p99 rises to 300 ms at the same input rate. CPU falls from 70% to 46%. All 24 connections are in use. Propose a test that distinguishes a cold working set from a slow counter commit. State when you would stop the test.
+  hint: Find what the lock holder does while other transactions wait.
+  solution: |
+    Replay the same arrival times and parcel IDs on a test host. Record checkout waits, lock ownership, page misses, disk read latency and commit flush time. Stop increasing the load when the queue grows across repeated windows or the scan target fails.
+
+    With cold data, physical reads per lookup rise and lookups slow even in a run without scans. Warm those pages and repeat. With a slow counter commit, one holder waits on a flush and many scans wait on that holder. Run the same scan mix with the counter update removed. Compare total latency and verify the parcel states before choosing a fix.
+questions:
+  - id: cpu
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Each second, 4,000 reads use 0.5 ms of CPU each and 500 writes use 4 ms each. What percent of 8 cores does this use?"
+    answer: 50
+    unit: percent
+    tolerance: 0.001
+    check: (4000 * 0.0005 + 500 * 0.004) / 8 * 100
+    difficulty: 2
+    why: Both classes use two cores each. Divide four core-seconds per second by eight cores. Waiting for disk is outside the CPU times.
+  - id: wait
+    kind: number
+    prompt: One M/M/1 step has mean service time 3 ms and 90% utilization. How many milliseconds does an arrival wait on average before service starts?
+    answer: 27
+    unit: ms
+    tolerance: 0.001
+    check: 3 / (1 - 0.9) - 3
+    difficulty: 2
+    why: Total time is 30 ms. Remove the 3 ms spent in service to get waiting time.
+  - id: slots
+    kind: number
+    figure:
+      kind: blocks
+      max: 60
+      step: 1
+    prompt: "A stable pool handles 1,200 lookups/s at 5 ms each and 300 updates/s at 40 ms each. How many slots are busy on average?"
+    answer: 18
+    unit: slots
+    tolerance: 0.001
+    check: 1200 * 0.005 + 300 * 0.04
+    difficulty: 2
+    why: Lookups occupy 6 slots and updates occupy 12. Averaging the two times equally gives too much weight to updates.
+  - id: one-row
+    kind: choice
+    prompt: Each scan holds one counter row lock for 4 ms. All other steps can handle 300 scans/s. Which change removes the limit at that rate if the count can lag?
+    choices:
+      - Increase the scan pool from 20 to 40 connections
+      - Count committed events once per minute in a separate job
+      - Cache the supervisor's result for a full minute
+      - Add a read replica for the supervisor's minute report
+    answer: 1
+    difficulty: 3
+    why: The lock permits at most 250 updates/s. Removing the per-scan update removes that limit. A replica serves the report but leaves all 300 counter writes.
+  - id: disk
+    kind: multi
+    prompt: An 8 KiB random read takes one disk operation. Lookups make 6,000 page accesses/s. The disk sustains 800 reads/s with current writes. Which statements hold?
+    choices:
+      - A 10% miss rate needs 600 disk reads/s
+      - A 15% miss rate fits because each read is small
+      - A 20% miss rate creates a deficit of 400 reads/s
+      - A 50 MB/s sequential test proves 20% misses will fit
+    answers: [0, 2]
+    difficulty: 2
+    why: Multiply page accesses by the miss fraction. At 15% demand is 900/s, above the random read limit even though the byte rate is low.
+  - id: time-line
+    kind: order
+    prompt: A scan uses one transaction. It requests a counter lock after checkout and holds it until commit. Put these trace events in time order.
+    items:
+      - Join the connection pool wait list
+      - Acquire a database connection
+      - Request the counter lock
+      - Acquire the counter lock
+      - Commit and release the lock
+      - Return the connection to the pool
+    difficulty: 2
+    why: Lock wait consumes a connection. Checkout wait precedes ownership and must stay out of the connection hold time.
+  - id: capacity
+    kind: choice
+    prompt: A serial M/M/1 stage rises from 90% to 99% utilization with the same mean service time. How does mean time through the stage change?
+    choices:
+      - It rises by about 9%
+      - It doubles
+      - It rises by about 10%
+      - It rises by 900%
+    answer: 3
+    difficulty: 2
+    why: Spare capacity falls from 10% to 1%. Throughput rises by 10%, but mean total time scales with the reciprocal of spare capacity.
+  - id: recovery
+    kind: choice
+    prompt: A 600 GB database must return in 15 minutes after a host loss. Its only restore path reads 300 MB/s. CPU use is 25%. Which proposal addresses the binding limit?
+    choices:
+      - Keep a ready copy elsewhere and time a full failover
+      - Move the only copy to a host with twice the cores
+      - Increase the connection pool on the restore host
+      - Back up every minute to the same restore path
+    answer: 0
+    difficulty: 3
+    why: A full transfer alone takes 2,000 s against 900 s available. More frequent backups reduce exposure to lost updates but do not remove the transfer.
+  - id: checkout
+    kind: choice
+    prompt: A pool of 24 serves 2,000 requests/s. Each holds a slot for 10 ms on average. A release adds a 4 ms remote call inside each transaction. CPU and lock waits stay low. Which calculation explains the new checkout queue?
+    choices:
+      - The mean demand has risen from 20 to 24 slots
+      - The remote call needs only four slots across the pool
+      - The mean demand has risen from 20 to 28 slots
+      - The pool can still serve 2,400 requests/s at 14 ms
+    answer: 2
+    difficulty: 3
+    why: The remote wait occupies 2,000 times 0.004 = 8 more slots at the offered rate. At 14 ms the 24 slots can sustain at most about 1,714/s.
+cards:
+  - id: core
+    kind: basic
+    front: How do you estimate busy cores from a request class?
+    back: Multiply requests/s by CPU seconds per request.
+  - id: pool
+    kind: cloze
+    front: Mean occupied connections equal stable throughput times {{mean connection hold time}} in matching units.
+  - id: throughput
+    kind: basic
+    front: What is the rate limit of a lock held for 5 ms on average?
+    back: 200 acquisitions/s if a single holder uses it continuously.
+  - id: delay
+    kind: basic
+    front: What is the M/M/1 mean total time at 70%, 90% and 99% utilization?
+    back: About 3.33, 10 and 100 times the mean service time.
+  - id: pages
+    kind: basic
+    front: How do you estimate physical page reads per second without read-ahead?
+    back: Multiply page accesses/s by the fraction that misses every memory cache.
+  - id: recovery-floor
+    kind: basic
+    front: What lower bound does a full restore put on recovery time?
+    back: Bytes to restore divided by sustained restore bandwidth.
+interview:
+  - id: slow-depot
+    level: staff
+    prompt: One depot sees slow scans every evening at 55% CPU. Would you put the database on another machine?
+    strong:
+      - Replays the evening mix at fixed arrival times. Locates the first queue and checks what the lock holder waits for.
+      - Distinguishes time on a core from connection hold time and lock wait.
+      - Compares the split with a change on one host. Gives a result that would justify the extra network trips.
+      - Tests recovery from the loss of the only database host.
+    weak:
+      - Treats the CPU reading as spare capacity at every resource.
+      - Doubles the pool without inspecting a blocked transaction.
+    followUps:
+      - What changes if the supervisor needs an exact count on each scan?
+      - How would a midnight report change your disk test?
+related:
+  levels: [signal-11, signal-10, store-09]

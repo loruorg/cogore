@@ -1,0 +1,205 @@
+id: width-scaling-and-mup
+track: pretraining
+title: Width scaling and maximal update parametrization
+minutes: 21
+depth: frontier
+summary: Transfer a base learning rate across widths with muP, assign rates by tensor role and test the result with a coordinate check.
+requires: [adamw, initialization, tokens-to-logits]
+outcomes:
+  - Explain why stable initial activations can hide growing first updates.
+  - Scale hidden weights and the readout in one consistent Adam parametrization.
+  - Detect a wrong multiplier before a full training run.
+sections:
+  - title: A stable start can hide a large step
+    text: |
+      Take one row of a hidden matrix. Its output before the activation is $h=\sum_{i=1}^n w_i x_i$. Fix inputs with mean square 1. Draw the initial weights independently with mean zero and variance $1/n$. The expected square of $h$ is 1. At width 256 the weight standard deviation is 0.0625. At 1,024 it is 0.03125. Both rows can give the same initial output scale.
+
+      After a training step, the weight changes can depend on the very inputs you use to check the output. Consider one example with all inputs equal to 1 and a positive loss derivative at the row output. All the weight gradients have the same sign. On the first corrected Adam step with negligible epsilon and no decay, each weight falls by the local rate $\eta$.
+
+      The output falls by $n\eta$. At rate 0.001 the change is 0.256 at width 256 and 1.024 at width 1,024. Random initial terms tend to cancel. The changes in this example add with the same sign. A test at initialization alone misses this difference.
+  - title: Keep the feature change on a useful scale
+    text: |
+      In a common standard parametrization, hidden weights use a variance proportional to inverse fan-in and all widths use the same Adam rate. The best rate can move as width changes. Maximal update parametrization (muP) chooses how initialization, learning rates and forward multipliers change together. It aims to keep changes to learned features finite and large enough to measure as width grows.
+
+      Fix a base width $n_0$ and let $r=n/n_0$. For a hidden matrix with both dimensions growing in the same proportion, divide its base weight standard deviation by $\sqrt r$. Divide its base Adam rate by $r$. In the row example this gives
+
+      $$|\Delta h|=n\eta_0/r=n_0\eta_0$$
+
+      At base width 256 and base rate 0.001, width 4,096 uses 0.0000625 and the change stays 0.256. In the lab select the same base rate across widths, then switch the rule. Compare the base rate that minimizes the error with the local rate actually applied.
+
+      Real batches can have mixed signs. The exact change of 0.256 depends on the unit inputs and equal signs in the lab. The test on a model is whether the scale of its changes stays comparable.
+    lab: width-transfer
+  - title: Identify which dimensions grow
+    text: |
+      Consider a decoder with a fixed vocabulary of 32,000 tokens. Change width from 512 to 2,048. Keep the number of layers fixed and increase the feed-forward size from 2,048 to 8,192. The expansion matrix and the embedding table both have two dimensions in code. The matrix grows along both axes, while the table grows along only one.
+
+      Use this Adam convention with base multipliers of 1. Each entry gives a factor relative to the same tensor at base width. The readout maps the last hidden state to scores for the fixed vocabulary.
+
+      | Tensor role | Initial weight standard deviation | Local rate | Forward multiplier |
+      |---|---|---|---|
+      | Input embedding | 1 | 1 | 1 |
+      | Hidden projection | $1/\sqrt r$ | $1/r$ | 1 |
+      | Output readout | 1 | 1 | $1/r$ |
+
+      For $r=4$ a hidden matrix with initial standard deviation 0.02 uses 0.01. A readout with initial standard deviation 0.02 keeps 0.02. Divide its output by 4. This compensates for the growing sum during learning. At initialization, assume independent, centered readout terms with the same variance. The sum of four times as many terms has twice the standard deviation. Dividing by 4 halves the initial logit standard deviation.
+
+      A tied table can use one stored weight with an output multiplier only on its readout path. Do not apply another inverse-width factor to its Adam rate. Other conventions absorb a multiplier into the stored weights and change their rate accordingly. Use the whole set of rules from one convention.
+  - title: Run a coordinate check
+    text: |
+      Build at least three widths, for example 256, 512 and 1,024. Use the same batches, sequence length and base settings. Start with dropout off for diagnosis. For each activation tensor, log the mean absolute entry and the root mean square entry at initialization and after updates 1, 2 and 4. Repeat with several seeds.
+
+      Compare coordinates at each layer across widths. A vector of 256 entries with root mean square 0.5 has norm 8. At width 1,024 the same coordinate scale gives norm 16. A rising raw norm alone is expected. To measure learning, run the same probe batch before and after an update and take the root mean square of the difference. A difference of norms can hide a change of direction. For example, reversing a vector of length 8 leaves its norm unchanged. The difference vector has length 16.
+
+      Suppose hidden changes are 0.09, 0.10 and 0.09, but readout changes are 0.12, 0.24 and 0.48. Inspect the output multiplier first. If the first jump appears in an expansion matrix, check its recorded base shape and actual optimizer group. Record the first layer that departs from the trend. Later layers receive its altered inputs.
+  - title: Validate transfer on an intermediate width
+    text: |
+      Sweep base rates of 0.0003, 0.001 and 0.003 on the narrow model. Compare validation loss at equal token counts. If 0.001 wins, test it and its two neighbors at the next width. A broad minimum that covers 0.001 supports transfer. If the best value sits on the edge of the range, extend the sweep before selecting a rate.
+
+      Hold depth, batch size and head dimension fixed for a width test. For instance, grow from 8 heads of size 64 to 32 heads of size 64. Increasing the head dimension instead changes the length of the query-key dot product and can require a different attention scale. A depth change also alters how many residual updates add together.
+
+      Check epsilon against the root second moment in each group. If a root falls from $10^{-6}$ to $10^{-8}$ at fixed epsilon $10^{-8}$, the fraction of the ideal Adam step retained falls from about 99 percent to 50 percent. Rate transfer based on a scale-free first step can fail there. Repeat the coordinate check under the intended training precision and regularization.
+
+      Check the actual decay factors too. With AdamW at rate 0.001 and decay 0.1, a hidden weight loses 0.0001 of its value per update to decay. At four times the width, the local rate falls to 0.00025. The same coefficient now removes 0.000025. To hold this fraction fixed, test 0.4 on this group. Check whether the optimizer already adjusts the coefficient.
+worked:
+  problem: |
+    Width grows from 384 to 1,536. The base hidden standard deviation is 0.04. The base readout standard deviation is 0.03. All base Adam rates are 0.0008. Use the convention with a separate readout multiplier. Calculate the hidden settings, embedding rate and readout settings. Check the first update of one hidden row with unit inputs and equal positive gradients. Ignore epsilon and decay.
+  steps:
+    - The width ratio is $1536/384=4$.
+    - Divide the hidden standard deviation by $\sqrt{4}=2$ to get 0.02.
+    - Divide the hidden rate by 4 to get 0.0002.
+    - Keep the embedding and stored readout rates at 0.0008. Keep the readout standard deviation at 0.03. Multiply its output by 0.25.
+    - With negligible epsilon and no decay, the row output falls by $1536(0.0002)=0.3072$.
+    - At base width the change was $384(0.0008)=0.3072$.
+  answer: The hidden matrix uses standard deviation 0.02 and rate 0.0002. The embedding and readout use 0.0008. The readout keeps standard deviation 0.03 and uses a multiplier of 0.25. Both rows change by 0.3072.
+exercise:
+  prompt: |
+    At widths 256, 512 and 1,024, a fixed probe gives hidden difference norms of 4, 5.66 and 8 for one vector per width. Logit difference norms over a fixed vocabulary are 3, 1.5 and 0.75. The code divides both the readout rate and its output by the width ratio. Diagnose the result and give a test.
+  hint: Divide a vector norm by the square root of its coordinate count. Check how many times the readout uses the width ratio.
+  solution: |
+    The hidden root mean square changes are $4/16=0.25$, $5.66/\sqrt{512}\approx0.25$ and $8/32=0.25$. The vocabulary size does not change, so the logit coordinate changes halve at each doubling.
+
+    The readout uses an extra rate reduction under the stated convention. Restore its base rate and keep the forward multiplier. Freeze the hidden features and repeat a single readout step to isolate the correction. Then unfreeze the model and check the same probe over several updates.
+questions:
+  - id: rate
+    kind: number
+    prompt: Under the hidden Adam rule, fan-in and fan-out grow by a factor of 6. The base rate is 0.0018. What local rate should the matrix use?
+    answer: 0.0003
+    tolerance: 0.001
+    check: 0.0018/6
+    difficulty: 2
+    why: Divide by the fan-in ratio. The square root of that ratio applies to the initial standard deviation.
+  - id: init
+    kind: number
+    prompt: A hidden matrix starts with standard deviation 0.03 at fan-in 512. Fan-in rises to 4,608. What standard deviation preserves inverse fan-in variance?
+    answer: 0.01
+    tolerance: 0.001
+    check: 0.03/sqrt(4608/512)
+    difficulty: 2
+    why: The variance falls by 9 and the standard deviation by 3. Dividing the deviation by 9 would cut the variance by 81.
+  - id: coordinates
+    kind: number
+    prompt: The L2 norm of a change in a vector of 1,600 entries is 6. What is the root mean square change per coordinate?
+    answer: 0.15
+    tolerance: 0.001
+    check: 6/sqrt(1600)
+    difficulty: 2
+    why: Divide the norm by 40. Dividing by the number of coordinates belongs inside the square root.
+  - id: embedding
+    kind: choice
+    prompt: The vocabulary stays fixed. Model width and feed-forward width both triple. Which pair of local Adam rates follows the muP rule for the embedding and hidden expansion matrix? Use the same base rate for both.
+    choices:
+      - One third of the base rate for both
+      - The base rate for both tensors
+      - One third for the table, full rate for the matrix
+      - Full rate for the table, one third for the matrix
+    answer: 3
+    difficulty: 2
+    why: Only the feature axis of the table grows. It keeps the base rate. Both axes grow in the hidden matrix, so only its rate falls by a factor of three. Tensor rank alone would give both the same rate.
+  - id: coherent
+    kind: choice
+    prompt: The initial output variance stays fixed. Use the same local Adam rate, negligible epsilon and no decay. With unit inputs and equal positive gradients, the first step changes the row output four times as much at four times the width. What explains this?
+    choices:
+      - The initial weight variance quadruples
+      - The weight changes add with the same sign
+      - The first bias correction increases with fan-in
+      - The input dimension raises the local epsilon fourfold
+    answer: 1
+    difficulty: 2
+    why: The changes have a common sign. The cancellation argument for independent initial weights does not apply to this update.
+  - id: readout
+    kind: choice
+    prompt: Width quadruples. Hidden changes stay flat but logit changes quadruple. The stored readout uses its base rate and standard deviation. Which missing operation fits the separate multiplier convention?
+    choices:
+      - Divide the readout scores by four
+      - Quarter the embedding rate
+      - Quadruple the hidden weight variance
+      - Divide the readout scores by two
+    answer: 0
+    difficulty: 3
+    why: A factor of one quarter offsets the observed growth. A square-root divisor still leaves a twofold increase.
+  - id: scope
+    kind: choice
+    prompt: A larger model doubles depth and width, and uses four times the batch. The best base rate shifts. Which experiment isolates width transfer?
+    choices:
+      - Retune only the largest model for longer
+      - Keep the new depth and increase batch again at each width
+      - Vary width at fixed depth, head size and batch size
+      - Compare the two runs at equal wall time with native batches
+    answer: 2
+    difficulty: 3
+    why: Depth and noise can both move the optimum. Equal wall time can also give different token counts.
+  - id: check
+    kind: choice
+    prompt: A hidden vector has the same norm before and after an update. Which measurement detects a change in direction on the same examples?
+    choices:
+      - The absolute change in L2 norm
+      - The L2 norm of the change in the vector
+      - The ratio of the two root mean square values
+      - The sum of the two squared vector lengths
+    answer: 1
+    difficulty: 3
+    why: Two vectors of equal length can point in opposite directions. Subtracting norms would always give zero in this test.
+cards:
+  - id: role
+    kind: basic
+    front: How do you identify a hidden matrix when width grows?
+    back: Both its input and output dimensions grow with width.
+  - id: rate
+    kind: basic
+    front: How does the local Adam rate of a hidden matrix scale with a common width ratio $r$?
+    back: Divide the base rate by $r$.
+  - id: deviation
+    kind: basic
+    front: How does the initial standard deviation change with a fan-in ratio $r$?
+    back: For inverse fan-in variance, divide by $\sqrt r$.
+  - id: readout
+    kind: basic
+    front: What scales the readout in the convention with a fixed stored Adam rate?
+    back: Multiply its output by the inverse width ratio.
+  - id: rms
+    kind: basic
+    front: How do you get root mean square size from a vector norm?
+    back: Divide the L2 norm by the square root of the number of entries.
+  - id: probe
+    kind: basic
+    front: Why reuse one probe batch before and after a step?
+    back: It isolates the effect of the update from a change of inputs.
+  - id: dimension
+    kind: basic
+    front: How can you widen attention while keeping each query-key dot product the same length?
+    back: Add heads and keep the head dimension fixed.
+interview:
+  - id: transfer-test
+    level: staff
+    prompt: You can afford a full rate sweep at width 512 and a short test at 2,048. The target is 8,192. How do you decide if the rate will transfer?
+    strong:
+      - Uses 512 as the base. At 8,192, divides the hidden standard deviation by 4 and the hidden Adam rate by 16. States a consistent readout rule.
+      - Checks activation sizes and changes on a fixed probe across widths, including the first few updates.
+      - Tests rates on both sides of the narrow optimum at the intermediate width. Delays transfer if the best rate lies at the edge of the sweep.
+      - Separates width from changes to head dimension, depth, batch and numerical precision.
+    weak:
+      - Uses the same local rate for every matrix at all widths.
+      - Checks only the initial loss at the new width.
+    followUps:
+      - How would you handle a shared embedding and output matrix?
+      - Which measurements would show that epsilon limits transfer?

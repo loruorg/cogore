@@ -1,0 +1,216 @@
+id: convolution-and-recurrence
+track: networks
+title: Convolution and recurrence
+minutes: 17
+depth: core
+summary: Share weights over space or time, compute the reach of each design, and know why attention replaced both for text.
+requires: [backpropagation]
+outcomes:
+  - Count parameters and receptive field of a convolution stack.
+  - Explain with numbers why a recurrent network forgets and why gates help.
+  - Compare convolution, recurrence and attention by path length, parallel work and memory.
+sections:
+  - title: Use the same weights everywhere
+    text: |
+      A dense layer on a color image of $224 \times 224$ has $150{,}528$ inputs. With 1,000 outputs it needs 150 million weights, and its weights at different positions are independent parameters.
+
+      A convolution slides one small filter over the image. A layer with kernel size $k$, $c_{in}$ input channels and $c_{out}$ output channels has
+
+      $$k^2 \, c_{in}\, c_{out} + c_{out}$$
+
+      parameters, whatever the size of the image is. For $k = 3$ and 64 channels in and out that is 36,928. The FLOPs do depend on the image: about 2 for each weight and position. On a $56 \times 56$ map this layer costs 231 million.
+
+      Weight sharing is an assumption: a pattern means the same at every place. At stride 1, a shift of the input shifts the output away from boundaries. The assumption saves data when it is true. Where position has a fixed meaning, as in a table with one column for each field, it is wrong.
+  - title: How far one output can see
+    text: |
+      The receptive field is the part of the input that can affect one output. Each layer with kernel $k$ and stride 1 adds $k - 1$:
+
+      $$R = 1 + L(k - 1)$$
+
+      Ten layers with $k = 3$ see 21 positions. To see 1,000 positions this way you need 500 layers. To expand the receptive field faster, use strides or pooling to shrink the map. Each later step then covers more positions. Dilation leaves gaps in the filter: with gaps of $1, 2, 4, \dots$ the field doubles with each layer, and 10 layers with $k = 2$ see 1,024 positions.
+
+      The formula gives the possible reach. In a stack of plain convolutions, more paths often reach central positions. To use a sample 1,000 positions back you need a field of at least 1,001 positions, including the current one.
+
+      A causal convolution pads only on the left, so an output never sees later inputs. Check it with the same test as an attention mask: change a later input and assert that earlier outputs stay equal.
+  - title: Recurrence carries a state
+    text: |
+      A recurrent network reads one element at a time and updates a state of fixed size: $h_t = \phi(W h_{t-1} + U x_t)$. The same $W$ is used at every step, so its number of parameters does not grow with the length. The memory for generation is constant too, and this is its great advantage. One new token costs the same at position 10 and at position 1 million.
+
+      Training unrolls the steps into a deep network with $T$ layers that share weights. The gradient from step $T$ to the initial state at step 0 is a product of $T$ Jacobians that contain the same $W$. If each one shrinks a vector by $\rho$, the signal is $\rho^{T}$. With $\rho = 0.95$ and 200 steps it is $3.5 \times 10^{-5}$. With $\rho = 1.05$ it is 17,000. Because the matrix repeats, there is no averaging over layers that could save it.
+
+      Clipping limits a large finite gradient before an update. It cannot bring back a signal that vanished.
+    code:
+      lang: python
+      text: |
+        def reach(rho, floor=0.01):
+            steps, signal = 0, 1.0
+            while signal * rho >= floor:
+                signal *= rho
+                steps += 1
+            return steps
+
+        for rho in (0.5, 0.9, 0.99, 0.999):
+            print(rho, reach(rho))
+      output: |
+        0.5 6
+        0.9 43
+        0.99 458
+        0.999 4602
+  - title: A direct path through time
+    text: |
+      A gated network such as an LSTM keeps a cell $c$ that changes by addition:
+
+      $$c_t = f_t \odot c_{t-1} + i_t \odot \tilde c_t$$
+
+      The forget gate $f_t$ is between 0 and 1. The direct contribution to the gradient along the cell is the product of the forget gates. If the network learns to hold $f = 0.999$ for a feature, the signal keeps 1 percent after 4,600 steps. This is the same idea as a residual path, along time in place of depth. A practical detail follows: start the bias of the forget gate at 1 or more, to increase initial retention. With other inputs near zero, a bias of 1 gives a gate of only 0.73. Test larger values for longer delays.
+
+      Gates solve a large part of the training problem. Two limits remain. The state has a fixed size, so a long document must fit into a few thousand numbers. And the steps must run one after the other.
+  - title: Why attention won for text
+    text: |
+      | Design | Longest path between two tokens | Work that must run in sequence | Total state during generation |
+      |---|---|---|---|
+      | recurrence | $T$ | $T$ steps | constant |
+      | dilated convolution | $\log T$ layers | the layers | the window |
+      | attention | 1 | the layers | grows with $T$ |
+
+      Compare the third column for training. A sequence of 8,192 tokens needs 8,192 dependent steps in a recurrent network. In attention, all positions of a layer run at the same time, and a GPU is fast only when it has much parallel work. The fourth column shows the memory cost: a cache that grows with each token, and scores whose number grows with $T^2$.
+
+      Attention also reads any earlier token directly, with a choice that depends on content. A convolution reads fixed distances, and a recurrence reads a summary.
+
+      The trade is open again at long context. State-space layers and gated linear layers use a recurrence without a nonlinearity between the steps. A linear recurrence can be computed in parallel, in about $\log T$ rounds or in chunks, so training is fast, and generation keeps a constant state. Their weak point is exact recall of details from far back, because the state is still finite. Several production models mix a few attention layers with many linear ones. The evidence on the best ratio is not settled.
+
+      If the task quotes exact strings from a long context, keep enough full attention. If a stream has no end, or if memory for each user is the limit, a constant state is worth some loss of recall. Test recall at the target length, because an average loss over text barely shows this weakness.
+worked:
+  problem: |
+    You need a causal model for audio at 16,000 samples per second that reads a window of at least 0.25 s including the current sample. Compare a stack of plain convolutions with $k = 3$ against dilated ones with $k = 2$ and dilations that double, 1 to 512, repeated in cycles of 10 layers. Find the layers for each, and the parameters including biases of the dilated stack with 64 channels in and out.
+  steps:
+    - "The field must be at least $0.25 \\cdot 16000 = 4000$ samples."
+    - "Plain: $1 + 2L \\ge 4000$ gives $L = 2000$ layers."
+    - "One dilated cycle adds $(k-1)(1 + 2 + \\dots + 512) = 1023$ samples."
+    - "Four cycles give $1 + 4 \\cdot 1023 = 4093$ samples. That is 40 layers. Three cycles give 3,070, which is too short."
+    - "Each layer has $2 \\cdot 64 \\cdot 64 + 64 = 8{,}256$ parameters, so 40 layers have 330,240."
+  answer: Dilation needs 40 layers in place of 2,000. The stack has 330,240 parameters. The field of 4,093 samples exceeds the need by only 2 percent, so add a fifth cycle if far samples matter, because the influence at the edge of the field is weak.
+exercise:
+  prompt: |
+    A recurrent network must copy a symbol that it saw 300 steps earlier. It fails, and the training loss stays at the level of guessing. Gradient clipping is on at a norm of 1. Give a measurement that shows whether the gradient or the size of the state is the problem, and one fix for each case.
+  hint: Compare the gradient of the loss for the state at the time of the symbol with the gradient for the last state.
+  solution: |
+    Measure the length of the gradient of the final loss for the state at each earlier step, and plot it on a log axis against the distance. A straight line down shows vanishing. If each step multiplies it by 0.97 for each step, the signal after 300 steps is $0.97^{300} = 10^{-4}$, which can slow learning. Clipping does not help, because it only acts on large norms.
+
+    The fix for this case: a gated cell with a forget bias of at least 1, or 3 to 5 for such a distance. With a bias of 5 and other inputs near zero the gate starts at 0.993, and the direct factor is $(1 + e^{-5})^{-300} \approx 0.13$.
+
+    If the gradient arrives and the loss still stays high, test the capacity. Train on a distance of 5 steps with the same number of different symbols. If this fails too, the state is too small or a part of the model is broken. Increase the state. If it works at 5 steps and the gradient at 300 is healthy, test whether a probe can still read the symbol at intermediate steps. Increase the distance step by step in training, so that the network first learns to hold the symbol.
+
+    For a new product, ask if you need a recurrent network at all. One attention layer reads the symbol in one step.
+questions:
+  - id: conv-parameters
+    kind: number
+    prompt: A convolution has a $5 \times 5$ kernel, 32 input channels and 64 output channels, with biases. How many parameters does it have?
+    answer: 51264
+    tolerance: 0
+    check: 5*5*32*64 + 64
+    difficulty: 2
+    why: Each of the 64 filters covers 25 positions in all 32 input channels and has one bias. If you forget the input channels you get 1,664.
+  - id: receptive-field
+    kind: number
+    prompt: How many samples does a stack of 6 layers with stride 1, kernel size 3 and dilations 1, 2, 4, 8, 16, 32 see?
+    answer: 127
+    tolerance: 0
+    check: 1 + 2 * (1 + 2 + 4 + 8 + 16 + 32)
+    difficulty: 2
+    why: Each layer adds $(k-1)$ times its dilation, which is 126 in total, plus the position itself. With no dilation the same stack sees only 13.
+  - id: vanishing-time
+    kind: number
+    prompt: The gradient of a recurrent network shrinks by a factor of 0.98 on each step. After about how many steps is 1 percent left?
+    answer: 228
+    unit: steps
+    tolerance: 0.02
+    check: ln(0.01) / ln(0.98)
+    difficulty: 2
+    why: Solve $0.98^T = 0.01$, so $T = \ln 0.01/\ln 0.98$. A linear estimate, 0.99 divided by 0.02, gives 50 and is far too short, because the loss is a percentage of what is left.
+  - id: clip-and-vanish
+    kind: choice
+    prompt: A recurrent network does not learn dependencies longer than 50 steps. The contribution from early steps has almost vanished. A colleague lowers the clipping threshold for the gradient norm from 1.0 to 0.1. What do you expect?
+    choices:
+      - Longer dependencies are learned, because clipping removes the noise
+      - Nothing changes at any threshold, because the optimizer rescales the gradient
+      - No help, because clipping cannot restore a vanished part
+      - The gradient of early steps grows, because clipping balances the steps
+    answer: 2
+    difficulty: 2
+    why: Clipping multiplies all entries by one number at most 1. The share of the far steps stays as small as before. It protects against explosion only.
+  - id: training-speed
+    kind: choice
+    prompt: Two models have equal FLOPs for each token. One is a nonlinear recurrent network, the other uses attention. On one GPU with long sequences the recurrent one trains many times slower. Why?
+    choices:
+      - Its steps depend on each other, so parallel work is scarce
+      - Its gradient has a higher variance, so it needs more steps
+      - Its state does not fit into GPU memory
+      - Its weights are shared, so they cannot be updated in parallel
+    answer: 0
+    difficulty: 2
+    why: Each step waits for the state of the step before it. The FLOPs are equal, and the hardware reaches only a small part of its peak. A larger batch adds parallel work and helps in part, until memory ends.
+  - id: constant-memory
+    kind: choice
+    prompt: A product must follow a live audio stream for 24 hours on a device with 2 GB of free memory. At 100 frames per second, even a compressed cache needs 1 KB per frame. It must react to the last minute and keep a rough sense of the session. Which design do you start with?
+    choices:
+      - Full attention over the whole session with a quantized cache
+      - A recurrent or linear state plus a short attention window
+      - A stack of plain convolutions with a field of 24 hours
+      - Full attention, restarted with an empty context each minute
+    answer: 1
+    difficulty: 3
+    why: "A full cache needs 8.64 GB. A minute needs 6 MB. Keep the recent frames and use the state for older events. A restart loses the older context."
+  - id: recall-test
+    kind: choice
+    prompt: A hybrid with 1 attention layer for every 7 linear layers matches the validation loss of a full-attention model within 0.01 nats. The product extracts exact invoice numbers from contracts with 100,000 tokens. What is your decision?
+    choices:
+      - Ship the hybrid, because the losses are equal within noise
+      - Reject the hybrid, because linear layers cannot recall anything
+      - Ship the hybrid, but raise the sampling temperature for long inputs
+      - Test exact recall at 100,000 tokens before you decide
+    answer: 3
+    difficulty: 3
+    why: "Few tokens in ordinary text need exact recall from far back, so the mean loss barely sees this skill. The product depends on it. A few attention layers can be enough for it, so rejecting the hybrid with no test gives up its saving in memory."
+cards:
+  - id: conv-count
+    kind: basic
+    front: "How many parameters does a 2D convolution have?"
+    back: "$k^2 c_{in} c_{out} + c_{out}$. The size of the image does not matter."
+  - id: field-formula
+    kind: cloze
+    front: "$L$ layers with kernel $k$ and stride 1 have a receptive field of {{$1 + L(k-1)$}}."
+  - id: dilation-field
+    kind: basic
+    front: "What does doubling the dilation in each layer do to the receptive field?"
+    back: "It grows exponentially with depth. 10 layers with $k = 2$ see 1,024 positions."
+  - id: recurrent-gradient
+    kind: cloze
+    front: "If each transition scales the gradient by $\\rho$, over $T$ steps it scales like {{$\\rho^T$}}. For 0.99, one percent is left after about {{458}} steps."
+  - id: forget-gate
+    kind: basic
+    front: "Why does an LSTM remember longer than a plain recurrent network?"
+    back: "Its cell changes by addition. The direct gradient term is a product of forget gates, which can stay near 1."
+  - id: attention-trade
+    kind: basic
+    front: "What does attention win and pay compared with recurrence?"
+    back: "It wins a path length of 1 and parallel training. It pays with a cache that grows with $T$ and scores that grow with $T^2$."
+  - id: linear-recurrence
+    kind: basic
+    front: "Why can linear recurrences train fast?"
+    back: "With no nonlinearity between steps, the recurrence can be computed in parallel. Generation still uses a constant state."
+interview:
+  - id: replace-attention
+    level: staff
+    prompt: A team proposes to replace most attention layers with a linear recurrent layer to serve contexts of 1 million tokens. What do you ask for before you agree?
+    strong:
+      - States the gain in numbers, as cache bytes for each token and layer against a constant state.
+      - Asks for tests of exact recall and multi-step lookup at full length, and not only for validation loss.
+      - Asks about training speed, kernels and support in the serving stack, such as prefix reuse and speculative decoding.
+      - Proposes a ladder of ratios between the two layers at equal FLOPs, with a clear rule for stopping.
+    weak:
+      - Repeats that attention is quadratic and therefore too slow, and does not mention the cache.
+      - Accepts equal perplexity as proof of equal quality.
+    followUps:
+      - How does prefix caching work with a recurrent state?
+      - Where in the stack would you keep the attention layers?

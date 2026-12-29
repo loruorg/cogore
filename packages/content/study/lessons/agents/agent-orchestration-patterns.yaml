@@ -1,0 +1,230 @@
+id: agent-orchestration-patterns
+track: agents
+title: Agent orchestration patterns
+minutes: 19
+depth: advanced
+summary: Compare one agent, a router, a planner with workers and a debate by success, tokens and time, and split work only when it pays.
+requires: [planning-loops]
+outcomes:
+  - Name the reason that justifies a second agent.
+  - Compute tokens and wall time for a planner with parallel workers.
+  - Pass work and results between agents without loss or conflict.
+sections:
+  - title: Start with one agent
+    text: |
+      With one agent and good tools, you have a single context and history to check when a task fails. Each handoff between agents loses some information.
+
+      A separate agent can read 80,000 tokens and return a result of 500 to keep the main context small. Agents can also run ten independent searches in parallel. For tasks that need different permissions, keep the agent that reads foreign text separate from the one that can send mail.
+
+      Roles are a weak reason. "A manager, a developer and a tester" copies a company chart. The same model plays all three, and it has no knowledge in one role that it lacks in another. What helps in such setups is often that the tester has a fresh context and a tool that runs the tests. You can have both without a play.
+  - title: The common patterns
+    text: |
+      A router reads the request and picks one path: a small model for simple questions, a special prompt for refunds. It costs one short call. If it is right in 95 percent of the cases, 5 percent of the requests start on the wrong path, so give each path a way to hand back.
+
+      A planner with workers splits the task, starts workers with their own contexts, and joins the results. It fits work that is wide, such as research over 20 sources.
+
+      A pipeline passes a result through fixed stages. A verifier reads a result with a fresh context and accepts or returns it.
+
+      A debate lets several agents answer and criticize each other. On reasoning tasks the gain over simple voting with the same number of samples is often small or absent, so always compare with that. If five samples of one agent and a vote give the same accuracy, the debate is only slower.
+  - title: The arithmetic of splitting
+    text: |
+      Take a research task of 24 lookups. A lookup adds 3,000 tokens to the context and takes 6 s with its model turn.
+
+      Count input to lookup calls only. Exclude planning and final reports. Number the turns from zero. One agent on turn $i$ reads $2000 + 3000 i$ tokens. The sum over 24 lookups is 876,000 tokens, in 144 s.
+
+      Four workers with 6 lookups each: one worker reads 57,000 tokens, all four 228,000. The planner reads the four reports of 800 tokens and writes. The wall time is 36 s for the lookups plus about 25 s for planning and joining.
+
+      In this example, splitting saves both tokens and time, because the total input grows roughly with the square of the turn count when every turn adds a fixed amount. Reports often put token use for a team at several times that of one agent. Teams tend to run more lookups, duplicate work and send long task descriptions. If each of the four workers does 15 lookups and not 6, the total is 1.38 million tokens. Measure tokens per solved task.
+
+      With a prefix cache the single agent gets cheaper, because most of its tokens are repeated reads. At a tenth of the price for cached tokens the gap closes.
+    code:
+      lang: python
+      text: |
+        def reads(turns, start=2000, added=3000):
+            return sum(start + added * i for i in range(turns))
+
+        def paid(turns, start=2000, added=3000, cached=0.1):
+            new = start + added * (turns - 1)
+            return round(new + (reads(turns) - new) * cached)
+
+        one, team, busy = reads(24), 4 * reads(6), 4 * reads(15)
+        print(one, team, busy)
+        print(paid(24), 4 * paid(6), 4 * paid(15))
+      output: |
+        876000 228000 1380000
+        151500 84000 296400
+  - title: Hand over work without loss
+    text: |
+      A worker knows only what you send. A task text needs the goal, the reason behind it, what is known, what is out of scope, the form of the result, and a budget. "Research battery prices" makes three workers read the same five pages. "Find cell prices per kWh for LFP in China since 2025, with source and date. Another worker covers Europe. At most 10 searches" does not.
+
+      Ask each worker to state its claim, cite the source and report any doubts or missing evidence. A summary that says "all tests pass" with no command and output is a claim that the planner cannot check.
+
+      Long results go to a shared store, and the message carries a reference. If a worker writes a file of 20,000 tokens and the planner copies it into its own answer, you pay for it twice more and it changes on the way.
+  - title: Shared state and conflicts
+    text: |
+      Parallel reads of a fixed snapshot give workers a consistent view. Writing in parallel is where teams of agents fail. Two workers change the same file with different ideas about a function name, and each one passes its own tests.
+
+      Three rules help. One owner per file or record. Decide the interfaces before the split, in writing. Join often, and run the full test after each join.
+
+      Treat it as a distributed system, because it is one. A worker can die, answer twice, or answer after the planner gave up. Give each task an ID, a time limit and a state in a durable store. A repeat with the same ID must do no harm.
+
+      The success rates tell the same story. If five independent workers are each right in 90 percent of the cases and all five parts are needed, the whole is right in 59 percent. With a check that catches and repairs 80 percent of the errors in each part, it is 90 percent. Without a check per part, do not split a task whose parts are all needed.
+  - title: Decide with a price per solved task
+    text: |
+      Compare designs on the same 200 tasks with four numbers: success, tokens, wall time and the share of runs a person had to repair. If a person finishes each failure, compute the total cost per completed task, including repairs.
+
+      Say one agent solves 71 percent at USD 0.30, and a team solves 80 percent at USD 1.10. A failure costs USD 4 of human work. One agent costs $0.30 + 0.29 \cdot 4 = 1.46$ per task, the team $1.10 + 0.20 \cdot 4 = 1.90$. If a failure costs USD 20, it is 6.10 against 5.10, and the team wins. The break-even is at $0.80 / 0.09 = 8.9$ USD per failure.
+
+      Then ask what else the USD 0.80 could buy. Three tries of the single agent with a check that picks a passing one cost 0.90. If the tries fail independently, they solve up to $1 - 0.29^3 = 98$ percent. They do not: hard tasks fail each time. Yet even 82 percent beats the team. Include this baseline and the cost of its checks.
+worked:
+  problem: |
+    A code review service must check a change with 30 files. One agent reads all files: 30 turns that read one more file of 2,500 tokens each, including the first file on turn one, 5 s per turn. The other design has 6 workers with 5 files each and one agent that joins 6 reports of 600 tokens. Start contexts are 3,000 tokens. Workers run in parallel. The join takes 10 s. Compare tokens read, time, and the errors each design will miss.
+  steps:
+    - "One agent reads $\\sum_{i=1}^{30} (3000 + 2500 i) = 90000 + 2500 \\cdot 465 = 1.2525$ million tokens in 150 s."
+    - "One worker reads $5 \\cdot 3000 + 2500 \\cdot 15 = 52500$. Six read 315,000 tokens in 25 s."
+    - "The join reads 6,600 tokens in one turn and takes about 10 s. Together 321,600 tokens in 35 s."
+    - "Workers see only their files. An error that spans two files, such as a changed signature and an old call, can escape review when the files sit with different workers."
+    - "With random groups, a pair of related files is in one group with probability $4/29 = 14$ percent."
+  answer: The split uses about 26 percent of the tokens and 23 percent of the time. The 14 percent figure measures shared visibility, not error detection. Group files by their dependencies, and give each worker the list of changed signatures. Then the split is a good choice.
+exercise:
+  prompt: |
+    A team built a system with a planner, five role agents and a critic for writing market reports. It costs USD 7 per report and takes 14 minutes. The reports are good. Management asks for USD 2. Plan the work: what you measure, which parts you try to remove first, and how you know that quality held.
+  hint: Which agent adds information that was not in the system before it ran?
+  solution: |
+    Measure first. Log tokens, time and output for each agent over 50 reports. Measure how many tokens repeat the same history across roles.
+
+    Build two baselines. One agent with the same tools and a good prompt. The same agent plus one check with a fresh context against the sources. Rate 50 reports of each design blind and in pairs, with two raters and a list of errors in facts.
+
+    Remove in this order. Roles that only rewrite, such as an editor after a writer, because they add no information. The critic, if fewer than 20 percent of its remarks change a fact. Then replace the messages by references to a shared source list.
+
+    Keep parallel readers, if they really read different sources, because they save time and keep contexts short.
+
+    Quality held if the rate of wrong facts did not rise by more than an agreed margin, for example 1 per report, with an interval, and if raters prefer the new report in at least 45 percent of the pairs. If one agent with a check costs USD 1.80 and loses only on breadth, test extra readers only if their combined cost stays within USD 0.20.
+questions:
+  - id: all-parts-needed
+    kind: number
+    prompt: "A task is split into 6 parts that must all be right. The six workers succeed independently with probability 0.95 each. What is the chance that the whole is right?"
+    answer: 0.735
+    tolerance: 0.01
+    check: 0.95 ^ 6
+    difficulty: 1
+    why: "$0.95^6 = 0.735$. A split adds a chance to fail at each part, so each part needs its own check."
+  - id: break-even-failure
+    kind: number
+    prompt: "Design A solves 75 percent at USD 0.40 per task. Design B solves 87 percent at USD 1.60. Above which cost of a failure in USD is B cheaper per task?"
+    answer: 10
+    unit: USD
+    tolerance: 0.02
+    check: (1.60 - 0.40) / (0.87 - 0.75)
+    difficulty: 2
+    why: B costs 1.20 more and avoids 0.12 failures per task, so it pays when a failure costs more than USD 10. The price per call alone would always favor A.
+  - id: context-sum
+    kind: number
+    prompt: "An agent starts with 5,000 tokens and adds 2,000 per turn for 20 turns, and the first turn reads 5,000. What is the ratio of its input token count to the total for four agents with five turns each and the same starting size and growth?"
+    answer: 2.67
+    tolerance: 0.02
+    check: (20 * 5000 + 2000 * 190) / (4 * (5 * 5000 + 2000 * 10))
+    difficulty: 2
+    why: One agent reads 480,000 tokens, the four read 45,000 each, 180,000 in total. The planner and longer task texts will use a part of this gain.
+  - id: good-reason
+    kind: choice
+    prompt: "Which is the best reason to add a second agent?"
+    choices:
+      - The second one can play a senior engineer who reviews the first, which raises quality
+      - Teams of agents are the current standard
+      - Subtasks read a lot of text and return little, and do not depend on each other
+      - The single agent has a long system prompt
+    answer: 2
+    difficulty: 1
+    why: Separate contexts and parallel work are real gains. A role adds no knowledge that the model did not have. A long prompt can be made shorter or loaded by topic.
+  - id: debate-baseline
+    kind: choice
+    prompt: "A debate of three agents over three rounds reaches 84 percent, one agent once reaches 78. What do you compare before you adopt it?"
+    choices:
+      - Nine samples of one agent with a majority vote
+      - One agent with a longer system prompt
+      - A debate with five agents
+      - One agent with a higher temperature and a longer answer
+    answer: 0
+    difficulty: 2
+    why: The debate used nine answers, so a fair rival gets nine as well. The vote runs in parallel and often reaches the same accuracy. More agents would only raise the price of the claim.
+  - id: parallel-writes
+    kind: choice
+    prompt: "Four coding agents work at the same time on one service. Each branch passes its tests. After the join 30 percent of the builds fail. What is the best change?"
+    choices:
+      - Let a fifth agent repair the joined code
+      - Use a stronger model for all four
+      - Run the four agents one after another, so that each one sees the work of those before
+      - Fix the interfaces first, give each file one owner, and join in small steps
+    answer: 3
+    difficulty: 3
+    why: The branches were built on different assumptions, and the fix is to share them before the split. A repair agent treats the symptom with every join. To run one after another works and gives up all of the speed.
+  - id: vague-task
+    kind: choice
+    prompt: "Three research workers return nearly the same sources, and a large part of the question is not covered. What do you change first?"
+    choices:
+      - Add two more workers
+      - Give each worker its own scope and tell it what the others cover
+      - Remove duplicates in the final report
+      - Raise the search budget of each worker, so that it finds more sources
+    answer: 1
+    difficulty: 2
+    why: Workers cannot see each other, so equal tasks give equal results. More workers or searches repeat the same pages. Removing copies hides the waste and leaves the gap.
+  - id: worker-result
+    kind: choice
+    prompt: "A worker reports: the migration is safe. The planner goes on, and data is lost. Which contract would have prevented this best?"
+    choices:
+      - The worker must use a confident tone only when it is sure
+      - The planner must ask every worker twice
+      - Require check results and a list of gaps
+      - The worker must be the same model as the planner
+    answer: 2
+    difficulty: 3
+    why: The planner can judge evidence and gaps, and it cannot judge a claim. Asking twice gives the same claim twice. Tone says little about truth.
+cards:
+  - id: three-reasons
+    kind: basic
+    front: "Three good reasons for a second agent?"
+    back: "A large subtask context with a small result, independent parallel work, and separation of rights."
+  - id: split-arithmetic
+    kind: basic
+    front: "Why can a split save tokens?"
+    back: "An agent reads its history again at each turn, so cost grows with the square of the length. Short contexts are cheaper."
+  - id: five-at-ninety
+    kind: cloze
+    front: "Five independent required parts at 90 percent each give {{59}} percent for the whole."
+  - id: fair-baseline
+    kind: basic
+    front: "What is the fair baseline for a debate or a team?"
+    back: "One agent with the same budget: several samples and a vote or a check."
+  - id: task-text
+    kind: basic
+    front: "What belongs in the task text for a worker?"
+    back: "Goal and reason, what is known, what is out of scope, form of the result, and a budget."
+  - id: price-per-solved
+    kind: basic
+    front: "How do you compare two agent designs in money?"
+    back: "Cost per try plus failure rate times the cost of a failure."
+  - id: write-ownership
+    kind: basic
+    front: "What is safe in parallel for agents, and what is not?"
+    back: "Read from a consistent snapshot. Writes need one owner per file or record and interfaces that are fixed first."
+interview:
+  - id: team-or-single
+    level: staff
+    prompt: Your team shows a system of seven agents that beats the current single agent by 6 points. Would you ship it?
+    strong:
+      - Asks for tokens, time and success per task, and for the interval of the 6 points.
+      - Asks for a single agent with the same budget as a baseline.
+      - Removes agents one by one to find where the gain comes from.
+      - Looks at failure handling, such as late, repeated or lost results.
+      - Prices a failure and derives the break-even.
+    weak:
+      - Decides by the elegance of the design.
+      - Adds an eighth agent to repair the errors of the others.
+    followUps:
+      - Which of the seven would you expect to remove first?
+      - What changes when a user waits for the answer?
+related:
+  levels: [agent-22]
+  concepts: [agent-orchestration]

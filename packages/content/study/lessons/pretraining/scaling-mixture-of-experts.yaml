@@ -1,0 +1,213 @@
+id: scaling-mixture-of-experts
+track: pretraining
+title: Scale a mixture of experts
+minutes: 23
+depth: frontier
+summary: Compare expert counts at fixed training work, estimate the memory and network costs and select a model that meets a loss target.
+requires: [expert-load-balance, compute-optimal-training]
+outcomes:
+  - Count stored and active parameters and estimate training exposure per expert.
+  - Compare mixtures at equal FLOPs and identify efficient allocations.
+  - Test whether a gain in loss pays for more memory and communication.
+sections:
+  - title: Keep separate counts for storage and work
+    text: |
+      In a mixture of experts, each token uses the common layers and a selection of feed-forward networks. Suppose each mixture layer has $E$ routed experts and selects $k$ distinct experts per token. Let $S$ count weights used for every token, including any experts that always run. Count the routers separately. Assume equal expert sizes within each layer. Sum the size of one routed expert from each mixture layer to get $H$. Let $R(E)$ count all weights in the dense routers.
+
+      $$N_{\rm total}=S+EH+R(E)$$
+
+      $$N_{\rm active}=S+kH+R(E)$$
+
+      The selection can differ at every layer. With $S=3$ billion, $H=0.5$ billion, $E=32$ and $k=2$, ignore the small router term for a first estimate. Store 19 billion parameters and use 4 billion per token. The fraction of routed experts in use is $2/32=6.25$ percent. The fraction of all parameters in use is $4/19=21.1$ percent.
+
+      State which sparsity you report. Here, routed sparsity is 93.75 percent and whole-model sparsity is about 78.9 percent. Neither fraction tells you how many experts a batch uses. For example, suppose 32 tokens choose their pairs uniformly and independently. The chance that one given expert gets no work is $(30/32)^{32}$. Expect $32[1-(30/32)^{32}]\approx28$ distinct experts in that layer. A batch can thus read most of the expert weights.
+  - title: Change one part of the routing plan
+    text: |
+      Hold $k$ and expert size fixed and double $E$ to 64. Stored parameters rise to 35 billion. The active estimate stays close to 4 billion. At each layer a dense router of input width 4,096 now computes 64 scores per token instead of 32. Its weight count rises from 131,072 to 262,144. Include that change when the router is a material part of the work.
+
+      For $D$ tokens and balanced routing with no drops, each expert in a layer receives an average of $Dk/E$ assignments. At 160 billion tokens, top 2 of 32 gives 10 billion assignments per expert. Top 2 of 64 gives 5 billion. More experts can separate patterns that competed for the same weights. Each expert also has fewer chances to learn. Measure counts and held-out loss by source. A balanced global count can hide a source that visits only a few experts.
+
+      A different experiment halves each expert's intermediate width, doubles the count and doubles $k$. Assume the expert weight count scales with its intermediate width. The stored and active expert weight counts then stay fixed. This changes how many combinations the router can select. It also doubles assignments per token. Keep this experiment separate from a test of added capacity.
+
+      If you start from a dense checkpoint, count the original work separately. For example, replace a 60 million weight block with 16 copies and select 2. Before router costs, storage grows by 900 million weights and each token uses 60 million more. Compare the full cost with training from scratch. Use only the remaining cost to decide how to spend a new budget.
+  - title: Find a useful point at equal compute
+    text: |
+      Start with $C\approx6N_{\rm active}D$ for weight products. Add attention work, router operations outside those products and any padded expert slots that the kernels actually process. If the cost per token rises from 24 to 25 billion FLOPs, a budget of $2.4\times10^{21}$ FLOPs buys 96 billion tokens instead of 100 billion.
+
+      For each expert count, sweep active size and token count at several budgets. Keep the validation sets, tokenizer and decay phase comparable. Fit loss against these variables and reserve a larger budget for a test. A dense rule of 20 tokens per stored parameter would suggest 380 billion tokens for 32 experts and 700 billion for 64. It ignores the fraction of examples each expert sees. A dense fit on active count alone would predict identical losses at equal tokens if you ignore the routers. Neither estimate measures the gain from more experts.
+
+      Consider a hypothetical sweep at one training budget. Include router work when you set each token count. Estimate BF16 storage without the small router term.
+
+      | Routed experts | Loss in nats | Weight memory in GB | Seconds per million tokens |
+      |---|---|---|---|
+      | 16 | 2.240 | 22 | 1.2 |
+      | 32 | 2.205 | 38 | 1.4 |
+      | 64 | 2.201 | 70 | 2.0 |
+
+      The first doubling saves 0.035 nats. The second saves 0.004. If repeated trials put the uncertainty of the second difference near 0.01, the last gain is unresolved. For a target of 2.21, the middle plan meets it on these point estimates and saves 32 GB over the largest.
+
+      Across budgets, a plan lies on the efficient frontier if no other plan beats it on one measure and matches or beats it on the other. Use FLOPs and loss as the two measures. Apply the hardware limits first. A plan that costs 10 percent more FLOPs can still be the best choice if the cheaper one exceeds available memory.
+  - title: Price the stored experts
+    text: |
+      With BF16 weights alone, each billion stored parameters takes 2 decimal GB. The 32-expert example needs 38 GB plus the router weights. Continue to omit routers in this estimate. Suppose training also holds a BF16 gradient, FP32 master weight and two FP32 moments for every parameter. The total reaches 16 bytes per stored weight, or 304 GB. With perfect partition across 8 devices the mean is 38 GB per device before activations and transfers.
+
+      Replication changes that estimate. Suppose each device holds its own full copy of the 3 billion common parameters and their training state. The 16 billion routed parameters split evenly across 8 devices. Each device now holds $16(3+16/8)=80$ GB in decimal units. A device with 80 GB has no space left for activations under these assumptions.
+
+      Inspect the maximum allocation on any device. One extra expert, a duplicate for a busy destination or a temporary buffer can decide whether the layout fits. Measure peak memory during the first optimizer step and during checkpoint saves.
+  - title: Price the token exchange
+    text: |
+      Each routed assignment can send a hidden vector to an expert and return one vector. For $T$ local tokens, width $d$, $b$ bytes per entry and remote fraction $f$, a forward pass sends about $2Tkdbf$ bytes per rank per layer on average. Assume balanced traffic, separate messages for each assignment and no compression. The estimate counts outgoing payload once. Backward can add a similar amount.
+
+      Take 8,192 local tokens, top 2, width 4,096, BF16 and 75 percent remote assignments. The outgoing forward payload is $2(8192)(2)(4096)(2)(0.75)=201326592$ bytes, or 192 MiB. At 48 GiB/s of sustained send bandwidth the transfer alone needs about 3.91 ms. If both experts share a remote rank, you can send one input copy with both routing weights. Combine the results on that rank before the return.
+
+      At fixed $k$, adding experts need not increase the payload. It can reduce rows per matrix multiply and spread transfers across slower links. Measure the busiest rank, the exposed time after overlap and seconds to a fixed validation loss. A plan can win at equal FLOPs and miss a fixed training deadline.
+worked:
+  problem: |
+    Two mixtures have 2 billion common weights and 0.25 billion weights per routed expert summed over layers. Both select 4 experts. Compare 24 and 48 experts under $1.8\times10^{21}$ training FLOPs. Ignore routers, padding and attention overhead. Assume balanced routing and BF16 weights. Find the token budget and mean assignments per expert. Which model fits 24 decimal GB of weight memory?
+  steps:
+    - Both models activate $2+4(0.25)=3$ billion parameters per token.
+    - The 24-expert plan stores $2+24(0.25)=8$ billion parameters. The 48-expert plan stores $2+48(0.25)=14$ billion.
+    - Divide the budget by $6(3\times10^9)$ to obtain 100 billion tokens for each plan.
+    - At each layer, the first plan sends $100(4)/24=16.67$ billion assignments to each expert on average.
+    - The second sends $100(4)/48=8.33$ billion per expert on average.
+    - At 2 bytes per weight the models need 16 and 28 decimal GB.
+  answer: Both plans fit the same estimated training work. Only the 24-expert plan fits the 24 GB weight limit. A loss comparison still needs a trial.
+exercise:
+  prompt: |
+    A layer processes 32,768 tokens across 8 ranks. It uses top 2 of 64 experts with 8 experts per rank. The busiest rank receives 12,288 assignments. Compute the mean assignments per expert, the ratio of peak to mean rank load and the padding waste if all ranks execute 12,288 slots.
+  hint: Count assignments after fan-out. Define waste as unused slots divided by executed slots.
+  solution: |
+    There are $32768(2)=65536$ assignments. Each expert receives 1,024 on average. Each rank receives $65536/8=8192$ on average. The ratio is $12288/8192=1.5$.
+
+    Equal padding executes $8(12288)=98304$ slots. Of these, 32,768 hold no useful assignment, or one third. The work rises by 50 percent relative to useful slots. Measure the rank histogram before adding experts. More experts need not remove a skew by destination.
+questions:
+  - id: active
+    kind: number
+    prompt: A mixture has 5 billion common weights, 0.1 billion router weights and 0.4 billion weights per routed expert summed over layers. Each layer selects 3 of 40 experts. How many billion weights are active for one token?
+    answer: 6.3
+    unit: billion weights
+    tolerance: 0.001
+    check: 5+0.1+3*0.4
+    difficulty: 2
+    why: The common weights and dense router run for every token. Multiplying by 40 gives the stored count instead.
+  - id: assignments
+    kind: number
+    prompt: A layer routes 240 billion tokens to 6 distinct experts each out of 96. With no drops, how many billion assignments does an expert receive on average?
+    answer: 15
+    unit: billion assignments
+    tolerance: 0
+    check: 240*6/96
+    difficulty: 2
+    why: There are 1,440 billion assignments. Dividing the token count by 96 alone assumes top 1.
+  - id: wire
+    kind: number
+    prompt: A rank handles 2,048 local tokens of width 2,048 at 2 bytes per entry. It routes to 4 experts per token. Half the assignments are remote. Under balanced traffic, how many MiB does it send for forward dispatch and return, with no combining? One MiB is 1,048,576 bytes.
+    answer: 32
+    unit: MiB
+    tolerance: 0
+    check: 2*2048*2048*2*4*0.5/1048576
+    difficulty: 2
+    why: Dispatch sends 16 MiB. The rank also returns 16 MiB of results. Including received bytes gives total traffic in both directions. Only the outgoing payload uses the send bandwidth.
+  - id: stored
+    kind: number
+    figure:
+      kind: blocks
+      max: 256
+      step: 1
+    prompt: "Each of 4 ranks stores 1 billion shared weights and a quarter of 12 billion routed weights. At 16 bytes per weight including state, how many decimal GB does each rank need?"
+    answer: 64
+    unit: GB
+    tolerance: 0
+    check: (1+12/4)*16
+    difficulty: 2
+    why: Each rank stores 1 billion common and 3 billion routed weights. Dividing all 13 billion by 4 assumes the common weights are split too.
+  - id: granularity
+    kind: choice
+    prompt: The token count stays fixed. You double the number of experts, halve their intermediate widths and double top-k. Assume no drops and weights proportional to intermediate width. Ignore the router. Which quantity doubles?
+    choices:
+      - The number of expert assignments per token
+      - The stored expert weight count
+      - The number of active expert weights per token
+      - The mean assignments per expert at fixed tokens
+    answer: 0
+    difficulty: 2
+    why: Top-k controls assignments. Halving expert width offsets the higher count in both weight totals. The ratio of top-k to expert count stays fixed.
+  - id: frontier
+    kind: choice
+    figure:
+      kind: curve
+    prompt: "Each point shows compute units and exact loss in nats. Which plan costs more and has higher loss than another plan?"
+    choices:
+      - "8 · 2.10"
+      - "10 · 2.13"
+      - "12 · 2.06"
+      - "14 · 2.04"
+    answer: 1
+    difficulty: 3
+    why: "At 8 units the loss is 2.10. At 10 it rises to 2.13. The last two plans each buy lower loss with more compute."
+  - id: slower
+    kind: choice
+    prompt: At fixed batch, top-k and expert width, doubling the expert count leaves remote bytes unchanged. Step time rises. Which measurements test whether the expert matrix products now run less efficiently?
+    choices:
+      - Total bytes on the wire and time in each exchange
+      - Rows and achieved FLOPs per second per expert kernel
+      - Time in the router and fraction of dropped tokens
+      - Peak memory per device and time to update weights
+    answer: 1
+    difficulty: 3
+    why: Smaller expert batches can lower matrix throughput. Compare achieved rates for the two shapes. Transfer time can explain a slow step without showing a change in matrix throughput.
+  - id: fit
+    kind: choice
+    prompt: Two mixtures use the same active weights per token and the same token count. One has four times the experts. How do you test whether the extra capacity improves FLOP efficiency?
+    choices:
+      - Predict equal losses from a dense fit on active weights
+      - Predict the larger mixture wins from its total weight count
+      - Compare each run after the same elapsed time on different links
+      - Match total training FLOPs and compare held-out loss
+    answer: 3
+    difficulty: 3
+    why: Match work including the router and padding. A dense fit on active count cannot capture changes in exposure per expert or specialization.
+cards:
+  - id: stored
+    kind: basic
+    front: Which expert count sets weight storage?
+    back: All stored experts, plus common and router weights.
+  - id: routed
+    kind: basic
+    front: What fraction of routed experts does a token skip with top $k$ of $E$?
+    back: $1-k/E$.
+  - id: exposures
+    kind: basic
+    front: What is the mean number of assignments per expert in a layer over $D$ tokens without drops?
+    back: $Dk/E$ for top $k$ of $E$.
+  - id: price
+    kind: basic
+    front: What count enters the first estimate of training FLOPs for sparse weight products?
+    back: The weights active per token.
+  - id: traffic
+    kind: basic
+    front: Why does the forward exchange estimate include a factor of two?
+    back: Dispatch sends a vector to the expert and the result travels back.
+  - id: expert-size
+    kind: basic
+    front: At fixed top-k, what happens to mean rows per expert if you double the expert count?
+    back: They halve for the same token batch without drops.
+  - id: dominance
+    kind: basic
+    front: When does one plan dominate another on loss and compute?
+    back: It uses no more compute and has no higher loss, with at least one strict gain.
+interview:
+  - id: more-experts
+    level: staff
+    prompt: A pilot with 128 experts beats a pilot with 64 by 0.006 nats at similar active size. The larger plan needs a second network domain. How do you choose?
+    strong:
+      - Checks the uncertainty of the loss difference and matches work including routing and padding.
+      - Counts shared experts once with the common weights and includes routers. At fixed top-k and token count, expects half as many assignments per expert.
+      - Prices peak memory per rank, traffic across the slow links and time exposed after overlap.
+      - Measures time to a fixed target and verifies that the serving layout fits. Keeps 64 if the gain is below the noise and 128 costs more to serve.
+    weak:
+      - Treats active size as a guarantee of equal speed.
+      - Uses a dense scaling fit on total weights to predict the gain.
+    followUps:
+      - How would you isolate the effect of smaller experts at constant active size?
+      - What would you do if one source always routes to the same two ranks?

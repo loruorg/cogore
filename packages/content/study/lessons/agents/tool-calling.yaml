@@ -1,0 +1,248 @@
+id: tool-calling
+track: agents
+title: Tool calling
+minutes: 20
+depth: core
+summary: Design tools the model can call correctly, give it errors it can act on, make retries safe and enforce permissions outside the model.
+requires: [prompts-and-context, sampling-and-constrained-decoding]
+outcomes:
+  - Write a tool schema whose wrong uses are impossible or answered with a useful error.
+  - Make a write tool safe to repeat.
+  - Compute the token cost of many tools and decide when to load them on demand.
+sections:
+  - title: What a tool call is
+    text: |
+      In this design the model proposes calls. It writes a structured message with a tool name and arguments. Your program checks the message, runs the function and puts the result into the context as text. Then the model goes on.
+
+      So a call costs one model turn plus the time of the tool. With 1.5 s per turn and 0.5 s per tool, a task with 12 calls in sequence takes 24 s. If the model may send four independent reads in one turn, the same work takes 3 turns, about 6 s.
+
+      A task needs 12 independent calls. Each call must succeed. At 97 percent per call, the chance of success is $0.97^{12}$, or about 69 percent. At 99 percent per call, it is about 89 percent. Suppose the agent can repair 80 percent of failed calls in one try. The success rate per call rises to $0.97 + 0.03 \times 0.80 = 0.994$. If the outcomes stay independent, the task succeeds about 93 percent of the time. Measure the repair rate before you switch to a more expensive model.
+  - title: Schemas that prevent mistakes
+    text: |
+      The name, the description and the parameters are all that the model knows. Write them for a new colleague who cannot ask.
+
+      Rule out invalid input in the schema. Restrict `status` to an enumeration instead of free text. Replace a vague field such as "date" with `start_date` in ISO format. Use one parameter `customer_id` with an example such as `C-10482`, because a model with only the name will put the name there. Constrained decoding guarantees valid JSON but cannot guarantee the correct value.
+
+      Design each tool around the task instead of copying the API structure. `find_free_slot(people, minutes)` does the work of `list_users`, `list_events` and 200 lines of data in the context. Merge tools that are always called one after the other. Split a tool when a `mode` parameter changes what the other parameters mean.
+
+      Say when not to use a tool, if two are close: "Searches the open tickets. For closed tickets use `search_archive`."
+  - title: Results and errors are prompts
+    text: |
+      The result goes into the context, and its size is your choice. A query that returns 5,000 rows of 40 tokens fills 200,000 tokens. Return the first 20 rows, the total count, and how to get more. Drop fields that nobody uses, such as internal IDs of 36 characters, which take about 20 tokens each.
+
+      An error is an instruction. "Error 422" makes the model guess and repeat. "start_date 2026-02-30 does not exist. Use YYYY-MM-DD" is fixed in one step. State what was wrong, what is allowed, and whether a repeat can help.
+
+      Separate three kinds. Errors that the model can fix go back as text. For a short outage, the runner can retry a safe call after a delay. Report persistent failures. Final refusals, such as missing rights, say so clearly, or the agent will look for a way around.
+
+      Bound every call by a timeout. A tool that hangs for 10 minutes holds the agent, its sandbox and the user.
+  - title: Writes that are safe to repeat
+    text: |
+      A call to send a payment times out. It may have worked. If the agent repeats it, the customer pays twice.
+
+      Give each write an idempotency key. The runner saves a stable action ID before the first attempt. Reuse it across retries, even on a new turn. Bind it to the user, tool and arguments. Reject a different request under the same key. A second call with the same key returns the first result. Do not let the model invent the key: after an error it may write a new one, and then the protection is gone.
+
+      The key must be stored in the same transaction as the effect, or in the service that performs it. If you store it afterwards, a crash between the two leaves the gap open.
+
+      For actions that cannot be undone, split the tool in two: `prepare_refund` returns a summary and a token, `confirm_refund(token)` runs it. Bind the token to the approved action and user. Check permission again on confirmation. The example below shows only sequential retries in one process. It cannot protect against crashes or concurrent calls.
+    code:
+      lang: python
+      text: |
+        class Runner:
+            def __init__(self, tools):
+                self.tools, self.done = tools, {}
+
+            def call(self, key, name, args):
+                if key in self.done:
+                    return self.done[key]
+                tool, check = self.tools[name]
+                problem = check(args)
+                if problem:
+                    return {"error": problem, "retry": "after you fix the arguments"}
+                self.done[key] = {"ok": tool(**args)}
+                return self.done[key]
+
+        sent = []
+
+        def refund(order, cents):
+            sent.append((order, cents))
+            return f"refunded {cents} for {order}"
+
+        def check(args):
+            if not 0 < args["cents"] <= 10_000:
+                return f"cents is {args['cents']}. Allowed: 1 to 10000. Larger refunds need a person."
+
+        run = Runner({"refund": (refund, check)})
+        print(run.call("s1-t4-0", "refund", {"order": "A7", "cents": 25_000}))
+        print(run.call("s1-t5-0", "refund", {"order": "A7", "cents": 2_500}))
+        print(run.call("s1-t5-0", "refund", {"order": "A7", "cents": 2_500}), len(sent))
+      output: |
+        {'error': 'cents is 25000. Allowed: 1 to 10000. Larger refunds need a person.', 'retry': 'after you fix the arguments'}
+        {'ok': 'refunded 2500 for A7'}
+        {'ok': 'refunded 2500 for A7'} 1
+  - title: Many tools and shared servers
+    text: |
+      For example, budget 200 to 800 tokens per definition. 100 tools at 400 are 40,000 tokens in every call, and the choice gets harder, because many names look alike. Test the same cases with 20 and 50 tools to find where performance drops for your model and tool set.
+
+      Load on demand. Keep 5 to 10 common tools in the prompt and one search tool that returns definitions. At 400 tokens per tool, finding 3 more adds 1,200 tokens to the common tools and search definition, plus one turn. Append found tools at the end of the context, or the prefix cache is lost. Another way is to let the model write code that calls the tools. Large intermediate data then stays in the sandbox.
+
+      Tool servers share tools between applications through a common protocol, MCP. The July 2026 version has a stateless core. Application state can still exist. For example, pass a cart ID to the next call. Check access to the cart on every request.
+
+      A foreign server is foreign code and foreign text. Its descriptions enter your prompt. Pin the version, review the definitions, and compare a hash of them at each start.
+  - title: Permissions live outside the model
+    text: |
+      Decide rights in the program that runs the tool, with the identity of the user, not of a service account that can do everything. The model proposes, and the check decides.
+
+      Sort tools by the harm of one wrong call. Reads inside the rights of the user run at once. Writes that can be undone run and are logged. Payments, deletions and messages to outsiders need a limit in code or a person.
+
+      Approval has a cost. If the agent asks 40 times per hour, people click yes without reading. Ask for few and large decisions, such as the whole plan or the final diff. At 30 s per approval, 300 actions per day require 2.5 hours of review. If 95 percent of them are refunds below USD 20 with an error rate of 0.5 percent, a rule in code saves most of this time with an expected loss below USD 29 per day if each error costs less than USD 20. A single day can cost more.
+worked:
+  problem: |
+    A travel agent model has 60 tools of 450 tokens each. A session has 15 turns. Input costs USD 2 per million tokens and cached input 0.20. The first turn writes the cache at 2.50. Compare loading all tools with 8 tools plus a search tool, where a session finds 4 more tools and needs 2 extra turns. Each found definition gets 10 cached reads. Each extra turn takes 1.5 s, reads 20,000 other cached tokens and writes 100 output tokens at USD 10 per million. Then say what else decides.
+  steps:
+    - "All tools: $60 \\cdot 450 = 27000$ tokens. The write costs $27000 \\cdot 2.5 / 10^6$, which is USD 0.0675. The 14 later reads cost $14 \\cdot 27000 \\cdot 0.2 / 10^6$, which is USD 0.0756. Together USD 0.143."
+    - "On demand: 9 tools are 4,050 tokens. The write costs USD 0.0101. With 17 turns, 16 reads cost USD 0.0130."
+    - "The 4 found tools add 1,800 tokens, written once for USD 0.0045 and read about 10 times for USD 0.0036."
+    - "On demand costs USD 0.031 for the definitions, plus 2 turns. A turn that reads 20,000 tokens of cached history costs USD 0.004 and costs USD 0.001 more for 100 output tokens."
+    - "The saving is about USD 0.143 - 0.031 - 2 x 0.005 = USD 0.102 per session. The two turns add about 3 s."
+  answer: On demand saves about 0.10 of 0.14 USD per session and adds about 3 s. With a cache the money is small. The accuracy of the tool choice with 60 against 13 tools is the stronger argument, so measure that first.
+exercise:
+  prompt: |
+    Review this tool: `update_record(table, id, data)`, described as "Updates a record". The agent uses it to change customer addresses and order states. List what can go wrong, then write a better set of tools with names, parameters, errors and rights.
+  hint: What stops the model from writing to the table with the prices, or from moving an order from delivered back to new?
+  solution: |
+    Problems. Any table and any field can be changed, so one wrong or injected call can change prices or rights. `data` has no schema, so field names are guessed. A state can jump in ways that the business does not allow. A repeat is safe for an address and not for a counter. The log shows a generic update and no intent.
+
+    Better tools. `change_shipping_address(order_id, address)` with separate fields for street, city, postal code and an ISO country. It fails with "Order A7 has shipped. Offer a redirect with request_redirect" after shipping. `cancel_order(order_id, reason)` with an enumeration for the reason, which checks the state in code. `add_order_note(order_id, text)` for everything else.
+
+    Rights. The runner uses the identity of the customer in the session, and the order must belong to that customer. The model cannot pass another customer.
+
+    Errors say the current state and the allowed next steps. Each write carries a key made by the runner. The cost is three tools in place of one, about 900 more tokens, and a change in code for each new action. That is wanted: a new power of the agent should need a review.
+questions:
+  - id: chain-of-calls
+    kind: number
+    prompt: "A task needs 20 independent tool calls that must all be right. Each is right with probability 0.98, with no repair. What is the success rate of the task?"
+    answer: 0.668
+    tolerance: 0.02
+    check: 0.98 ^ 20
+    difficulty: 1
+    why: "$0.98^{20} = 0.668$. A rate that looks excellent for one call loses a third of the tasks."
+  - id: repair-gain
+    kind: number
+    figure:
+      kind: share
+    prompt: "Each of 20 calls succeeds with probability 0.98. A repair fixes 75% of failures. All outcomes are independent. What is the chance that all 20 calls succeed after repair?"
+    answer: 0.905
+    tolerance: 0.02
+    check: (0.98 + 0.02 * 0.75) ^ 20
+    difficulty: 2
+    why: Each call is right in the end with probability 0.995, and $0.995^{20} = 0.905$. The error text brings 24 points with no change of the model.
+  - id: parallel-time
+    kind: number
+    prompt: "A model turn takes 2 s and a tool call 1 s. An agent makes 9 independent reads. How many seconds does it save when it sends all 9 in one turn and they run in parallel?"
+    answer: 24
+    unit: s
+    tolerance: 0.01
+    check: 9 * (2 + 1) - (2 + 1)
+    difficulty: 1
+    why: In sequence it needs 27 s, in one turn 3 s. Most of the time is in the model turns, so faster tools alone would save at most 9 s.
+  - id: who-makes-key
+    kind: choice
+    prompt: "An agent sends a second refund after a timeout, although the tool has an idempotency key parameter. The log shows two different keys. What is the fix?"
+    choices:
+      - Tell the model in the tool description to reuse the same key after an error
+      - Raise the timeout to 60 s
+      - Let the runner create the key per intended call and hide it from the model
+      - Remove retries from the agent
+    answer: 2
+    difficulty: 2
+    why: Two keys mean the service saw two actions. A new turn must reuse the saved ID for the same action. A key made outside the model stays the same for the same action. A longer timeout only makes the case rarer.
+  - id: error-kinds
+    kind: choice
+    prompt: "A search tool fails with a connection reset in 1 percent of the calls. The agent sees the raw error and sometimes tells the user that no results exist. What do you change?"
+    choices:
+      - Retry in the runner with a limit. Report a persistent outage
+      - The prompt says that a connection reset is not an empty result and must be reported
+      - The tool returns an empty list on errors
+      - The agent gets a second search tool as a spare
+    answer: 0
+    difficulty: 2
+    why: The model can do nothing about a reset, and a repeat after 200 ms usually works. An empty list turns an outage into a false statement for every case. A rule in the prompt holds only most of the time.
+  - id: huge-result
+    kind: choice
+    prompt: "A database tool returns up to 5,000 rows. Agents fill the window after two calls. Which change is best?"
+    choices:
+      - Use a model with a window of 1 million tokens
+      - Summarize every result with a small model
+      - Cut the text after 10,000 characters, so that a result never fills the window
+      - Return 20 rows, the total count, and parameters to filter, sort and page
+    answer: 3
+    difficulty: 2
+    why: The model learns the size of the result and can ask for the right part. A plain cut looks like a complete answer, so the model counts wrong. A summary costs a call and can drop the needed row.
+  - id: too-many-tools
+    kind: choice
+    prompt: "An internal assistant grew to 140 tools from 12 teams. Tool names overlap and definitions change weekly. Selection accuracy fell from 95 percent with 20 tools to 78 percent. What do you propose?"
+    choices:
+      - One agent per team, with a person who chooses the agent
+      - Search definitions and merge duplicates
+      - Longer descriptions for all 140 tools
+      - Fine-tune a model on the 140 tools
+    answer: 1
+    difficulty: 3
+    why: Fewer candidates per task and fewer look-alikes attack the cause. Longer descriptions add tokens and still leave 140 choices. A tuned model is out of date as soon as a team changes a tool.
+  - id: approval-fatigue
+    kind: choice
+    prompt: "An agent asks a person before each of 60 shell commands per task. In an audit 99.7 percent were approved, and one approved command deleted a shared folder. What is the best change?"
+    choices:
+      - Ask twice for each command
+      - Remove the approvals, because they did not help
+      - Run in a sandbox with no access to shared data, and ask only for steps that leave it
+      - Show the command in red with a second question when it contains words such as delete or remove
+    answer: 2
+    difficulty: 3
+    why: People stop reading when nearly all requests are fine. An isolated sandbox limits damage to shared data. Restrict credentials and network access too. A search for the word misses most harmful commands, such as a move or an overwrite.
+cards:
+  - id: who-runs-tools
+    kind: basic
+    front: "Who runs a tool call?"
+    back: "Your program. The model only writes a name and arguments, so checks and rights belong in the program."
+  - id: chain-success
+    kind: cloze
+    front: "20 independent calls at 98 percent each give a task success of {{67}} percent without repair."
+  - id: good-tool-error
+    kind: basic
+    front: "What does a good tool error say?"
+    back: "What was wrong, what is allowed, and whether a repeat can help."
+  - id: idempotency-owner
+    kind: basic
+    front: "Who creates the idempotency key of an agent write?"
+    back: "The runner, once per intended action. A key from the model can change after an error."
+  - id: tool-token-cost
+    kind: cloze
+    front: "At {{400}} tokens per definition, 100 tools use {{40,000}} tokens per call."
+  - id: prepare-confirm
+    kind: basic
+    front: "How do you make an action that cannot be undone safer?"
+    back: "Split it into prepare, which returns a summary and a token, and confirm, which needs the token."
+  - id: valid-not-right
+    kind: basic
+    front: "What does constrained decoding guarantee for a tool call?"
+    back: "Valid form. The values can still be wrong."
+interview:
+  - id: tool-platform
+    level: staff
+    prompt: Twelve teams want to give our assistant access to their systems. Design the tool platform and its rules.
+    strong:
+      - Runs every call with the rights of the user and checks them outside the model.
+      - Sets a contract for names, result size, error texts, timeouts and repeats.
+      - Gives each tool an owner, a version, an evaluation set and a way to be switched off.
+      - Loads tools on demand and tracks the accuracy of the choice.
+      - Sorts tools by harm and spends human approval only on the top class.
+    weak:
+      - Turns each internal API endpoint into a tool.
+      - Trusts the system prompt to stop misuse.
+    followUps:
+      - One team ships a tool that makes the choice worse for all others. How do you see it, and who decides?
+      - How do you handle a tool server from another company?
+related:
+  levels: [agent-14, agent-17]
+  concepts: [idempotency-key, tool-timeouts, trust-boundaries]

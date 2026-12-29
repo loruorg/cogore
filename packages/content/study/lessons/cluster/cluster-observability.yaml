@@ -1,0 +1,239 @@
+id: cluster-observability
+track: cluster
+title: Cluster observability
+minutes: 21
+depth: advanced
+summary: Find the rank that stops or slows a synchronous job with per-rank metrics, a flight recorder and a watchdog on progress.
+requires: [stragglers-and-synchronization]
+outcomes:
+  - Read collective wait times and find the slow rank among thousands.
+  - Use a flight recorder to separate a dead rank, a mismatch and a network fault.
+  - Size a metrics system by series and write alerts that act on progress.
+sections:
+  - title: Find the slow rank
+    text: |
+      Consider a job with a barrier after each step. If the last rank arrives 200 ms later than usual, all ranks lose 200 ms. A chart of step time per rank shows thousands of equal lines and no culprit.
+
+      Split the step into parts that a rank does alone and parts in which it waits: data, forward, backward, optimizer, and time inside each collective. If completion times agree, the last rank to enter waits least. In a group where all ranks spend 210 ms in the all-reduce and one spends 10 ms, that one is the suspect.
+
+      The rule has a limit. Several groups chain: a rank can be late because it waited in another group first. Follow the least wait backward in time, from the last collective of the step to the first. And GPU work is asynchronous, so a CPU timer around a collective measures the launch. Use device events, or the timestamps that the communication library records.
+  - title: Metrics that fit
+    text: |
+      A time series is one metric with one set of labels. With 16,384 GPUs and 60 metrics each, you have 983,000 series. At one sample per 10 s that is 98,000 samples per second, and at 2 bytes per sample after compression 17 GB per day. Allow more space for labels and indexes.
+
+      Each restart creates 983,000 new series if you give it a new job ID label. With 8 restarts per day that is 7.9 million per day, and memory use follows the number of series, not of samples. If you add the step number as a label, the system fails within minutes. Keep fixed labels only (node, GPU, rail) and store the table "job 812 had these nodes from 10:02 to 14:31" separately. Join them in the query.
+
+      For each GPU keep: power, clock, reason for a clock limit, temperature of chip and memory, memory errors, NVLink errors, and use of the port in both directions. GPU utilization as reported by the driver is a weak signal. It says that some kernel ran, so a hung job can show 100 percent. Power can help. A GPU that waits in a collective might draw 250 W against 650 W during compute. Confirm the stall with step counters.
+  - title: Hangs
+    text: |
+      A successful collective needs matching calls from all members. A missing rank or a mismatch can leave the others waiting until a timeout.
+
+      The default timeout of the NCCL backend in PyTorch is 10 minutes. On 16,384 GPUs, one hang costs 2,731 GPU-hours before anything reacts, about USD 8,200 at USD 3 per hour. A shorter timeout is not enough. The first step may compile for minutes, and a synchronous save or an evaluation is a legal pause.
+
+      Use a watchdog on progress. Each rank reports its step and its phase. The controller knows the median step time, for example 4 s, and acts if the minimum step has not moved for 10 medians plus 20 s, here 60 s in total. Phases with other limits (start, save, evaluation) announce themselves. First dump the evidence, then kill.
+  - title: The flight recorder
+    text: |
+      A flight recorder keeps the last collectives of each rank in memory: sequence number, group, operation, shapes, data type, state (scheduled, started, completed) and times. PyTorch has one for NCCL. Set a buffer of, say, 2,000 entries and a dump on timeout yourself, and do not rely on the defaults of your version. Measure the overhead with and without stack collection.
+
+      After a hang, compare the ranks within one group:
+
+      - One rank has a lower last sequence number. Check whether it reached the call and whether the trace is complete. Look at its stack: data loader, exception, dead process.
+      - All ranks have the same number, but one has another operation or shape. The code took different paths, for example a branch on a local value.
+      - All ranks started the same call and none completed it. Look at the network or a GPU.
+      - A whole node has no dump. Check node health and the dump path separately.
+
+      Use a program to read the 16,384 files and report the suspect ranks, nodes and fault class. This example assumes one group with a stalled call and at most one mismatch.
+    code:
+      lang: python
+      text: |
+        def classify(dumps, world):
+            missing = sorted(set(range(world)) - set(dumps))
+            if missing:
+                return "no dump", missing
+            newest = max(seq for seq, _, _ in dumps.values())
+            late = [rank for rank, (seq, _, _) in dumps.items() if seq < newest]
+            if late:
+                return "never reached the call", late
+            calls = [call for _, call, _ in dumps.values()]
+            usual = max(set(calls), key=calls.count)
+            odd = [rank for rank, (_, call, _) in dumps.items() if call != usual]
+            return ("mismatch", odd) if odd else ("network or GPU", [])
+
+        ok = (918, "all_reduce 4096", "started")
+        print(classify({0: ok, 1: ok, 2: (917, "all_gather 64", "completed"), 3: ok}, 4))
+        print(classify({0: ok, 1: (918, "all_reduce 4095", "started"), 2: ok, 3: ok}, 4))
+      output: |
+        ('never reached the call', [2])
+        ('mismatch', [1])
+  - title: Alerts that lead to action
+    text: |
+      Page a person for symptoms of the run: no progress, step time 5 percent above its own median for 10 minutes, age of the newest verified checkpoint, loss that is not a number. Do not page for causes such as one hot GPU. Causes go into the automation and into the page as context.
+
+      A useful page says what stopped, since when, which rank and node are suspect, what the automation did, and what remains for the person. On a cluster with 8 stops per day, all routine stops must recover without a person. Page when recovery fails twice, when it takes more than 15 minutes, or when the same node appears again.
+
+      Measure the alerts too. If fewer than half of the pages lead to an action, people stop reading them.
+  - title: Postmortem
+    text: |
+      Split each incident on a time line: fault, detection, diagnosis, mitigation, full speed. The lengths tell you what to repair. If detection took 25 minutes of a 40 minute outage, test a progress watchdog.
+
+      Write down the trigger, the reason why it became large, and what would have stopped it earlier. Each action has an owner, a date and an expected gain in GPU-hours. Rank the actions of all incidents in one list by that gain. A list of 40 actions with no order gets none of them done. Give each stop one class from a fixed list, also the small ones, because the table of 200 small stops shows more than the report on the big one.
+worked:
+  problem: |
+    A group of 8 ranks runs steps of 1,450 ms. The healthy step is 1,200 ms. Time in the final all-reduce, with waiting, is 310, 305, 312, 308, 60, 309, 311 and 306 ms for ranks 0 to 7. Rank 4 shows 1,390 ms before the all-reduce, split into 20 ms data, 640 ms forward and 730 ms backward. The others show about 1,140 ms, split into 20, 520 and 600. Find the culprit and the cause class. What does it cost on 4,096 GPUs per day?
+  steps:
+    - "Rank 4 waits least: 60 ms against about 309 ms. It arrives about 250 ms after the others, which explains the full loss of the step (1,450 - 1,200)."
+    - "Data time is equal, so the loader is not the cause."
+    - "Forward is slower by 640/520 = 1.23 and backward by 730/600 = 1.22. Similar factors suggest a common compute limit. Check both clock and workload size."
+    - "Next check: the clock, the reason for the limit, power and temperature of the GPU at rank 4. A limit by heat or power gives this picture."
+    - "Cost: 250/1,450 = 17.2 percent of all GPUs. On 4,096 GPUs that is 706 GPUs, or 16,900 GPU-hours per day."
+  answer: Compute on rank 4 takes about 22 percent longer. Check for a clock limit. It costs 16,900 GPU-hours per day. If the fault follows the node, replace it at the next checkpoint and inspect its cooling.
+exercise:
+  prompt: |
+    At 03:10 a run on 1,024 nodes stops moving. GPU utilization is 100 percent everywhere. The job dies at 03:20 by timeout, restarts, and hangs again at 03:41 at nearly the same step. The flight recorder shows, in the data parallel group, one rank whose last entry is sequence 5,120, completed, while all others wait in 5,121. Find the class of the fault, the next evidence and the long-term repair.
+  hint: The hang came back at the same step after a restart. What is the same in both runs?
+  solution: |
+    One rank did not record call 5,121. Check where it stopped. It may have blocked on a different group. The others can show full utilization while they wait.
+
+    The repeat at the same step after a restart points to the input or the code and not to random hardware. Hardware would fail at another time, unless the same node is used and always fails under the same load. Check whether the same rank or the same node was late in both runs. The same rank on another node suggests data or code.
+
+    Next evidence: the stack of the Python process and the state of the data workers on that rank, and the batch ID of the step. A usual result is one document that sends a regular expression or a tokenizer into a loop, or a shard that cannot be read, while the loader waits with no limit.
+
+    Replay the batch first. Repair a bad shard or loader. Skip data only under an explicit policy and record the sample IDs. Long term: a timeout in the loader that names the shard, a watchdog on progress that acts after 60 s and not after 10 minutes, a stack dump of the late rank taken by the watchdog, and a rule that two hangs within 100 steps of each other trigger a data and code check. That saves the third restart.
+questions:
+  - id: least-wait
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The step is late. All ranks finish the same all-reduce together. From the call durations, which rank entered last?"
+    choices:
+      - "Rank 15 · 185 ms"
+      - "Rank 16 · 180 ms"
+      - "Rank 17 · 12 ms"
+      - "Rank 18 · 190 ms"
+    answer: 2
+    difficulty: 2
+    why: "The end times match. Rank 17 spent the least time inside the call, so it entered last. A long duration on rank 18 includes waiting."
+  - id: series-count
+    kind: number
+    prompt: You scrape 8,192 GPUs with 80 metrics each, every 15 s. How many samples per second arrive?
+    answer: 43691
+    unit: samples per second
+    tolerance: 0.01
+    check: 8192 * 80 / 15
+    difficulty: 2
+    why: 655,360 series divided by 15 s. The load on memory comes from the 655,360 series, and a label such as the job ID would multiply them with each restart.
+  - id: hang-cost
+    kind: number
+    prompt: A job on 24,576 GPUs hangs 3 times per day. A watchdog replaces the 10 minute timeout and reacts after 1 minute. How many GPU-hours does it save per day?
+    answer: 11059
+    unit: GPU-hours
+    tolerance: 0.01
+    check: 24576 * 3 * (10 - 1) / 60
+    difficulty: 2
+    why: Nine minutes for each of 3 hangs are 0.45 hours on 24,576 GPUs. That is the output of 461 GPUs for a full day, for a few days of work.
+  - id: same-sequence
+    kind: choice
+    prompt: After a hang, all ranks of a group show sequence 812 as started. 511 ranks list an all-reduce of 2,097,152 elements and rank 77 one of 2,097,088. What happened?
+    choices:
+      - Rank 77 made another call, so the group cannot finish
+      - The network card of rank 77 lost 64 elements
+      - Rank 77 is slower than the others and will finish its call later
+      - The flight recorder buffer was too small
+    answer: 0
+    difficulty: 2
+    why: Each rank gives the size when it makes the call, before any transfer. A different size is a difference in the program or its data, for example an uneven last batch. A lost packet cannot change the recorded shape.
+  - id: utilization-trap
+    kind: choice
+    prompt: The driver reports 100 percent GPU utilization on all nodes, but no step finishes. Which metric directly confirms that training has stopped?
+    choices:
+      - GPU memory in use on each node
+      - Time since the last completed step
+      - Disk read rate across the cluster
+      - Load on each host processor
+    answer: 1
+    difficulty: 2
+    why: Utilization counts time with any kernel active, also one that waits. Time since the last completed step measures the stall even if power stays high. Memory in use stays the same in a hang, and disk reads for text are small at any time.
+  - id: label-choice
+    kind: multi
+    prompt: Which labels are safe on a per-GPU metric in a time series database for 16,000 GPUs?
+    choices:
+      - Node name
+      - Training step number
+      - GPU index in the node
+      - Job ID with a new value at each restart
+      - Rack
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: Node, GPU index and rack have a fixed set of values, and rack adds no new combination. The step number makes a new series for each step. A new job ID makes a full new set of series at each restart. Keep it in a separate table.
+  - id: which-page
+    kind: choice
+    prompt: A run has 8 automatic restarts per day. Automation handles isolated faults and confirms recovery. Which event needs a person?
+    choices:
+      - A contained error with a verified restart
+      - A brief clock limit that cleared after cooling recovered
+      - Each automatic restart
+      - A second failed recovery in a row
+    answer: 3
+    difficulty: 3
+    why: Recovered faults go in the incident log. Eight pages per day teach people to ignore the pager. A recovery that fails twice needs judgment.
+  - id: watchdog-limits
+    kind: choice
+    prompt: You set a watchdog that kills the job after 60 s without a finished step. The median step is 4 s. It kills 6 healthy runs during compilation or evaluation. What is the best repair?
+    choices:
+      - Raise the limit to 10 minutes for the whole run
+      - Kill only when GPU utilization is zero on every node of the job
+      - Let ranks report their phase, with a limit for each phase
+      - Turn the watchdog off during the night
+    answer: 2
+    difficulty: 3
+    why: Compilation, a synchronous save and evaluation are legal pauses with their own length. One limit of 10 minutes gives back the gain in the normal phase. Utilization does not fall to zero in a hang, because waiting kernels count as busy.
+cards:
+  - id: slow-rank-rule
+    kind: basic
+    front: "How do you find the slow rank from collective times?"
+    back: "If calls end together, the rank with the shortest call arrived last. Check its earlier work."
+  - id: default-timeout
+    kind: cloze
+    front: "The default timeout of the NCCL backend in PyTorch is {{10 minutes}}."
+  - id: lower-sequence
+    kind: basic
+    front: "Flight recorder: one rank has a lower last sequence number. Meaning?"
+    back: "The call is missing from its trace. Check the stack, loader, process health and trace completeness."
+  - id: all-started
+    kind: basic
+    front: "Flight recorder: all ranks started the same call with equal shapes, none completed. Meaning?"
+    back: "The transfer itself is stuck. Suspect the network or a GPU."
+  - id: series-formula
+    kind: basic
+    front: "What sets the memory need of a metrics database?"
+    back: "The number of active series: metrics times label combinations. Changing labels such as job or step multiply it."
+  - id: power-not-use
+    kind: basic
+    front: "Why compare power with utilization during a hang?"
+    back: "Utilization counts waiting kernels as busy. Power may fall. Confirm with a step counter."
+  - id: watchdog-basis
+    kind: basic
+    front: "On what does a good training watchdog act?"
+    back: "On the lowest finished step of all ranks against the median step time, with other limits for announced phases."
+  - id: incident-times
+    kind: cloze
+    front: "Split an incident into {{detection}}, {{diagnosis}} and {{recovery}} time to see what to repair."
+interview:
+  - id: hang-at-night
+    level: staff
+    prompt: A job on 8,000 GPUs hangs twice per night. The on-call engineer restarts it by hand. Design the system that makes this person unnecessary.
+    strong:
+      - Watches progress, not utilization, and lets phases announce themselves.
+      - Dumps the flight recorder and stacks before it kills the job.
+      - Uses traces to identify suspect ranks and distinguishes missing evidence from a dead node.
+      - Acts by class, with a new node for hardware and a replay of suspect data, and pages after repeated failure.
+      - States the expected gain in GPU-hours from detection and restart times.
+    weak:
+      - Lowers the timeout to 1 minute and stops there.
+      - Collects all logs and searches them by hand.
+    followUps:
+      - Your classifier blames a healthy node. How do you notice?
+      - What changes when the training loop has asynchronous parts, as in reinforcement learning?
+related:
+  levels: [fabric-07]
+  concepts: [metric-cardinality, observability]

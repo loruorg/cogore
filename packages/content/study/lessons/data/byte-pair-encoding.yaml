@@ -1,0 +1,229 @@
+id: byte-pair-encoding
+track: data
+title: Train and run a byte-pair encoder
+minutes: 18
+depth: core
+summary: Learn merge rules from byte counts, use their order to encode new text and measure the cost of the encoder.
+requires: []
+outcomes:
+  - Compute pair counts before and after a merge, including overlapping matches.
+  - Apply a saved merge order to text that the trainer never saw.
+  - Test a faster encoder for identical output and calculate its throughput.
+sections:
+  - title: Choose the symbols and the boundaries
+    text: |
+      Byte-pair encoding (BPE) combines two adjacent symbols into one. Each new symbol can take part in later pairs. A character version starts with one symbol per character in an alphabet. A byte version starts with all 256 byte values. Give each byte its own integer ID. For the examples below the ID of a byte is its value from 0 to 255.
+
+      Encode the input as UTF-8. For example, `A中` has 2 characters and 4 bytes. In hexadecimal they are `41 E4 B8 AD`. A merge of `E4` and `B8` gives a symbol for two bytes that cannot form a complete character alone. Keep the bytes of each symbol. Join those bytes in order before you decode the text. A decoder that replaces incomplete characters after each ID can damage a valid input.
+
+      Decide where pairs may form. For example, split `r2d2` at each change between letters and digits. This gives 4 pieces of length 1 and no pairs. With no split there are 3 pairs. A preliminary split like this is called pretokenization. Keep the same boundaries for training and encoding. Never count a pair across two independent records.
+  - title: Train two rules by hand
+    text: |
+      Enter `tintintip` in the lab. Use the whole string as one piece. Count adjacent pairs by moving one position at a time. There are 8 starts in 9 bytes. The pair `t i` occurs 3 times, `i n` and `n t` occur twice each and `i p` occurs once. Check that the counts sum to 8.
+
+      Select the most frequent pair. Give `ti` ID 256 and replace its three occurrences. The sequence now reads `ti n ti n ti p`. Here spaces separate symbols. The original input contains no spaces.
+
+      Count again. Both `ti n` and `n ti` occur twice. The remaining pair `ti p` occurs once. Break ties by the earliest match in the text. Select `ti n` to get `tin tin ti p`. You have 4 symbols left, fewer than half the initial 9. Undo that merge and choose the other tied pair. The result is `ti nti nti p`. Both rules save two positions on this input. Only one of them makes `tin` a single token on its own.
+
+      For a corpus of pieces, add counts over all pieces before each choice. If a piece occurs 40 times, multiply its pair counts by 40. For example, 40 copies of `tip` and 2 of `tin` give 42 starts for `t i` and 40 for `i p`. Counting each spelling once gives only 2 and 1. Set a fixed tie rule across workers. Otherwise two runs can learn different IDs from the same counts.
+    lab: bpe-merges
+  - title: Count replacements separately
+    text: |
+      In `=====` the pair `= =` has 4 starts. The matches at starts 0 and 1 share a byte. Replace from left to right and skip both symbols of each match. The result is `== == =`. Only 2 replacements fit. For a run of $r$ identical symbols the pair count is $r-1$ and the number of replacements is $\lfloor r/2 \rfloor$.
+
+      This difference can change the best choice for compression. Suppose a second piece is `xyxyxy`. The pair `x y` has 3 starts and saves 3 positions. The frequency rule still chooses `= =` first because it uses the current pair counts. This local choice cannot guarantee the smallest final token count.
+
+      For a trainer with a large corpus, index the pieces that contain each pair. When a rule wins, subtract the old counts of those pieces, apply the rule and add their new counts. In `p q r s` a merge of `q r` removes all 3 old pairs and adds 2 new ones. Updating only the winning count leaves pairs that no longer exist. Stop at the vocabulary limit or when no eligible pair meets the minimum count. Keep all old symbols for other contexts.
+  - title: Encode with the saved ranks
+    text: |
+      Give the first learned pair rank 0, the next rank 1 and so on. For a new piece, find the adjacent pair with the lowest saved rank. Apply that rule from left to right. Repeat until no rule applies. A pair without a rule cannot merge directly. The frequency of a pair in the new input has no effect on its priority.
+
+      Suppose the rules in order are `a n`, `b a` and `n d`. In `band` all three are present. The first rule consumes the two middle bytes and leaves `b an d`. A split into `ba nd` also uses valid vocabulary entries. A search for the longest token at the left edge would choose that shorter sequence. It would give the model different IDs. Both sequences decode to the same bytes, so a round trip alone cannot detect this fault.
+
+      Save the pair ranks, the mapping from symbols to IDs and the preprocessing rules. In a format that assigns new IDs in merge order, the new ID can also specify the rank. An unordered set of byte strings loses that information. In the code, each merge gets a fresh ID. Reordering the rules also reassigns those IDs.
+    code:
+      lang: python
+      text: |
+        def encode(piece, merges):
+            ids = list(piece)
+            for new, (left, right) in enumerate(merges, start=256):
+                result = []
+                i = 0
+                while i < len(ids):
+                    if ids[i:i+2] == [left, right]:
+                        result.append(new)
+                        i += 2
+                    else:
+                        result.append(ids[i])
+                        i += 1
+                ids = result
+            return ids
+
+        rules = [(97, 110), (98, 97), (110, 100)]
+        print(encode(b"band", rules))
+        print(encode(b"band", rules[1:] + rules[:1]))
+        print(encode(b"tintintip", [(116, 105), (256, 110)]))
+      output: |
+        [98, 256, 100]
+        [256, 257]
+        [257, 257, 256, 112]
+      caption: A later rule creates a new ID. No earlier rule can use it, so one pass per rank suffices.
+  - title: Find the cost of encoding
+    text: |
+      The reference encoder scans each piece once per rule. With 30,000 rules and a 2,000-byte piece that never merges, it checks 60 million positions. A faster encoder keeps links to the previous and next live symbols. Put eligible adjacent pairs in a priority queue by rank and then by left position. After a merge, only the two outside neighbors can form new pairs with the result. Reject an old queue entry if either symbol changed or the two are no longer adjacent. For example, merge `a n` in `band` and keep the left slot for `an`. The slots for `b` and `an` are still neighbors. The queued rule for `b a` is now invalid.
+
+      For a piece of $n>0$ bytes there are at most $n-1$ merges. With constant-time pair lookup and a binary heap, the queue takes $O(n \log n)$ time and $O(n)$ space. A short piece can cost less to scan directly. Measure by length and include long strings with no spaces.
+
+      Compare identical input bytes and require identical ID sequences for every record. For example, 900 MB in 15 seconds gives 60 MB/s. At 3 bytes per token the output rate is 20 million tokens/s. Time parsing and batch assembly separately. If the trainer needs 25 million tokens/s, a queue can hide a brief stall. It cannot supply the missing 5 million tokens every second. Try batched calls or store the IDs for repeated runs.
+
+      Include the cost of reading stored IDs. Suppose a cache takes 115 minutes to build. Encoding during training adds 42 minutes per pass to the elapsed time. Reading the cache adds 7. Each pass saves 35 minutes, so the fourth pass recovers the cost. If training already hides all encoding time, the cache cannot shorten the run.
+worked:
+  problem: A corpus has 3 copies of `xor`, 2 of `ox` and 2 of `xox`. Each is a separate piece. Train two merges with the most frequent pair first. Break ties by first occurrence in the order shown. Compute each count, the final length, and the encoding of the new piece `xoxor`.
+  steps:
+    - The corpus starts with 3 times 3 + 2 times 2 + 2 times 3 = 19 bytes. Seven pieces give 19 - 7 = 12 pair starts.
+    - The pair `x o` has 3 + 2 = 5 starts. The pair `o r` has 3. The pair `o x` has 2 + 2 = 4. The sum is 12.
+    - Merge `x o`. The pieces become three copies of `xo r`, two of `o x` and two of `xo x`. The total falls to 14 tokens.
+    - The new pair counts are 3 for `xo r`, 2 for `o x` and 2 for `xo x`. Merge `xo r`. This leaves 14 - 3 = 11 tokens.
+    - On `xoxor` the first rule gives `xo xo r`. The second combines the last two symbols.
+  answer: The corpus takes 11 tokens. The new piece takes two tokens, `xo xor`. The first rule removed two of the original four matches for `o x`.
+exercise:
+  prompt: A streaming encoder receives `rot` and then `or` as two chunks of one piece. It has learned `t o` followed by `to r`. Compare encoding each chunk alone with encoding the full piece. Specify a test for a streaming replacement.
+  hint: A transport boundary can fall inside a future token.
+  solution: |
+    The first chunk gives `r o t` and the second gives `o r`. The full piece gives `r o to r` after one merge and `r o tor` after two. Emitting the final `t` of the first chunk too early prevents both merges.
+
+    Buffer the complete piece until a true boundary if its size permits. Split the input at each of the four internal byte boundaries in turn. Compare the concatenated ID output with the reference encoding. Also send the two chunks as independent records. In that case expect five IDs.
+questions:
+  - id: alphabet
+    kind: number
+    prompt: A vocabulary starts with all possible single bytes. Each of 3,800 merges adds one distinct ID. There are also 8 separate control IDs. How many entries does it contain?
+    answer: 4064
+    unit: entries
+    tolerance: 0
+    check: 256 + 3800 + 8
+    difficulty: 1
+    why: Keep the 256 base symbols. A merge adds one entry and leaves its two inputs available.
+  - id: overlaps
+    kind: number
+    prompt: One piece contains 13 identical bytes. You learn one rule that merges two copies of that byte. How many tokens remain after one left-to-right pass?
+    answer: 7
+    unit: tokens
+    tolerance: 0
+    check: 13 - floor(13 / 2)
+    difficulty: 2
+    why: Six disjoint pairs and one final byte remain. The 12 matching starts share bytes.
+  - id: ranks
+    kind: choice
+    prompt: The only rules in rank order are `e l`, `s e`, `el f`. How does the encoder split `self`? Spaces separate tokens.
+    choices:
+      - "`se l f`"
+      - "`s el f`"
+      - "`s elf`"
+      - "`se lf`"
+    answer: 2
+    difficulty: 2
+    why: The first rule consumes the e before the second can use it. The last rule then combines el and f. Taking se first would prefer the leftmost pair over its rank.
+  - id: recount
+    kind: number
+    prompt: You have 5 copies of `pip` and 4 copies of `ip`. Each is a separate piece. Force the merge `p i` in all pieces. How many pairs of the single bytes `i p` remain?
+    answer: 4
+    unit: pairs
+    tolerance: 0
+    check: (5 + 4) - 5
+    difficulty: 2
+    why: Each pip now ends with the pair of symbols pi and p. Only the four separate copies of ip still have a single i on the left.
+  - id: invalid-byte
+    kind: choice
+    prompt: Each of two IDs decodes to a replacement character by itself. Their bytes together form one valid UTF-8 character. Which operation recovers the original character?
+    choices:
+      - Decode the combined byte sequence once
+      - Keep the bytes of the second ID alone
+      - Decode each ID and join the two strings
+      - Replace each invalid byte with a space
+    answer: 0
+    difficulty: 2
+    why: A token boundary can split a character. Joining two replacement characters cannot recover the bytes that the decoder discarded.
+  - id: queue
+    kind: choice
+    prompt: A heap stores pairs of slot indices. A merge writes the result into the left slot and unlinks the right slot. The encoder sometimes applies an old rule after a nearby merge. What must it verify when it removes a pair from the heap?
+    choices:
+      - Both slots are live and the left slot still has the same index
+      - Both slots are still neighbors and some rule joins their IDs
+      - The rule for the original ID pair still has its old rank
+      - The live slots are adjacent and both IDs still match in order
+    answer: 3
+    difficulty: 3
+    why: A live slot can hold a new symbol. Even if the new pair has a rule, its rank can differ. Applying it at the old rank can put it ahead of a higher priority pair.
+  - id: rate
+    kind: number
+    prompt: A worker encodes 1.2 billion bytes in 24 seconds. The output averages 4 bytes of input per token. How many million tokens per second does it produce?
+    answer: 12.5
+    unit: million tokens/s
+    tolerance: 0.001
+    check: 1200 / 24 / 4
+    difficulty: 2
+    why: The rate is 50 million bytes per second. Divide by four bytes per token. Multiplying would predict more tokens than input bytes.
+  - id: pass-cost
+    kind: number
+    prompt: An offline encoding job takes 135 minutes. Each training pass takes 94 minutes with online encoding or 67 minutes with cached IDs. What is the smallest number of complete passes for which the offline plan takes strictly less total time?
+    answer: 6
+    unit: passes
+    tolerance: 0
+    check: floor(135 / (94 - 67)) + 1
+    difficulty: 3
+    why: The saving is 27 minutes per pass. At five passes both plans take 470 minutes. The sixth saves 27 minutes overall.
+  - id: cache
+    kind: choice
+    prompt: A new implementation cuts runtime by 30 percent. It decodes every test record correctly. A model trained with the old implementation must receive exactly the same inputs. Which test checks model inputs directly?
+    choices:
+      - Match the mean number of IDs per input byte
+      - Compare ordered token IDs for every record
+      - Compare the complete list of vocabulary strings
+      - Match the number of merges on the training corpus
+    answer: 1
+    difficulty: 3
+    why: Several ID sequences can decode to the same text. Even equal vocabulary strings allow different ranks or different integer assignments.
+cards:
+  - id: base
+    kind: basic
+    front: How many base symbols give complete byte coverage?
+    back: 256, one per byte value.
+  - id: boundaries
+    kind: basic
+    front: How many adjacent pair starts are there in $n$ symbols across $k$ nonempty independent pieces?
+    back: $n-k$. Each piece ends with one symbol that cannot start a pair.
+  - id: repeat
+    kind: basic
+    front: How many replacements fit in a run of $r$ identical symbols for a rule that joins two of them?
+    back: $\lfloor r/2\rfloor$.
+  - id: next
+    kind: basic
+    front: What decides the next merge during encoding?
+    back: The lowest learned rank among pairs present in the current piece.
+  - id: local
+    kind: basic
+    front: Which new adjacent pairs can one replacement create?
+    back: The new symbol with its left neighbor and with its right neighbor.
+  - id: test
+    kind: basic
+    front: Which test can catch a change of merge priority that still preserves the text?
+    back: Compare the ordered ID sequence with a reference encoder on overlapping candidates.
+  - id: rate
+    kind: basic
+    front: Which rate compares encoder throughput when token counts differ on the same input?
+    back: Input bytes per second.
+interview:
+  - id: implement
+    level: staff
+    prompt: A reference BPE encoder scans the whole input for each rule. Design a faster encoder for long pieces. How will you show that it gives the same IDs?
+    strong:
+      - Orders candidates by learned rank and then position.
+      - Updates neighbors and rejects stale pairs after each replacement.
+      - Bounds successful merges by the byte count minus one. Derives $O(n \log n)$ time from at most two new heap entries per merge and one removal per entry.
+      - Checks the IDs on overlapping matches, byte splits inside characters and all chunk boundaries.
+    weak:
+      - Chooses the longest vocabulary string at each offset.
+      - Checks only decoded text and average token count.
+    followUps:
+      - A stream ends one chunk inside a merged token. Which IDs can you emit?
+      - When could a full scan beat the queue?

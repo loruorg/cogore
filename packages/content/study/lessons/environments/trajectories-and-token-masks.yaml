@@ -1,0 +1,284 @@
+id: trajectories-and-token-masks
+track: environments
+title: Trajectories and token masks
+minutes: 21
+depth: advanced
+summary: Turn an episode into training rows with the exact sampled tokens, their log probabilities and a mask that leaves out what the model did not write.
+requires: [episode-control, chat-templates-and-masks, policy-gradients]
+outcomes:
+  - Lay out an episode as segments and give each token its mask.
+  - Explain how decoding and encoding again breaks a training row, and test for it.
+  - Compute the cost of an episode that does not stay one growing sequence.
+  - Run the check at step 0 that finds most errors between engine and trainer.
+sections:
+  - title: Who wrote each token
+    text: |
+      A trajectory is the full token sequence of an episode with a label for each token: written by the model, or put there by somebody else. In the profile of this track it looks like this:
+
+      | Segment | Tokens | Written by | Mask |
+      |---|---|---|---|
+      | Instructions, tool schemas, ticket | 1,500 | the task | 0 |
+      | 10 model turns of 250 | 2,500 | the model | 1 |
+      | 9 tool results of 400 | 3,600 | the world | 0 |
+
+      The policy gradient is $\sum_t A \cdot \nabla \ln \pi(a_t \mid s_t)$ over the actions, and an action is a token that the policy sampled. A tool result is part of the state. It stays in the context, so that later tokens can attend to it, and gets no loss.
+
+      If you forget the mask, 5,100 of 7,600 tokens are not actions. In a passed episode the update then makes the text of tool results and tickets more likely. The model learns to write tool results by itself. You see it in transcripts: the agent writes a call and then invents the answer.
+
+      The tokens at the seams need care. The end-of-turn token that the model sampled has mask 1, because the model must learn to stop. The header of the next turn comes from the template and has mask 0. An error here shows up as turns that never end.
+  - title: Take the tokens from the engine
+    text: |
+      For each sampled token, store the ID, the log probability at sampling time and the version of the weights. Do it in the engine, in the same moment. Check the exact endpoint and version. Verify that it returns both prompt and sampled IDs, including stop tokens.
+
+      Seven thousand six hundred tokens with 4 bytes for the ID, 4 for the log probability and 1 for the mask are 68 KB. A step of 512 episodes has 35 MB and a run of 500 steps 17.5 GB. At this size, there is little reason to reduce storage.
+
+      Check the lengths for each request. Compare the sampled IDs and their log probabilities with the completion count. Check prompt IDs against the prompt count separately. Some servers leave out the stop token or the tokens of a tool call in one list and not in the other. A shift by one gives each token the log probability of its neighbor, and nothing crashes.
+  - title: Why encoding again is wrong
+    text: |
+      The tempting way is to keep only text and to encode the finished episode at the end. The result is often a different token sequence, since many sequences decode to the same text. The model may sample `un` and `able`, while the tokenizer prefers `unable`.
+
+      In the code one such merge at the start moves everything after it. The text is equal, the number of tokens is 5 and not 6, and each position now pairs a token with the wrong log probability.
+
+      Three things cause the drift in practice:
+
+      - Merges across the border of two sampled tokens or two segments.
+      - A tool call that the server parsed to JSON and printed again with other spaces or another key order.
+      - A chat template that changes old turns, for example one that removes earlier reasoning.
+
+      Append the sampled IDs without encoding the sampled text again. Encode only new text from the world, and add it to the list of IDs that the engine already used. Measure the damage in an existing system by comparing both sequences for 1,000 episodes. The share of episodes with any difference is the number to report.
+    code:
+      lang: python
+      text: |
+        VOCAB = ["un", "able", "unable", " to", " refund", " O", "2", "u", "n"]
+        ids = {piece: i for i, piece in enumerate(VOCAB)}
+
+        def encode(text):
+            """Longest match first, as a stand-in for a real tokenizer."""
+            out = []
+            while text:
+                piece = max((p for p in VOCAB if text.startswith(p)), key=len)
+                out.append(ids[piece])
+                text = text[len(piece):]
+            return out
+
+        def decode(tokens):
+            return "".join(VOCAB[t] for t in tokens)
+
+        # The model sampled "un" and then "able". The engine kept a log probability for each token.
+        sampled = [ids["un"], ids["able"], ids[" to"], ids[" refund"], ids[" O"], ids["2"]]
+        logprobs = [-0.9, -0.1, -0.2, -0.4, -0.1, -1.2]
+
+        again = encode(decode(sampled))
+        print("same text:", decode(again) == decode(sampled))
+        print("tokens:", len(sampled), "sampled,", len(again), "after encode")
+        wrong = sum(a != b for a, b in zip(sampled, again)) + abs(len(sampled) - len(again))
+        print("positions with the wrong pair:", wrong, "of", len(sampled))
+      output: |
+        same text: True
+        tokens: 6 sampled, 5 after encode
+        positions with the wrong pair: 6 of 6
+  - title: When the context is rewritten
+    text: |
+      As long as each prompt starts with the full previous prompt and answer, an episode is one row. The trainer reads its 7,600 tokens once.
+
+      Two features break this. Compaction replaces old turns by a summary. Some templates drop the reasoning of earlier turns. Now the prompt of turn 5 is not an extension of turn 4, and each piece needs its own row.
+
+      In the worst case every turn is a row. The trainer then reads
+
+      $$\sum_{i=0}^{9} (1500 + 650\,i + 250) = 46{,}750$$
+
+      tokens for the same 2,500 actions, 6.2 times as many. The prefix cache of the engine also misses on each rewritten turn.
+
+      For episodes below the context limit, use an append-only context that includes the reasoning. For long episodes compact rarely, for example once at 100,000 tokens, which gives two rows and not twenty. If the product drops old reasoning, training must do the same, or the model sees contexts in the product that it never saw in training. Account for that cost.
+
+      A summary that the model wrote during compaction is an action too. Its tokens get mask 1 in their own row and share the reward of the episode.
+  - title: Normalize the loss
+    text: |
+      Divide the summed loss by something. The choice sets how much a long episode counts.
+
+      Dividing by the number of sampled tokens in the batch gives each token the same weight. An episode with 5,000 sampled tokens then counts 10 times as much as one with 500. Dividing inside each episode gives each episode the same weight, and a token in a short episode counts 10 times as much.
+
+      Neither is wrong. The gradient of the expected reward is a sum over the tokens of each episode and a mean over episodes. The first form is this gradient up to a scale that changes with the mean length. The second form weakens long episodes. Pick one, write it down, and do not let it change with the batch layout: with several ranks, sum the counts over all ranks before you divide.
+
+      Look at the padding and at truncated rows as well. When a row is cut at the maximum length, the reward belongs to actions that are no longer there. Drop such rows and count them.
+  - title: The check at step zero
+    text: |
+      For a synchronous run, compare the engine and trainer with the same weights, temperature and sampling masks before the first update. Compute the log probabilities of the sampled tokens in the trainer and compare them with the stored ones. The importance ratio $e^{\ln \pi_{new} - \ln \pi_{old}}$ must be close to 1 for each token.
+
+      Small differences are normal, because the two use other kernels and other batch sizes. Measure the normal level for your pair of systems once and set the alarm at three times this level. As an example, a mean absolute difference of 0.01 may be normal and 0.1 is a fault.
+
+      A difference that starts at one position and persists to the end is a shift. If the first token of each turn differs, check the template for an error. Differences that occur everywhere and grow with position point to position encoding or precision. A few huge values in tool calls point to a grammar mask on one side.
+
+      Run this check at the first update of every step. It is the cheapest alarm in a reinforcement system, and it also finds an engine that did not load the new weights.
+worked:
+  problem: |
+    An episode has a prompt of 2,000 tokens and 6 turns. Turns sample 400, 200, 200, 300, 200 and 500 tokens. After each of the first 5 turns the world adds 600 tokens. After turn 3 the agent compacts: the next prompt is the original prompt and a summary of 300 tokens that the model wrote in an extra request. The summary request extends the first row without changing its prefix. Ignore template tokens. Build the rows, count the tokens that the trainer reads and the tokens with mask 1, and compare with one row without compaction.
+  steps:
+    - "Row 1, turns 1 to 3: $2{,}000 + 400 + 600 + 200 + 600 + 200 + 600 = 4{,}600$ tokens. Mask 1: 800."
+    - "Row 1 can also hold the summary request if its prompt extends row 1: add 300 tokens with mask 1. The row has 4,900 tokens, 1,100 with mask 1."
+    - "Row 2, turns 4 to 6: $2{,}000 + 300 + 300 + 600 + 200 + 600 + 500 = 4{,}500$ tokens. The summary is now context with mask 0. Mask 1: 1,000."
+    - "Total: 9,400 tokens read, 2,100 with mask 1."
+    - "Without compaction: $2{,}000 + 1{,}800 + 5 \\cdot 600 = 6{,}800$ tokens, 1,800 with mask 1."
+  answer: Two rows with 9,400 tokens against one row with 6,800, so 38 percent more. The summary has mask 1 in row 1, where the model wrote it, and mask 0 in row 2, where it is given. Both rows get the reward of the episode.
+exercise:
+  prompt: |
+    After an update of the tool server, the mean ratio at the first update of each step moved from 1.00 to 0.71. The reward still rises, more slowly than before. A plot of the difference by position shows zero until the first tool call and large values from there to the end of the row. Find the cause, show how you confirm it with one episode, and repair it so that it cannot return.
+  hint: What does the server do with a tool call before it goes into the history?
+  solution: |
+    The difference starts at the first tool call and lasts to the end, so the sequences are shifted from there. The new server probably parses the call and prints it again, for example with a space after each colon. The history then holds text that the model did not write, and the trainer builds its row from the history.
+
+    To confirm, I take one episode and print two lists of IDs side by side: the output IDs of request 1 from the engine, and the same segment as it appears in the prompt IDs of request 2. The first difference should be inside the JSON of the call.
+
+    The repair has two parts. The loop appends the sampled IDs to its own list and sends the next prompt as IDs, so no server can change them. The parsed call is used only to run the tool.
+
+    To keep it out, I add an assert for each request: the prompt IDs must start with all IDs of the earlier requests of this episode. If this fails, the episode starts a new row or is dropped, and a counter goes up. An alarm on the ratio at the first update stays as a second line.
+
+    The reward still rose because the gradient was wrong only in part: up to the first call all positions were right.
+questions:
+  - id: masked-share
+    kind: number
+    prompt: "An episode has a prompt of 1,200 tokens, 5 model turns of 300 tokens and 4 tool results of 900 tokens. Only sampled tokens get mask 1. What percentage of tokens is that?"
+    answer: 23.8
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 1500 / (1200 + 1500 + 3600)
+    difficulty: 2
+    why: The model wrote 1,500 of 6,300 tokens. The tool results stay in the row as context and get no loss.
+  - id: invented-results
+    kind: choice
+    prompt: After 60 steps the agent writes a tool call and then a tool result by itself, before the world answers. What is the most likely fault?
+    choices:
+      - Tool results carry loss, so the model learns to write them
+      - The tool schemas are too long
+      - The turn limit is too low
+      - The temperature is too high for the format of a tool call
+    answer: 0
+    difficulty: 2
+    why: With mask 1 on tool text, each passed episode makes this text more likely. A missing loss on the end-of-turn token can add to it, since the model then does not learn to stop.
+  - id: rows-per-turn
+    kind: number
+    prompt: An episode has a prompt of 1,000 tokens and 6 turns. Each turn samples 200 tokens, and the world adds 300 tokens after each of the first 5. The context is rewritten in each turn, so each turn is its own row with the full history. How many tokens does the trainer read for this episode?
+    answer: 14700
+    unit: tokens
+    tolerance: 0.005
+    check: 6 * (1000 + 200) + 500 * (0 + 1 + 2 + 3 + 4 + 5)
+    difficulty: 2
+    why: Row $i$ has $1000 + 500 i + 200$ tokens for $i = 0$ to 5, which adds up to 14,700. As one growing row the episode has 3,700 tokens, a quarter of this.
+  - id: pattern-of-gap
+    kind: choice
+    prompt: At the first update the log probability gap is near zero for most tokens. It is large for the first token of each model turn. What do you check?
+    choices:
+      - The learning rate of the first step
+      - The version of the weights in the engine
+      - The precision of the engine, which rounds small probabilities
+      - The template tokens at the start of a turn
+    answer: 3
+    difficulty: 3
+    why: The first token of a turn depends most on the header immediately before it. Another header, or a missing newline, shows there. A wrong weight version or low precision would affect tokens at all positions.
+  - id: keep-text-only
+    kind: choice
+    prompt: A team stores episodes as text and encodes them before training. Their loss looks normal. What is the strongest argument for a change?
+    choices:
+      - Text cannot hold special tokens
+      - Encoding again can shift the tokens against the stored log probabilities
+      - Encoding is slow for 512 episodes per step and delays the update
+      - Text needs more storage than token IDs, and a run has 256,000 episodes
+    answer: 1
+    difficulty: 2
+    why: The pair of token and log probability is what the ratio needs, and a single merge shifts the rest of the row. The loss gives no hint, because each row is still valid text. Storage and speed are small matters at this size.
+  - id: stale-engine
+    kind: choice
+    prompt: At step 40 the mean absolute log probability gap at the first update jumps from 0.01 to 0.12, at all positions, and grows with each step. Nothing was released. What is the best guess?
+    choices:
+      - The episodes got longer, so the rounding errors of the engine add up
+      - The tokenizer of the trainer changed
+      - One group of rollout engines stopped loading new weights
+      - The reward became noisy
+    answer: 2
+    difficulty: 3
+    why: An engine with old weights samples from an older policy, and the distance grows with each update. A tokenizer fault starts at one position and does not grow by step. Split the gap by engine and by weight version to confirm.
+  - id: mask-of-parts
+    kind: multi
+    prompt: Which tokens get mask 1 in a reinforcement learning row?
+    choices:
+      - The end-of-turn token that the model sampled
+      - The JSON of a tool call that the model wrote
+      - The error text that a tool returned
+      - The header that opens the next model turn
+      - The reasoning that the model wrote before a call
+    answers: [0, 1, 4]
+    difficulty: 1
+    why: The three were sampled by the policy. The error text comes from the world and the header from the template, so neither was a choice of the policy.
+  - id: compaction-price
+    kind: choice
+    prompt: Your episodes reach 40,000 tokens and the context limit is 200,000. The product compacts at 20,000 tokens. Tests show no loss of quality or latency at 40,000. You can change the product and want the fewest training rows. What do you propose?
+    choices:
+      - Compact in every turn in both, so that the contexts stay short
+      - Turn compaction off in both, since the episodes fit, and get one row per episode
+      - Turn it off in training only, because one row is cheaper
+      - Compact in training as the product does now, and accept two or three rows per episode
+    answer: 1
+    difficulty: 3
+    why: The episodes fit five times into the limit, so compaction only adds rows, cache misses and lost facts. Turning it off in training alone gives the model contexts that the product never shows. If the product could not change, copying its behavior would be right.
+cards:
+  - id: mask-rule
+    kind: cloze
+    front: "Mask 1 goes to tokens that {{the policy sampled}}. Tool results, prompts and template headers get {{mask 0}}."
+  - id: stop-token
+    kind: basic
+    front: "Does the end-of-turn token carry loss?"
+    back: "Yes, if the model sampled it. Without it the model does not learn to stop."
+  - id: append-ids
+    kind: basic
+    front: "How do you avoid retokenization drift?"
+    back: "Append the token IDs from the engine. Encode only new text from the world. Never encode a sampled part again."
+  - id: row-size
+    kind: cloze
+    front: "A row of 7,600 tokens with ID, log probability and mask takes about {{68 KB}}."
+  - id: step-zero
+    kind: basic
+    front: "Which check finds most errors between engine and trainer?"
+    back: "The ratio at the first update of a step. Same weights, so it must be close to 1 for each token."
+  - id: shift-signature
+    kind: basic
+    front: "The log probability gap is zero up to a position and large after it. What happened?"
+    back: "A shift. A token was added, merged or lost at that position."
+  - id: rewritten-context
+    kind: basic
+    front: "What does a context that is rewritten in each turn cost in training?"
+    back: "One row per turn. With 10 turns in this track's profile it is 6.2 times the tokens."
+  - id: summary-mask
+    kind: basic
+    front: "Which mask does a summary from compaction get?"
+    back: "1 in the row where the model wrote it, 0 in the next row where it is context."
+interview:
+  - id: token-in-token-out
+    level: senior
+    prompt: Explain how one agent episode becomes a training row. Where do the bugs hide?
+    strong:
+      - Names the segments and the mask, with the end-of-turn token and the headers.
+      - Takes IDs and log probabilities from the engine and never encodes sampled text again.
+      - Gives the check at the first update and reads the pattern of the gap.
+      - Counts rows before and after compaction or removal of reasoning.
+    weak:
+      - Says that the tokenizer is deterministic, so text is enough.
+      - Puts loss on tool results because they are part of the conversation.
+    followUps:
+      - The gap is large only inside tool calls. Two possible causes?
+      - How do you mask a retry after a parse error?
+  - id: outside-agent
+    level: staff
+    prompt: An agent program that you do not control drives the episodes. It calls your endpoint 40 times per episode, with helpers and retries. How do you build training data from this?
+    strong:
+      - Records IDs, log probabilities and weight version per request, with an episode and a thread label.
+      - Joins requests into rows only when one prompt extends the other exactly, and starts a new row otherwise.
+      - Decides on purpose what helpers and discarded retries get as reward, and says why.
+      - Measures rows per episode and tokens per action, and works on the largest cause.
+    weak:
+      - Trains on the final transcript only.
+      - Gives the full reward to each request without a thought about discarded ones.
+    followUps:
+      - Half of the tokens belong to helpers that did nothing useful. What now?
+related:
+  levels: [agent-06]
+  concepts: [prefix-cache]

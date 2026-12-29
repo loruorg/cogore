@@ -1,0 +1,277 @@
+id: tpus-and-systolic-arrays
+track: hardware
+title: TPUs and systolic arrays
+minutes: 18
+depth: advanced
+summary: Follow data through a systolic matrix unit, a whole-program compiler and a torus, and compare a TPU with a GPU for your workload.
+requires: [matrix-multiply-on-gpu, interconnects]
+outcomes:
+  - Compute the utilization of a systolic array for a given shape.
+  - Compute hops and all-to-all time in a torus.
+  - Compare a TPU and a GPU for a workload with numbers and name the switching costs.
+sections:
+  - title: Data flows through the multipliers
+    text: |
+      A systolic array is a grid of multiply-add cells. In this example, weights are loaded into the cells and stay there. One row of the input enters per cycle, shifted by one cycle per cell. Each cell multiplies, adds the partial sum from its neighbor and passes both on. Finished sums leave at the edge.
+
+      A value is read from memory once and then used by a full row of cells. Each cell needs local storage but no separate instruction fetch. This saves energy and area, and it is why the unit can be large. For example, TPU v6e uses 256 x 256 units. TPU v5e uses 128 x 128.
+
+      The array needs time to fill and to drain. For an array with side $N$ and $T$ input rows a cold start with weights already loaded takes $T + 2N - 2$ cycles, so the utilization is
+
+      $$u = \frac{T}{T + 2N - 2}$$
+
+      With $N = 256$, a tile of 256 rows reaches 33 percent and 4,096 rows reach 89. Real chips start the next tile while the last one drains and load new weights in the background, so long runs of tiles get close to full use. Short, odd products do not.
+    code:
+      lang: python
+      text: |
+        def systolic(weights, rows):
+            """Weights stay in place. Inputs move right, sums move down."""
+            n = len(weights)
+            moving = [[0] * n for _ in range(n)]
+            sums = [[0] * n for _ in range(n)]
+            result = [[0] * n for _ in rows]
+            cycles = len(rows) + 2 * n - 2
+            for now in range(cycles):
+                for i in reversed(range(n)):
+                    for j in reversed(range(n)):
+                        t = now - i
+                        fresh = rows[t][i] if 0 <= t < len(rows) else 0
+                        moving[i][j] = moving[i][j - 1] if j else fresh
+                        above = sums[i - 1][j] if i else 0
+                        sums[i][j] = above + moving[i][j] * weights[i][j]
+                for j in range(n):
+                    t = now - (n - 1) - j
+                    if 0 <= t < len(rows):
+                        result[t][j] = sums[n - 1][j]
+            return result, cycles
+
+        weights = [[1, 2, 0], [0, 1, 3], [4, 0, 1]]
+        rows = [[1, 0, 2], [3, 1, 0], [0, 5, 1], [2, 2, 2]]
+        result, cycles = systolic(weights, rows)
+        plain = [[sum(r[i] * weights[i][j] for i in range(3)) for j in range(3)]
+                 for r in rows]
+        print(result == plain, "in", cycles, "cycles")
+        for t in (256, 1024, 4096, 65536):
+            print(t, f"{t / (t + 2 * 256 - 2):.0%}")
+      output: |
+        True in 8 cycles
+        256 33%
+        1024 67%
+        4096 89%
+        65536 99%
+      caption: A 3 x 3 array gives the exact product, and long inputs hide the fill time
+  - title: The chip around the array
+    text: |
+      A TPU core has the matrix unit, a vector unit for activations and norms, a scalar unit and a large on-chip memory that the compiler controls. The matrix unit relies on scheduled data movement. If a load is late, the array waits. So the compiler must plan each move ahead of time.
+
+      | Per chip | TPU7x | B200 | TPU 8t |
+      |---|---|---|---|
+      | BF16, dense | 2.31 PFLOP/s | 2.25 | not used here |
+      | FP8, dense | 4.61 PFLOP/s | 4.5 | not used here |
+      | FP4 peak | not used here | 9 | 12.6 |
+      | HBM | 192 GiB | 180 GB | 216 GB |
+      | HBM bandwidth | 7.4 TB/s | 8 TB/s | 6.528 TB/s |
+
+      A TPU7x and a B200 have a balance point near 300 FLOP per byte in BF16. The differences are in the network, the software, the price and who can buy it. Most customers rent TPUs from one cloud provider, while many clouds offer the GPU.
+
+      The 8t is for training. The 8i is for serving, with 288 GB of HBM, 8.6 TB/s and 384 MB of on-chip memory. The 8t supports native FP4. Do not infer its BF16 or FP8 rates by dividing the FP4 peak.
+  - title: One compiled program
+    text: |
+      TPU code is normally JAX or PyTorch that XLA compiles. The compiler can take a full step as one program with fixed shapes. It picks layouts, fuses, tiles, places data in on-chip memory and schedules the network.
+
+      Static compilation requires fixed shapes. Use buckets and padding because each new shape requires another compilation. Match the dimensions to the array. For example, padding a dimension of 2,570 to 2,816 for a side of 256 wastes 9 percent of the work. The compiler makes decisions that affect speed, so check its output and the profile before you estimate performance from the source.
+
+      The same compiler handles parallelism. You write the program for one large logical device and mark how arrays are split over a mesh. The compiler inserts the collectives. This is short to write, and a wrong annotation gives a correct but slow program with a surprise all-gather. Check the compiled program for the number and size of collectives in a test. JAX also has an explicit mode for each mesh axis, which raises an error when a split is ambiguous. It costs more annotations and removes most surprises.
+    code:
+      lang: python
+      needs: [jax]
+      text: |
+        import jax
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding, PartitionSpec as P
+
+        # 8 devices: 4 data groups, each split over 2 devices
+        auto = jax.sharding.AxisType.Auto
+        mesh = jax.make_mesh((4, 2), ("data", "model"), axis_types=(auto, auto))
+
+        def put(x, *axes):
+            return jax.device_put(x, NamedSharding(mesh, P(*axes)))
+
+        x = put(jnp.ones((1024, 4096), jnp.bfloat16), "data", None)
+        up = put(jnp.ones((4096, 16384), jnp.bfloat16), None, "model")
+        down = put(jnp.ones((16384, 4096), jnp.bfloat16), "model", None)
+
+        @jax.jit
+        def feed_forward(x, up, down):
+            return jax.nn.gelu(x @ up) @ down
+
+        y = feed_forward(x, up, down)  # inspect the compiled program for collectives
+        print(y.sharding)
+      caption: The splits are annotations, and the function has no network code
+  - title: The torus
+    text: |
+      A TPU7x pod uses direct neighbor links and optical switches for some connections. TPU7x uses a 3D torus: 6 neighbors, 200 GB/s per link as the sum of both directions, 1.2 TB/s in total. A pod has up to 9,216 chips, for example 16 x 24 x 24, built from cubes of 4 x 4 x 4. TPU 8t keeps the torus and goes to 9,600 chips.
+
+      In an even ring of length $k$ the farthest chip is $k/2$ hops away. So the pod above has a diameter of $8 + 12 + 12 = 32$ hops.
+
+      A ring all-reduce along one axis uses only neighbor links, and the three axes can carry data parallel, tensor parallel and pipeline traffic side by side.
+
+      All-to-all is the weak point. Cut the pod in half across a long axis. The cut has $2 \times 16 \times 24 = 768$ links, 76.8 TB/s in one direction. If each chip sends 1 GB split uniformly across all chips including itself, half of the chips send half of their data across. That is 2.3 TB in each direction, so it takes at least 30 ms. The links of one chip alone would allow 1.7 ms. So keep expert groups in a small block of the torus. For serving, TPU 8i leaves the torus and uses a network with more long links: 7 hops at most for 1,024 chips in place of 16.
+  - title: Choose with your workload
+    text: |
+      Compare cost per useful result on your own model and not peak per chip.
+
+      TPU fits when the work is large, regular and stable: dense or mixture pretraining with fixed shapes, a team that knows JAX and XLA, and a need for thousands of chips with one network. GPU fits when kernels change each month, when you need custom kernels, many vendors, or serving software that exists today. A kernel language for TPUs exists, but the pool of people and code is smaller.
+
+      Suppose a chip hour is 30 percent cheaper and you spend USD 40 million per year. The saving is USD 12 million if speed per chip is equal. If your first port reaches 80 percent of the GPU speed, the cost per result falls only by $1 - 0.7 / 0.8 = 12.5$ percent, USD 5 million. Subtract the cost of engineering time, a delay of two quarters and maintenance of both versions of the kernels, data loaders and checkpoints.
+
+      For example, allow four weeks to port one real training step. Measure the actual speed ratio at the target shapes. Ask for it before any contract. Keep checkpoints and data formats free of the hardware from the start, because this makes the choice cheap to change.
+worked:
+  problem: |
+    You run a product of 1,024 token vectors with a weight matrix of 2,570 x 10,280 on a unit with 256 x 256 cells. Dimensions of the weights are padded to multiples of 256. Each weight tile gets all 1,024 rows. Find the number of tiles, the share of useful cells, the fill loss for a cold start per tile, and the shape that you would propose.
+  steps:
+    - "Tiles: $\\lceil 2570 / 256 \\rceil = 11$ and $\\lceil 10280 / 256 \\rceil = 41$, together 451 tiles."
+    - "Useful cells: $2570 \\times 10280 / (451 \\times 65536) = 26.42 / 29.56$ million, 89.4 percent."
+    - "Cold start per tile: $1024 / (1024 + 510) = 66.8$ percent. The fill and drain loss is 33.2 percent. Overlap can reduce it."
+    - "With no overlap: $0.894 \\times 0.668 = 60$ percent."
+    - "A shape of 2,560 x 10,240 needs $10 \\times 40 = 400$ tiles with all cells in use. It has 0.8 percent fewer parameters and 11 percent fewer tiles."
+  answer: The odd shape uses 451 tiles at 89 percent. The shape 2,560 x 10,240 uses 400 full tiles, so the model predicts 11 percent less array time for 0.8 percent fewer parameters. Longer batches per weight tile reduce the fill loss.
+exercise:
+  prompt: |
+    A mixture-of-experts model moves from a GPU rack with 72 GPUs in one switch domain (900 GB/s per direction and GPU) to a TPU pod with a 3D torus (100 GB/s per direction and link, 6 links). Each layer does an all-to-all in which each chip divides 200 MB equally among all members, including itself. On the rack the group has 64 GPUs. On the torus you can use a block of 4 x 4 x 4 with wrap links. Compute bandwidth lower bounds on time in both cases, then the time for a group of 16 x 16 x 16, and give the rule.
+  hint: In the torus, compare two limits, the links of one chip and the links across the middle of the group.
+  solution: |
+    Rack: 63 of 64 parts leave each GPU, 197 MB at 900 GB/s: 0.22 ms.
+
+    Block of 64 chips: the chip limit is 197 MB over $6 \times 100 = 600$ GB/s, 0.33 ms. Now the cut. Half of the chips send half of their data across: $32 \times 100 \text{ MB} = 3.2$ GB in one direction. The cut has $2 \times 4 \times 4 = 32$ links, 3.2 TB/s, so 1.0 ms. The cut is the limit: 1.0 ms, about 4.6 times the rack.
+
+    A group of 4,096 chips: $2048 \times 100 \text{ MB} = 205$ GB cross a cut of $2 \times 16 \times 16 = 512$ links with 51.2 TB/s: 4.0 ms.
+
+    The rule: for a cube with side $k$ the time grows with $k$, because the data grows with $k^3$ and the cut with $k^2$. So keep expert groups in the smallest block that holds them, split the axes so that the all-to-all runs along short rings, and hide it behind compute. If 1.0 ms per layer does not fit behind the compute, try smaller groups or reduce the bytes sent to remote experts.
+questions:
+  - id: array-use
+    kind: number
+    prompt: "A systolic array with side 128 gets 512 input rows from a cold start. The product takes T + 2N - 2 cycles. What is the utilization in percent?"
+    answer: 66.8
+    unit: percent
+    tolerance: 0.01
+    check: 512 / (512 + 2 * 128 - 2) * 100
+    difficulty: 1
+    why: "$512 / (512 + 254) = 66.8$ percent. The fill and drain time does not depend on the number of rows, so more rows per weight tile help."
+  - id: padding-waste
+    kind: number
+    prompt: "A weight matrix has 3,000 rows and 12,000 columns. Both are padded to multiples of 256. What share of the cells in the padded tiles does useful work, in percent?"
+    answer: 97.4
+    unit: percent
+    tolerance: 0.01
+    check: 3000 * 12000 / (ceil(3000 / 256) * 256 * ceil(12000 / 256) * 256) * 100
+    difficulty: 2
+    why: "The padded shape is 3,072 x 12,032, so $36.0 / 36.96 = 97.4$ percent. A width of 12,032 is 47 full tiles, and 12,000 leaves the last one partly empty."
+  - id: torus-diameter
+    kind: number
+    prompt: "A 3D torus has 8 x 16 x 16 chips with wrap links on each axis. How many hops are there between the two chips that are farthest apart?"
+    answer: 20
+    unit: hops
+    tolerance: 0
+    check: 8 / 2 + 16 / 2 + 16 / 2
+    difficulty: 1
+    why: "With wrap links the farthest chip on a ring of length k is k / 2 away, so 4 + 8 + 8 = 20. Without them it would be 7 + 15 + 15 = 37."
+  - id: why-no-registers
+    kind: choice
+    prompt: Why can a systolic array spend more of its area on multipliers than a GPU core?
+    choices:
+      - It runs at a lower clock, so each multiplier can be built with fewer transistors
+      - It keeps all weights of the model on the chip
+      - Values pass from cell to cell, so there are few register reads and instructions
+      - It rounds the partial sums to 8 bits
+    answer: 2
+    difficulty: 2
+    why: One read feeds a full row of cells, and one instruction starts thousands of operations. The sums stay in a wide format, usually FP32. The weights of a large model never fit on the chip and are loaded tile by tile.
+  - id: slow-annotation
+    kind: choice
+    prompt: A sharded JAX step has correct results but takes twice the expected time. The compiled program has 80 all-gathers of the full weight matrices, one per layer. The design calls for split weights throughout. What do you check first?
+    choices:
+      - The torus sends all-gathers over the longest axis
+      - The compiler cannot fuse operations that have a sharding, so each layer is copied
+      - The step was compiled again in each layer
+      - A layout constraint that requires full weights
+    answer: 3
+    difficulty: 3
+    why: The compiler obeys the annotations and inserts the collectives that make the program correct. A missing or wrong split in one place asks for full copies in each layer. A recompile would show as compile time and not as collectives.
+  - id: all-to-all-group
+    kind: choice
+    prompt: In a 3D torus, an all-to-all over a cube of 8 x 8 x 8 chips is too slow. Each chip must send the same number of bytes as before. The cut limits uniform traffic. Which change lowers the time bound if regrouping is allowed?
+    choices:
+      - Use a group of 4 x 4 x 4 for each all-to-all
+      - Use a group of 16 x 16 x 16, so that each message is smaller
+      - Compress the headers of the messages
+      - Turn off the wrap links, so that routes are shorter
+    answer: 0
+    difficulty: 3
+    why: "The time is set by the cut through the middle and grows with the side of the cube. Half of the side gives half of the lower bound. A larger group has more data for each link of the cut. Without wrap links the cut has half of the links."
+  - id: port-saving
+    kind: number
+    prompt: "Chip hours on a new platform cost 35 percent less. After the port each chip reaches 78 percent of the old speed per chip. By how many percent does the cost per trained token fall?"
+    answer: 16.7
+    unit: percent
+    tolerance: 0.01
+    check: (1 - 0.65 / 0.78) * 100
+    difficulty: 2
+    why: "The cost per token is price over speed: $0.65 / 0.78 = 0.833$ of the old one. The lower speed eats more than half of the 35 percent."
+  - id: which-workload
+    kind: choice
+    prompt: Your company has four workloads and can move one to TPUs this year. The team is new to XLA. Which is the best first candidate?
+    choices:
+      - A research cluster where people change kernels each week
+      - A long pretraining run of a dense model with fixed shapes that starts in nine months
+      - A chat service with free prompt lengths that runs on an open serving engine built for GPUs
+      - A graph model with random lookups in a table of 20 TB
+    answer: 1
+    difficulty: 3
+    why: Fixed shapes and one stable program are what the compiler needs, and nine months leave time to measure and fix. The research cluster needs custom kernels, and the service depends on software that is tuned for GPUs. Random lookups use neither the matrix unit nor fixed routes well.
+cards:
+  - id: systolic-idea
+    kind: basic
+    front: "What moves and what stays in a weight-stationary systolic array?"
+    back: "Weights stay in the cells. Inputs and partial sums move from cell to cell."
+  - id: systolic-use
+    kind: basic
+    front: "What is the cold-start utilization of an N x N array for T input rows?"
+    back: "T / (T + 2N - 2). For N = 256 and T = 256 it is 33 percent."
+  - id: tpu7x-facts
+    kind: cloze
+    front: "A TPU7x chip has {{4.6}} PFLOP/s of FP8, {{192 GiB}} of HBM and {{7.4 TB/s}}. A pod has up to {{9,216}} chips."
+  - id: torus-hops
+    kind: basic
+    front: "What is the diameter of an a x b x c torus?"
+    back: Add the three half lengths, rounding each down. For 16 x 24 x 24 the result is 32 hops.
+  - id: torus-weakness
+    kind: basic
+    front: "Which traffic is good and which is bad on a torus?"
+    back: "Good: rings along an axis. Bad: all-to-all over a large group, because the cut through the middle limits it."
+  - id: xla-shapes
+    kind: basic
+    front: How do you choose shapes for a statically compiled TPU step?
+    back: "Fixed sizes. Use a few buckets, and make dimensions multiples of the array side, such as 256."
+  - id: sharding-check
+    kind: basic
+    front: "How do you find a wrong sharding annotation?"
+    back: Check collectives and their sizes against the planned layout. A valid layout can still be slow.
+  - id: port-math
+    kind: cloze
+    front: "Cost per result after a port is the {{price}} ratio divided by the {{speed}} ratio."
+interview:
+  - id: tpu-or-gpu
+    level: staff
+    prompt: Finance shows you an offer for TPU capacity that is 30 percent cheaper per chip hour than your GPUs. You own pretraining. What do you do with it?
+    strong:
+      - Turns the price into cost per trained token and asks for the measured speed of the real step.
+      - Proposes a short port with the target shapes and names what must be ported, such as custom kernels, loaders and checkpoints.
+      - Compares the torus with a switch domain for the planned model, above all for expert all-to-all.
+      - Weighs a single supplier, hiring, the schedule of the next run and the value of a second platform.
+    weak:
+      - Compares peak FLOP rates and signs.
+      - Rejects it because the team knows CUDA.
+    followUps:
+      - The port reaches 65 percent of the GPU speed after four weeks. Do you go on?
+      - Which parts of your stack would you make independent of the hardware today?

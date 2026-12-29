@@ -1,0 +1,239 @@
+id: speech-and-audio
+track: multimodal
+title: Speech and audio
+minutes: 20
+depth: advanced
+summary: Turn sound into frames or codec tokens, build a voice loop and measure the delay at each stage.
+requires: [tokens-to-logits, latency-and-goodput]
+outcomes:
+  - Compute frames, tokens and bit rate of spectrograms and codecs.
+  - Add up the latency of a voice loop and pick the part to cut.
+  - Compare a chain of models with one speech-to-speech model.
+sections:
+  - title: From a wave to frames
+    text: |
+      Sound is a list of samples. Mono speech at 16,000 samples per second and 16 bits is 256 kb/s. A sample rate of $f$ can hold tones up to $f/2$, so 16 kHz keeps up to 8 kHz. Many speech systems use 16 kHz. For music, 44.1 and 48 kHz are common.
+
+      Models seldom read the raw wave. Cut it into windows of 25 ms, one every 10 ms, and take the strength of each frequency in the window. Sum the frequencies in 80 to 128 bands that are narrow at low tones and wide at high tones, as the ear hears. Take the log. The result is a log-mel spectrogram: 100 frames per second of 80 numbers.
+
+      For example, a speaker may say 3 words in a second. A stream of 100 frames per second can cost many more steps than text. Two convolutions with a stride of 2 in one of them give 50 per second. Thirty seconds are then 1,500 vectors, for about 100 text tokens.
+
+      The spectrogram drops the phase. To get sound back you need a vocoder that invents a fitting phase.
+  - title: Codec tokens
+    text: |
+      A language model with a categorical audio output needs discrete tokens. A neural codec does this with an encoder, a quantizer and a decoder.
+
+      A residual codec can stack codebooks for finer detail. The first codes the frame, the second codes the error of the first, and so on. With 12.5 frames per second, 8 codebooks and 2,048 entries each the rate is $12.5 \cdot 8 \cdot 11 = 1100$ bits per second. The raw wave at 24 kHz and 16 bits has 384,000. The first codebook gives a coarse signal. Some systems train it to carry words. The others encode residual detail.
+
+      The language model now has 100 tokens per second in 8 layers. It can predict the first codebook with the large network and the other 7 with a small one that runs within the frame. The large model then makes only 12.5 steps per second.
+
+      The frame rate sets two things. A frame of 80 ms is the smallest unit of delay. And a low rate with little to say per frame makes long context cheap: 10 minutes are 7,500 steps.
+    code:
+      lang: python
+      text: |
+        from math import log2
+
+        def codec(frames, books, size, rate=24_000, bits=16):
+            kbps = frames * books * log2(size) / 1000
+            return round(kbps, 2), round(rate * bits / 1000 / kbps), 1000 / frames
+
+        print(codec(12.5, 8, 2048))
+        print(codec(75, 8, 1024))
+        chain = {"end of turn": 500, "recognize": 80, "model": 350, "first sound": 150, "network": 100}
+        print(sum(chain.values()), "ms,", f"{chain['end of turn'] / sum(chain.values()):.0%} is waiting")
+      output: |
+        (1.1, 349, 80.0)
+        (6.0, 64, 13.333333333333334)
+        1180 ms, 42% is waiting
+  - title: The voice loop
+    text: |
+      Human conversation often has short gaps near 200 ms. The timing varies by language and task. Test gaps of 800 ms and 1.5 s with your users. Count premature restarts and interruptions.
+
+      A chain of models has five parts. For example:
+
+      - 500 ms of silence to decide that the user has finished
+      - 80 ms for the last piece of recognition
+      - 350 ms to the first part of a sentence from the language model
+      - 150 ms to the first sound
+      - 100 ms of network
+
+      The sum is 1,180 ms.
+
+      The largest part is waiting. A shorter wait cuts people off in the middle of a phone number. A small model that reads the words and the melody can decide after 150 to 250 ms in clear cases and wait longer after "my number is".
+
+      Everything else must stream. Recognition works while the user speaks. The language model may start on a guess of the end and stop if the user goes on. Speech starts after the first 5 to 10 words and not after the full answer.
+  - title: Interruptions and full duplex
+    text: |
+      People interrupt. The system must hear the user while it speaks. Its own voice comes back through the microphone, so an echo canceller is needed, or the system interrupts itself.
+
+      When the user breaks in, stop the sound within 100 to 200 ms and trim the conversation history to the audio the user heard. If 6 s of a 20 s answer were heard, the model must not believe that it said all of it. This bug is common and makes later turns strange.
+
+      Loudness alone cannot distinguish an interruption from a sound that means go on, such as "Mhm".
+
+      A full-duplex model has two streams at the same time, one that listens and one that speaks, in steps of 80 ms. At each step it reads the user frame and outputs its own frame, which may be silence. The model learns when to speak. One system reported about 200 ms of streaming latency. This is different from the time between the end of a question and the start of an answer. Training needs aligned two-channel conversations. Compare fact and tool accuracy on your own tasks.
+  - title: Chain or one model
+    text: |
+      The chain has text in the middle. You can log it, check it, call tools with it and change one part. A plain transcript can lose laughter, uncertainty and changes of speaker. Errors also add up: a misheard name can cause a wrong lookup. Confirm critical fields before use.
+
+      One model that hears and speaks keeps the tone and is fast. It is harder to control, and a check on the output has to work on sound or on a parallel text stream.
+
+      A common design uses a large text model for reasoning. The voice model alternates text and speech tokens so you can check the text. A small filler such as "let me look" hides 1 to 2 s of a tool call if it is true and not used in each turn.
+
+      Choose by the task. For a bank that needs checks on text before playback, test the chain first. For language practice or a companion device, tone and speed are the product.
+  - title: Measure it
+    text: |
+      To measure word error rate, divide the total number of wrong, missing and extra words by the number of words in the reference. Report the rate by accent, noise and language. Count errors in names, numbers and addresses separately. An 8 percent rate can be 3 percent on common words and 35 percent on names.
+
+      Watch for invented text on silence. Some recognizers write whole sentences for 10 s of noise. Keep a test set of silence and music, where the right output is empty.
+
+      For generated speech, run recognition over the output and compare it with the input text for errors, and ask people in pairs for how natural it is. Measure the voice delay at the device, from the last sound of the user to the first sound of the answer, at p50 and p95.
+
+      Generate a real person's voice only with their recorded consent, and mark generated sound. Decide this before the first demo, since a cloned voice from a few seconds of audio is easy to make and hard to take back.
+worked:
+  problem: |
+    A phone assistant has these fixed, sequential stage times: wait for the end of the turn 600 ms, recognition 120 ms, language model 400 ms to the first token at 50 tokens per second, speech needs the first 8 tokens and then 180 ms, network 120 ms. Find the delay. Then compare two projects: a turn detector that waits 200 ms in 80 percent of the turns and 900 ms in the rest, or a model that is twice as fast in both numbers.
+  steps:
+    - "The language model takes 400 ms to produce token one. Speech needs seven more tokens. They take $7 / 50 = 140$ ms."
+    - "Today: $600 + 120 + 400 + 140 + 180 + 120 = 1560$ ms."
+    - "Detector: the typical turn has 1,160 ms. The mean wait is $0.8 \\cdot 200 + 0.2 \\cdot 900 = 340$ ms, so the mean delay is 1,300 ms."
+    - "One turn in five gets slower: 1,860 ms."
+    - "Faster model: $200 + 70$ in place of 540, so 1,290 ms in every turn."
+    - "Both together give 890 ms in 80 percent of turns and 1,590 ms in the rest. The mean is 1,030 ms."
+  answer: From 1,560 ms, the detector cuts the median to 1,160 ms and the faster model to 1,290 ms. Both bring the median below 1 s. Measure the total delay per turn. In general you cannot add stage medians. Check the detector for turns it cuts off, because this error is worse than 400 ms of delay.
+exercise:
+  prompt: |
+    A voice agent for food orders has a word error rate of 6 percent, and 14 percent of the orders are wrong. Many wrong orders have a dish name that was heard wrong. The team wants a larger recognizer. Offer a plan with three steps that costs less, and the measurement for each.
+  hint: The agent knows the menu. Which part of the system does not?
+  solution: |
+    Step one: give the recognizer the menu. Many recognizers accept a list of words or a text prompt that raises the chance of these words. Measure the error rate on dish names only, for example from 25 to 10 percent, and check that common words do not turn into dishes.
+
+    Step two: match the heard words to the menu by sound and not by spelling, in the order tool. "Pat tie" and "Pad Thai" are close by sound. If the best two matches are close, return both to the model, and let it ask: "Pad Thai or Pad See Ew". Measure wrong orders and the share of turns with a question.
+
+    Step three: read the order back before it is sent, short and with prices. Measure how many errors the customer corrects at this point.
+
+    After this the share of wrong orders is the number to report, not the word error rate. If 10 percent of dish names are wrong and the repeat catches 70 percent of those errors, 3 percent of names remain wrong. This does not determine the error rate per order. A larger recognizer helps all words a little, costs delay on each turn, and still does not know the menu.
+questions:
+  - id: codec-rate
+    kind: number
+    prompt: "A codec has 25 frames per second, 6 codebooks and 4,096 entries per codebook. What is its bit rate in kb/s?"
+    answer: 1.8
+    unit: kb/s
+    tolerance: 0.01
+    check: 25 * 6 * log2(4096) / 1000
+    difficulty: 1
+    why: Each entry has 12 bits, so there are $25 \cdot 72 = 1800$ bits per second. Raw speech at 24 kHz has 384 kb/s, about 213 times more.
+  - id: loop-delay
+    kind: number
+    prompt: "A voice loop waits 400 ms for the end of a turn, needs 90 ms for recognition, 300 ms to the first token and a rate of 40 tokens per second after that. Speech needs 10 tokens in total, then 120 ms for the first sound. The network adds 80 ms. What is the delay in ms?"
+    answer: 1215
+    unit: ms
+    tolerance: 0
+    check: 400 + 90 + 300 + 9 / 40 * 1000 + 120 + 80
+    difficulty: 2
+    why: The 300 ms already includes token one. Tokens 2 through 10 need 9/40 s or 225 ms. Using 250 ms counts the first token twice.
+  - id: frames-of-meeting
+    kind: number
+    prompt: "An encoder gives 50 vectors per second of audio. How many vectors does a meeting of 45 minutes have?"
+    answer: 135000
+    tolerance: 0
+    check: 45 * 60 * 50
+    difficulty: 1
+    why: 2,700 s times 50. At 200 text tokens per minute, a transcript would have 9,000 tokens. Audio also preserves tone.
+  - id: biggest-part
+    kind: choice
+    prompt: "A voice agent has a delay of 1,300 ms, of which 550 ms are a fixed wait for silence. Users also complain that it cuts them off while they read out numbers. What helps with both?"
+    choices:
+      - A shorter fixed wait of 250 ms for all turns
+      - A longer fixed wait of 900 ms for all turns
+      - A detector that uses words and melody to choose the wait for each turn
+      - A faster language model that starts to answer before the end of the wait
+    answer: 2
+    difficulty: 2
+    why: A fixed wait trades one complaint for the other. The detector waits long after "my number is" and short after a clear question. A faster model lowers the delay and still cuts people off.
+  - id: history-after-barge-in
+    kind: choice
+    prompt: "A user interrupts after 5 s of a 25 s answer. Later the agent says: as I explained, the fee is 30 euros. The recording stops before the fee, but the full generated text remains in the next prompt. What is the fault?"
+    choices:
+      - The history holds the full answer and not only the part that was played
+      - The echo canceller removed the voice of the user during the answer
+      - The language model invented an explanation that it never gave
+      - The turn detector took a short sound for an interruption
+    answer: 0
+    difficulty: 2
+    why: The text was generated faster than it was spoken, and the rest was thrown away with no change to the history. Cut the history at the last word that was played.
+  - id: silence-text
+    kind: choice
+    prompt: "A recognizer writes thank you for watching when nobody speaks. How do you handle it?"
+    choices:
+      - Remove this sentence from all transcripts with a filter on its words
+      - Detect speech before the recognizer, and test with silence and noise
+      - Raise the volume of the input, so that the recognizer hears more
+      - Lower the word error rate with more training on clean speech
+    answer: 1
+    difficulty: 2
+    why: The model learned that sound always has text, so it writes a likely one. A detector keeps empty sound away from it. The filter stops one sentence and leaves all others, and it can delete real speech.
+  - id: chain-for-bank
+    kind: choice
+    prompt: "A bank wants a voice agent that changes limits and reads out balances. The bank requires independent checks on amounts and actions before release. Only the text chain supports those checks. A speech-to-speech model answers in 250 ms, a chain in 900 ms. Which do you choose?"
+    choices:
+      - Speech-to-speech, because customers leave when an answer takes 900 ms
+      - Speech-to-speech, with a check of the sound after each call
+      - Neither one, because voice is not safe enough for any request to a bank
+      - The chain, with text checks before each action and the delay cut by streaming
+    answer: 3
+    difficulty: 3
+    why: Each action and number needs a check and a record, and text gives both. A check after the call comes too late. Test the 900 ms delay with users. Measure each stage before setting a reduction target.
+  - id: wer-mean
+    kind: choice
+    prompt: "Recognizer A has a word error rate of 5.1 percent, B has 5.9. For a system that looks up patients by name, which fact decides?"
+    choices:
+      - The rate of A is lower, so A is the better choice for each kind of word
+      - The size of the test set, since a gap of 0.8 points may be noise
+      - The error rate on names and birth dates in the noise of a hospital
+      - The delay of both on a server without load
+    answer: 2
+    difficulty: 3
+    why: A lookup fails on one wrong name, and names are a small part of all words. B can be better there although its mean is worse. The interval matters too, but for the right words.
+cards:
+  - id: mel-frames
+    kind: cloze
+    front: "A log-mel spectrogram has about {{100}} frames per second of {{80 to 128}} bands."
+  - id: codec-bit-rate
+    kind: basic
+    front: "Bit rate of a codec with stacked codebooks?"
+    back: "Frames per second x codebooks x $\\log_2$ of the entries. 12.5 x 8 x 11 = 1.1 kb/s."
+  - id: turn-gap
+    kind: cloze
+    front: "A typical human turn gap is about {{200}} ms. Test a longer gap such as {{800}} ms with users."
+  - id: largest-delay
+    kind: basic
+    front: "Which part of a voice chain is often the largest delay?"
+    back: "The wait for silence that ends the turn, often 500 ms or more."
+  - id: barge-in-history
+    kind: basic
+    front: "What must happen to the history when the user interrupts?"
+    back: "Cut it at the last word that was played."
+  - id: chain-or-single
+    kind: basic
+    front: "What does a chain of speech models keep, and what does it lose?"
+    back: "It keeps text that you can check, log and use for tools. It loses tone, and errors pass on."
+  - id: wer-formula
+    kind: basic
+    front: "What is the word error rate?"
+    back: "Wrong, missing and extra words divided by the words in the truth. Report names and numbers apart."
+interview:
+  - id: voice-agent
+    level: staff
+    prompt: Design a voice assistant that answers in under 700 ms at p50 and can use tools. Where do you spend the milliseconds?
+    strong:
+      - Writes the parts of the delay with numbers and starts with the end of the turn.
+      - Streams each stage and starts work on a guess that can be cancelled.
+      - Handles interruptions, echo and the cut of the history.
+      - Chooses chain or single model from the need for checks and tools.
+      - Measures at the device, with p95 and the rate of cut-off turns.
+    weak:
+      - Talks only about a faster language model.
+      - Ignores that the user can speak while the system speaks.
+    followUps:
+      - A tool call takes 3 s. What does the user hear?
+      - Your p50 is 650 ms and your p95 is 2.5 s. What do you look at?

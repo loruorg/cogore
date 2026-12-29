@@ -1,0 +1,242 @@
+id: serving-mixture-of-experts
+track: inference
+title: Serving mixture-of-experts models
+minutes: 18
+depth: frontier
+summary: Place experts over many GPUs, size the batch that makes sparsity pay and control the network and the hot experts.
+requires: [expert-parallelism, multi-gpu-serving]
+outcomes:
+  - Compute how much of the model a batch touches and the weight bytes that each GPU reads.
+  - Compute all-to-all traffic per token and compare link domains.
+  - Decide between a small group and a wide expert layout.
+sections:
+  - title: Sparse per token, dense per batch
+    text: |
+      A mixture model with 671B parameters uses 37B of them for one token. The compute per token is that of a 37B model. The memory is that of a 671B model. The question in serving is which of the two sizes a decode step reads.
+
+      Take a published layout: 58 mixture layers, 256 experts per layer, 8 of them for each token. One expert has $3 \cdot 7{,}168 \cdot 2{,}048 = 44$ million parameters, or 44 MB in FP8. All experts together take 654 GB.
+
+      If tokens chose experts independently and uniformly, a step with $n$ tokens would touch this share of the experts in a layer:
+
+      $$1 - \left(1 - \tfrac{8}{256}\right)^{n}$$
+
+      One token uses 3 percent of the experts. With 32 tokens the share reaches 64 percent, and with 256 tokens it reaches 99.97 percent. At a batch of 256 the step reads almost all 654 GB, and each expert gets 8 tokens on average. This gives more weight bytes per token than a dense 37B model at the same batch. To share each weight read across many tokens, target a large batch per expert, for example 64 or more, which needs 2,048 tokens per step.
+    code:
+      lang: python
+      text: |
+        EXPERT = 3 * 7168 * 2048      # bytes in FP8
+        LAYERS, EXPERTS, ACTIVE = 58, 256, 8
+
+        for tokens in (1, 32, 256, 2048):
+            touched = 1 - (1 - ACTIVE / EXPERTS) ** tokens
+            read = touched * EXPERTS * EXPERT * LAYERS / 1e9
+            print(tokens, round(touched, 4), round(read), "GB",
+                  tokens * ACTIVE / EXPERTS, "per expert")
+      output: |
+        1 0.0312 20 GB 0.03125 per expert
+        32 0.6379 417 GB 1.0 per expert
+        256 0.9997 654 GB 8.0 per expert
+        2048 1.0 654 GB 64.0 per expert
+  - title: A wide layout reads less per GPU
+    text: |
+      Expert parallelism puts whole experts on different GPUs. Tokens travel to the experts and the results travel back.
+
+      On 8 GPUs, each one holds 32 experts per layer. A step reads up to $32 \times 44.04$ MB $\times 58 = 81.7$ GB on each GPU. Assume 5.6 TB/s (70 percent of B200 peak). The read takes 14.6 ms.
+
+      On 72 GPUs with 288 expert slots per layer, each GPU holds 4 per layer and reads 10.2 GB. That is 1.8 ms. The 32 extra slots hold second copies of popular experts.
+
+      In this example the wide layout has two gains. Each GPU reads 8 times fewer weights per step, and each expert sees the tokens of 72 GPUs in one batch. It also has a condition: the traffic must be large enough to fill it. 72 GPUs with 256 sequences each are 18,432 running sequences. At 500 concurrent users, check whether lower latency justifies the extra GPUs.
+
+      Attention is handled apart. Latent caches are small, so each GPU keeps the full attention weights and the caches of its own sequences. This data-parallel attention avoids copies of the cache and the two synchronizations per layer that a tensor split needs.
+  - title: The all-to-all bill
+    text: |
+      A token vector has 7,168 numbers, or 14.3 KB in bf16. Assume balanced traffic. With 8 experts on 8 remote GPUs, a token sends 8 copies out and gets 8 results back. That is 229 KB per layer and 13.3 MB per decode step over 58 layers.
+
+      A GPU with 256 sequences moves 3.4 GB in each direction per step, when it sends its own tokens and returns results for others. Compare two links:
+
+      | Link per GPU and direction | Time per step |
+      |---|---|
+      | Rack-scale link domain, 900 GB/s | 3.8 ms |
+      | One 400 Gbit/s network card, 50 GB/s | 68 ms |
+
+      Compare the extra communication with the weight time saved. An eight-GPU node can still win at low load.
+
+      You can shrink the bill. Send a vector once when two of its experts live on one GPU, and add their results before the return. Send FP8 in place of bf16 and check quality. Overlap the transfer with compute by running two half batches: one computes while the other one communicates. Published large deployments on slower networks used this overlap to make a wide layout work at all.
+  - title: Hot experts set the step time
+    text: |
+      With synchronous all-to-all, each layer waits for its slowest rank. Measure the imbalance by dividing the maximum GPU load by the mean load.
+
+      Routing is not uniform. Experts specialize, and traffic has topics. If a customer starts a large job in one language or in one kind of code, some experts can get several times the mean. A layout that was balanced last week is not balanced now.
+
+      Tools, from cheap to expensive:
+
+      1. Place hot and cold experts together, from a log of the last hours.
+      2. Give the hottest experts a second copy and split their tokens.
+      3. Move or copy experts while the service runs. One expert has 44 MB per layer, so moves are quick, but both copies must exist until the switch.
+      4. Mix traffic of different topics in one pool, so that peaks cancel.
+
+      Measure the balance per layer and per step. The mean over a minute looks flat even when each step has a different hot expert. Small batches also make noise: with 8 tokens per expert the random spread is about $1/\sqrt{8} = 35$ percent.
+
+      Log the expert counts in production from the first day. They are the input of the placement, and a sudden change is an early sign of a new workload or of a broken router.
+  - title: Operate a coupled group
+    text: |
+      In a wide layout, one step needs all GPUs. This has consequences that a dense replica does not have.
+
+      A GPU with no active sequence must still take part in each all-to-all, because its experts serve others. The engine runs an empty batch there. If one worker skips the step, all the others hang.
+
+      A failure of one GPU stops the group of 72. Options are spare GPUs with a fast reload of 40 GB or less, a plan that drops the lost experts and lets the router choose others for some minutes (a quality loss that you must test), and more than one group.
+
+      Prefill and decode want different widths. Prefill has thousands of tokens per request, so its experts are full in a narrow group. Decode has one token per sequence and needs the wide one. Test separate pools if their best widths differ.
+
+      The decision comes from traffic. For example, at 300 concurrent sequences test one node per replica, accept that each token pays for more memory reads, and look for the smallest number of GPUs that holds the model. At higher loads, compare the price per token of both layouts at your real load and not at the best load of each.
+worked:
+  problem: |
+    A group of 64 GPUs serves a model with 128 experts per layer, 4 active per token and 20 mixture layers. Each GPU holds 2 experts per layer and runs 128 sequences. In each layer one expert gets 3 times the overall mean. The others share the rest equally. Assume compute time scales with assignments. Find the mean number of tokens per expert, the load of the hot GPU against the mean GPU, and the effect of a second copy of the hot expert on another GPU that has memory for a third expert.
+  steps:
+    - "Tokens per step: $64 \\times 128 = 8{,}192$. Assignments per layer: $8{,}192 \\times 4 = 32{,}768$."
+    - "Mean per expert: $32{,}768 / 128 = 256$ tokens."
+    - "Mean per GPU: 2 experts, so 512 tokens."
+    - "The hot expert gets 768 tokens. The other 127 share 32,000, about 252 each. The hot GPU has $768 + 252 = 1{,}020$ tokens."
+    - "Ratio: $1{,}020 / 512 = 1.99$. The expert part of the step takes twice as long as the average GPU needs."
+    - "With a second copy each copy gets 384. The first GPU has $384 + 252 = 636$. The GPU with the extra copy holds 3 experts and has $252 + 252 + 384 = 888$ tokens."
+    - "The ratio is now $888 / 512 = 1.73$. If the copy takes the place of a normal expert there, and that expert moves to a third GPU, the loads are 636, 636 and 756. The ratio is 1.48."
+  answer: One expert at 3 times the mean doubles the expert time of every step. A second copy alone gives 1.73, and a copy with a new placement gives 1.48. An equal split is not optimal when the two GPUs have different loads. With no move, send 258 assignments to the copy. Both GPUs then have about 762 each, a ratio of 1.49.
+exercise:
+  prompt: |
+    A company wants to serve the 671B model of this page for an internal tool with about 300 concurrent sequences. One vendor offers a node with 8 GPUs (180 GB, 8 TB/s each). Another offers a rack with 72 GPUs. The TPOT target is 30 ms. Compute the weight read per step on the node and decide. Contexts have 10,000 tokens and the cache takes 70,272 bytes per token.
+  hint: How many experts does a step with 300 tokens touch, and does the cache fit?
+  solution: |
+    On the node, 300 tokens touch nearly all experts (99.99 percent). Each GPU reads 81.7 GB of experts. At 5.6 TB/s this takes 14.6 ms.
+
+    The cache is $300 \times 10{,}000 \times 70{,}272 = 211$ GB. The node has 1,440 GB. If the other weights are sharded, after 671 GB of weights and 10 percent reserve, about 625 GB remain, so it fits. Reading the cache once adds 211 GB / 44.8 TB/s = 4.7 ms.
+
+    That is about 19 ms before messages and other weights. Measure the other costs. They must fit in the remaining 11 ms, including prefill.
+
+    The rack would run at about 4 sequences per GPU, so most of its power would idle. At the same price per GPU it costs 9 times as much.
+
+    Take the node, or two nodes for failure and prefill. Look at the rack again when concurrency passes some thousands of sequences.
+questions:
+  - id: touched-share
+    kind: number
+    prompt: A layer has 64 experts and each token uses 4. Routing is independent across tokens and uniform. What expected percent of the experts does a step with 32 tokens touch?
+    answer: 87.3
+    unit: percent
+    tolerance: 0.01
+    check: (1 - (1 - 4 / 64) ^ 32) * 100
+    difficulty: 2
+    why: An expert is missed by one token with probability 0.9375, and by 32 tokens with $0.9375^{32} = 0.127$. So a small batch already reads most of the weights.
+  - id: tokens-per-expert
+    kind: number
+    prompt: You want 64 tokens per expert and step. The layer has 256 experts and each token uses 8. How many tokens must the step hold?
+    answer: 2048
+    unit: tokens
+    tolerance: 0.005
+    check: 64 * 256 / 8
+    difficulty: 1
+    why: Each token fills 8 of the $64 \times 256$ places. A decode step has one token per sequence, so you need 2,048 running sequences.
+  - id: traffic-per-token
+    kind: number
+    prompt: A token vector has 6,000 numbers in 16 bits. Each token goes to 8 experts on 8 other GPUs and the results come back. The model has 50 mixture layers. How many MB does one token move per decode step?
+    answer: 9.6
+    unit: MB
+    tolerance: 0.01
+    check: 6000 * 2 * 8 * 2 * 50 / 1e6
+    difficulty: 2
+    why: 12 KB × 8 copies × 2 directions is 192 KB per layer, and 50 layers give 9.6 MB. If you forget the way back you get 4.8.
+  - id: why-wide
+    kind: choice
+    prompt: Why can weight read time per decode step fall when a mixture model moves from 8 to 72 GPUs with one shared batch?
+    choices:
+      - Each token uses fewer experts when more GPUs exist
+      - Each GPU holds fewer experts, so it reads fewer weight bytes per step
+      - The all-to-all needs less data with more GPUs
+      - The router can skip experts that live on a slow GPU, so no step waits for it
+    answer: 1
+    difficulty: 1
+    why: The step reads nearly all experts it holds. With 4 in place of 32 per layer, that read is 8 times smaller. The traffic rises a little, because fewer experts of a token are local.
+  - id: mean-balance
+    kind: choice
+    prompt: A dashboard shows the tokens per expert, averaged over 5 minutes. All experts are within 5 percent. Yet each step waits 40 percent of its time at the all-to-all. What is the best next measurement?
+    choices:
+      - Maximum GPU load divided by mean load per layer and step
+      - The average load per expert again, but over one full hour
+      - The number of parameters per expert
+      - The hit ratio of the prefix cache
+    answer: 0
+    difficulty: 2
+    why: The step waits for the fullest GPU of that step. Different experts can be hot in each step, and an average over minutes removes this. The size of the experts is equal by design.
+  - id: idle-worker-hang
+    kind: choice
+    prompt: At night a wide mixture service hangs every few hours. The logs show that one worker had no active sequence just before each hang. What is the cause?
+    choices:
+      - The empty worker freed its experts to save memory
+      - The router sent too many tokens to the empty worker, so its queue ran over
+      - The prefix cache of the empty worker lost its blocks
+      - The empty worker skipped the step and its all-to-all
+    answer: 3
+    difficulty: 2
+    why: The experts of this worker serve the tokens of the others, and a collective needs every member. The fix is an empty batch that runs the same calls.
+  - id: network-choice
+    kind: choice
+    prompt: You must serve a large mixture model for 10,000 concurrent sequences. Option A is 9 nodes of 8 GPUs with one 400 Gbit/s card per GPU. Option B is one rack with 72 GPUs in a 900 GB/s link domain, at a 25 percent higher price. One copy per node leaves too little cache. TPOT must be below 25 ms. Cross-node traffic is about 13 MB per token and step in each direction. What do you choose?
+    choices:
+      - A, because 72 GPUs have the same memory bandwidth in both options
+      - A, with all experts on every node, because then no traffic leaves the node
+      - B, because the transfer over the network cards of A takes 36 ms per decode step
+      - B, because a rack never has hot experts
+    answer: 2
+    difficulty: 3
+    why: "Each GPU holds about 139 sequences. 139 × 13 MB = 1.8 GB, which takes 36 ms at 50 GB/s and 2 ms at 900 GB/s. Option A misses the target in a wide layout, unless you cut the traffic a lot. One full copy per node avoids the network, but each GPU then reads about 82 GB per step and most memory holds copies."
+  - id: topic-shift
+    kind: choice
+    prompt: A customer starts a job with 40 percent of your traffic, all in one rare programming language. TPOT for all customers rises by 60 percent, and GPU memory bandwidth use falls. What do you do first?
+    choices:
+      - Add more sequences per GPU to raise the use of the memory bandwidth
+      - Check live loads and copy experts that limit the step
+      - Quantize the experts to 4 bits to speed up each step
+      - Turn off routing and send each token to all experts
+    answer: 1
+    difficulty: 3
+    why: Lower bandwidth use with slower steps can mean that most GPUs wait for a few hot ones. More sequences add load to the hot experts too. Limiting or spreading the job is the other valid step, and copies fix the cause for the current mix.
+cards:
+  - id: two-sizes
+    kind: cloze
+    front: "In serving, compute per token follows the {{active}} parameters, and memory follows the {{total}} parameters."
+  - id: touched-formula
+    kind: cloze
+    front: "With independent uniform routing, $E$ experts, $k$ active and $n$ tokens, a step touches a share of {{$1 - (1 - k/E)^n$}} of the experts."
+  - id: sparsity-pays
+    kind: basic
+    front: "When does sparsity lower the price of decode?"
+    back: "When each expert gets many tokens per step. With 256 experts and 8 active, 64 per expert need 2,048 sequences."
+  - id: all-to-all-size
+    kind: cloze
+    front: "All-to-all bytes per token and layer = {{2 × active experts × hidden size × bytes per number}}."
+  - id: balance-metric
+    kind: basic
+    front: "Which metric shows the cost of hot experts?"
+    back: "Maximum over mean load of the GPUs, per layer and per step. An average over time hides it."
+  - id: empty-batch
+    kind: basic
+    front: "Why must a GPU with no sequences run an empty batch?"
+    back: "Its experts serve other GPUs, and each all-to-all needs every member."
+  - id: phase-width
+    kind: basic
+    front: "Which phase needs the wider expert layout?"
+    back: "Decode, with one token per sequence. Prefill fills its experts in a narrow group."
+interview:
+  - id: moe-price
+    level: staff
+    prompt: A colleague says that a mixture model with 40B active parameters costs the same to serve as a dense 40B model. Do you agree?
+    strong:
+      - Estimates comparable parameter FLOPs and checks kernel efficiency and communication before predicting prefill cost.
+      - Shows that decode reads the total weights and computes the batch that is needed to share them.
+      - Adds the all-to-all traffic and the memory for the weights.
+      - Gives a traffic level at which the statement becomes nearly true.
+      - Names imbalance and the larger failure domain as extra cost.
+    weak:
+      - Agrees because the FLOPs are equal.
+      - Says that mixture models are always cheaper.
+    followUps:
+      - What would you measure to find the break-even traffic?
+      - How would you change the architecture to make serving easier?

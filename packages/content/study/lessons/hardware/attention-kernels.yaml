@@ -1,0 +1,237 @@
+id: attention-kernels
+track: hardware
+title: Attention kernels
+minutes: 19
+depth: advanced
+summary: Turn attention from quadratic to linear memory with tiles and a running softmax, and see why the score matrix is cheaper to compute twice.
+requires: [matrix-multiply-on-gpu, attention-math, attention-masks, multi-head-variants]
+outcomes:
+  - Compute memory and time of naive and tiled attention for a given length.
+  - Write the running softmax update and prove it on a small case.
+  - Choose the right kernel for training, prefill and decode.
+sections:
+  - title: The cost of storing attention scores
+    text: |
+      Naive attention writes the scores from $QK^T$, applies softmax and multiplies by $V$. For $T$ tokens and $h$ heads the scores have $hT^2$ elements. With model width $d = 4096$, head size 128, $T = 32{,}768$, $h = 32$ and BF16 that is 68.7 GB for one sequence and one layer. An H100 has 80 GB in total.
+
+      The inputs and the output are small. $Q$, $K$, $V$ and the result have $T \times 4096$ elements each, 268 MB in BF16. The score matrix is a temporary value that is 256 times larger than any of them.
+
+      The FLOPs do not go away: $4dT^2$ for the two products, 17.6 TFLOP here, or 8.8 with a causal mask that skips the upper half. At 989 TFLOP/s the causal case takes at least 8.9 ms. Writing and reading the score matrix once takes $2 \times 68.7 / 3.35 = 41$ ms. The bytes cost more than the arithmetic, so the memory-saving kernel is also the fast one.
+  - title: A running softmax
+    text: |
+      In a softmax, the weight of each key depends on the sum over all keys. Keep a running maximum and a running sum. When the maximum increases, correct the partial result so far.
+
+      For one query, keep $m$ (the maximum), $l$ (the sum) and $o$ (the partial output). For each new tile of keys with scores $s_j$ and values $v_j$:
+
+      $$m' = \max(m, \max_j s_j), \qquad a = e^{m - m'}$$
+      $$l' = a\,l + \sum_j e^{s_j - m'}, \qquad o' = a\,o + \sum_j e^{s_j - m'} v_j$$
+
+      Start with $m=-\infty$, $l=0$ and $o=0$. Skip tiles with no valid key for this query. At the end return $o/l$ if $l>0$. Define a separate rule for fully masked rows, for example a zero output. In exact arithmetic this gives the full softmax. With finite scores each exponential is at most one. Floating-point sums can still round.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def tiled_attention(q, k, v, tile):
+            m = np.full((len(q), 1), -np.inf)
+            total = np.zeros((len(q), 1))
+            out = np.zeros((len(q), v.shape[1]))
+            for start in range(0, len(k), tile):
+                s = q @ k[start:start + tile].T / np.sqrt(q.shape[1])
+                new = np.maximum(m, s.max(axis=1, keepdims=True))
+                old = np.exp(m - new)
+                w = np.exp(s - new)
+                total = old * total + w.sum(axis=1, keepdims=True)
+                out = old * out + w @ v[start:start + tile]
+                m = new
+            return out / total
+
+        rng = np.random.default_rng(0)
+        q, k, v = (rng.standard_normal((1000, 64)) for _ in range(3))
+        s = q @ k.T / 8
+        w = np.exp(s - s.max(axis=1, keepdims=True))
+        full = w @ v / w.sum(axis=1, keepdims=True)
+        for tile in (1, 128, 1000):
+            error = np.abs(tiled_attention(q, k, v, tile) - full).max()
+            print(tile, error < 1e-12)
+      output: |
+        1 True
+        128 True
+        1000 True
+      caption: Maximum absolute error below 1e-12 for these three tile sizes
+  - title: Tiles on the chip
+    text: |
+      One block takes 128 queries of one head and walks over all keys in tiles of 128. With a head size of 128 in BF16, each tile of queries, keys or values takes $128 \times 128 \times 2 = 32$ KiB. The scores of one tile take 64 KiB in FP32 and live in registers. Nothing of the score matrix goes to HBM.
+
+      At $T = 32{,}768$ there are 256 query tiles per head, so 8,192 blocks for 32 heads. Each block makes 256 steps, or 128.5 on average with a causal mask. In each step it loads 64 KiB of keys and values and does $4 \times 128^3 = 8.4$ MFLOP. That is 128 FLOP per loaded byte, below the balance point of 295. Blocks that share the keys of one head can reuse them in L2.
+
+      A mask that the kernel understands saves work. A causal mask skips about half of the tiles. A window of 4,096 keys at length 32,768 leaves about 12 percent of the tiles. A mask that arrives as a full boolean matrix must be read, 1.07 GB for one shared byte mask at this length. Without more information the kernel cannot skip tiles in advance. So pass a rule and not a matrix.
+  - title: Why the backward pass recomputes scores
+    text: |
+      The backward pass needs the attention weights again. You can store them or compute them a second time. Compare the price of one score.
+
+      Store: write 2 bytes and read 2 bytes later. At 3.35 TB/s that is $4 / (3.35 \times 10^{12}) = 1.19$ ps.
+
+      Recompute: a dot product of size 128 is 256 FLOP. At 989 TFLOP/s that is 0.26 ps, and 0.37 ps at 70 percent efficiency.
+
+      For the dot product alone, recompute is 3 to 4.6 times cheaper, before you account for the 68.7 GB of storage. Besides inputs and output, this version saves the log of the softmax sum for each query and head, $m + \ln l$. That is $32{,}768 \times 32 \times 4 = 4.2$ MB. With it the backward kernel gets each weight in one step: $p_{ij} = e^{s_{ij} - \text{lse}_i}$, with no second running maximum.
+
+      The argument depends on the head size and on the balance of the part. It flips when the dot product costs more time than 4 bytes of traffic: on an H100 above about 590 dimensions per head at the peak rate. For heads of size 64 to 256, also measure the exponentials and any extra input reads.
+  - title: Decode needs another kernel
+    text: |
+      In decode there is one query per sequence. For each cached token and head the kernel reads a key and a value, 512 bytes at head size 128, and does 512 FLOP. The intensity is 1 FLOP per byte. Tiling still affects reuse and parallelism. A window mask can cut the bytes read.
+
+      Sharing keys and values between query heads (32 query heads on 8 KV heads) can cut the reads by 4 if the kernel reuses each load. An 8-bit cache halves them. The layout matters more than the arithmetic: a paged cache must store each page so that a warp reads 128 or more adjacent bytes. A page of 16 tokens at 512 bytes per token and head takes 8 KiB for keys and values together.
+
+      In a library, know which kernel ran. PyTorch picks one of several backends behind one attention call, and an unusual mask or type can select a slow one with no error. Restrict the call to the fast backend with `sdpa_kernel` in tests, so that an unsupported case fails loudly. A fused kernel supports fewer features. If you need a new attention bias, check whether the kernel can compute it from positions in each tile. If it can, memory use stays linear.
+worked:
+  problem: |
+    Training uses sequences of 65,536 tokens, 48 heads of size 128 (d = 6,144), causal, BF16, on a B200 with 2.25 PFLOP/s and 8 TB/s. For one layer and one sequence, find the size of the score matrix, the best forward time of the tiled kernel, and the extra backward time if the scores are recomputed. Compare this with storing them.
+  steps:
+    - "Scores: $48 \\times 65536^2 = 2.06 \\times 10^{11}$ elements, 412 GB in BF16. With only the causal half it is 206 GB. The GPU has 180 GB."
+    - "Forward FLOPs: $4 d T^2 / 2 = 2 \\times 6144 \\times 65536^2 = 5.28 \\times 10^{13}$. At the peak this takes 23.5 ms."
+    - "Recompute of the scores is one of the two products: $2.64 \\times 10^{13}$ FLOP, 11.7 ms."
+    - "Storing the causal half moves $2 \\times 206$ GB, which takes 51.5 ms at 8 TB/s."
+    - "The ratio is $51.5 / 11.7 = 4.4$ in favor of recompute."
+  answer: The scores need 206 GB even for the causal half, so they do not fit. The tiled forward pass takes at least 23.5 ms per layer. At peak the extra dot products cost 11.7 ms, against 51.5 ms to store and load. Quadratic FLOPs stay, so at this length consider a split over GPUs or a sparse pattern.
+exercise:
+  prompt: |
+    In a causal model after a change, peak memory of a training step rises from 31 to 83 GB at 16,384 tokens and the step is 3 times slower. The only change is a learned bias that is added to the scores: one value per head and per distance between query and key. The code builds a tensor of shape (heads, T, T) and passes it as the mask. There are 32 heads, and activation checkpointing is on for each layer. Explain the numbers and design the fix.
+  hint: Compute the size of the bias tensor. Then ask how many different values it holds.
+  solution: |
+    The tensor has $32 \times 16384^2 = 8.6 \times 10^9$ elements. In BF16 that is 17.2 GB, and in FP32 34.4 GB. Checkpointing can reduce how many layers keep these tensors. Check which allocations overlap. A BF16 bias, its gradient and one stored score matrix are $3 \times 17.2 = 52$ GB, a possible match for the rise.
+
+    A change of backend could explain the slowdown. Check the trace for an unfused implementation that stores scores. Test the new mask with gradients enabled and only the intended backend allowed.
+
+    The bias has only $32 \times 16384$ different values, one per head and distance, 1 MiB in BF16. Let the kernel compute the distance $i - j$ for each tile and read the bias from this small table. A compiler for attention variants can generate this from a short score function, if it supports the gradient of the table. If not, write the backward pass: the gradient of one table entry is the sum of the score gradients along one diagonal, which each block can add up per tile.
+
+    If the team accepts a model change, test a limit on the bias to distances below 128 with zero bias outside. Then only tiles near the diagonal need the special path. Add a test that fails when the call leaves the fused backend.
+questions:
+  - id: score-memory
+    kind: number
+    prompt: How many gigabytes does the full BF16 score matrix take for 16 heads and 8,192 tokens? Use 1 GB = 10^9 bytes.
+    answer: 2.15
+    unit: GB
+    tolerance: 0.01
+    check: 16 * 8192 ^ 2 * 2 / 1e9
+    difficulty: 1
+    why: "$16 \\times 8192^2 \\times 2 = 2.15 \\times 10^9$ bytes for one sequence and one layer. A batch of 8 needs 17 GB."
+  - id: running-scale
+    kind: number
+    prompt: "A running softmax for one query has maximum m = 2.0 and sum l = 3.0. The next tile has the scores 1.0 and 4.0. What is the new sum l'?"
+    answer: 1.456
+    tolerance: 0.01
+    check: exp(2 - 4) * 3 + exp(1 - 4) + exp(4 - 4)
+    difficulty: 2
+    why: "The new maximum is 4, so the old sum shrinks by $e^{-2}$ to 0.406. The tile adds $e^{-3} + 1 = 1.050$. If you forget to scale the old sum you get 4.05."
+  - id: recompute-price
+    kind: number
+    prompt: "A part has 2,250 TFLOP/s and 8 TB/s. Heads have size 64. How many times more does it cost to write and read one BF16 score than to compute it again as a dot product at the peak?"
+    answer: 8.79
+    unit: times
+    tolerance: 0.01
+    check: (4 / 8e12) / (128 / 2250e12)
+    difficulty: 2
+    why: "Traffic: 4 bytes at 8 TB/s are 0.5 ps. The dot product: 128 FLOP at 2,250 TFLOP/s are 0.057 ps. Counting only the read gives 4.4, but the value must also be written once."
+  - id: what-is-saved
+    kind: choice
+    prompt: Which values does the forward pass of a tiled attention kernel save for its backward pass, besides Q, K, V and the output?
+    choices:
+      - The attention weights of the tiles on the diagonal
+      - The running maximum after each tile of keys
+      - One log-sum-exp value for each query and head
+      - The scores in 8 bits
+    answer: 2
+    difficulty: 2
+    why: "With the final log-sum-exp the backward pass computes each weight as $e^{s - \\text{lse}}$ in one step. The maximum after each tile is not needed, because the final normalizer already contains it."
+  - id: decode-choice
+    kind: choice
+    prompt: Single-token decode with 60,000 tokens of context per user uses 93 percent of HBM bandwidth. Each head reads its own BF16 keys and values. A teammate proposes larger query tiles in the attention kernel. Which change do you prefer, and why?
+    choices:
+      - Larger key tiles, because fewer steps mean fewer barriers
+      - Larger query tiles, because they raise the intensity in the same way as in prefill
+      - A dense mask, because it removes a branch
+      - Fewer bytes per cached token, because the reads of the cache set the time
+    answer: 3
+    difficulty: 3
+    why: Decode has one query per sequence, so a larger query tile holds only padding. The kernel does about 1 FLOP per byte and is limited by HBM. Shared KV heads, an 8-bit cache or a shorter window cut the bytes.
+  - id: silent-fallback
+    kind: choice
+    prompt: After a library update, a training step has the same loss but uses 2.5 times the memory at long lengths and the same memory at short lengths. The code calls the generic attention function with a boolean mask. What is the best first check?
+    choices:
+      - Check the backend in a trace and force the fused path
+      - Compare the loss with a run in FP32
+      - Halve the batch and compare the time per step
+      - Look for a memory leak across steps
+    answer: 0
+    difficulty: 3
+    why: The change at long lengths suggests extra score storage. The trace identifies the actual backend. A forced call can show why a fused path fails. A leak would also tend to grow over repeated steps.
+  - id: causal-tiles
+    kind: number
+    figure:
+      kind: share
+    prompt: A causal kernel uses square tiles of 128 tokens on a length of 4,096. It skips tiles that lie fully above the diagonal. What share of all tiles does it compute, in percent?
+    answer: 51.6
+    unit: percent
+    tolerance: 0.01
+    check: (32 * 33 / 2) / 32 ^ 2 * 100
+    difficulty: 2
+    why: "There are 32 tiles per side. The kernel computes $32 \\times 33 / 2 = 528$ of 1,024 tiles, because the diagonal tiles stay. For long sequences the share goes to 50 percent."
+  - id: tiled-claims
+    kind: multi
+    prompt: Which statements about tiled attention with a running softmax are true?
+    choices:
+      - The result equals the full softmax up to rounding
+      - The FLOPs grow with T instead of T squared
+      - The extra memory grows with T instead of T squared
+      - A causal mask can skip about half of the work
+      - It needs the maximum score of each row before it starts
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: The method changes where the scores live and not how many there are, so the FLOPs stay quadratic. The maximum is corrected as tiles arrive, so no first pass is needed.
+cards:
+  - id: score-size
+    kind: basic
+    front: "How large is the score matrix of naive attention?"
+    back: "Heads times T squared elements. 32 heads, 32,768 tokens, BF16: 69 GB."
+  - id: running-update
+    kind: basic
+    front: "In a running softmax, what do you do with the old sum and output when the maximum grows from m to m'?"
+    back: "Multiply both by $e^{m - m'}$, then add the new terms $e^{s - m'}$ and $e^{s - m'} v$."
+  - id: saved-state
+    kind: cloze
+    front: "For its backward pass, tiled attention saves one {{log-sum-exp}} per {{query and head}}."
+  - id: why-recompute
+    kind: basic
+    front: "Why is it cheaper to recompute a score than to store it?"
+    back: "At peak throughput, a dot product of size 128 takes 0.26 ps on an H100. Writing and reading 2 bytes takes 1.2 ps."
+  - id: attention-flops
+    kind: cloze
+    front: "The two products of attention take {{$4dT^2$}} FLOPs, and a causal kernel needs about {{half}}."
+  - id: decode-intensity
+    kind: cloze
+    front: "With one KV head per query head, attention over a KV cache in decode has about {{1}} FLOP per byte in 16 bits, so it is {{memory}} bound."
+  - id: mask-form
+    kind: basic
+    front: "How should a mask reach an attention kernel?"
+    back: "As a rule on positions that the kernel evaluates per tile. A full mask matrix costs quadratic memory and can prevent tile skipping."
+  - id: backend-test
+    kind: basic
+    front: "How do you catch a silent fallback to a slow attention backend?"
+    back: "Force the fused backend in a test, so an unsupported mask or type raises an error."
+interview:
+  - id: explain-tiled-attention
+    level: staff
+    prompt: Explain to me why tiled attention is both exact and faster, although it computes the scores twice in training. Then tell me when you would not use it.
+    strong:
+      - Derives the running softmax and shows why the correction of the old partial sum makes it exact.
+      - Compares bytes and FLOPs per score with numbers for a real part.
+      - Separates training, prefill and decode, and says that decode is limited by cache reads.
+      - Names limits such as masks with a gradient, unusual biases, very short sequences, and quadratic FLOPs that remain.
+    weak:
+      - Says that it approximates attention.
+      - Says that it is faster because it does fewer FLOPs.
+    followUps:
+      - Your product needs to return the attention weights for ten tokens. How do you do that?
+      - The next part has 4 times the FLOPs and 1.5 times the bandwidth. What changes in your argument?

@@ -1,0 +1,301 @@
+id: choosing-images-to-label
+track: vision
+title: Choose images to label
+minutes: 19
+depth: advanced
+summary: Allocate a label budget between training and measurement. Compute selection probabilities and correct for uneven sampling.
+requires: [detector-evaluation, sample-size-and-power]
+outcomes:
+  - Combine a random share with rules for unsure, rare and odd frames under fixed quotas.
+  - Compute the chance that a frame was selected and use it to correct an estimate.
+  - Split a label budget between training and measurement, and say when to stop buying.
+sections:
+  - title: A weekly label budget
+    text: |
+      Twelve dock cameras at 15 frames per second make 15.6 million frames per day, or 109 million per week. Say a labeled and checked frame costs USD 0.50 and the budget is USD 1,000 per week. You can label 2,000 frames, or one in 54,432.
+
+      For training, you can take one candidate every 5 seconds per camera. That gives at most 207,360 candidates per day. Removing near copies reduces that number but can hide short events and change the share of empty frames.
+
+      For measurement, reserve a random sample from the full stream before filtering. A fixed time step can miss the same event in every cycle. If you sample only from the reduced pool, your estimate applies to that pool. To estimate a full-stream rate, each frame needs a known, positive chance of selection.
+  - title: Five rules and what each one misses
+    text: |
+      | Rule | Finds | Misses |
+      |---|---|---|
+      | Random share | the true mix of traffic | most rare cases, because few are drawn |
+      | Band around the threshold | doubtful boxes | confident errors and objects with no box at all |
+      | Rare class | more boxes of a class with few labels | rare objects that the model does not see |
+      | Unusual count | sudden losses, crowds | constant errors |
+      | Disagreement of tracker and detector | short misses of known objects | objects that are never found |
+
+      The threshold is where a wrong score changes a decision, so center the band there, for example 0.35 to 0.55 for a threshold of 0.45. A band around 0.5 out of habit selects the wrong frames for a class with a threshold of 0.2.
+
+      The four targeted rules depend on model output. A worker with no detection cannot trigger a score rule. A different object in the same frame might still trigger it. Keep the random sample and check reports from the site for failures that no rule finds.
+  - title: Quotas without a morning bias
+    text: |
+      A counter that stops after the first 100 frames can spend the daily budget by 7 in the morning. It excludes afternoon sun and the night shift.
+
+      Allocate quotas by rule, camera and time. Check the total first. Twelve cameras give 2,016 camera-hours per week. Even one label per hour per camera exceeds a budget of 2,000. Use larger time blocks or sample blocks at random and record that probability.
+
+      Within one block, rank eligible frames by a random key per rule and unique frame ID. Keep the lowest keys. For random keys, save the seed for replay. With quota $q$ and $N > 0$ eligible frames, each has chance $\min(1,q/N)$. The code treats hash rankings as independent random orders for a repeatable example on one camera-hour. Use a random seed per study and include the stream session in each frame ID in production.
+
+      For independent draws across rules, conditional on a fixed candidate pool, record every rule that applies. Do not fill unused slots again after removing duplicates. If each applicable rule has chance $p_i$, the inclusion probability within the block is
+
+      $$\pi = 1 - \prod_i (1 - p_i)$$
+
+      Multiply by the block selection probability if you sampled blocks first. A shared ranking or a final cap on the union can change the formula.
+    code:
+      lang: python
+      text: |
+        from hashlib import sha256
+
+        def draw(frame_id, rule):
+            """Rank by the digest. Use the frame ID to break ties."""
+            digest = sha256(f"{rule}:{frame_id}".encode()).digest()
+            return digest, frame_id
+
+        RULES = {  # name: (test, images for one camera and hour)
+            "random": (lambda f: True, 4),
+            "band": (lambda f: any(0.35 <= s <= 0.55 for s in f["scores"]), 3),
+            "count": (lambda f: abs(f["people"] - f["usual"]) >= 3, 2),
+        }
+
+        def select(frames):
+            """Use unique frame IDs from one camera and hour."""
+            frames = list(frames)
+            share, reasons = {}, {}
+            for name, (test, quota) in RULES.items():
+                fits = {f["id"] for f in frames if test(f)}
+                share[name] = (fits, min(1, quota / max(1, len(fits))))
+                for i in sorted(fits, key=lambda i: draw(i, name))[:quota]:
+                    reasons.setdefault(i, []).append(name)
+            result = []
+            for i, why in sorted(reasons.items()):
+                missed = 1.0
+                for fits, chance in share.values():
+                    missed *= 1 - chance if i in fits else 1
+                result.append((i, why, 1 - missed))
+            return result
+
+        # one hour, one candidate each 5 seconds
+        hour = [{"id": n, "usual": 2, "people": 6 if n % 90 == 0 else 2,
+                 "scores": [0.45] if n % 10 == 0 else [0.9]} for n in range(720)]
+        for frame, reasons, chance in select(hour):
+            print((frame, reasons, round(chance, 4)))
+      output: |
+        (89, ['random'], 0.0056)
+        (205, ['random'], 0.0056)
+        (337, ['random'], 0.0056)
+        (360, ['count'], 0.2852)
+        (440, ['band'], 0.047)
+        (450, ['count'], 0.2852)
+        (560, ['random'], 0.047)
+        (690, ['band'], 0.047)
+        (710, ['band'], 0.047)
+      caption: Frame, reasons and chance. Frame 560 came by chance but also fits the band, so its chance includes both rules.
+  - title: Correct the bias
+    text: |
+      Suppose 4 percent of frames fall in the band. The error rate is 30 percent within the band and 1 percent outside it. The traffic rate is $0.04 \cdot 0.30 + 0.96 \cdot 0.01 = 0.0216$, or 2.16 percent.
+
+      Select 0.5 percent at random and independently select 10 percent of the band. A band frame has chance $1 - 0.995 \cdot 0.90 = 0.1045$. Outside the band it is 0.005. In 100,000 frames expect 418 from the band and 480 from outside. The resulting mix gives about 14.5 percent errors. The simulation below gives 13.5 percent in one draw.
+
+      Weight each selected frame by $1/\pi$. Divide the weighted error count by the sum of the weights. In the simulation this ratio estimates 2.0 percent. Weights are about 9.57 in the band and 200 elsewhere. The weight formula $(\sum w)^2/\sum w^2$ gives 2,147 for 3,624 frames. This measures weight imbalance. It cannot account for correlated frames or different error rates across groups.
+
+      For an interval, use the actual sampling design. Include any random selection of sites or clips. With zero selection probability for part of the traffic, no weight recovers its errors.
+    code:
+      lang: python
+      text: |
+        from random import Random
+
+        rng = Random(7)
+        seen = []  # (wrong, chance to be selected)
+        true = 0
+        for n in range(400_000):
+            in_band = rng.random() < 0.04
+            wrong = rng.random() < (0.30 if in_band else 0.01)
+            true += wrong
+            chance = 1 - (1 - 0.005) * (1 - 0.10) if in_band else 0.005
+            if rng.random() < chance:
+                seen.append((wrong, chance))
+
+        plain = sum(w for w, _ in seen) / len(seen)
+        weights = [1 / c for _, c in seen]
+        fixed = sum(w / c for w, c in seen) / sum(weights)
+        useful = sum(weights) ** 2 / sum(w * w for w in weights)
+        print("labeled", len(seen))
+        print(f"true {true / 400_000:.3f} plain {plain:.3f} weighted {fixed:.3f}")
+        print("effective size", round(useful))
+      output: |
+        labeled 3624
+        true 0.022 plain 0.135 weighted 0.020
+        effective size 2147
+  - title: Labels are also a measurement
+    text: |
+      Model boxes can save drawing time. They can also influence the person who checks them. If a labeler keeps a misplaced box or overlooks a missing worker, a model trained on the result can repeat the error.
+
+      Draw the test set from zero, without model boxes. For the training set, label 5 percent twice, once with and once without model boxes, and compare the number of missed objects.
+
+      Write rules for reflections, posters and a forklift that is 80 percent hidden. If two people disagree on 10 percent of reviewed boxes, inspect those cases before buying more labels. Disagreement alone gives no exact limit on detector accuracy.
+
+      Before choosing training frames, set aside test recordings by day and camera, keeping each visit together. If the test targets new cameras, exclude those cameras from training. A sampling weight cannot repair leakage.
+  - title: Where the next dollar goes
+    text: |
+      For example, allocate 500 of 2,000 frames to a random test, 600 to the band, 400 to rare classes, 300 to counts and track gaps, and 200 to reports. With 500 independent test frames and 2.2 percent errors, a rough normal 95 percent interval extends 1.3 percentage points each way. Check a binomial interval for so few errors.
+
+      Test the gain from selection. For example, compare training on 5,000 chosen frames with 5,000 random frames from a separate training pool. Use the same initial models and training budget. Repeat with three paired seeds to check variation. Compare on separate validation data and include the cost of selecting and checking frames.
+
+      Train on 25, 50 and 100 percent of the training set. If the last doubling gives 0.4 points, compare that gain with uncertainty and label cost. Test other causes such as a wrong label guide, a small input or a dirty lens.
+
+      Limit access to frames of workers. Remove identifiers when the task permits it and set a deletion date for raw frames.
+worked:
+  problem: |
+    In one week the system sees 1,000,000 candidate frames. 50,000 fall in the band. You label 1,000 random frames of the band and 1,000 at random from all others. The model is wrong on 240 of the band frames and on 12 of the others. Assume independent draws within each group. Estimate the candidate error rate and its standard error. Ignore finite population corrections, and compare with 2,000 random frames.
+  steps:
+    - "The band has a share of 0.05 and an error rate of 0.24. The rest has a share of 0.95 and an error rate of 0.012."
+    - "The estimate is $0.05 \\cdot 0.24 + 0.95 \\cdot 0.012 = 0.0120 + 0.0114 = 0.0234$."
+    - "The plain mean of the labeled set is $252/2000 = 0.126$, more than five times the weighted estimate."
+    - "The variance is $0.05^2 \\cdot 0.24 \\cdot 0.76/1000 + 0.95^2 \\cdot 0.012 \\cdot 0.988/1000 = 4.6 \\cdot 10^{-7} + 1.07 \\cdot 10^{-5}$. The standard error is 0.0033."
+    - "2,000 random frames give $\\sqrt{0.0234 \\cdot 0.9766/2000} = 0.0034$."
+  answer: The candidate error estimate is 2.34 percent with a standard error of about 0.33 percentage points. The standard error for a random sample is about 0.34 points under these assumptions. The split sample contains 252 errors against about 47 expected at random. Keep evaluation labels out of training.
+exercise:
+  prompt: |
+    For six months a team labeled only frames with a score between 0.3 and 0.6. The test set is a random tenth of the labeled frames. Its AP rose from 0.52 to 0.71. In the same months the site reported four near accidents with workers in dark clothes at night, and the detector gave no box in any of them. Explain both facts and write a plan for the next 4,000 labels.
+  hint: Which frames could never enter the training set or the test set?
+  solution: |
+    A worker with no box cannot trigger the band. The frame enters only if another box qualifies. The AP change describes selected data. Changing models can also change the test mix. A random split of adjacent frames can leak the same visit into both sets.
+
+    Reserve 1,500 random frames from held-out recordings across hours and cameras. Label them without model boxes. Report day and night results with intervals. If dark clothing is rare, report the limited evidence.
+
+    Use 1,500 frames from separate training recordings. Include motion with no box, unexpected track endings, offline model detections and incident reports. Reserve entire nights for independent checks before this selection.
+
+    Use the last 1,000 for band training examples. Log selection reasons and known probabilities. Report incident cases separately if their chances are unknown.
+questions:
+  - id: union-chance
+    kind: number
+    prompt: A frame fits two rules. The random rule takes 1 percent and the band rule takes 20 percent, with independent draws. What is the chance that the frame is selected?
+    answer: 0.208
+    tolerance: 0.002
+    check: 1 - (1 - 0.01) * (1 - 0.2)
+    difficulty: 2
+    why: The frame is missed only if both rules miss it, 0.99 x 0.8 = 0.792. The sum 0.21 counts the case of both rules twice.
+  - id: weighted-error
+    kind: number
+    prompt: Crowded frames are 10 percent of the traffic. You label 500 crowded frames with 100 errors and 500 other frames with 10 errors, both drawn at random within their group. What is the error rate of the traffic in percent?
+    answer: 3.8
+    unit: percent
+    tolerance: 0.02
+    check: 100 * (0.1 * 100 / 500 + 0.9 * 10 / 500)
+    difficulty: 2
+    why: 0.1 x 20 percent plus 0.9 x 2 percent. The plain mean of 110 errors in 1,000 frames is 11 percent, because crowded frames are half of the set and a tenth of the traffic.
+  - id: labels-per-stream
+    kind: number
+    prompt: Six cameras run at 20 frames per second all day. You take one candidate every 10 seconds per camera and can label 360 frames per day. What share of the candidates do you label, in percent?
+    answer: 0.694
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 360 / (6 * 86400 / 10)
+    difficulty: 2
+    why: There are 51,840 candidates per day. The time step fixes the candidate count. Using the raw rate gives 10.4 million frames and the wrong denominator.
+  - id: band-blind
+    kind: choice
+    prompt: "A tracked worker walks into shadow in the middle of the view. The detector returns no boxes in the next frames. Which targeted rule can select the gap?"
+    choices:
+      - "A band around the worker score threshold"
+      - "A quota on rare classes in the current detections"
+      - "A track that ends before reaching the image edge"
+      - "A quota on boxes with high confidence"
+    answer: 2
+    difficulty: 2
+    why: The band and the class rule need a box. A track that ends away from the border says that a known worker vanished. A worker who was never seen still needs the random share or a second model.
+  - id: morning-quota
+    kind: choice
+    prompt: "A band quota of 300 fills before 9 in the morning. Which design keeps the same budget and gives eligible frames in every busy hour a known positive chance?"
+    choices:
+      - "Allocate slots by hour and sample within each hour"
+      - "Increase the quota until the counter lasts to midnight"
+      - "Restrict each hour to frames closest to the threshold"
+      - "Reset the daily counter at noon on alternating days"
+    answer: 0
+    difficulty: 2
+    why: A separate draw in each hour gives late frames a positive chance. A larger quota can still fill early and costs more. Selecting only the closest scores excludes other eligible frames.
+  - id: random-share-cut
+    kind: choice
+    prompt: "You need the error rate for the full stream. The only other sample is a score band. A manager wants to drop the random share because it finds 3 percent errors against 28 percent in the band. What justifies its cost?"
+    choices:
+      - "It reduces labeling time by selecting mostly empty frames"
+      - "It gives every frame outside the band a chance to enter"
+      - "It stops the model from forgetting easy training examples"
+      - "It balances the number of examples in each training batch"
+    answer: 1
+    difficulty: 3
+    why: "Without random coverage, the chance of labeling an out-of-band frame is zero. No weighting can recover that missing rate. More errors per label can help training without improving this estimate."
+  - id: plateau-money
+    kind: choice
+    prompt: "Recall was 0.81, 0.83 and 0.835 at 5,000, 10,000 and 20,000 labels. Most misses span under 9 input pixels but over 25 camera pixels. You can test one change on existing validation frames before buying more labels. Which test targets lost detail?"
+    choices:
+      - "Collect more scores near the threshold on reduced frames"
+      - "Repeat training on a second random half of the labels"
+      - "Ask another person to check the existing helmet labels"
+      - "Test a larger input or tiles on the same distant objects"
+    answer: 3
+    difficulty: 3
+    why: "The last doubling gained 0.5 percentage points. The camera recorded detail lost in resizing. Compare recall by size at equal false alarm cost. Relabeling does not restore discarded pixels."
+  - id: prelabel-bias
+    kind: multi
+    prompt: "Labelers tend to accept the boxes they see. Compared with drawing from scratch, which risks follow from that tendency?"
+    choices:
+      - Fewer added boxes for objects that the model missed
+      - A test set from this process favors the model that drew the boxes
+      - "Reviewers add more missing boxes than in a blind review"
+      - Small position errors of the model stay in the labels
+      - "Two reviewers who see the same suggestions give independent checks"
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: "A model suggestion can anchor both reviewers. They can keep its position and overlook missing objects. Shared suggestions weaken independence. Compare with labels drawn without suggestions."
+cards:
+  - id: weight
+    kind: cloze
+    front: "A frame that was selected with chance $\\pi$ gets the weight {{$1/\\pi$}} in an estimate of the traffic."
+  - id: union
+    kind: cloze
+    front: "With independent rules of probability $p_i$, a frame is selected with probability {{$1 - \\prod_i (1 - p_i)$}}."
+  - id: band-misses
+    kind: basic
+    front: "Which errors cannot trigger a score band on their own?"
+    back: "An object with no box or a score outside the band. Another box can still select that frame."
+  - id: random-reason
+    kind: basic
+    front: "Why keep a random share of the label budget?"
+    back: "A draw before filtering gives every frame a chance above zero. It measures the traffic and can show errors that start no rule."
+  - id: hash-draw
+    kind: basic
+    front: "How do you fill a quota without favoring early frames?"
+    back: "Give each candidate a hash number and keep the smallest ones per rule, camera and hour."
+  - id: effective-size
+    kind: cloze
+    front: "The effective size from weights alone is {{$(\\sum w)^2 / \\sum w^2$}}."
+  - id: test-boxes
+    kind: basic
+    front: "May labelers of the test set start from model boxes?"
+    back: "Use independent labels for evaluation. Model suggestions can hide misses and preserve errors in box position."
+  - id: stop-rule
+    kind: basic
+    front: "How do you decide whether to buy more labels?"
+    back: "Train on 25, 50 and 100 percent. If the last doubling gives little, repair the cause of the errors that remain."
+interview:
+  - id: label-budget
+    level: staff
+    prompt: You get USD 50,000 for labels for a detector that runs on 200 cameras at 30 sites. How do you spend it over the next six months?
+    strong:
+      - Starts with the decision that the detector serves and a random test set over sites and hours, labeled without model boxes.
+      - Prices annotation and review. Reserves a test sample before filtering, then allocates training quotas and logs selection probabilities.
+      - Buys in steps and uses a learning curve and an error table to choose the next step.
+      - Compares selected and random frames at equal cost on the same independent evaluation set.
+      - Names privacy, the label guide and agreement between labelers as part of the cost.
+    weak:
+      - Spends it all at once on the frames with the lowest confidence.
+      - Measures progress on the frames that were chosen for training.
+    followUps:
+      - Site 31 opens in month three and looks different. What do you do in its first week?
+      - Your weighted estimate jumps between weeks. What do you check?
+related:
+  concepts: [model-quality, offline-evaluation]

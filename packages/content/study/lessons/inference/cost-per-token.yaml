@@ -1,0 +1,253 @@
+id: cost-per-token
+track: inference
+title: Cost per token
+minutes: 18
+depth: advanced
+summary: Calculate the cost of input, output and cached tokens from the price per GPU hour and rank the factors that affect the margin.
+requires: [latency-and-goodput, paged-and-prefix-caches]
+outcomes:
+  - Compute the cost per million input and output tokens at a real utilization.
+  - Price cached tokens and batch jobs from their real cost.
+  - Rank cost levers for a given request mix.
+sections:
+  - title: From an hour to a token
+    text: |
+      A server costs money per hour and makes tokens per second. For a node price $C$ per hour, a rate $R$ in tokens per second and a utilization $u$:
+
+      $$\text{cost per million tokens} = \frac{C \cdot 10^6}{3{,}600 \cdot R \cdot u}$$
+
+      Take eight H100 GPUs at USD 3.00 per GPU hour, an example for a long contract. Use a quote for your region, hardware and term. The node costs USD 24 per hour.
+
+      Assume the 70B model prefills 45,000 tokens/s and decodes 5,360 tokens/s at a batch of 32 with 4,000 tokens of context.
+
+      | | Full load | At 50 percent |
+      |---|---|---|
+      | Million uncached input tokens | USD 0.15 | USD 0.30 |
+      | Million output tokens | USD 1.24 | USD 2.49 |
+
+      Here an output token costs 8 times more than an input token, which explains the two rates on price lists. The ratio varies with batch size and context length.
+    code:
+      lang: python
+      text: |
+        NODE = 24.0                       # USD per hour
+        PREFILL, DECODE = 45_000, 5_360   # tokens per second
+
+        def per_million(rate, use=1.0):
+            return NODE * 1e6 / (3600 * rate * use)
+
+        def request(prompt, output, hit=0.0, use=0.5, decode=DECODE):
+            seconds = prompt * (1 - hit) / PREFILL + output / decode
+            return NODE / 3600 * seconds / use
+
+        print(round(per_million(PREFILL, 0.5), 2), round(per_million(DECODE, 0.5), 2))
+        base = request(4_000, 500, hit=0.6)
+        print("per 1,000 requests", round(1000 * base, 2))
+        for name, new in {
+            "hit 0.8": request(4_000, 500, hit=0.8),
+            "use 0.65": request(4_000, 500, hit=0.6, use=0.65),
+            "batch 64": request(4_000, 500, hit=0.6, decode=7_800),
+            "output -20%": request(4_000, 400, hit=0.6),
+        }.items():
+            print(name, round(100 * (1 - new / base)), "% less")
+      output: |
+        0.3 2.49
+        per 1,000 requests 1.72
+        hit 0.8 14 % less
+        use 0.65 23 % less
+        batch 64 23 % less
+        output -20% 14 % less
+  - title: Utilization is the largest hidden number
+    text: |
+      A benchmark runs at full load. A product has nights, weekends and peaks. If the peak is 2.5 times the mean and you buy for the peak, the mean use is 40 percent at best. Spare nodes for failures, room below the latency wall and deployments take more. For example, reserving another quarter of capacity cuts 40 percent to 30 percent.
+
+      Use here means tokens made over tokens possible inside the latency target. The GPU use in the monitoring tool is a different thing and can stay high even with a small batch.
+
+      Raise it with traffic that can move in time. Batch jobs, evaluation, synthetic data and distillation fill the night. Several products with different peaks share one pool. Rent the base load on a long contract and the peak by the hour. If the hourly price is 2 times the contract price, a GPU that you need for less than half of the hours is cheaper by the hour.
+
+      From 30 to 60 percent halves the cost of each token. Few changes to kernels do that.
+  - title: What a cached token costs
+    text: |
+      A prefix hit costs no prefill. It costs storage and a fetch. Compare both with recompute at the actual time between uses. The decode part of the request still reads the cached tokens, and this is in the output price.
+
+      Take an example tariff. A cache write costs 1.25 times the input price. A read within 5 minutes costs 0.1 times that input price. From the side of the customer, $n$ uses of the same prefix cost $1.25 + 0.1(n-1)$ in place of $n$. With one use you lose 25 percent. With two uses you pay 1.35 in place of 2.
+
+      From the side of the provider, the discount also changes behavior. Customers keep their prefixes stable when they earn from it. That cuts the prefill load, which can offset the discount if the freed capacity earns revenue.
+
+      The discount must follow the hits that really happen. If your router sends half of the sessions to the wrong replica, you recompute at full cost and bill a cached price. Track billed hits against real hits.
+  - title: Batch prices and the marginal cost
+    text: |
+      A batch request may wait up to 24 hours. Suppose you sell it at half price. It runs during idle periods, with a large batch and no latency target.
+
+      Ask which cost it really causes. If reserved GPUs idle at night, count extra power, network and operating costs. Half price earns money if it covers those costs. If the batch queue grows until you buy GPUs for it, the full cost counts again. So limit batch work to the idle capacity that you have, and let the promised 24 hours give you the freedom.
+
+      The same logic holds for a price floor. Below the full cost and above the marginal cost, a sale helps today and hurts when it takes room from full-price traffic at the peak. State which cost you mean when you say that a product "makes money".
+  - title: Rank the levers on your own mix
+    text: |
+      For cost estimates here, charge each output token at the decode rate. This slightly overstates work because prefill supplies the first token. Take a request with 4,000 prompt tokens, a hit ratio of 60 percent and 500 output tokens. It uses 36 ms of prefill and 93 ms of decode. At 50 percent utilization it costs USD 0.0017, so 1,000 requests cost USD 1.72.
+
+      | Change | Saving |
+      |---|---|
+      | Hit ratio from 60 to 80 percent | 14 percent |
+      | 20 percent fewer output tokens | 14 percent |
+      | Utilization from 50 to 65 percent | 23 percent |
+      | Batch from 32 to 64 (TPOT from 6.0 to 8.2 ms) | 23 percent |
+
+      For an agent with 80,000 prompt tokens and 300 outputs per call, the first line is worth far more than all the others. Rank again for each product.
+
+      Calculate the cost per solved task because that is what customers pay for. A model that costs 40 percent less per token, needs 30 percent more tokens and solves 80 in place of 90 percent has a cost per solved task of $0.6 \times 1.3 / (0.80/0.90) = 0.88$. The saving is 12 percent and not 40, before you count what the extra failures cost the customer.
+
+      Each lever has a price: a larger batch costs TPOT, higher utilization costs safety at the peak, fewer bits cost a quality test. Say it next to the saving.
+worked:
+  problem: |
+    A node costs USD 40 per hour. It prefills 90,000 tokens/s and decodes 12,000 tokens/s inside the target. Utilization is 45 percent. A request has 10,000 prompt tokens, 70 percent of them cached, and 800 output tokens. The price list is USD 0.50 per million uncached input tokens, USD 0.05 per million cached ones and USD 3.00 per million output tokens. Find the cost, the revenue and the gross margin per request.
+  steps:
+    - "Node time: $3{,}000 / 90{,}000 = 33.3$ ms of prefill and $800 / 12{,}000 = 66.7$ ms of decode. Together 100 ms."
+    - "Cost at full load: $40 / 3{,}600 \\times 0.1$ = USD 0.00111."
+    - "At 45 percent utilization: $0.00111 / 0.45$ = USD 0.00247."
+    - "Revenue: $3{,}000 \\times 0.50 / 10^6$ = USD 0.0015, $7{,}000 \\times 0.05 / 10^6$ = USD 0.00035, and $800 \\times 3.00 / 10^6$ = USD 0.0024. The sum is USD 0.00425."
+    - "Margin: $(0.00425 - 0.00247) / 0.00425 = 42$ percent."
+    - "Check one lever: at 60 percent utilization the cost is USD 0.00185 and the margin is 56 percent."
+  answer: The request costs USD 0.0025 and brings USD 0.0043, a gross margin of 42 percent on hardware alone. Fifteen points of utilization add 14 points of margin. Staff, network and training are not in this number.
+exercise:
+  prompt: |
+    Two proposals compete for the next quarter. Team A promises kernels that raise the decode rate by 15 percent. Team B wants to move all rented batch work to the chat fleet at night. These batch tokens run today on rented nodes for USD 90,000 per month. The chat fleet costs USD 600,000 per month, and decode is 65 percent of its busy time. Compare the savings and name the risks.
+  hint: What does a faster decode save if you buy for the peak?
+  solution: |
+    Team A: busy time falls from 1 to $0.35 + 0.65 / 1.15 = 0.915$, so the fleet can shrink by 8.5 percent. That is USD 51,000 per month. It is real only if the fleet can shrink: the GPUs must be returned or used for something else, and the limit at the peak must be decode.
+
+    Team B: the rented nodes go away, up to USD 90,000 per month. The chat fleet does not grow, because the work runs during idle periods. The condition is that enough idle capacity exists at night and that the jobs accept interruption.
+
+    B saves more and does not depend on a contract change of the large fleet. Its risks: batch work that disturbs chat at the morning peak, and deadlines that slip when chat traffic is high. Use strict priority with quick preemption and an alarm on the age of the queue.
+
+    Recheck spare capacity before combining the plans. Start B now, and ask team A for a proof on real traffic with the targets in place, because a 15 percent gain in a benchmark can be 5 percent there.
+questions:
+  - id: output-cost
+    kind: number
+    prompt: A node costs USD 30 per hour and makes 10,000 output tokens per second at full load. Utilization is 40 percent. What does one million output tokens cost in USD?
+    answer: 2.08
+    unit: USD
+    tolerance: 0.015
+    check: 30 * 1e6 / (3600 * 10000 * 0.4)
+    difficulty: 1
+    why: At full load it is USD 0.83. Dividing by 0.4 gives 2.08. Multiplying by 0.4 is the common slip and makes idle time look like a saving.
+  - id: cache-uses
+    kind: number
+    figure:
+      kind: share
+    prompt: A provider charges 1.25 times the input price for a cache write and 0.1 times for a read. You send the same prefix 5 times within its lifetime. What percent of the uncached price for this prefix do you pay?
+    answer: 33
+    unit: percent
+    tolerance: 0.01
+    check: (1.25 + 4 * 0.1) / 5 * 100
+    difficulty: 2
+    why: One write and four reads cost 1.65 in place of 5. With a single use you would pay 125 percent, so mark only prefixes that return.
+  - id: per-solved-task
+    kind: number
+    prompt: Model B costs half as much per token as model A. It needs 1.4 times the tokens per task. A solves 90 percent of the tasks and B solves 75 percent. What is the cost per solved task of B, relative to A?
+    answer: 0.84
+    unit: times
+    tolerance: 0.01
+    check: 0.5 * 1.4 / (0.75 / 0.90)
+    difficulty: 2
+    why: The cost per try is 0.70. More tries are needed per success, so divide by $0.75/0.90 = 0.833$. The saving is 16 percent, and the price per token promised 50.
+  - id: utilization-meaning
+    kind: choice
+    prompt: The monitoring shows 97 percent GPU use for the chat fleet. Finance concludes that no more can be gained from utilization. The fleet makes 28 percent of the tokens that it could make inside the targets. Who is right?
+    choices:
+      - Finance, because a GPU cannot be busier than 97 percent
+      - Finance, because the other 72 percent are lost to the network
+      - Neither, because utilization has no effect on the cost per token of a reserved fleet
+      - The monitor counts busy time. Throughput can still rise
+    answer: 3
+    difficulty: 2
+    why: One running sequence can keep the monitor busy. The cost per token follows the tokens made against the tokens possible. Here a factor of up to 3.57 exists in theory.
+  - id: agent-lever
+    kind: choice
+    prompt: An agent product sends 60,000 prompt tokens per call with a hit ratio of 70 percent and gets 250 output tokens. The node prefills 45,000 tokens/s and decodes 5,000 tokens/s. Which project saves most?
+    choices:
+      - Routing that raises the token hit ratio to 90 percent
+      - Speculative decoding that doubles the decode rate
+      - A prompt change that halves the output tokens
+      - A decode batch that is twice as large, for 1.5 times the decode rate
+    answer: 0
+    difficulty: 2
+    why: Prefill takes $18{,}000 / 45{,}000 = 400$ ms and decode 50 ms. The higher hit ratio saves 267 ms. All decode work together is 50 ms, so no project there can save more than that.
+  - id: batch-discount
+    kind: choice
+    prompt: You sell batch work at 50 percent of the list price. It runs on reserved GPUs that idle at night. The extra night cost is 10 percent of list. New rentals would cost 60 percent of list. Demand for batch grows, and the team asks to rent GPUs for it. What do you advise?
+    choices:
+      - Rent them, because batch work makes a profit today
+      - Do not rent, because a price below the full cost of 60 already loses money at night
+      - Do not rent at this price, because new GPUs bring the full cost
+      - Rent them, and let the batch work run at the daily peak too
+    answer: 2
+    difficulty: 3
+    why: At night the extra cost is small, so 50 is a gain. New GPUs exist only for this work, so it must carry the full cost and loses 10 of 100. Cap the volume, raise the price or stretch the deadline.
+  - id: margin-surprise
+    kind: choice
+    prompt: The gross margin fell from 45 to 30 percent in one month. Hardware cost, list prices, input count and output count are fixed. All tokens are billed. A cached input earns 10 percent of the normal input price. The bill to customers shows a hit ratio of 80 percent. Which fault would explain it best?
+    choices:
+      - The decode kernels became slower by 15 percent after an update
+      - A larger share of the tokens is billed at the cached price
+      - The GPUs draw more power in the summer months
+      - The sampler returns more tokens than customers pay for
+    answer: 1
+    difficulty: 3
+    why: The cost is fixed by the fleet, so the margin fell through revenue. At fixed cost, revenue falls to 55 / 70, or 79 percent of its old value. The saved prefill becomes money only if you shrink the fleet or sell the free capacity. Slower kernels alone cannot change this bill.
+  - id: rent-or-reserve
+    kind: choice
+    prompt: A contract GPU costs USD 3 for each hour of the year. An on-demand GPU costs USD 7 per hour of use. A part of the fleet is needed for 9 hours per day. What is cheaper for this part?
+    choices:
+      - The contract, because USD 3 is less than USD 7
+      - On demand, because 9 × 7 = USD 63 per day against 24 × 3 = USD 72
+      - The contract, because 9 hours are more than a third of the day and prices can rise
+      - Both are equal, because the peak hours cost the same
+    answer: 1
+    difficulty: 2
+    why: "The break-even is $3/7 = 43$ percent of the hours, or 10.3 hours per day. At 9 hours on demand is 12.5 percent cheaper, if the GPUs are really available each morning. The contract wins if the other 15 hours provide more than USD 9 of value per day."
+cards:
+  - id: cost-formula
+    kind: cloze
+    front: "Cost per million tokens = {{node price per hour × 10^6}} / ({{3,600 × tokens per second × utilization}})."
+  - id: peak-mean
+    kind: cloze
+    front: "If the peak is 2.5 times the mean and you buy for the peak, utilization is at most {{40 percent}}."
+  - id: output-input
+    kind: basic
+    front: "Why does an output token cost more than an input token?"
+    back: "Decode reads all weights and the KV cache for one token per sequence. Prefill shares one weight read over thousands of tokens."
+  - id: cache-break-even
+    kind: cloze
+    front: "With a write at 1.25 and a read at 0.1 of the input price, caching pays from the {{second}} use."
+  - id: marginal-cost
+    kind: basic
+    front: "Why can batch work at half price be profitable?"
+    back: "It fills idle capacity that is already paid. When you buy GPUs for it, the full cost counts."
+  - id: solved-task
+    kind: cloze
+    front: "Cost per solved task = cost per token × {{tokens per task}} / {{success rate}}."
+  - id: rent-rule
+    kind: basic
+    front: "When is an on-demand GPU cheaper than a contract GPU?"
+    back: "When you need it for a smaller share of the hours than contract price / on-demand price."
+  - id: billed-hits
+    kind: basic
+    front: "Why compare billed cache hits with real ones?"
+    back: "If blocks were lost or routing failed, you recompute at full cost and bill the cached price."
+interview:
+  - id: halve-the-cost
+    level: staff
+    prompt: Cut the cost of our inference by half in two quarters. Where do you start?
+    strong:
+      - Builds the cost per request from prefill, decode and utilization before a list of ideas.
+      - Ranks levers for each product, with the saving and what is given up.
+      - Looks at utilization and traffic shape before kernels.
+      - Separates savings that shrink the bill from savings that only free capacity.
+      - Tracks cost per solved task, so that quality loss is visible.
+      - Names the owner and the measurement for each step.
+    weak:
+      - Starts with 4-bit weights without a cost split.
+      - Counts benchmark gains as money.
+    followUps:
+      - The GPUs are on a 3-year contract. What does saving mean now?
+      - Which saving would you refuse, and why?

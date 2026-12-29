@@ -1,0 +1,51 @@
+# Alert rules for the Cogore API metrics. Load them in Prometheus and send the
+# alerts by email to the maintainer. Runbook: docs/runbooks/incident.md.
+groups:
+  - name: cogore
+    rules:
+      - alert: CogoreApi5xxRate
+        expr: |
+          sum(rate(cogore_http_requests_total{status="5xx"}[5m]))
+            / clamp_min(sum(rate(cogore_http_requests_total[5m])), 1e-9) > 0.02
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: API 5xx responses are over 2 percent for 5 minutes.
+      - alert: CogoreApiDown
+        expr: up{job="cogore-api"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: Prometheus cannot read the API metrics.
+      - alert: CogoreDatabaseDown
+        expr: cogore_database_up == 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: The API cannot query Postgres.
+      - alert: CogoreDailyNotReady
+        # 20:00 UTC: tomorrow's daily level must be ready.
+        expr: cogore_daily_ready{day="tomorrow"} == 0 and on() hour() >= 20
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: The daily level for tomorrow is not ready at 20:00 UTC.
+      - alert: CogoreLlmBudget80
+        expr: cogore_llm_budget_usd > 0 and cogore_llm_spent_usd >= 0.8 * cogore_llm_budget_usd
+        labels: { severity: warn }
+        annotations:
+          summary: Model spend for today is at 80 percent of the daily budget.
+      - alert: CogoreJobQueueLate
+        expr: cogore_jobs_oldest_due_seconds > 900
+        for: 10m
+        labels: { severity: warn }
+        annotations:
+          summary: A due job has waited more than 15 minutes. Check the worker.
+      - alert: CogoreHostDisk80
+        # Needs node_exporter on the host. Postgres disk over 80 percent.
+        expr: |
+          1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} > 0.8
+        for: 15m
+        labels: { severity: page }
+        annotations:
+          summary: The host disk with the Postgres volume is over 80 percent full.

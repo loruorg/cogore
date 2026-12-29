@@ -1,0 +1,238 @@
+id: load-a-model-fast
+track: inference
+title: Load a model fast
+minutes: 16
+depth: advanced
+summary: Break a cold start into parts, move weights at network speed and turn start time into spare capacity.
+requires: [training-storage, multi-gpu-serving]
+outcomes:
+  - Write the time budget of a cold start and find the largest part.
+  - Compare central storage with peer-to-peer distribution for many replicas.
+  - Size spare capacity from the start time and the growth of traffic.
+sections:
+  - title: Where the minutes go
+    text: |
+      A new replica passes a chain of steps before it serves the first request. Example values for a model with 140 GB of weights on a node with eight GPUs:
+
+      | Step | Slow | Better |
+      |---|---|---|
+      | Get a node | 300 s | 0 s with a warm pool |
+      | Pull the container image (15 GB) | 60 s | 5 s when it is on the node |
+      | Read the weights | 280 s at 0.5 GB/s | 7 s at 20 GB/s |
+      | Copy to the GPUs | in the read | in the read |
+      | Compile and capture graphs | 90 s | 10 s with a stored compile cache |
+      | Warm up and pass health checks | 20 s | 5 s |
+
+      The sum falls from 750 s to 27 s. No single trick does this. Measure each step with a time stamp and work on the largest one. Teams often optimize the weight read and then wait 90 s for a compiler.
+
+      Do not skip the warm-up. The first request on a cold engine pays for memory allocation and graph capture and can take several seconds. Send a warm-up request before declaring the replica ready.
+  - title: Read weights in parallel, once
+    text: |
+      A checkpoint in a pickle format must be parsed, can run code on load, and is first built in host memory. A flat format such as safetensors has a small header with names, types and byte ranges, followed by raw data. A reader can take any tensor with one range read and copy it straight to the GPU.
+
+      Three rules give most of the speed.
+
+      Read in parallel. For example, at 0.5 GB/s per stream, a 20 GB/s target needs at least 40 streams. Increase concurrency until total throughput stops rising. Check queue depth for NVMe too.
+
+      Read only your part. In a tensor split over 8 GPUs, each worker needs an eighth of most tensors. If each worker reads the full file, the node reads 1.1 TB for a model of 140 GB. Save the weights already cut for the layout, or use range reads. Slices along the last dimension are not contiguous in the file, so either store them cut or let one worker read and scatter.
+
+      Do no work on the way. A conversion from bf16 to FP8 on the CPU at 2 GB/s takes 70 s. Convert once, store the result, and give it a checksum and a version.
+  - title: Many replicas at once
+    text: |
+      A deployment starts 32 replicas. Each needs 140 GB, 4.5 TB in all. If the central store gives 20 GB/s in total, the last replica has its weights after 224 s, and no single node uses its 25 GB/s of network.
+
+      Peer to peer removes the limit. Cut the file into pieces of 1 GB. The first node reads from the store and passes each piece on as soon as it has it. In a chain with simultaneous sends and receives at 25 GB/s per link, the last of 32 nodes is ready after
+
+      $$t = \frac{S}{B_{min}} + (N-1)\,\frac{c}{B_{link}} = \frac{140}{20} + 31 \cdot \frac{1}{25} = 8.2 \text{ s}$$
+
+      Here each extra hop adds 40 ms. A tree or a swarm, in which nodes ask for the pieces they miss, handles a slow or dead peer better than a chain.
+
+      A running replica is also a source. A new one can read the weights from the GPU memory of its neighbor over RDMA, already cut and already in the right format. With 100 GB/s that takes 1.4 s. The donor keeps serving, but the transfer shares its network with KV traffic, so limit the rate.
+    code:
+      lang: python
+      text: |
+        def central(size, replicas, store):
+            return size * replicas / store
+
+        def chain(size, replicas, store, link, chunk=1.0):
+            return size / min(store, link) + (replicas - 1) * chunk / link
+
+        for replicas in (1, 8, 32, 128):
+            print(replicas, round(central(140, replicas, 20), 1),
+                  round(chain(140, replicas, 20, 25), 1))
+      output: |
+        1 7.0 7.0
+        8 56.0 7.3
+        32 224.0 8.2
+        128 896.0 12.1
+  - title: Sleep in place of stop
+    text: |
+      If you serve several models on one set of GPUs, starting a process each time wastes the parts that did not change. An engine can sleep: it drops the KV cache, moves the weights to host memory and keeps the process, the compiled graphs and the allocator.
+
+      Waking then copies 140 GB from host memory. Eight PCIe 5 links at 50 GB/s give 400 GB/s, so the copy takes at least 0.35 s. Measure host bandwidth and wake overhead too. A deeper level drops the weights too and reads them again from disk or from a peer. Use it when the weights will change anyway, as in reinforcement learning, or when host memory is short.
+
+      The price is host memory: 140 GB for each sleeping model. Test pinned buffers for the copy. Check the limit on pinned memory before sizing the host.
+
+      A snapshot stores the full process state, including GPU memory. Restoring it on another machine saves the compile and start-up steps. Snapshots depend on the driver, GPU type and library versions, so build them in the release pipeline and test the restore on each hardware type.
+  - title: Start time decides spare capacity
+    text: |
+      Autoscaling reacts late by the start time. The traffic that arrives in the meantime needs capacity that already runs:
+
+      $$\text{spare} = \text{growth per second} \times \text{start time}$$
+
+      Traffic grows from 100 to 200 requests per second within 30 minutes, 3.3 per minute. With a start time of 12.5 minutes you need room for 42 requests per second, or 5 replicas at 10 per second each. With 27 s you need 1.5 requests per second, one replica. At an example price of USD 24 per node-hour, four fewer paid nodes save USD 69,120 in 720 hours. Subtract the cost of the warm pool.
+
+      GPU use can be high even at low throughput if small kernels run without gaps. Base scaling decisions on the queue time, the uncached tokens in the queue and the share of used cache blocks. Scale up fast and down slowly, because each stopped replica also throws away a warm prefix cache.
+
+      At staff level, ask first if you should scale at all. On reserved GPUs a stopped replica saves nothing. There the useful move is to give the free GPUs to batch work or training and to take them back in seconds, and this again needs a fast load.
+worked:
+  problem: |
+    A model has 300 GB of weights. A deployment starts 40 nodes. The central store delivers 30 GB/s in total. Each node has a link of 25 GB/s. Compare all nodes reading from the store with a chain that uses pieces of 0.5 GB. Then find the time when 4 nodes already serve the model and each gives 10 GB/s to one new node at a time, and new nodes become sources too.
+  steps:
+    - "Central: $300 \\times 40 = 12{,}000$ GB at 30 GB/s takes 400 s."
+    - "Chain: the first node reads at $\\min(30, 25) = 25$ GB/s, so 12 s for the full file."
+    - "The last node is behind by $39 \\times 0.5 / 25 = 0.78$ s. The chain ends after 12.8 s."
+    - "From peers with whole copies: one copy takes $300 / 10 = 30$ s. The sources double in each round: 4, 8, 16, 32, 64."
+    - "44 nodes (4 old and 40 new) need 4 rounds, because $4 \\times 2^3 = 32 < 44 \\le 64$. This takes 120 s."
+  answer: 400 s from the store, 12.8 s in a chain with pieces, 120 s from peers with whole copies at 10 GB/s. Passing on pieces before the file is complete is worth more than the number of sources.
+exercise:
+  prompt: |
+    A service on rented GPUs scales on GPU use above 80 percent. A cold start takes 9 minutes: node 3, image 1, weights 4, compile 1. Each morning traffic grows by 6 requests per second per minute for 40 minutes. A node serves 12 per second. Users see 20 minutes of timeouts. Design the fix with numbers. You may change the signal, the pool and the start.
+  hint: How much traffic arrives during one cold start?
+  solution: |
+    During 9 minutes traffic grows by 54 requests per second, or 4.5 nodes. Check when the utilization signal first crossed the threshold.
+
+    Signal: scale on the estimated queue time plus the growth of the last 5 minutes. The morning is the same each day, so also add nodes by schedule 15 minutes before.
+
+    Start with a test budget of 30 s total for cached images, stored compile results and weights from peers. With the 3 minutes for a node, about 3.5 minutes remain. Traffic then grows by 21 per second in one start, so 2 spare nodes are enough.
+
+    Pool: 2 warm nodes with weights in host memory start in seconds and cover the rest.
+
+    Cost check: 2 spare nodes at USD 24 per hour are USD 1,152 per day if kept all day. Compare this with 20 minutes of timeouts every morning.
+
+    Until all this works, refuse early in place of timeouts, so that the running nodes keep their goodput.
+questions:
+  - id: central-time
+    kind: number
+    prompt: 25 replicas load 80 GB each from a store that delivers 16 GB/s in total. Assume the store is the only limit. After how many seconds does the last one have its weights?
+    answer: 125
+    unit: s
+    tolerance: 0.01
+    check: 25 * 80 / 16
+    difficulty: 1
+    why: The store sends 2,000 GB at 16 GB/s. This assumes the store is the bottleneck. One copy alone would take only 5 s.
+  - id: chain-time
+    kind: number
+    prompt: A chain of 50 nodes passes on a file of 200 GB in pieces of 1 GB. The store and each link give 20 GB/s. After how many seconds is the last node complete?
+    answer: 12.45
+    unit: s
+    tolerance: 0.02
+    check: 200 / 20 + 49 * 1 / 20
+    difficulty: 2
+    why: The file takes 10 s to pass one link, and each of the 49 hops adds one piece, 0.05 s. If each node waited for the full file, it would take 500 s.
+  - id: spare-nodes
+    kind: number
+    prompt: Traffic grows by 5 requests per second each minute. A cold start takes 6 minutes. A node serves 8 requests per second. How many nodes of spare capacity do you need, before rounding?
+    answer: 3.75
+    unit: nodes
+    tolerance: 0.01
+    check: 5 * 6 / 8
+    difficulty: 2
+    why: 30 requests per second arrive before the new node helps, so you keep 4 nodes. Half the start time halves the spare nodes.
+  - id: all-read-all
+    kind: choice
+    prompt: A model of 200 GB runs on 8 GPUs with a tensor split. Loading from local NVMe at 40 GB/s takes 40 s in place of the expected 5 s. What is the most likely cause?
+    choices:
+      - The GPUs need 35 s to allocate memory for the weights
+      - The file format stores each tensor twice
+      - Each of the 8 workers reads the full file and keeps its own part
+      - The drive is slower for one large file than for the same bytes in small files
+    answer: 2
+    difficulty: 2
+    why: Eight full reads are 1.6 TB, which takes 40 s at 40 GB/s. The factor 8 equals the number of workers. Range reads or files that are already cut bring it back to 5 s.
+  - id: scaling-signal
+    kind: choice
+    prompt: Which signal should start a new replica of a language model server?
+    choices:
+      - The estimated queue time of a new request
+      - GPU use above 80 percent for more than one minute
+      - Power draw of the GPUs near the limit
+      - The number of open connections
+    answer: 0
+    difficulty: 1
+    why: GPU use shows that some kernel runs, and it can be high at a small batch too. You estimate the queue time from the uncached tokens in the queue and the prefill rate. It signals a backlog, and it is in the unit of the target.
+  - id: next-step
+    kind: choice
+    prompt: "A cold start has these parts: node 0 s (warm pool), image 6 s, weights 9 s, graph capture and compile 75 s, warm-up 8 s. A colleague wants faster storage. What do you propose?"
+    choices:
+      - Agree, because the weights are the largest file
+      - Ship stored compile results with each release
+      - Remove the warm-up, because it brings no feature
+      - Use a second warm pool in another region
+    answer: 1
+    difficulty: 2
+    why: Compile takes 77 percent of the 98 s. Storage twice as fast saves 4.5 s. Without the warm-up the first users wait in place of the health check.
+  - id: scale-down
+    kind: choice
+    prompt: Traffic falls for 10 minutes after lunch and then comes back. The service runs on reserved GPUs, paid by the year. The prefix hit ratio is 85 percent. Should the service stop 30 percent of its replicas?
+    choices:
+      - Yes, because idle replicas cost money each hour
+      - Yes, because a smaller fleet has a higher hit ratio
+      - No, because stopping a replica takes longer than 10 minutes
+      - No, unless other work can use the free GPUs in that time
+    answer: 3
+    difficulty: 3
+    why: Reserved GPUs cost the same when they idle. The sessions on the stopped replicas would miss when traffic returns, just when load grows. The move makes sense only if batch work fills the gap and can leave quickly.
+  - id: sleep-level
+    kind: choice
+    prompt: Two models of 140 GB share 8 GPUs with 640 GB total. Each needs 400 GB of KV while active. They take turns every few minutes. The host has 512 GB of memory. The weights do not change. Which switch do you use?
+    choices:
+      - Stop one server and start the other from NVMe each time
+      - Drop the weights on sleep, and read them from a peer over the network on each wake
+      - Keep both processes, and move the idle weights to pinned host memory
+      - Load both into GPU memory and halve the KV cache for ever
+    answer: 2
+    difficulty: 3
+    why: Both models fit in 512 GB of host memory. At 400 GB/s a wake needs at least 0.35 s for the copy. A restart also pays for the process and graphs. Dropping the weights helps when they change or when memory is short. Both on the GPUs would take 280 of 640 GB and leave less cache all the time.
+cards:
+  - id: start-parts
+    kind: basic
+    front: "Name the parts of a cold start."
+    back: "Node, container image, weights, compile and graph capture, warm-up and health checks. Measure each one."
+  - id: flat-format
+    kind: basic
+    front: "Why does a flat weight format load faster than a pickle?"
+    back: "A header gives byte ranges. Workers read only their tensors in parallel and copy raw bytes to the GPU. It also runs no code on load."
+  - id: central-formula
+    kind: cloze
+    front: "$N$ replicas from one store need {{N × size / store bandwidth}}."
+  - id: chain-formula
+    kind: cloze
+    front: "A chain of $N$ nodes needs size / bandwidth + {{(N - 1) × piece size / link bandwidth}}."
+  - id: spare-formula
+    kind: cloze
+    front: "Spare capacity = {{growth of traffic}} × {{start time}}."
+  - id: scale-signals
+    kind: basic
+    front: "Which signals do you use to scale a language model service?"
+    back: "Queue time, uncached tokens in the queue and used cache blocks. GPU use alone can hide unused capacity."
+  - id: engine-sleep
+    kind: basic
+    front: "What does an engine keep when it sleeps with its weights in host memory?"
+    back: "The process, compiled graphs and allocator. It drops the KV cache. Waking is one copy to the GPU."
+interview:
+  - id: cold-start-cut
+    level: senior
+    prompt: Starting a replica takes 12 minutes. Get it below one minute. How do you proceed?
+    strong:
+      - Asks for a timeline with each step before a proposal.
+      - Separates getting a node from starting on a node.
+      - Computes the weight time from size and bandwidth and finds repeated or serial reads.
+      - Uses peers or warm host memory for many replicas.
+      - Ties the result to spare capacity and money.
+    weak:
+      - Buys faster disks first.
+      - Removes health checks to look faster.
+    followUps:
+      - 200 replicas must change to a new version within 5 minutes. What limits you?
+      - How do you make sure that a replica never serves corrupt weights?

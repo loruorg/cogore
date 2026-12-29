@@ -1,0 +1,84 @@
+{
+  "title": "Ad click aggregator",
+  "brief": "Ingest 1M clicks/s, count them per minute on hot ads, wait for late events, write each settlement exactly once, and serve the totals to advertisers.",
+  "focus": "Exactly-once streams",
+  "burnIn": "The first consumer fails for 5 s and the settlement writer for 12 s, while clicks rise x1.3. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Ingest 1M clicks/s",
+      "brief": "Ad servers send batches of 100 clicks, 12 KB each: 10,000 batches/s, 1M clicks/s. At 0:20 the load rises x1.5 for 20 s. 12 consumers read the log, each at most 1,700 batches/s. A broker has a 1 Gbps NIC. Keep errors under 0.1 percent and lag under 8 s. Budget: 140 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the log when the load rises: do writes fail, or does the lag grow?",
+        "A broker takes at most its NIC: 125 MB/s. A consumer group reads one partition per consumer.",
+        "Run 3 brokers and 12 partitions. Then each of the 12 consumers owns a partition."
+      ],
+      "explanation": "10,000 batches/s of 12 KB are 120 MB/s, and 180 MB/s in the burst. One broker with a 1 Gbps NIC takes about 125 MB/s and refuses 12 percent of the writes. A group never has more working consumers than partitions: with 6 partitions only 6 of the 12 consumers read, and the lag reaches 10 s. With 12 partitions all 12 work.",
+      "concept_card": "A log scales by brokers and partitions. Each broker NIC caps ingest: 1 Gbps carries 125 MB/s, so 180 MB/s of clicks need 2 brokers or more. Each partition has one reader in a group, so 12 consumers need 12 partitions. One broker refuses 12 percent of the writes in the burst.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Hot ad counters",
+      "brief": "Per-minute totals: the aggregators write 20,000 counter updates/s over 5,000 ads, and the top ad takes about 67 percent. Keep p99 under 100 ms and errors under 0.1 percent. A minute total must show within 65 s. Earlier targets stay. Budget: 160 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the hot key cause of the counters store. Does more CPU help?",
+        "One row cannot take the writes of a hot ad. Split the counter into parts and merge them on a timer.",
+        "Use a key-value store with a sharded counter: 8 to 16 parts and a merge interval under 60 s."
+      ],
+      "explanation": "The top ad takes 13,400 of 20,000 writes/s, all on one row. A plain store fails 8 percent of the writes and p99 passes 2 s, even with 16 vCPU. A sharded counter splits the row into 16 parts and merges them every 30 s. The merge adds delay: a total is up to 30 s old, inside the 65 s limit. A 120 s merge breaks it.",
+      "concept_card": "A hot key limits a store, not its CPU. Split a counter into shards and merge them each interval. 16 shards share the 13,400 writes/s of the top ad. The price is delay: a total is as old as the interval, 30 s here, inside the 65 s limit.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Wait for late events",
+      "brief": "Some phones send clicks late: 6 percent of windows get events 35 s late, 2 percent get events 10 minutes late. A window closes when the wait on its results link ends. Publish within 45 s and keep incomplete windows under 3 percent. Earlier targets stay. Budget: 180 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Count the windows that close before their late events arrive.",
+        "A longer wait adds late events but delays each result. A wait that is too short drops them.",
+        "Set the wait on the results link to more than 35 s and under 45 s."
+      ],
+      "explanation": "The wait on the results link is the watermark. At 10 s a window closes before the events that are 35 s late: 6.7 percent are incomplete. At 40 s those events fit, and only the 2 percent that are 10 minutes late are lost. A wait of 60 s or more adds nothing and pushes p99 to 60 s, past the 45 s limit.",
+      "concept_card": "A watermark is a wait: it trades completeness for delay. A wait of 40 s catches events that are 35 s late and publishes every window within 45 s. Events that are 10 minutes late fit no wait that meets the deadline, so about 2 percent are dropped.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Exactly-once writes",
+      "brief": "Settlements go through a queue that delivers at least once: 8 batches/s for 60 s. Each batch takes 20 s to write and the lease is 30 s. At 0:20 delivery slows by 15 s for 30 s. Write each batch once and lose none. Finish within 200 s. Earlier targets stay. Budget: 215 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the duplicates and at the queue when delivery slows.",
+        "A batch that outlives its lease is delivered again. The queue cannot know that the first copy still runs.",
+        "Put a store that records batch ids and ignores repeats between the writer and the ledger."
+      ],
+      "explanation": "During the slowdown a batch takes 35 s but its lease ends at 30 s. The queue delivers it again while the first copy runs, and both write: 100 batches are written twice. A store that keeps each batch id and ignores a repeat makes the write idempotent. Delivery stays at least once and the effect is exactly once.",
+      "concept_card": "Exactly once is at-least-once delivery plus an idempotent write. A retry is a possible copy: 100 batches were written twice when delivery slowed by 15 s. A store that remembers batch ids drops the copies and the totals stay exact.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Advertiser dashboards",
+      "brief": "Advertisers open dashboards: 30,000 reads/s over the 5,000 popular ads, 3 KB each, from the same counters store that takes the 20,000 updates/s. Keep report p99 under 60 ms and errors under 0.1 percent. Earlier targets stay. Budget: 235 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk operations of the counters store when the dashboards load.",
+        "Most reads repeat the same ads, and totals change only every 30 s. A cache can answer them.",
+        "Put a cache between the advertisers and the counters store with a TTL of 30 s."
+      ],
+      "explanation": "30,000 reads/s and 20,000 writes/s need more disk operations than the counters store has: 28 percent of the reads fail and p99 passes 1.2 s. More vCPU or replicas do not fix it within the budget. The 5,000 ads share the reads, so a small cache with a 30 s TTL answers nearly all of them. A 30 s old total is inside the minute.",
+      "concept_card": "A read-heavy dashboard repeats the same keys. 5,000 ads share 30,000 reads/s, so a cache with a 30 s TTL answers most of them and keeps them off the store, which has 20,000 writes/s to do. A TTL under the update interval costs no accuracy.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

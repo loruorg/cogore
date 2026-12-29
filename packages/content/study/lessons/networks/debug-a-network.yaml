@@ -1,0 +1,233 @@
+id: debug-a-network
+track: networks
+title: Debug a network
+minutes: 18
+depth: core
+summary: Find why a network does not learn, with cheap tests in a fixed order, from the first loss to silent shape bugs.
+requires: [initialization, normalization]
+outcomes:
+  - Predict the first loss and the curve of a healthy run, and read a deviation as a clue.
+  - Run the standard checks in order of cost, and say what each one rules out.
+  - Find silent bugs that let a model train but learn the wrong thing.
+sections:
+  - title: Know what healthy looks like
+    text: |
+      A network can train with a wrong target or mask. Compare it with a simple baseline before you tune the optimizer.
+
+      The first loss of a classifier with $C$ classes and small random logits is near $\ln C$: 2.30 for 10 classes, 6.91 for 1,000, 11.76 for 128,000. For a high initial loss, check the logit spread. For a low one, inspect the denominator and the alignment of inputs and labels.
+
+      Compare with a predictor that uses only class frequencies. A plateau at that loss can mean that the model ignores its input. If the loss stays near $\ln C$, inspect gradient flow, update size and the class balance.
+
+      Write down the expected value before you look. Engineers who read the number first and then explain it will explain anything.
+  - title: Overfit one batch
+    text: |
+      Take one small batch, for example 16 examples, and train on it alone for a few hundred steps with augmentation and dropout off. A correct model with enough capacity drives the loss close to zero. This is the single most useful test, because it checks the whole loop at once: data, model, loss, gradient and optimizer.
+
+      Use distinct inputs, fixed labels and unsmoothed targets. If the test fails, check for conflicting labels, missing parameters, a frozen layer or gradients cleared before the step. A low rate or too little capacity can also prevent a fit.
+
+      If it passes, you know the model can learn and the loss can reach zero. Now the problem is generalization or optimization at scale, and you need different tools. A pass does not prove that the model learns the right thing. A model that copies the label from a leaked feature also passes.
+
+      Run this one-minute test after each change to the model or loss. Automate it for a long project.
+  - title: Look inside before and after a step
+    text: |
+      Log these three groups of measurements for each layer. They reveal most faults, including some that a single total can hide.
+
+      Activation statistics: the mean and the standard deviation of the output of each layer on a real batch. In a healthy network they stay in a narrow band through the depth. A standard deviation that grows by a constant factor per layer points to the initialization. Check whether the same ReLU units stay silent across many batches. A spike in one layer points to that layer.
+
+      Gradient norms: the norm of the gradient of each weight matrix. Values that differ by many orders of magnitude between the first and the last layers show vanishing or exploding gradients. Distinguish a missing gradient from a zero tensor. An inactive branch can give zeros even with a valid path.
+
+      Update ratio: the size of one update divided by the size of the weight, $\lVert \Delta w \rVert / \lVert w \rVert$. For example, an update of norm 0.04 on a matrix of norm 40 gives 0.001. Compare with the same layer at the same schedule step in a healthy run. There is no fixed target for Adam. Log absolute changes if the initial norm is zero.
+
+      For a run with unknown faults, the order of cost is: first loss, then overfit one batch, then statistics for each layer, then a gradient check on a tiny version of the model.
+  - title: Silent bugs that let a model train
+    text: |
+      These faults train, reach a plausible loss, and still destroy quality:
+
+      - Softmax or a norm on the wrong axis. A softmax over the batch axis gives probabilities that sum to 1 over examples, not over classes. The code below shows that both versions have the same shape.
+      - Broadcasting that compares each prediction with every label.
+      - Inputs and labels shuffled separately, so that they no longer belong together. The model learns the label frequencies only.
+      - A head split by reshape in place of reshape and transpose, which mixes tokens.
+      - An augmentation that changes the label, such as a flip for digits or a crop that removes the object.
+      - A mask that is off by one, so that a position sees its target.
+      - The loss summed in one place and averaged in another, which scales a plain SGD step by the batch size.
+      - Data preprocessing that differs between training and serving, such as another tokenizer version or another image normalization.
+
+      Shapes do not catch any of these. Values do. Write small tests with known answers: a softmax whose rows sum to 1, a mask whose output does not change when a future token changes, a pair of input and label that you print and read.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        logits = np.array([[2.0, 1.0, 0.0],
+                           [0.0, 3.0, 1.0]])           # 2 examples, 3 classes
+
+        def softmax(x, axis):
+            e = np.exp(x - x.max(axis=axis, keepdims=True))
+            return e / e.sum(axis=axis, keepdims=True)
+
+        right = softmax(logits, axis=1)
+        wrong = softmax(logits, axis=0)
+        print(right.shape, right.sum(axis=1).round(3))
+        print(wrong.shape, wrong.sum(axis=1).round(3))
+      output: |
+        (2, 3) [1. 1.]
+        (2, 3) [1.269 1.731]
+  - title: Change one thing, and stop guessing
+    text: |
+      When a run fails, the pull is to change several things at once: the learning rate, the batch size and the initialization. If the next run works, you do not know why, and the bug may still be there.
+
+      Work from a known good state. If an older commit trained well, bisect the changes between it and now. Each bisect step costs one short run, and 10 steps cover 1,000 commits. If no good state exists, build one: a tiny model on a tiny task where you know the answer, such as learning to copy a sequence or to add numbers. Then grow one dimension at a time.
+
+      For a low-cost comparison, fix the seed and the data order. Use a short run whose loss at step 500 predicts the outcome, and validate that prediction once. Keep a run log with the hypothesis, the change and the result.
+
+      For a large run, set a stop rule before launch. For example, if the baseline fits 16 examples in 200 steps and the new code still fails after 500, resolve that difference before scaling up.
+worked:
+  problem: |
+    A new image classifier for 100 classes starts with a loss of 4.61, falls to 4.20 in 2,000 steps and stays there. Overfitting one batch of 16 images works. The class frequencies are uneven, and a model that predicts only the frequencies has a loss of 4.20. Find the most likely class of fault and the next two tests.
+  steps:
+    - "The first loss matches $\\ln 100 = 4.61$, consistent with small logits."
+    - "The plateau at 4.20 equals the frequency baseline, so check whether the model uses the image."
+    - "Overfitting one batch works, so the model can fit one batch, even if its labels are wrong."
+    - "Check the link between images and labels. Possible faults include inputs and labels shuffled separately, or labels from another file version."
+    - "Test 1: print 20 images with their labels from the training loader and check them by eye. This takes minutes."
+    - "Test 2: join 1,000 loaded image IDs to the original label table. Repeat after a shuffle. Memorizing 1,000 labels cannot prove that the pairs are correct."
+  answer: Check image and label pairs first. If the IDs agree, shuffle images at evaluation and compare predictions to test whether the input affects them.
+exercise:
+  prompt: |
+    A language model fine-tune has a training loss that falls from 2.1 to 1.4, and the validation loss falls too. Generated text is fluent and ignores the instruction in the prompt. The data has a prompt and a response in each example, and the loss should be on the response only. Give three hypotheses, one cheap test for each, and the order in which you run them.
+  hint: Check what the loss sees, what the model sees, and what the evaluation sees.
+  solution: |
+    Hypothesis 1: the loss mask is wrong, so the model trains on prompts as well as responses, or on the wrong side. Test: print the tokens of one example with the mask beside each token, and check that only response tokens count. One minute.
+
+    Hypothesis 2: the template differs between training and generation. If training uses one chat template and inference another, the model sees an unfamiliar format and falls back to plain text continuation. Test: render one prompt with the training code and with the inference code and compare the token IDs. A few minutes.
+
+    Hypothesis 3: the prompts and responses are misaligned in the data, so responses do not belong to their prompts. The loss still falls, because the model learns to write responses in general. Test: read 20 pairs from the training loader. A few minutes.
+
+    Order: the template comparison and the mask print first, because they are the most common faults and the fastest to check. Then the pairs. Only after all three pass, look at the learning rate or the data size.
+questions:
+  - id: first-loss-classes
+    kind: number
+    prompt: A fresh classifier has 37 classes and small random logits. What first loss do you expect in nats?
+    answer: 3.611
+    unit: nats
+    tolerance: 0.01
+    check: ln(37)
+    difficulty: 1
+    why: Small random logits give almost uniform probabilities, so the loss is $\ln 37$. A first loss near 0.5 would point to a leak of the label.
+  - id: overfit-fails
+    kind: choice
+    prompt: "A model fails to fit 16 examples in 500 steps. The same architecture and settings fit these examples before a code change. Data order and seed are fixed. What do you check first?"
+    choices:
+      - The full data set is too small for the model
+      - The model overfits and needs dropout
+      - The fault is in the code, loss or optimizer
+      - The batch size of 16 is too small to learn
+    answer: 2
+    difficulty: 2
+    why: "The earlier run shows that capacity and batch size were sufficient. Inspect parameter registration and the order of gradient clearing and updates. More dropout would obscure the fault."
+  - id: update-ratio
+    kind: number
+    prompt: A weight matrix has a norm of 40. One Adam step changes it by a matrix of norm 0.012. What is the update ratio?
+    answer: 0.0003
+    tolerance: 0.01
+    check: 0.012 / 40
+    difficulty: 2
+    why: The ratio is $0.012/40 = 3 \times 10^{-4}$. A ratio of 0.0003 alone cannot tell you whether the layer learns too slowly. Compare with a matched run.
+  - id: zero-grad-norm
+    kind: choice
+    prompt: "After clearing buffers to None, one trainable layer still has no gradient tensor after backward. Other layers have gradients. What do you check first?"
+    choices:
+      - The learning rate of that layer is too low
+      - The layer is detached, unused or out of the graph
+      - The layer has vanishing gradients because of depth
+      - The layer uses ReLU and some of its units are dead
+    answer: 1
+    difficulty: 2
+    why: "An unused or detached layer can have no gradient tensor. A ReLU that blocks all gradients normally produces a tensor of zeros. The learning rate affects the update later."
+  - id: frequency-plateau
+    kind: choice
+    prompt: "A classifier stops at the class-frequency baseline. The previous loader worked. Now the same image ID has different labels after each shuffle. What fits best?"
+    choices:
+      - The learning rate is too high
+      - The model has too few layers to use the input
+      - Inputs and labels are no longer paired
+      - The validation set is too small to measure it
+    answer: 2
+    difficulty: 2
+    why: "Independent shuffles break the pairing. Model capacity can explain a plateau but cannot change the labels attached to an image ID."
+  - id: sum-or-mean
+    kind: choice
+    prompt: "A run has 8,192 valid tokens per batch. Plain SGD uses summed momentum with a fresh buffer and no clipping. A refactor changes mean loss to sum. You must keep the original updates. What change restores them?"
+    choices:
+      - "Divide the rate by 8,192"
+      - "Multiply the rate by 8,192"
+      - "Divide the momentum by 8,192"
+      - "Keep the rate and reset momentum each step"
+    answer: 0
+    difficulty: 3
+    why: "The sum scales every gradient and the whole buffer by 8,192. Scale the rate inversely. Resetting momentum removes history and leaves the current gradient too large."
+  - id: order-of-checks
+    kind: order
+    prompt: "Your first loss is already logged. A small batch run generates the layer traces. Use those traces to choose a layer for a derivative check. Reserve the expensive history search for last. Order the checks."
+    items:
+      - Compare the first loss with ln C
+      - Overfit a single small batch
+      - Log activation and gradient statistics for each layer
+      - Run a finite-difference gradient check on a tiny copy of the model
+      - Bisect the commits since the last good run
+    difficulty: 2
+    why: "This sequence tests a small example before a full history search. The cost of logging and gradient checks depends on the tools available."
+  - id: template-mismatch
+    kind: choice
+    prompt: "A tuned chat model works in training evaluation and fails in serving after a template update. Weights, sampling and stop IDs match. You can capture one failing prompt. Which check distinguishes a format error from a numerical one?"
+    choices:
+      - "Compare the decoded messages before applying either template"
+      - "Compare prompt token IDs at the two model inputs"
+      - "Compare final answers for several sampling temperatures"
+      - "Compare template file names and tokenizer version strings"
+    answer: 1
+    difficulty: 3
+    why: "Decoded messages can match while templates add different control IDs. Compare the final IDs before the forward pass. If they match, compare logits on the same prefix."
+cards:
+  - id: start-loss-rule
+    kind: cloze
+    front: "A fresh classifier with $C$ classes should start near a loss of {{$\\ln C$}}."
+  - id: overfit-test
+    kind: basic
+    front: "What does overfitting one batch prove, and what not?"
+    back: "It proves that data loading, model, loss, gradients and optimizer can learn. It does not prove that the model learns the right thing."
+  - id: frequency-level
+    kind: basic
+    front: "A loss stays at the class-frequency baseline. What does it mean?"
+    back: "The model may ignore its input. Check the pairing of inputs and labels, and the input path."
+  - id: update-ratio-card
+    kind: cloze
+    front: "An Adam update of norm 0.04 on weights of norm 40 gives a ratio of {{one thousandth}}. Compare with a healthy run."
+  - id: zero-gradient
+    kind: basic
+    front: "One layer has a gradient norm of exactly zero. What do you suspect?"
+    back: "Check for an inactive branch or underflow. A missing gradient can mean a detached, unused or frozen layer."
+  - id: silent-softmax
+    kind: basic
+    front: "How do you catch a softmax on the wrong axis?"
+    back: "Assert that the probabilities sum to 1 over the classes for each example. Shapes do not show it."
+  - id: bisect
+    kind: basic
+    front: "A model trained well last month and fails now. What is the fastest search?"
+    back: "Bisect the commits between the good and the bad state with a short run. 10 steps cover 1,000 commits."
+interview:
+  - id: model-wont-learn
+    level: senior
+    prompt: You inherit a training script for a new model. The loss falls a little and stays far above what you expect. Walk me through your first hour.
+    strong:
+      - States the expected first loss and the baseline loss before looking.
+      - Runs the single-batch test early and explains what each outcome means.
+      - Logs statistics for each layer and checks the data pairs by eye.
+      - Changes one thing at a time and keeps notes, and looks for a known good state to bisect from.
+    weak:
+      - Starts with a sweep over learning rates.
+      - Changes the architecture before checking the data and the loss.
+    followUps:
+      - The single-batch test passes. What next?
+      - How would you automate these checks for every new model in the team?

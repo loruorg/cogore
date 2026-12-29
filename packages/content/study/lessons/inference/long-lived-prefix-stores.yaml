@@ -1,0 +1,246 @@
+id: long-lived-prefix-stores
+track: inference
+title: Long-lived prefix stores
+minutes: 20
+depth: frontier
+summary: Build a shared KV store that keeps prefixes for days, set its lifetime from measured reuse, cut its read tail and never trust a block without a check.
+requires: [kv-cache-offload]
+outcomes:
+  - Size a store and choose its lifetime from the curve of reuse intervals.
+  - Compute the tail latency and the storage price of erasure-coded reads.
+  - List what the key and the read check must cover, and what happens when the store fails.
+sections:
+  - title: One store that every server can read
+    text: |
+      A cache in the memory of one server helps only requests that return to that server. A shared store on separate machines removes this tie. Any authorized server can read a compatible prefix. Local hits can still be faster. If a prefill server fails, completed writes remain available.
+
+      First assume a constant write rate, one write per new token and expiry a fixed time after each write. Use decimal units. Take a service with 2 million prompt tokens per second and a token hit ratio of 80 percent. It computes 400,000 new tokens per second. Assume an 8-bit latent cache uses 36,000 bytes per token. The store receives 14.4 GB/s, or 1.24 PB per day.
+
+      | Lifetime | Data |
+      |---|---|
+      | 1 hour | 52 TB |
+      | 1 day | 1.24 PB |
+      | 4 days | 5.0 PB |
+
+      Reads are larger than writes: 1.6 million cached tokens per second are 57.6 GB/s. With 12 storage nodes of 200 Gbit/s each, reads use 19 percent of the total outbound capacity before extra reads and protocol overhead. The size of the cache per token decides if this design is possible. At 327,680 bytes per token the same service needs 11.3 PB per day.
+  - title: Find the prefix without reading data
+    text: |
+      For each full block, hash its token IDs with its parent key. Two equal blocks with different prefixes then have different keys. Store keys, locations and times in a separate index.
+
+      Block size sets the size of the index. At two days the store holds 69 billion tokens. Blocks of 256 tokens give 270 million entries. At 64 bytes per entry the index has 17 GB and fits in the memory of one machine. Blocks of 16 tokens give 276 GB. Large blocks also suit the drives: 256 tokens are 9.2 MB in one read. Their price is the last partial block, about 128 tokens on average for uniform remainders, or about 3 ms at 45,000 tokens/s.
+
+      A prompt of 200,000 tokens has 781 full blocks and 64 tokens left. Send them in one batch, or search. If a block exists only when its parent exists, the answers are a row of yes and then a row of no, and a binary search finds the border with 10 probes.
+
+      When a request reads a prefix, refresh the last-use time of the whole chain. During eviction, remove children before parents. If the store loses single blocks, the row has holes, and the binary search can report a block with a missing parent. So treat the index as a hint, and let the read decide.
+
+      In this design, estimate the hit length before placement to predict prefill work. Give this lookup a limit, for example 5 ms, and count a timeout as a miss.
+  - title: Set the lifetime from reuse intervals
+    text: |
+      For expiry after the last use, log the interval between uses of each block. Divide the tokens reused within $T$ by all prompt tokens. Count first uses as misses. This estimates the hit ratio with enough space and no other evictions. Refreshing a block can extend its life beyond $T$ after the write. Replay insertions, refreshes and expiry to get actual occupancy.
+
+      Then compare each further day with its price. Use a 720-hour month and example prices of USD 0.01 per GB and month for owned drives with servers and power, a coding overhead of 1.375, and a node of USD 24 per hour that prefills 45,000 tokens/s. For a first estimate at the original write rate without refreshes, one more day of lifetime costs 1.71 PB of drives, or USD 17,100 per month. One point of hit ratio saves 20,000 tokens per second, or USD 7,700 per month. So a further day must bring more than about 2.23 percentage points. The table uses example hit ratios.
+
+      | Lifetime | Hit ratio | Gain per extra day | Decision |
+      |---|---|---|---|
+      | 1 day | 80 percent | - | keep |
+      | 2 days | 83.5 | 3.5 points | extend |
+      | 4 days | 88.5 | 2.5 points | extend, small profit |
+      | 8 days | 90.5 | 0.5 points | stop |
+
+      Refine the estimate before you choose. At 22 µs per token plus 0.5 ns per cached position, a new token at depth 200,000 costs 122 µs, about 5.5 times its cost at depth 0. Compare the cost of fetching each prefix with the work saved. Include network charges and peak capacity. Check reuse for each traffic class and look for daily or weekly cycles.
+
+      With a lifetime of one day, a log of hits alone misses a reuse after two days. Where retention rules permit, keep an index of expired keys for two weeks. At 64 bytes per entry, these keys let you count potential hits without keeping the blocks.
+  - title: Read the first k of n
+    text: |
+      Plan for loss of drives and machines. Three copies cost 3 times the space. Use a code that cuts a block into $k$ data pieces and adds $m$ check pieces, each on another machine. Any $k$ of the $n = k + m$ pieces rebuild the block. With $k = 8$ and $m = 3$ the space is 1.375 times the data, and three machines can fail.
+
+      The code also reduces delays on slow reads. If you request exactly 8 pieces, you wait for the slowest of the 8. Assume independent delays with a 2 percent chance per piece. Then 15 percent of the reads are slow. Ask for 9 pieces and decode from the first 8. The read is slow only if two or more pieces are slow: 1.3 percent. With 10 pieces it is 0.09 percent. If all replies transfer in full, the price is 12.5 or 25 percent more read traffic, plus the decode work when a check piece is used.
+
+      A prompt waits for the last required block. With 391 full blocks of 256 tokens (100,096 tokens), independent delays of 0.086 percent per block affect about 29 percent of prompts. Shared congestion breaks this estimate. Consider the first missing block of 256 tokens. At depth 100,000, assume 72 µs per token, or 18.4 ms per block before fixed costs. Reading 9.216 MB at 1 GB/s takes 9.216 ms. With 12 ms of queue delay, the read takes 21.216 ms. In that case a free GPU can fill the gap faster. If the engine can fill a gap with compatible state at the original positions, keep the verified later blocks. Otherwise restart at the first gap.
+
+      Ask for more pieces only while the network has room. If the slow pieces come from an overloaded store, extra requests make the overload worse. Stop the extra reads when the use of the store passes a limit, for example 60 percent.
+
+      The lab needs 4 pieces from up to 6 nodes. Each node can add 24 ms with probability 3 percent. With no forced delay, asking for 5 cuts the chance of a slow read from 11.47 to 0.85 percent. The 99th percentile falls from 33 to 9 ms.
+    lab: first-k-of-n
+    code:
+      lang: python
+      text: |
+        from math import comb
+
+        def late(asked, needed, slow):
+            """Chance that fewer than `needed` of the `asked` pieces are fast."""
+            spare = asked - needed
+            return 1 - sum(comb(asked, i) * slow**i * (1 - slow)**(asked - i)
+                           for i in range(spare + 1))
+
+        for asked in (8, 9, 10, 11):
+            block = late(asked, 8, 0.02)
+            prompt = 1 - (1 - block) ** 391
+            print(asked, f"block {block:.3%}  prompt {prompt:.1%}")
+      output: |
+        8 block 14.924%  prompt 100.0%
+        9 block 1.311%  prompt 99.4%
+        10 block 0.086%  prompt 28.7%
+        11 block 0.005%  prompt 1.8%
+  - title: Check the key and the values
+    text: |
+      A block that lives for days meets other software than the one that wrote it. Put everything that changes the numbers into the first key of the chain, so that a difference is a plain miss: the hash of the weights, the tokenizer, any inputs such as image embeddings, the attention mask, the number format, the block layout, the position scheme, the adapter, the tenant salt and a version of the engine that you raise when a kernel changes the values.
+
+      Authorize the tenant before lookup. Check each piece and each rebuilt block. The block carries its own key, its length and a checksum. Compare all three after the decode and before the copy to the GPU. A wrong block with a correct format gives fluent wrong text, so a mismatch must count as a miss and raise an alert.
+
+      Writes go to the store after the answer, in the background. A lost write is only a future miss, so do not let the engine wait for it or fail with it. Write children after parents, and the chain has no holes at birth.
+
+      A checksum cannot detect a calculation error before the write. For example, once per 5,000 hits, compute the prefix again and compare the logits. Compare against a tolerance from fresh runs. A difference can reveal a missing key field or bad values from one GPU.
+
+      At a hit ratio of 80 percent, loss of the store multiplies uncached token demand by 5. Time can grow by a different factor. Decide in advance which requests wait and which are refused, and test it. Stored blocks are also user data. Apply tenant access and deletion rules to blocks, backups and saved keys.
+worked:
+  problem: |
+    A service budgets storage for 100,000 new tokens per second at each lifetime. A block has 30,000 bytes per token. The store uses 6 data pieces and 2 check pieces. Drives cost USD 0.012 per GB and month in total. A prefill node costs USD 30 per hour and computes 50,000 tokens/s. Prompts bring 500,000 tokens per second. The measured hit ratio is 80 percent at 1 day, 84 at 2 days and 86 at 4 days. Which lifetime has the lowest cost? Use a fixed write rate, no refreshes, a 720-hour month and proportional node costs. Assume independent delays. Then compute the chance of a slow block read for 6 and for 7 requested pieces, if a piece is slow in 3 percent of the cases.
+  steps:
+    - "Data per day: $100{,}000 \\times 86{,}400 \\times 30{,}000 = 259$ TB. With the code factor $8/6$ it is 346 TB on the drives."
+    - "Price of one more day: $345{,}600 \\text{ GB} \\times 0.012$ gives about USD 4,147 per month."
+    - "Value of one point of hit ratio: 5,000 tokens/s are 0.1 node, or USD 3 per hour and USD 2,160 per month of 720 hours."
+    - "From 1 to 2 days: 4 points are worth USD 8,640 and cost USD 4,147. Extend."
+    - "From 2 to 4 days: 2 points are worth USD 4,320 and cost USD 8,294. Stop."
+    - "Six of six pieces: $1 - 0.97^6 = 16.7$ percent of the reads are slow."
+    - "Six of seven: $1 - 0.97^7 - 7 \\times 0.03 \\times 0.97^6 = 1.7$ percent."
+  answer: Keep prefixes for 2 days. The step to 4 days costs almost twice what it saves. One extra piece per read cuts the share of slow reads from 16.7 to 1.7 percent for 17 percent more read traffic.
+exercise:
+  prompt: |
+    A store has worked for a month with a lifetime of 4 days. On Tuesday the engine team ships a faster attention kernel. On Wednesday some long chats get answers with small errors, only when the chat began before Tuesday. Checksums are fine. The hit ratio is normal. Give a likely cause, a test and a recovery plan. Then say what your fix does to the prefill load, if the hit ratio is 80 percent and prefill runs at 45 percent use. Assume constant cost per new token.
+  hint: Which fields were in the first key of the chain, and what did the new kernel change?
+  solution: |
+    Test whether the new kernel reads the old values differently, for example another order of the heads or another scale. Compare a fresh prefill with a read of an old block for the same request. Check the format fields in the key. A checksum can detect a change in the stored bytes. It cannot check their meaning.
+
+    Isolate new writes with a new format version in the first key. For a rollback, read only verified old blocks. Treat blocks of unknown origin as misses. A timestamp alone may be unsafe during a gradual release.
+
+    A full change to an empty store sends all prompts to prefill. At a hit ratio of 80 percent the work grows 5 times, from 45 to 225 percent of the capacity. So do not switch the full fleet. Use the old engine with verified old blocks where possible. Limit admission if there are too few. Let a few servers fill the new store. Move traffic as their hit ratio rises.
+
+    Include a KV version in the first key. Test reads of blocks from the last release. If the logits differ by more than the known noise, the version must go up. For example, compare 1 in 5,000 hits with a fresh computation. A sample can miss a rare error, so test old blocks before release.
+questions:
+  - id: store-size
+    kind: number
+    prompt: A service computes 250,000 new tokens per second with 40,000 bytes of cache each. The code uses 10 data and 4 check pieces. Write each new token once. How many decimal PB of drives do 2 days of writes need?
+    answer: 2.42
+    unit: PB
+    tolerance: 0.01
+    check: 250000 * 40000 * 2 * 86400 * 14 / 10 / 1e15
+    difficulty: 2
+    why: "The flow is 10 GB/s, which is 1.73 PB in 2 days. The code multiplies it by 1.4. Counting only the data pieces misses this cost."
+  - id: slow-read
+    kind: number
+    prompt: A block is cut into 4 data pieces and has check pieces on other machines. Each piece is slow with a probability of 5 percent, independent of the others. You ask for 5 pieces and decode from the first 4. In what percent of the reads do you wait for a slow piece?
+    answer: 2.26
+    unit: percent
+    tolerance: 0.02
+    check: (1 - 0.95 ^ 5 - 5 * 0.05 * 0.95 ^ 4) * 100
+    difficulty: 2
+    why: "The read waits only when two or more of the 5 pieces are slow. With 4 of 4 pieces it waits in 18.5 percent of the reads."
+  - id: next-day
+    kind: number
+    prompt: One more day of lifetime costs USD 9,000 per month. Prompts bring 1,000,000 tokens per second. A node costs USD 25 per hour and prefills 50,000 tokens per second. How many points of hit ratio must the extra day bring to pay for itself? Use 720 hours per month.
+    answer: 2.5
+    unit: points
+    tolerance: 0.01
+    check: 9000 / (1000000 * 0.01 / 50000 * 25 * 720)
+    difficulty: 2
+    why: "One point is 10,000 tokens per second, 0.2 node or USD 3,600 per month. The day must bring $9{,}000 / 3{,}600 = 2.5$ points. Use all prompt tokens as the base, including hits."
+  - id: blind-log
+    kind: choice
+    prompt: A store retains blocks for 24 hours. It records intervals only on hits. Few hits occur after hour 23. You have space for a week of extra keys but no extra blocks. How can you estimate the benefit of a 48-hour lifetime?
+    choices:
+      - Extend the lifetime estimate from the last hour of hits
+      - Count all misses in the second day as potential hits
+      - Retain expired keys and record later matches
+      - Measure the time between hits on blocks still stored
+    answer: 2
+    difficulty: 3
+    why: "A deleted block counts as new when it comes back. Keep the keys of deleted blocks for longer than the data, and count the hits that they would have given. Counting every miss would also include first visits. The last hour of hits cannot reveal a daily return pattern."
+  - id: hole-in-prefix
+    kind: choice
+    prompt: The first 234 blocks of a 60,000-token prompt match the store. Each block has 256 tokens. The final 96 tokens need prefill. Block 90 does not arrive before the deadline. All others are on the GPU. Every other block passed the compatibility checks. The engine can fill gaps exactly. How can it minimize work on the full blocks?
+    choices:
+      - Use blocks 1 to 89 and compute everything after them
+      - Compute the tokens of block 90 and keep all the other blocks
+      - Wait for block 90, because its content is needed by all later blocks
+      - Leave out block 90, because one block of 234 hardly changes the attention
+    answer: 1
+    difficulty: 2
+    why: "The stored values of later blocks are already correct, because they were computed from the same tokens. Only the hole is missing. If you drop everything after block 89, you repeat 145 full blocks, or 37,120 tokens, instead of 256. The last 96 tokens need prefill in either case."
+  - id: extra-reads
+    kind: choice
+    prompt: The store asks for 10 pieces and decodes from the first 8. At noon these reads use 90 percent of the link. All pieces transfer in full. Queue delays at the link drive up p99 by a factor of 10. What do you change first?
+    choices:
+      - Ask for 11 pieces, so that more slow ones can be skipped
+      - Add a third check piece to new blocks
+      - Raise the deadline per block, so that fewer blocks are computed again
+      - Ask for only 8 pieces while the store is this busy
+    answer: 3
+    difficulty: 3
+    why: "The slow pieces now come from the load itself, and a fifth of the read traffic is extra. Without it the network falls to about 72 percent. More requested pieces add load at the worst time. A longer deadline moves the wait to the user."
+  - id: canary
+    kind: choice
+    prompt: Every block has a key, a length and a checksum, and all are compared on each read. All fields in the key are correct. Which fault can pass those checks and still change the result?
+    choices:
+      - A GPU produced wrong values before the checksum
+      - A partial write left a shorter block on the drive
+      - Two swapped pieces changed the rebuilt payload
+      - The index returned a block with another prefix key
+    answer: 0
+    difficulty: 2
+    why: "The checksum is computed over the wrong values, so it matches. A fresh computation can find this. A short write fails the length or the checksum, swapped pieces fail the checksum after the decode, and another prefix has another key."
+  - id: read-path
+    kind: order
+    prompt: In this serial design, placement uses the index result. The selected server reserves GPU space before it reads. Put the steps in order.
+    items:
+      - Build the chain of keys from the tokens
+      - Ask the index for the longest stored prefix
+      - Give the request a server and reserve GPU blocks
+      - Read the pieces and rebuild each block
+      - Compare key, length and checksum
+      - Prefill the missing tokens
+    difficulty: 2
+    why: "The hit length comes before the placement, because it sets the prefill work of the request. The check needs the rebuilt block and must come before the GPU uses it."
+cards:
+  - id: size-formula
+    kind: cloze
+    front: "Size with fixed expiry after writes and no refresh = {{new tokens per second × bytes per token × lifetime}} × {{n / k}} of the erasure code."
+  - id: lifetime-rule
+    kind: basic
+    front: "When does one more day of lifetime pay?"
+    back: "When the added points of hit ratio save more prefill cost than the drives for one more day of writes cost. Decide per traffic class."
+  - id: ghost-keys
+    kind: basic
+    front: "How do you measure hits beyond the present lifetime?"
+    back: "Keep the keys of deleted blocks for longer than the data and count the requests that would have matched them."
+  - id: first-k
+    kind: basic
+    front: "How does an erasure code cut the read tail?"
+    back: "Ask for more than $k$ pieces and decode from the first $k$ that arrive. With independent delays of 2 percent per piece, 8 of 8 is slow in 15 percent of the reads and 8 of 9 in 1.3 percent."
+  - id: fill-hole
+    kind: basic
+    front: "One block in the middle of a stored prefix is late. What do you do?"
+    back: "Fill the gap if the engine supports it and later blocks match the same prefix and state. Otherwise restart from the gap."
+  - id: root-key
+    kind: basic
+    front: "What belongs in the first key of the hash chain?"
+    back: "Weights, tokenizer, number format, block layout, positions, adapter, tenant salt and an engine version that rises when KV values change."
+  - id: store-loss
+    kind: cloze
+    front: "When a store with a token hit ratio of $h$ fails, the number of uncached tokens grows by a factor of {{$1/(1-h)$}}. At 80 percent that is {{5}}."
+interview:
+  - id: design-prefix-store
+    level: staff
+    prompt: Design a store that keeps KV prefixes for days for a fleet of 200 prefill nodes.
+    strong:
+      - Starts from new tokens per second and bytes per token, and gets the flow, the size and the price.
+      - Separates the index from the data and chooses the block size from both.
+      - Replays expiry and refresh per class. Prices reads against recomputation. Counts reuse beyond the current lifetime.
+      - Treats the tail of many parallel reads with extra pieces, deadlines and recompute of holes.
+      - Checks tenant access, deletion, data integrity and format changes. Budgets for a full loss of the store.
+    weak:
+      - Picks a lifetime with no data.
+      - Assumes that a checksum makes a block safe to use.
+    followUps:
+      - The next model has a cache that is 8 times larger per token. What do you change first?
+      - A customer asks you to delete one conversation now. How do you do it?

@@ -1,0 +1,293 @@
+id: batch-invariant-inference
+track: inference
+title: Batch-invariant inference
+minutes: 19
+depth: frontier
+summary: Find where neighbors in a batch change the logits of a request, fix the order of every sum, key the random draws and decide if the price is worth it.
+requires: [floating-point-math, inference-for-rl]
+outcomes:
+  - Name each place where the batch enters the result of one request.
+  - Convert a rate of token flips into the share of answers that change, and into cost.
+  - Test invariance under changes of batch and decide where to pay its cost.
+sections:
+  - title: Repeatability across batches
+    text: |
+      A kernel can give the same bits on every run with the same input. Adding another request changes the input shape. The result for an unchanged row can then differ.
+
+      A result is batch-invariant if the logits of a request do not depend on what else runs. Test the following operations.
+
+      - Matrix products. The library picks a kernel and a tile size from the number of rows. One row alone and one row among 500 can add their 4,096 products in another order.
+      - Attention. A kernel can compute separate partial softmax results for cached and new positions. The border depends on the hit length and on the chunk size, and both depend on load.
+      - Reductions over GPUs. In a ring, the order in which the ranks are added can depend on the place of a number in the buffer. The place of a token depends on the batch.
+      - Scales. If an activation scale is computed over the whole batch, a neighbor with a large value changes the rounding of every other request. This can change much more than the last digit.
+
+      Check normalization reductions too. Even with a fixed router score per token, a limit on expert capacity can make routing depend on other requests.
+
+      The code adds the same 4,096 products in fp32 with three tile sizes. The sums agree in five decimals and differ in the next one.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def numbers(count, state):
+            out = []
+            for _ in range(count):
+                state = state * 48_271 % 2_147_483_647
+                out.append(state / 2_147_483_647 - 0.5)
+            return np.array(out, dtype=np.float32)
+
+        # the terms of one entry of a matrix product, in fp32
+        terms = numbers(4096, 1) * numbers(4096, 99_991)
+
+        def total(tile):
+            """Sum the tiles side by side, then add the tile sums."""
+            parts = np.zeros(len(terms) // tile, dtype=np.float32)
+            for step in terms.reshape(-1, tile).T:
+                parts += step
+            result = np.float32(0)
+            for part in parts:
+                result += part
+            return result
+
+        for tile in (4096, 256, 64):
+            print(tile, f"{float(total(tile)):.7f}")
+      output: |
+        4096 0.1202039
+        256 0.1202013
+        64 0.1202005
+  - title: From the last digit to another answer
+    text: |
+      At greedy decoding a small change can reverse a near tie. Once the first token differs, the later inputs can differ too. If the chance of a first flip is $f$ at each position given a matching prefix, the share of answers of $N$ tokens that change is
+
+      $$1 - (1 - f)^N$$
+
+      At $f = 1/20{,}000$, 200-token answers change 1 percent of the time and 3,000-token answers change 14 percent of the time. Longer reasoning makes the effect visible even though the noise per token stays the same.
+
+      Measure $f$ on your server. Run 200 prompts at greedy decoding alone and again in a full batch, and find the first different token of each pair. Divide the number of pairs that differ by the total positions compared. Count through the first difference, including that position. Count every position in a pair that agrees.
+
+      For sampling, hold the uniform draw fixed in each pair. In inverse sampling, compare the uniform draw with the boundaries of the cumulative distribution. A shift of one internal border by $10^{-5}$ changes the drawn token once in about 100,000 draws.
+
+      A token change alone does not measure quality loss. Check task results separately from repeatability.
+  - title: Fix the order of every sum
+    text: |
+      In each kernel, the result for a token may depend only on data from its own request.
+
+      One option for matrix products is to fix the tile shape and the reduction over the inner dimension. Pad the last tile. A faster path for 1 row is safe only if it gives the same bits as the path for 1,000 rows.
+
+      Compute attention in blocks that are aligned to the absolute position, for example 0 to 255, 256 to 511 and so on. A key is then always in the same block, whether it came from the cache or from this chunk. Fix the order of the softmax reductions within and across blocks. Masked positions must have zero weight.
+
+      Reductions over GPUs add the ranks in one fixed order for each element. One way is to gather all parts and add them locally. Scales are computed per token or per block of one token, never over the batch.
+
+      Fixed reductions can rule out fast kernels. Benchmark matched prompts and loads on the same build. For example, a fall from 1,000 to 700 tokens/s costs 30 percent of throughput. The same output then takes about 43 percent more time. Test prefill and decode separately.
+
+      Limit any guarantee to the paths you support on one build, one GPU type, one tensor split and one number format. A change of any of these can change the bits again.
+  - title: Random draws with a key
+    text: |
+      To reproduce a sampled answer, the sampler needs the same random numbers. An engine with a single random stream assigns numbers in batch order, so another request can take the number your request would have received.
+
+      Give each draw a key in place of a stream. A counter-based generator turns a key into a number without any state. The key holds the seed of the request, the position of the token and the purpose of the draw. The same request then gets the same numbers after a preemption, on another server and in any batch. For multiple draws at a position, include the draw index. With speculation, separate the accept test and replacement draw. A different proposal path can use different draws and still give the correct distribution.
+
+      Do not add seed and position to make one key. Seed 5 at position 7 and seed 6 at position 6 then share a number. If you draw 8 answers with the seeds 1 to 8, each answer uses the numbers of its neighbor, shifted by one token. The draws are then correlated. Hash the fields, or put them into separate words of the counter.
+
+      In a training loop, add the number of the training step to the key. To get fresh draws on repeated visits, include the sample number as well.
+    code:
+      lang: python
+      text: |
+        from hashlib import sha256
+
+        def uniform(seed, position, purpose="token"):
+            """A number from 0 to 1 that depends on the key and on nothing else."""
+            key = f"{seed}|{position}|{purpose}".encode()
+            bits = int.from_bytes(sha256(key).digest()[:8], "big")
+            return (bits >> 11) / 2**53
+
+        print([round(uniform(5, t), 3) for t in range(6, 9)])
+        print([round(uniform(6, t), 3) for t in range(6, 9)])
+        print("sum as a key:", 5 + 7 == 6 + 6)
+      output: |
+        [0.081, 0.817, 0.658]
+        [0.827, 0.027, 0.487]
+        sum as a key: True
+  - title: What reinforcement learning gets from it
+    text: |
+      A policy-gradient trainer may compare its log-probability of a token with the log-probability from the sampler. If both evaluate the same distribution before an update, the ratio should be 1 in exact arithmetic. Equal logits alone do not suffice. Match the temperature, penalties, masks, truncation, normalization and selected token position.
+
+      Invariance within each engine does not guarantee agreement between engines. One may compute a full sequence in one pass while the other uses a cache. Compare both on the same token IDs. Check attention block boundaries, matrix products, precision and the reduction in log-softmax.
+
+      Count the price. Say sampling takes 60 percent of the GPU time of a run, and the mode lowers its throughput by 30 percent. Sampling then takes $0.6 / 0.7 = 0.86$, so the run needs 26 percent more GPU time before you change the trainer. Measure training overhead separately.
+
+      Compare three options.
+
+      - Keep normal kernels and log both probabilities. Check the tails and clipping rate. A mean near zero can hide large errors of opposite signs.
+      - Match both paths when exact replay is a requirement. Test equality before you rely on it.
+      - Rerun a sample, for example 2 percent, on a separate group. Hold the input tokens fixed and change the batch. Include the cost of duplicate runs.
+
+      Measure the effect on the training objective and on validation tasks separately.
+  - title: Test the guarantee
+    text: |
+      For example, take 500 prompts with lengths from 10 to 50,000 tokens. Fix the continuation IDs. Compare all logit bits at each position with a run alone. Test batch changes first. Treat changes of cache, scheduling and speculation as extra guarantees to test separately.
+
+      1. In a full batch with random neighbors.
+      2. With a prefix hit of random length.
+      3. With another token budget per step.
+      4. After a forced preemption.
+      5. With speculation on, comparing target logits at the same positions.
+      6. With a neighbor that has extreme activations.
+
+      When a comparison fails, find the first layer that differs. Hash the hidden state after each layer for both runs. Compare intermediate outputs inside the first layer that differs. Check sampled text separately with the same draw keys and sampling path.
+
+      Then run the test again at each release and each driver update. A new kernel for single rows can break the property without a visible change in mean quality.
+
+      Determinism does not make a small test set larger. If a model solves 61 of 100 tasks and the run gives the same 61 each time, the binomial standard error for independent tasks is still about 5 percentage points. Repeatability removes the noise between two runs. It does not remove the luck in the choice of tasks.
+worked:
+  problem: |
+    A team compares two prompts for an agent at greedy decoding on 400 tasks. Every answer has 2,500 tokens. In a test, the same prompt ran twice in different batches: 48 of 400 answers differed, and the pairs that differed had their first difference at position 1,250 on average, counting from 1. Assume a constant conditional flip rate. Estimate the flip rate per token and the share of changed answers for a product with 10,000 tokens. The invariant mode costs 35 percent of the throughput. The nightly evaluation needs 60 GPU hours, and the product 9,000 GPU hours per day. Only the nightly evaluation requires repeatability. Where do you use the mode?
+  steps:
+    - "Positions tested through the first difference: 48 pairs with 1,250 and 352 pairs with the full 2,500. The sum is $60{,}000 + 880{,}000 = 940{,}000$ tokens."
+    - "Flip rate: $48 / 940{,}000 = 5.1 \\times 10^{-5}$, or 1 in 19,600 tokens."
+    - "For 10,000 tokens: $1 - (1 - 5.1 \\times 10^{-5})^{10{,}000} \\approx 1 - e^{-0.51} \\approx 0.40$. About 40 percent of the answers change between two runs."
+    - "Evaluation: $60 / 0.65 = 92$ GPU hours, so 32 more per night."
+    - "Product: $9{,}000 / 0.65 = 13{,}850$ GPU hours, so 4,850 more per day."
+  answer: Test the invariant mode for nightly evaluation. It costs about 32 extra GPU hours. Verify that the 12 percent disagreement disappears. Keep the current mode for the product unless repeatability is worth about 4,850 extra GPU hours per day.
+exercise:
+  prompt: |
+    An RL team turns on invariant kernels in the sampler and in the trainer. The log-probabilities agree to the last bit in 99.2 percent of the answers. In the other 0.8 percent they differ from some position on, by about $10^{-6}$ at first. These answers are not longer than the others. All of them were preempted once during sampling and computed again. The attention kernel sums keys in blocks of 256. Find the likely cause, a test that proves it and a fix.
+  hint: After a preemption, the prompt and the output so far run as one long prefill. What differs from the first pass?
+  solution: |
+    After a preemption the engine computes the prompt and the tokens written so far in chunks. The chunk borders are new. If the attention kernel aligns its blocks to the start of the chunk, and not to the absolute position, the same keys land in other blocks. The sum has another order, and the last digits differ.
+
+    A second suspect is the matrix kernel. In the first pass each output token was one row in a decode step. In the second pass 2,000 rows run together. If a fast path for one row still exists, the results differ. Look for the first difference inside attention or in the projection that supplies it.
+
+    Test: take one answer, compute it once token by token and once as a prefill with chunks of 100, 256 and 1,000 tokens. Hash the hidden state after each layer. If chunks of 256 agree and chunks of 100 do not, force absolute alignment and repeat with the same matrix kernels. Check the attention output directly. If the first projection already differs, it is the matrix kernel.
+
+    Fix: align the blocks to absolute positions, so that a chunk may begin inside a block. The kernel must then read the first keys of that block from the cache and sum them together with the new ones. Add the preemption case to the release test. Keep the original sampling probabilities. Replacing them with trainer values hides the mismatch. Dropping preempted samples can bias the training data.
+questions:
+  - id: changed-answers
+    kind: number
+    prompt: At each position with a matching prefix, the probability of a flip is 1 in 10,000 when the batch changes. What percent of the answers with 4,000 tokens differ between two runs at greedy decoding?
+    answer: 33
+    unit: percent
+    tolerance: 0.02
+    check: (1 - (1 - 1 / 10000) ^ 4000) * 100
+    difficulty: 2
+    why: "The chance of no flip is about $0.9999^{4{,}000} = 0.67$. Adding 4,000 times the single-position rate gives 40 percent and ignores that only pairs still in agreement can have a first flip."
+  - id: rl-price
+    kind: number
+    prompt: Sampling takes half of the GPU time of a training run. Invariant kernels lower the sampling throughput by 40 percent and leave the trainer as it is. By how many percent does the GPU time of the run rise?
+    answer: 33.3
+    unit: percent
+    tolerance: 0.01
+    check: (0.5 / (1 - 0.4) + 0.5 - 1) * 100
+    difficulty: 2
+    why: "Sampling takes $0.5 / 0.6 = 0.833$ of the old total. With the trainer the run needs 1.333 times the time. A fall of 40 percent in throughput is a rise of 67 percent in time."
+  - id: neighbor-scale
+    kind: choice
+    prompt: With activation quantization on, one request gets clearly worse answers only when a certain customer's traffic is in the same batch. With the same batch shape and no shared KV, the error grows with the other request's largest activation. What do you check first?
+    choices:
+      - Whether both requests share a prefix block that the customer wrote first
+      - Whether the activation scale is computed over the whole batch
+      - Whether the matrix kernel changes its tile size with the batch
+      - Whether the seeds of the two requests are equal
+    answer: 1
+    difficulty: 2
+    why: A large value can widen a shared scale and reduce precision for other rows. With a fixed batch shape, a change of tile size is less likely to explain the dependence on activation size.
+  - id: hit-changes-bits
+    kind: choice
+    prompt: A dense model uses fixed matrix reductions. During replay of fixed tokens, a prefix hit changes the first attention output. The query, key and value tensors match bit for bit. What do you check next?
+    choices:
+      - The stored keys were rounded to 8 bits when they entered the cache of the engine
+      - The router of the mixture layers sees fewer tokens after a hit
+      - The random stream starts at another position after a hit
+      - Attention sums the cached keys and the new keys in separate parts
+    answer: 3
+    difficulty: 2
+    why: A change in the split between cached and new positions can change the order of the softmax reduction. Matching key and value bits rule out a difference from cache rounding.
+  - id: additive-seed
+    kind: choice
+    prompt: A service draws 16 answers per task with the seeds 100 to 115. The key of each draw is the seed plus the token position. What is the fault?
+    choices:
+      - Neighboring answers use the same random numbers, shifted by one position
+      - The numbers repeat after 16 tokens in each answer
+      - All 16 answers are equal, because the keys overlap
+      - The draws depend on the order in which the engine puts the 16 answers into its batch
+    answer: 0
+    difficulty: 2
+    why: "Seed 101 at position $t$ has the key of seed 100 at position $t+1$. This links draws across samples. It does not force identical text, because a shared draw can meet a different distribution."
+  - id: still-differs
+    kind: choice
+    prompt: The trainer and sampler use the same weights. A replay gives identical raw logits on matching tokens. The mean gap in log-probabilities is 0.03 nats, with larger gaps on unlikely tokens. Which check best isolates the cause?
+    choices:
+      - Repeat the matrix products with fixed tile sizes
+      - Reduce the sampler batch until all rows use one tile
+      - Use more prompts to average out errors in the logits
+      - Compare the two paths from logits to log-probabilities
+    answer: 3
+    difficulty: 3
+    why: The raw logits already agree. Check the temperature, filters, normalization and index of the logged token. Changing matrix tiles cannot explain a difference that starts after the logits.
+  - id: break-the-bits
+    kind: multi
+    prompt: An engine guarantees identical logits across supported batch sizes, orders and prefix hits for one build, GPU type and tensor split. Which changes fall outside the guarantee?
+    choices:
+      - The model moves from 4 to 8 GPUs with a tensor split
+      - Batch size doubles within the supported range
+      - Half of the replicas get a newer GPU type
+      - The hit ratio of the prefix cache rises
+      - The kernels are compiled with a new version of the compiler
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: "The guarantee covers one build, one GPU type and one split. A new split changes the partial sums, and new hardware or a new compiler can change the order inside a kernel. Batch size and prefix hits are exactly what the test covers."
+  - id: where-to-pay
+    kind: choice
+    prompt: The invariant mode reduces throughput by 40 percent. A bank selects 0.1 percent of requests before service and needs exact replay. All selected runs can use the same build and hardware. The chat product needs no replay. An RL run meets its error limits. Capacity is short. Where do you enable the mode?
+    choices:
+      - All chat traffic, then the selected requests at replay
+      - The selected requests at first use and during replay
+      - The training run and the selected replays only
+      - All bank traffic at replay time only
+    answer: 1
+    difficulty: 3
+    why: Only the audit needs equal bits. Replay alone cannot fix the original run. Pin the build and sampling path for both runs. The RL run already meets its error limits.
+cards:
+  - id: invariance-definition
+    kind: basic
+    front: "What does batch-invariant mean?"
+    back: "On a fixed execution path, the logits do not depend on batch size, order or neighbors. Test cache hits and chunk boundaries separately."
+  - id: four-doors
+    kind: basic
+    front: "Through which operations do neighbors change your logits?"
+    back: "Matrix products with a tile size chosen by batch, attention sums cut at the cache border, reductions over GPUs, and activation scales over the batch."
+  - id: flip-share
+    kind: cloze
+    front: "With a constant chance $f$ of a flip given a matching prefix, the share of answers of $N$ tokens that change is {{$1 - (1-f)^N$}}."
+  - id: aligned-blocks
+    kind: cloze
+    front: "Batch-invariant attention sums keys in blocks aligned to {{the absolute position}}, so cached and new keys always fall in the same block."
+  - id: draw-key
+    kind: basic
+    front: "What is a safe key for a random draw in an inference engine?"
+    back: "A hash of request seed, token position and purpose of the draw. Never the sum of seed and position."
+  - id: zero-noise-gain
+    kind: basic
+    front: "What does RL gain from equal bits in sampler and trainer?"
+    back: "For identical policy and sampling distributions, the initial ratio should be 1. A difference calls for a check of the execution and sampling paths."
+  - id: bisect-layers
+    kind: basic
+    front: "Two runs differ in the last digits of the logits. How do you find the cause?"
+    back: "Hash the hidden state after each layer in both runs. The first layer with another hash holds the operation."
+interview:
+  - id: same-prompt-two-answers
+    level: staff
+    prompt: A customer sends the same prompt twice at temperature 0 and gets two answers. They want a guarantee. What do you tell them, and what would you build?
+    strong:
+      - Explains that the batch changes the order of sums and that near ties flip.
+      - Estimates the share of changed answers from the flip rate and the length.
+      - Checks reductions, attention and scales. Distinguishes a greedy tie rule from the draw keys needed for sampling.
+      - States the borders of the guarantee and the price in throughput.
+      - Clarifies whether the customer needs identical text or identical logits. Tests at the required scope and load.
+    weak:
+      - Says that a fixed seed solves it.
+      - Promises equal answers across hardware and versions.
+    followUps:
+      - Which paths can you support and how do you test them?
+      - The customer accepts equal text and does not need equal logits. Does this make it cheaper?

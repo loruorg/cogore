@@ -1,0 +1,84 @@
+{
+  "title": "Google Docs: collaboration",
+  "brief": "Autosave 45,000 edits/s on sharded stores, merge edits from two data centers, throttle cursors under a bandwidth cap, absorb an offline reconnect wave, and serve one viral document.",
+  "focus": "Real-time collaboration",
+  "burnIn": "The second sync server restarts for 12 s while reads of the viral document rise x1.5. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Autosave at scale",
+      "brief": "800,000 editors autosave: 45,000 saves/s of 1 KB. Two sync servers sit behind the balancer. One restarts at 0:30 for 10 s. Keep p99 under 120 ms and errors under 1 percent, and lose no save. Budget: 270 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk operations of the store, then at the CPU of the sync server that stays up.",
+        "A store node does 50,000 disk operations/s, 2 per write: 25,000 writes/s. A save costs a sync server 0.3 ms of CPU.",
+        "Add 2 store nodes beside docs and send saves to all three. Give each sync server 18 vCPU."
+      ],
+      "explanation": "One store node takes about 25,000 writes/s, so a single node refuses 44 percent of 45,000 saves/s. Two nodes take 22,500 each, three leave room. A sync server spends 0.3 ms per save, 13.5 vCPU for all of them. When one restarts, the other carries every save: 10 vCPU fail 4 percent, 14 vCPU pass. The balancer finds the dead server in 0.4 s.",
+      "concept_card": "Write capacity is disk operations, not CPU. A store node with 50,000 disk operations/s takes 25,000 writes/s, so 45,000 saves/s need at least 2 nodes. Size each sync server for the failure: if one of two restarts, the other carries all 45,000 saves/s, about 14 vCPU.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Merge live edits",
+      "brief": "Every document has copies in two data centers. At 0:20 the link between them is cut for 20 s, and both sides keep taking edits. Accept edits on both sides, lose none, and keep the earlier targets. Budget: 310 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the lost writes and the split-brain writes when the link returns.",
+        "Last-write-wins drops one side's edits. A write quorum or synchronous copies refuse edits and raise errors.",
+        "Give each store node 2 replicas and a vector clock, so both versions of a document are kept."
+      ],
+      "explanation": "While the link is cut, each side takes edits. With last-write-wins, 148,500 edits of the older side vanish when the link returns. A write quorum of 2 or synchronous copies refuse edits instead: 12 percent errors and no edit accepted on the far side. A vector clock keeps both versions, so the app merges them. Without replicas there is no second side to take edits.",
+      "concept_card": "Concurrent edits are not errors. Last-write-wins lost 148,500 edits in a 20 s split. A vector clock lost none and kept both versions for a merge. Refusing edits during a split costs 12 percent errors. Keep both sides writing and merge later.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Presence under a cap",
+      "brief": "Each cursor move goes to 10 collaborators: 30,000 updates/s become 300,000 messages/s of 200 bytes. The link to the viewers carries 300 Mbps. Cursors may be dropped: errors under 90 percent, p99 under 200 ms. Earlier targets stay. Budget: 400 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the load on the link to the viewers when the cursors flow.",
+        "The link holds about 240 Mbps of presence. A limiter drops cursor updates and keeps the newest. A cursor is stale in a second.",
+        "Put a limiter before the presence server: 20,000 to 40,000 updates/s in total, split over the traffic classes."
+      ],
+      "explanation": "300,000 messages/s of 200 bytes are 480 Mbps, more than the 300 Mbps link: p99 climbs to 242 ms. A limiter before the presence server caps cursor updates. A limit of 30,000/s over 2 classes lets 15,000 cursor updates/s through, 240 Mbps. About 40 percent of the cursor updates are dropped, and nobody sees the gap. A limit of 60,000/s still saturates the link.",
+      "concept_card": "Presence is lossy by design. 30,000 cursor updates/s fanned out to 10 viewers are 480 Mbps, over a 300 Mbps link. A limit that passes 15,000 updates/s fits in 240 Mbps and drops 40 percent of the cursors. Drop updates at the source, before the fan-out multiplies them by 10.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Offline reconnect wave",
+      "brief": "At 0:45 phones that were offline reconnect: their edits arrive at 80,000/s for 4 s on top of 1,000/s. No edit may be lost, even across the sync restart. Offline lag under 30 s, errors under 1 percent. Earlier targets stay. Budget: 465 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the save p99 and at the lost writes when the phones reconnect.",
+        "A queue holds the wave and releases it at the speed of the servers. Its RAM holds the backlog: 64 KB per waiting message.",
+        "Put a durable outbox queue before the balancer: about 20 consumers of 10, 16 GB of RAM, 20 tries."
+      ],
+      "explanation": "The wave is 324,000 edits in 4 s, and the sync servers have about 60,000/s spare: without a queue the save p99 passes 160 ms. A queue holds the extra edits and releases them in 14 s. Its RAM must hold them: with 4 GB, 3 percent of the edits fail. Five tries last 1.5 s, so a 10 s restart loses 8,600 edits, and 20 tries survive it.",
+      "concept_card": "A durable outbox turns a wave into delay. 324,000 edits in 4 s against 60,000/s of spare capacity wait 14 s in a queue. The queue needs RAM for the backlog, 64 KB per message, and enough tries to outlast a 10 s restart: 5 tries lose 8,600 edits, 20 lose none.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "One viral document",
+      "brief": "A shared doc goes viral: 18,000 reads/s of its 60 KB snapshot, all on one key. Keep view p99 under 80 ms and errors under 1 percent. Earlier targets stay. Budget: 520 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the disk throughput of the store that holds the document: all reads ask for one key.",
+        "18,000 reads/s of 60 KB are 1.1 GB/s, more than the store disk. A cache answers repeats, and a viewer can see a copy that is 2 s old.",
+        "Put a cache between the readers and docs with a TTL of 2 s and a 10 Gbps NIC. Use 2 replicas."
+      ],
+      "explanation": "18,000 reads/s of 60 KB are 1.1 GB/s. That is more than the disk of docs, so saves fail and 10 percent of the views fail as well. A cache with a 2 s TTL asks the store about once every 2 s and answers the rest from memory: view p99 24 ms. The cache NIC matters: a 1 Gbps NIC fails 89 percent of the views. A 2 s old copy is fine for viewers.",
+      "concept_card": "One hot key is a cache job. 18,000 reads/s of a 60 KB document are 1.1 GB/s, more than the store disk. A cache with a 2 s TTL sends the store about 1 read per 2 s. Viewers see a copy at most 2 s old, and the editors keep the store for their saves.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

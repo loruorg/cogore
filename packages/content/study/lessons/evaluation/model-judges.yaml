@@ -1,0 +1,247 @@
+id: model-judges
+track: evaluation
+title: Model judges
+minutes: 19
+depth: advanced
+summary: Write a judge with a checkable rubric, measure its biases, calibrate it on human labels and budget its cost.
+requires: [score-free-form-answers, sample-size-and-power]
+outcomes:
+  - Write a judge prompt that asks for observable facts in place of an overall grade.
+  - Measure position, length and self preference, and remove what you can.
+  - Combine many judge scores with few human labels into one honest estimate.
+sections:
+  - title: Ask for facts, not for a grade
+    text: |
+      A model judge reads a task and an answer and returns a verdict. It fits outputs that code cannot check: summaries, explanations, tone, a match with a reference in other words.
+
+      The usual first prompt, "rate the answer from 1 to 10", can give grades that bunch at 7 and 8 and move with the wording. Ask for yes or no on facts that two people would answer in the same way:
+
+      - Does the answer name the cause that the reference names?
+      - Does it state a number that is not in the source?
+      - Does it follow the length limit?
+
+      Then compute the grade with code from the answers. You get a reason for each lost point, and you can repair one question without a change to the others.
+
+      Give the judge the reference answer or the source when one exists. Without a reference the judge may miss errors. A 60 percent solve rate does not tell you how well it can verify an answer. Test verification separately.
+
+      Ask for a short reason before the verdict, and parse one fixed field. Allow "cannot decide", and count it. Fix the model version, the prompt and the sampling settings, and store all three with each score.
+  - title: Four biases and their tests
+    text: |
+      | Bias | Test | Repair |
+      |---|---|---|
+      | Position: prefers the first or second answer | swap the order | judge both orders, count a flip as a tie |
+      | Length: prefers longer answers | compare the win rate with the length difference | rubric on facts, or length as a covariate |
+      | Self: prefers text of its own family | compare with judges of other families and with people | a judge from another family |
+      | Format: prefers lists, headings and a sure tone | remove the format and judge again | strip the format, or make it a separate question |
+
+      The size differs a lot between judges and tasks. For example, if the winner changes on 50 of 200 pairs, the flip rate is 25 percent. Repeat the original order too. Random variation can change a verdict even when the order stays fixed. Count which slot wins in both orders to measure direction.
+
+      Position example: over 1,000 pairs judged in both orders, the first answer wins 58 percent. With random order this adds noise. With the baseline always first it adds 8 points to the baseline, which is enough to reverse a decision.
+
+      A judge can also have blind spots that the swap test misses, such as a wrong claim in a sure tone. Plant them: take 50 good answers, add one factual error to each, and count how many the judge finds.
+  - title: Agreement with people
+    text: |
+      Label a sample by people and compare. Raw agreement misleads when most answers pass. If the judge and the person each pass 80 percent, they agree by chance on $0.8 \cdot 0.8 + 0.2 \cdot 0.2 = 68$ percent. Cohen's kappa removes this:
+
+      $$\kappa = \frac{p_o - p_e}{1 - p_e}$$
+
+      With an observed agreement of 85 percent, $\kappa = 0.17/0.32 = 0.53$. The "85 percent" on the slide amounts to moderate agreement after you account for chance.
+
+      Compare two experts as a reference. If their kappa is 0.60 and a judge reaches 0.58, check which errors each makes. Similar agreement can hide different risks. Human agreement sets no strict limit.
+
+      Agreement on items is not the whole aim. You want the right order of systems. A judge with random errors ranks well with enough items. A judge with a bias to one style ranks badly with any number of items. So check the judge on pairs of systems for which people gave a clear result, and look at false passes and false fails for each system.
+  - title: Few labels, many scores
+    text: |
+      A judge scores 5,000 outputs for little money, and both the judge and people label an independent sample of 300 from the same population. Use both. Take the mean judge score on the first sample, then correct it by the mean error on the labeled ones:
+
+      $$\hat\theta = \frac{1}{N}\sum_{i=1}^{N} j_i + \frac{1}{n}\sum_{i=1}^{n} (h_i - j_i)$$
+
+      The result has no bias, however bad the judge is, if both samples are random and the judge is fixed. For independent samples its variance is $\text{var}(j)/N + \text{var}(h-j)/n$.
+
+      Say the judge passes 74 percent of 5,000. On the 300 labeled ones the judge passes 75 percent and people 69 percent. The estimate is $74 - 6 = 68$ percent. If they differ on 14 percent of the items, the standard error is 2.2 points. With human labels only it is 2.7 points. The judge saved a third of the labels, not 95 percent.
+
+      In this example the judge agrees with people 86 percent of the time. The less often they disagree, the more labels you save. With pass rates of 70 and 69 percent on the small sample and 3 percent disagreement the standard error is 1.2 points, as good as 1,500 labels.
+
+      When you compare two systems with the same judge, part of its error cancels. That part does not cancel when the systems differ in style, and this is the usual case after a post-training change.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        def corrected(judge_all, judge_small, human, differ, big, small):
+            shift = human - judge_small
+            estimate = judge_all + shift
+            var = judge_all * (1 - judge_all) / big + (differ - shift**2) / small
+            alone = sqrt(human * (1 - human) / small)
+            return [round(100 * v, 1) for v in (estimate, sqrt(var), alone)]
+
+        print(corrected(0.74, 0.75, 0.69, 0.14, 5000, 300))
+        print(corrected(0.74, 0.70, 0.69, 0.03, 5000, 300))
+      output: |
+        [68.0, 2.2, 2.7]
+        [73.0, 1.2, 2.7]
+  - title: Cost, panels and drift
+    text: |
+      Cost per verdict is tokens times price. With 3,000 input tokens at USD 3 per million and 300 output tokens at USD 15, one verdict costs USD 0.0135. For 5,000 outputs in both orders that is USD 135. A person at USD 40 per hour and 4 minutes per item costs USD 2.67 per label, about 200 times the cost of one verdict.
+
+      A panel of $k$ judges with error correlation $\rho$ lowers the noise variance only to $\rho + (1-\rho)/k$. At $\rho = 0.6$ three judges give 0.73, and ten give 0.64. Compare error correlations before you choose the panel. A panel does nothing against a bias that all share, such as length.
+
+      Use a cascade: code checks first, then a small judge, then a strong judge for the cases where the small one is unsure, then a person for a random sample and for disputes.
+
+      A judge drifts when its provider updates the model, or when your systems move to a style it never saw. Keep 200 items with human labels as an anchor set and score them again with each change of judge, prompt or system family. If the pass rate on the anchor moves by more than 2 standard errors, stop the comparison with old scores.
+
+      Never let the judge of your release also be the reward in training. As the model learns the judge's blind spots, its score rises and stops measuring quality. Keep a separate judge, and check it with people more often after each training round.
+worked:
+  problem: |
+    A judge compares a new model with the old one on 1,000 prompts. The new model is always shown second. The judge prefers the new model on 47 percent and the old one on 53 percent. A swap test on 400 randomly selected prompts from the 1,000 shows that the first answer wins 58 percent over both orders. Did the new model lose? Assume that position shifts every win rate by the same amount.
+  steps:
+    - "Over both orders, a fair judge would give the first slot 50 percent. The first slot gets 58 percent, so its advantage is 8 points."
+    - "Assume the position effect is the same on the full set. The old model was always first. Its adjusted rate is $53 - 8 = 45$ percent."
+    - "The new model has an adjusted rate of 55 percent."
+    - "The standard error of the win rate on 1,000 prompts is 1.6 points. The 800 swap verdicts come from only 400 prompts. They also share results with the original sample."
+    - "The totals do not give the paired error. Resample prompts within the swapped and unswapped groups. Keep both verdicts together and recompute the correction each time."
+  answer: The corrected estimate favors the new model at 55 percent. The totals alone cannot establish a win. Reverse the remaining 600 pairs and compute an interval over the 1,000 prompt averages.
+exercise:
+  prompt: |
+    You must evaluate summaries of medical visits. A judge passes 91 percent. Two doctors read the same 200 summaries that the judge scored. They pass 78 percent, agree with each other on 90 percent, and agree with the judge on 80 percent. Most of the judge's misses are left-out allergies. Give kappa for both pairs (assume pass rates of 78 percent for each doctor), and redesign the judge.
+  hint: What does a judge need in order to see something that is not in the summary?
+  solution: |
+    Two doctors: chance agreement is $0.78^2 + 0.22^2 = 0.657$. Kappa is $(0.90-0.657)/0.343 = 0.71$.
+
+    Judge and doctor: chance agreement is $0.91 \cdot 0.78 + 0.09 \cdot 0.22 = 0.730$. Kappa is $(0.80 - 0.730)/0.270 = 0.26$. The judge agrees much less with a doctor than the doctors agree with each other. The 80 percent sound good and are almost chance.
+
+    The misses are omissions. A judge that reads a summary for quality sees fluent text. It cannot notice what is absent. Turn the task around. First extract the facts that must appear from the transcript: allergies, drugs with dose, diagnosis, next steps. Doctors check this list for 100 visits. Then ask for each fact: "Is it in the summary, yes or no, quote the line". Code computes the result, and one missing allergy is a fail whatever the rest says.
+
+    Add the opposite check: each claim in the summary must have a line in the transcript.
+
+    Test the new judge with planted errors: remove one allergy from 50 good summaries. For example, require at least 48 detections and kappa near 0.7 before a larger audit. Check false alarms too. These counts alone cannot establish safety. Doctors go on reading 50 random summaries per week.
+questions:
+  - id: kappa-value
+    kind: number
+    prompt: A judge and a person agree on 88 percent of the items. The judge passes 90 percent and the person 80 percent. What is Cohen's kappa?
+    answer: 0.538
+    tolerance: 0.01
+    check: (0.88 - (0.9 * 0.8 + 0.1 * 0.2)) / (1 - (0.9 * 0.8 + 0.1 * 0.2))
+    difficulty: 2
+    why: Chance agreement is 0.72 + 0.02 = 0.74. Kappa is 0.14/0.26 = 0.54. A judge that always says pass would agree on 80 percent with a kappa of 0.
+  - id: corrected-mean
+    kind: number
+    prompt: A judge passes 82 percent of 4,000 outputs. On 200 random ones people pass 71 percent and the judge 80 percent. What is the corrected pass rate, in percent?
+    answer: 73
+    unit: "%"
+    tolerance: 0.005
+    check: 82 + (71 - 80)
+    difficulty: 2
+    why: The judge is 9 points too kind on the labeled sample, so 82 becomes 73. The human rate of 71 alone ignores what the 4,000 judge scores say about the difference between the sample and the full set.
+  - id: judge-cost
+    kind: number
+    prompt: A judge reads 4,000 tokens at USD 2 per million and writes 500 tokens at USD 10 per million. You judge 2,000 pairs in both orders. What does it cost, in USD?
+    answer: 52
+    unit: USD
+    tolerance: 0.01
+    check: 2000 * 2 * (4000 * 2 + 500 * 10) / 1e6
+    difficulty: 1
+    why: One verdict costs USD 0.008 + 0.005 = 0.013, and there are 4,000 verdicts. The swap doubles the cost and is still cheaper than 20 human labels at USD 2.67.
+  - id: panel-size
+    kind: number
+    prompt: Judges have the same noise variance and an error correlation of 0.5. By what factor does a panel of 4 change the variance of the mean score?
+    answer: 0.625
+    tolerance: 0.01
+    check: 0.5 + 0.5 / 4
+    difficulty: 2
+    why: The shared half stays and the other half falls by 4. With independent judges it would be 0.25. More copies cannot go below 0.5.
+  - id: omission-blindness
+    kind: choice
+    prompt: A judge rates support answers and misses that a required safety warning is absent. Which change helps most?
+    choices:
+      - Ask the judge to think longer before the grade
+      - Use a scale from 1 to 100 for finer grades
+      - Take the mean of five samples of the same judge
+      - Ask for each required element if it is present
+    answer: 3
+    difficulty: 2
+    why: Absence is hard to notice in fluent text. An explicit list turns it into a yes or no check. Ask for a quote too, so that a person can test it. More samples repeat the same blind spot, and a finer scale adds noise.
+  - id: longer-wins
+    kind: choice
+    prompt: |
+      After a training change the judge prefers the new model on 61 percent of the prompts. Its answers are 45 percent longer. On the 300 prompts where both lengths are within 10 percent, the new model wins 51 percent. What do you report?
+    choices:
+      - Report both rates and test the value of extra detail with users
+      - The new model is better, because 61 percent on all prompts has the smaller error
+      - The new model is worse, because it needs more tokens for the same quality
+      - The judge is useless, and all its old results must be withdrawn
+    answer: 0
+    difficulty: 3
+    why: On the selected subset the advantage almost vanishes (51 with an error of 2.9 points). Longer answers can be better on some prompts, so only people or an outcome can say if the length helps. The equal-length subset is a selected one, so it does not prove that the model is worse.
+  - id: judge-as-reward
+    kind: choice
+    prompt: |
+      The same judge gives the reward in training and the score in the release report. After three rounds the judge score rose from 70 to 88 percent. Human preference stayed at 52 percent. What is the best fix?
+    choices:
+      - Train longer, because human preference follows with a delay
+      - Replace the human study, since the judge has less noise
+      - Use a separate judge and human checks for the release
+      - Lower the temperature of the judge to make it stricter
+    answer: 2
+    difficulty: 3
+    why: The score may reflect preferences specific to the reward judge. A release measure must stay outside the training loop. A stricter setting of the same judge keeps the same blind spots. There is no reason to expect a delay in human preference.
+  - id: agreement-limit
+    kind: choice
+    prompt: |
+      Two experts reach a kappa of 0.45 on "is this advice helpful". Your judge reaches 0.44 with either. A manager wants 0.8 before use. What do you do first?
+    choices:
+      - Move to a larger judge model until it reaches 0.8
+      - Review disagreements and test a clearer rubric
+      - Use the judge now, because it is better than the experts
+      - Label 5,000 more items to raise the kappa
+    answer: 1
+    difficulty: 3
+    why: Low agreement can come from a vague rule or valid differences in taste. Split "helpful" into observable parts and measure the experts again. More labels give a more exact value of the same low kappa, and a larger model cannot define the intended standard for you.
+cards:
+  - id: rubric-form
+    kind: basic
+    front: What should a judge prompt ask for in place of a grade from 1 to 10?
+    back: Yes or no on observable facts, each with a quote. Code computes the grade.
+  - id: swap-rule
+    kind: basic
+    front: How do you handle position bias in pairs?
+    back: Judge both orders and count a flip as a tie. Never keep one system always in the same slot.
+  - id: kappa
+    kind: cloze
+    front: "Cohen's kappa = {{(observed - chance agreement) / (1 - chance agreement)}}."
+  - id: human-limit
+    kind: basic
+    front: What is a useful reference for judge agreement?
+    back: Agreement between people. It is not a ceiling. Improve the question first if that is low.
+  - id: judge-plus-labels
+    kind: basic
+    front: How do you combine N judge scores with n human labels?
+    back: Mean judge score on all N plus the mean of (human - judge) on the n random labeled items.
+  - id: planted-errors
+    kind: basic
+    front: How do you find the blind spots of a judge?
+    back: Plant one known error in each of 50 good answers and count how many it finds.
+  - id: anchor-set
+    kind: basic
+    front: What do you rerun when the judge model or prompt changes?
+    back: A fixed anchor set with human labels, for example 200 items.
+  - id: reward-separate
+    kind: basic
+    front: Why must the training reward and the release judge differ?
+    back: The model learns the blind spots of the reward judge, so its score rises without quality.
+interview:
+  - id: trust-the-judge
+    level: staff
+    prompt: Your team replaced human raters with a model judge and now ships twice as fast. How do you know that the judge is good enough, and when would you go back to people?
+    strong:
+      - Compares the judge with the agreement between people, per system and per topic, and not with raw agreement.
+      - Runs swap, length and planted-error tests on a schedule.
+      - Keeps a small random stream of human labels and corrects the judge mean with it.
+      - Names triggers for people - new style, new domain, a close call or a high cost of error.
+      - Keeps the judge out of the training loop.
+    weak:
+      - Quotes a benchmark of judge models.
+      - Trusts the judge because it is a stronger model.
+    followUps:
+      - The judge and the people disagree on the order of two releases. What do you do on that day?
+      - Where would a judge be better than people?

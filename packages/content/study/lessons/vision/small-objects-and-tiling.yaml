@@ -1,0 +1,250 @@
+id: small-objects-and-tiling
+track: vision
+title: Small objects and tiling
+minutes: 18
+depth: core
+summary: Decide from pixels on the object whether to cut frames into tiles, feed a larger input or move the camera, and price each choice.
+requires: [detector-evaluation]
+outcomes:
+  - Compute the size of an object at the model input from the lens view, the frame and the scale.
+  - Lay out tiles with the right overlap and remove the partial boxes at the seams.
+  - Compare tiles, a larger input and a region of interest by pixels per second and by errors.
+sections:
+  - title: Count pixels on the object
+    text: |
+      The dock system must also check helmets. Measure the field of view at each distance. At the dock door the view is 12 meters wide, so 1920 pixels give 160 pixels per meter. A helmet of 0.28 meters is 45 pixels wide. At the far end of the yard the view is 36 meters wide. This gives about 53 pixels per meter and 15 pixels per helmet.
+
+      Now scale the frame by 1/3 for a 640 input. The near helmet has 15 pixels and the far one has 5. Suppose the finest grid has a stride of 8, so the far helmet is smaller than one cell. A feature can still respond to part of a cell.
+
+      As a first guess, an object needs about two cells of the finest grid on its short side, 16 pixels at stride 8. The real limit depends on contrast, blur and training data. To test it, plot recall against the object size at the model input, in bins of 4 pixels. Find the smallest bin that meets the recall target at the required false alarm rate.
+
+      Tiling preserves the pixels the sensor recorded but cannot add any. If recall still fails on 6 pixel helmets at full resolution, test a closer view or another lens.
+  - title: Lay out the tiles
+    text: |
+      Here each tile is a crop at the working scale. Use $0 \le O < T$. If the frame fits on one axis, use one tile on that axis. With tile size $T$, overlap $O$ and frame width $W > T$, the count along one axis is
+
+      $$n = \left\lceil \frac{W - O}{T - O} \right\rceil$$
+
+      For $T = 640$ and $O = 128$, a 1920 x 1080 frame needs 4 x 2 = 8 tiles. Move the last tile back inside the frame so that it needs no padding.
+
+      For a regular grid, make the overlap at least the largest object dimension on each axis. This gives one whole view of each object inside the frame. Add margin on both sides for errors. For larger objects, add one full-frame pass at low resolution. That gives 9 inputs here.
+
+      The lab fixes the grid on a 2160 x 1080 frame. It adds overlap to the crops and fits each crop into 640 pixels. More overlap can reduce the width of a worker below the 44 pixel test limit. The lab counts only grid passes.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        def starts(length, tile, overlap):
+            if length <= 0 or not 0 <= overlap < tile:
+                raise ValueError("invalid dimensions")
+            if length <= tile:
+                return [0]
+            count = ceil((length - overlap) / (tile - overlap))
+            return [min(i * (tile - overlap), length - tile) for i in range(count)]
+
+        def is_cut(box, x, y, tile, width, height):
+            """True when the box touches a tile edge that is not a frame edge."""
+            return ((box[0] <= 1 and x > 0) or (box[1] <= 1 and y > 0)
+                    or (box[2] >= tile - 1 and x + tile < width)
+                    or (box[3] >= tile - 1 and y + tile < height))
+
+        W, H, TILE, LAP = 1920, 1080, 640, 128
+        xs, ys = starts(W, TILE, LAP), starts(H, TILE, LAP)
+        print(xs, ys, len(xs) * len(ys), "tiles")
+
+        helmet = (600, 200, 650, 240)  # frame pixels, across a seam
+        for y in ys:
+            for x in xs:
+                seen = (max(helmet[0] - x, 0), max(helmet[1] - y, 0),
+                        min(helmet[2] - x, TILE), min(helmet[3] - y, TILE))
+                if seen[0] < seen[2] and seen[1] < seen[3]:
+                    back = (seen[0] + x, seen[1] + y, seen[2] + x, seen[3] + y)
+                    cut = is_cut(seen, x, y, TILE, W, H)
+                    print((x, y), back, "drop" if cut else "keep")
+      output: |
+        [0, 512, 1024, 1280] [0, 440] 8 tiles
+        (0, 0) (600, 200, 640, 240) drop
+        (512, 0) (600, 200, 650, 240) keep
+      caption: The first tile sees 40 of 50 pixels of width. The second sees the whole helmet.
+    lab: tile-scene
+  - title: Map back and clean the seams
+    text: |
+      Undo any padding and scaling inside the tile, then add the tile origin. If you scaled the frame first, divide by that scale to recover camera coordinates. Compare all boxes in the same coordinates. A seam can produce two copies or two partial boxes.
+
+      Normal suppression removes the equal copies. It can fail on parts. If a tile sees 40 percent of a pallet, that part has an IoU of 0.4 with the whole box and survives a limit of 0.5. Test two repairs.
+
+      - Compare with intersection over the smaller box. A part inside the whole box gets 1.0. The risk is a real small object inside a large one of the same class, such as one pallet in front of a stack. Use a high limit, for example 0.8, and only between boxes from different tiles.
+      - Drop boxes within 1 pixel of an inner edge. Leave more than this margin on each side in the overlap. A whole view does not guarantee a detection. Use the full-frame pass to check large objects.
+
+      The second rule depends on the neighboring tile. If the other tile or the full pass misses the object, you deleted the only evidence. Count this case on labeled frames. Also compare the density of duplicates in the overlap bands with the rest of the frame. Compare duplicates per labeled object to control for differences in traffic.
+  - title: Tiles or a larger input
+    text: |
+      Pixels are the first estimate of cost for a convolutional detector.
+
+      | Input per frame | Pixels | Against 640 x 640 | Far helmet |
+      |---|---|---|---|
+      | 640 x 640, padded | 0.41 M | 1.0 | 5 px |
+      | 8 tiles and full frame | 3.69 M | 9.0 | 15 px |
+      | One input of 1920 x 1088 | 2.09 M | 5.1 | 15 px |
+
+      The single large input preserves the same pixel scale with 43 percent fewer pixels. It has no seams, and the model sees a worker and the helmet in one view. (1088 is the next multiple of 32.) If your model accepts the size and was trained at it, try this first.
+
+      Three conditions favor tiles. The model or the accelerator has a fixed input shape. The image is much larger than memory allows, such as a scan of 100 megapixels. Or the model uses global attention, where cost grows with the square of the tokens. With 16 x 16 patches, 1,600 tokens become 8,160, and the attention part costs 26 times as much against 9 times for tiles. Many detectors limit attention to windows, so measure your own.
+
+      Include crops at the intended scale in training. A tile can cut a forklift in half or show a near helmet at 45 pixels. Mix in full frames and measure recall on both types of input.
+  - title: Limit the area and rate
+    text: |
+      Twelve cameras at 15 frames per second give 180 frames per second. With 9 inputs each that is 1,620 inputs per second. If one accelerator does 200 per second, for example, and you plan 70 percent load, you need 12 of them. The plain pass needs 2.
+
+      Use what you know about the scene. Four tiles cover the upper third of the view, a band of 1920 x 360 where all the distant helmets appear. Test 3 frames per second there. Check short visits and fast motion before reducing the rate. The cost is $180 + 12 \cdot 4 \cdot 3 = 324$ inputs per second, which fits on 3 accelerators.
+
+      If each input averages 0.02 false boxes, the 9 inputs give 0.18 per frame before merging. The alarm rate also depends on duplicates and the event rule. Set the threshold again on merged output and test event recall.
+
+      Compare better lighting or a closer camera with a crop, a larger input and tiles. Include installation, maintenance and compute costs at the required frame rate.
+worked:
+  problem: |
+    A new camera has 3840 x 2160 pixels and covers 48 meters across at the helmet. The model takes 640 x 640 and needs 16 pixels on the 0.28 meter helmet. Pallets up to 110 camera pixels on each axis must also be found whole in the tiles. Allow 5 working pixels on each side. Keep one full pass. Choose the scale, the overlap and the number of inputs per frame.
+  steps:
+    - "The density is $3840/48 = 80$ pixels per meter, so a helmet has $80 \\cdot 0.28 = 22.4$ pixels."
+    - "The model needs 16, so you may shrink the frame by $16/22.4 = 0.714$. With a margin, take 0.75. The frame becomes 2880 x 1620 and the helmet has 16.8 pixels."
+    - "A pallet becomes at most $110 \\cdot 0.75 = 82.5$ pixels. With 5 pixels of margin at each side the overlap must be at least 92.5. Take 96."
+    - "The column count is $\\lceil (2880 - 96)/(640 - 96) \\rceil = \\lceil 5.12 \\rceil = 6$. The row count is $\\lceil (1620 - 96)/544 \\rceil = \\lceil 2.80 \\rceil = 3$."
+    - "That is 18 tiles and 1 full pass, or 19 inputs. At the original scale it would be $\\lceil 3720/520 \\rceil = 8$ by $\\lceil 2040/520 \\rceil = 4$ with an overlap of 120, or 32 tiles plus the full pass."
+  answer: Scale by 0.75, overlap 96, 19 inputs per frame. At 0.72, round the width to 2765 pixels. With 96 pixels of overlap, five tiles fit across, for 16 inputs, but the helmet then has only 16.1 pixels. Test both on the recall curve before you pay for the sixth column.
+exercise:
+  prompt: |
+    After you add tiles to a 1920 x 1080 frame at full resolution, helmet recall rises from 0.55 to 0.88. The pallet count per frame is now 14 percent too high, and most extra pallets lie near x = 512 to 640 and x = 1024 to 1152. The tiles are 640 wide with an overlap of 128, and pallets are up to 300 pixels wide. You use a 640 pixel full pass and suppress above IoU 0.5. Explain the pattern and give a repair with its risk.
+  hint: Compare the width of a pallet with the overlap.
+  solution: |
+    The bands are the first two overlaps. Check for two parts of one pallet. For example, a 300 pixel pallet from x = 440 to 740 fits in neither tile. The parts share 128 pixels of width. At equal height their IoU is 128/300 = 0.427. Both pass suppression.
+
+    Try using only helmets from tiles. Take pallets from the full pass, where a pallet 300 pixels wide still spans 100 pixels.
+
+    The risk is a far, small pallet that the full pass misses and a tile sees only in part. Measure pallet recall by size before and after. An overlap of 300 pixels gives a whole view without extra margin, but it needs $\lceil 1620/340 \rceil \cdot \lceil 780/340 \rceil = 5 \cdot 3 = 15$ tiles in place of 8.
+questions:
+  - id: tile-count
+    kind: number
+    prompt: A frame has 2560 x 1440 pixels. Tiles are 640 x 640 with an overlap of 100. Using the largest regular step and shifting the last tile to the edge, how many tiles cover the frame?
+    answer: 15
+    unit: tiles
+    tolerance: 0
+    check: ceil((2560 - 100) / 540) * ceil((1440 - 100) / 540)
+    difficulty: 2
+    why: Across it is 2460/540 = 4.56, so 5. Down it is 1340/540 = 2.48, so 3. Dividing the frame size by 540 gives 4.74 and 2.67 and the same result here, but that rule counts one tile too many for other sizes.
+  - id: pixels-on-helmet
+    kind: number
+    prompt: A camera with 1920 pixels across sees a scene 24 meters wide at the helmet. The frame is scaled to 640 pixels across. How many pixels wide is a helmet of 0.28 meters at the model input?
+    answer: 7.47
+    unit: pixels
+    tolerance: 0.02
+    check: 640 / 24 * 0.28
+    difficulty: 2
+    why: The model sees 640/24 = 26.7 pixels per meter. The original frame has 22.4 pixels on the helmet, and the scale of 1/3 removes two thirds of them.
+  - id: tile-load
+    kind: number
+    prompt: Eight cameras run at 10 frames per second. Each frame needs 6 tiles and 1 full pass. One accelerator does 250 inputs per second, and you plan 70 percent load. How many accelerators do you need?
+    answer: 4
+    unit: accelerators
+    tolerance: 0
+    check: ceil(8 * 10 * 7 / (250 * 0.7))
+    difficulty: 2
+    why: The load is 560 inputs per second, and one accelerator plans for 175. That is 3.2, so 4. At full load you would count 3 and exceed the planned load.
+  - id: overlap-choice
+    kind: choice
+    prompt: "Helmets span at most 45 pixels on either axis. Leave 5 pixels on each side at internal seams. Which is the smallest listed overlap that guarantees a whole view with this margin?"
+    choices:
+      - "0 pixels"
+      - "320 pixels"
+      - "56 pixels"
+      - "128 pixels"
+    answer: 2
+    difficulty: 2
+    why: "You need at least 45 + 5 + 5 = 55 pixels. Both 128 and 320 meet the limit but cost more overlap. Suppression cannot join two halves."
+  - id: seam-parts
+    kind: choice
+    prompt: "Two boxes of one class mark a crate. In frame coordinates one lies inside the other and covers 35 percent of its area. Why does global suppression at IoU 0.5 keep both?"
+    choices:
+      - The union is the whole box and the intersection is the part, so IoU is 0.35
+      - The two boxes have different scores, so suppression does not compare them
+      - The two boxes come from different tiles, so their coordinates cannot be compared
+      - The limit of 0.5 is too low, and a limit of 0.7 would remove the part
+    answer: 0
+    difficulty: 2
+    why: For a box inside another, IoU is the ratio of the areas. A higher limit still keeps this pair. Compare with the smaller area, or drop boxes that touch an inner tile edge.
+  - id: larger-input-first
+    kind: choice
+    prompt: "A convolutional model accepts any input size. You must preserve native detail over a 1920 x 1080 frame and process at most 2.5 million input pixels. You can retrain. Which design fits both limits?"
+    choices:
+      - Tiles of 640 with an overlap of 128 and a full pass
+      - One padded input of 1920 x 1088, trained at that scale
+      - A step that enlarges the 640 input to 1280 before the model
+      - Two detectors of 640 with different seeds and a vote
+    answer: 1
+    difficulty: 3
+    why: "One large padded input uses 2.09 million pixels. The tiles and full pass use 3.69 million. Enlarging a reduced frame or voting on two reduced views cannot restore discarded detail."
+  - id: threshold-after-tiles
+    kind: choice
+    prompt: "Eight tiles plus a full pass raise recall. False alarms per day increase sevenfold. You must preserve the current alarm budget. Which comparison tests the value of the tiles?"
+    choices:
+      - "Use the original score threshold and compare frame recall"
+      - "Give each of the nine inputs the old false alarm allowance"
+      - "Match the number of boxes per frame and compare event recall"
+      - "Match false alarms after merging and compare event recall"
+    answer: 3
+    difficulty: 3
+    why: "Retune thresholds on validation clips. Then test event recall at the target alarm rate on held-out clips. Equal box counts can yield different numbers of false events after merging."
+  - id: when-tiles-win
+    kind: multi
+    prompt: "You need native detail for small objects. Which constraints directly prevent a single full-resolution pass?"
+    choices:
+      - "The only compiled input is 640 x 640 for a 1920 x 1080 view"
+      - "One scan of 20,000 x 15,000 pixels exceeds device memory"
+      - "A helmet spans 5 pixels in the original frame"
+      - "Full-frame attention alone exceeds the time budget"
+      - "Some objects span more than half a tile"
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: "Fixed input size, memory and execution time can each rule out the full pass. Tiling still needs a cost test. It cannot add sensor detail, and large objects can be cut."
+cards:
+  - id: tile-formula
+    kind: cloze
+    front: "For $W > T > O \\ge 0$, the tile count is {{$\\lceil (W - O)/(T - O) \\rceil$}} with frame $W$, tile $T$ and overlap $O$."
+  - id: overlap-rule
+    kind: basic
+    front: "How large must the overlap of tiles be?"
+    back: "At least the largest dimension of the objects that the tiles must find, plus a small margin. Then each such object is whole in one tile."
+  - id: density
+    kind: basic
+    front: "How do you get the pixels on an object at the model input?"
+    back: "Unpadded input width / scene width at that distance in meters x object size in meters."
+  - id: first-size
+    kind: cloze
+    front: "An initial size to test is {{two cells}} of the finest grid, or {{16 pixels}} at stride 8. Then measure recall by size."
+  - id: seam-measure
+    kind: basic
+    front: "Which overlap measure removes a partial box inside a whole box?"
+    back: "Intersection over the smaller area. It gives 1.0 for a part inside the whole."
+  - id: tile-cost
+    kind: cloze
+    front: "A 1920 x 1080 frame in 8 tiles of 640 and one full pass costs {{9}} inputs. One input of 1920 x 1088 costs about {{5}} in pixels."
+  - id: false-per-input
+    kind: basic
+    front: "What must you repeat after you add tiles?"
+    back: "The choice of the score threshold, on the merged output. More inputs give more chances for false boxes."
+interview:
+  - id: helmets-far-away
+    level: staff
+    prompt: A customer wants helmet checks on existing 1920 x 1080 cameras with a 40 meter view at the far edge. A helmet is 0.28 meters wide. Your detector runs at 640. How do you answer, and what do you build?
+    strong:
+      - Computes about 48 pixels per meter, 13.4 pixels on the far helmet and 4.5 at the model input.
+      - Measures recall by distance and checks where a closer view costs less than additional compute.
+      - Compares a larger input, tiles on a band of the frame and a lower frame rate with inputs per second and accelerators.
+      - Plans the merge at the seams, a new threshold and training data at the new scale.
+      - Defines success as recall per size bin and false alarms per camera and day.
+    weak:
+      - Says that tiles solve small objects and gives no pixel count.
+      - Suggests software that enlarges the image as a way to recover detail.
+    followUps:
+      - The customer adds 40 cameras of the same kind. Which cost grows first?
+      - How do you test whether 6 pixels are enough for the required recall?

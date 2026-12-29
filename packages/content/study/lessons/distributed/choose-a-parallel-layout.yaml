@@ -1,0 +1,209 @@
+id: choose-a-parallel-layout
+track: distributed
+title: Choose a parallel layout
+minutes: 26
+depth: frontier
+summary: Search a device mesh for dense and mixture models, reject layouts that cannot fit and compare step times at 2,048 and 16,384 GPUs.
+requires: [tensor-parallelism, pipeline-parallelism, expert-parallelism, memory-budget-of-a-step]
+outcomes:
+  - Enumerate integer layouts at a fixed global batch.
+  - Map frequent exchanges to physical links and identify a shared bandwidth limit.
+  - Calculate state and batch counts when expert groups use part of the data axis.
+  - Decide when a shorter pipeline pays for extra communication.
+sections:
+  - title: Keep the training problem fixed
+    text: |
+      Start with a list of the rows for one update. In the two large examples, use 4,096 rows of 2,048 tokens each. That gives 8,388,608 token positions. Each data replica starts one row per microbatch. Keep the masks, precision and optimizer settings fixed. A layout that needs twice as many rows to keep its pipeline busy would change the training run.
+
+      Give each GPU a coordinate in a device mesh. Let $T$ count tensor ranks, $P$ pipeline stages, $C$ context ranks and $D$ groups that start distinct rows. With separate axes and one rank per GPU, the job needs $N=TPCD$ GPUs. For $b$ rows per microbatch and $R$ global rows, each pipeline runs $m=R/(Db)$ microbatches.
+
+      Enumerate divisors of $N$ for $T$, $P$ and $C$. Compute $D$ and $m$. Reject fractions for this schedule. For example, at $N=16384$ with $T=2$, $P=C=b=1$, you get 8,192 data groups and half a row each. Check that each rank gets whole head groups and sequence tiles, then check how layers split across stages. With eight stages a 64-layer model can put eight layers on each. For 66 layers, two stages must take a ninth layer or the split must change. Estimate the time from the slowest stage.
+  - title: Place the groups on real links
+    text: |
+      In the lab, start with 16 GPUs per tensor group and one stage. Four data replicas fit on 64 GPUs. The lab uses 70 billion parameters at 16 bytes each and reserves 8 GB per GPU. Each GPU holds $70 \cdot 16/16+8=78$ GB. The group crosses the boundary of an eight-GPU node. The lab uses 50 GB/s for these tensor transfers. Each of 16 intervals costs 134.4 ms of compute and about 402.65 ms of tensor transfers. Add 262.5 ms for gradient synchronization. The step takes about $(16(134.4+402.65)+262.5)/1000=8.86$ s.
+
+      Select eight tensor ranks and two stages. The number of GPUs per pipeline stays at 16. Memory stays at 78 GB. Tensor traffic now uses 400 GB/s inside a node. The stage boundary adds sends and the pipeline needs one extra interval. Tensor transfers fall to 23.49 ms per interval. Boundary sends add 1.34 ms. With balanced stages and serial transfers, the step takes about $(17(134.4+23.49+1.34)+262.5)/1000=2.97$ s. Only the second plan meets the 4 s limit.
+
+      Check which GPUs share fast links. A node can contain several separate groups of links. Test the assigned peers with simultaneous traffic. For example, 16 groups each send 600 MB in the same direction through one set of switches. At 120 GB/s across that cut, the 9.6 GB needs at least 80 ms. A separate test of one group at 30 GB/s gives 20 ms. Multiplying that rate by 16 would exceed the shared limit.
+    lab: layout-planner
+  - title: Compare two dense layouts at both scales
+    text: |
+      Take a dense model with 64 billion parameters and 64 equal blocks. Assume that the head counts divide by eight. Use $T=8$, $C=1$ and an 80 GB limit per GPU. Each node has eight GPUs on fast links. Put one tensor group on each node. Allow 24 GB for all costs outside model state, including temporary buffers. Use decimal GB. Split the parameters evenly across stages and tensor ranks.
+
+      Assume BF16 weights and gradients, an FP32 master weight and two FP32 moments. Plan A uses four stages. Its 16 bytes per parameter cost $64 \cdot 16/(8 \cdot 4)=32$ GB per GPU. Plan B uses two stages. The same calculation gives 64 GB, so the total would reach 88 GB. Shard the 12 bytes of optimizer state over four data ranks. Each rank keeps its 4 bytes of weights and gradients. State falls to $64(4+12/4)/16=28$ GB. Synchronize gradients across all data replicas. Exchange updated weights within each group of four. These four data ranks use four different nodes.
+
+      For balanced stages with one pipeline fill and drain per update, estimate $t=(m+P-1)s+u$. Here $s$ is the time per stage for one forward and backward pair including exposed transfers. The term $u$ covers all remaining synchronization and update time. For this example, assume $s=80$ ms and $u=80$ ms for A. Use 150 and 260 ms for B.
+
+      | GPUs | Plan | Data groups $D$ | Microbatches $m$ | Step in ms |
+      |---|---|---|---|---|
+      | 2,048 | A | 64 | 64 | $67 \cdot 80+80=5440$ |
+      | 2,048 | B | 128 | 32 | $33 \cdot 150+260=5210$ |
+      | 16,384 | A | 512 | 8 | $11 \cdot 80+80=960$ |
+      | 16,384 | B | 1,024 | 4 | $5 \cdot 150+260=1010$ |
+
+      At 2,048 GPUs, B saves 230 ms, but at 16,384, A saves 50 ms. With only four microbatches, B has too little work to repay its longer update. Remeasure both terms when the data group grows.
+  - title: Count owners in a mixture model
+    text: |
+      Now use 16 billion shared parameters and 128 billion expert parameters across 64 layers. Each layer has 64 equal experts and selects two per token. Assume every token uses all the shared weights. The active count per token is $16+128 \cdot 2/64=20$ billion. All 144 billion parameters need storage somewhere.
+
+      Use the same tensor split for shared and expert matrices. At each stage, divide the $D$ data groups into sets of $E=4$. The four groups start different rows and exchange assignments. Each owns 16 experts per layer. A shared weight shard has $D$ copies. An expert weight shard has $D/E$ copies that must combine gradients. Here the expert axis uses part of $D$.
+
+      If the experts use a different tensor split, count the owners again. For example, 16 GPUs per stage can form four tensor groups of four for attention. With no tensor split for experts, the same GPUs can form two groups of eight expert owners.
+
+      Return to $E=4$ and the same tensor split for both sets of weights. Try $T=2,P=8$ and $T=4,P=4$, both with $C=1$. Split each set evenly across stages. Without optimizer sharding each GPU holds
+
+      $$\frac{16}{TP}\left(16+\frac{128}{E}\right)=48\ \text{GB}.$$
+
+      Add the same 24 GB allowance to get 72 GB. With only two expert owners per set, state alone reaches 80 GB. Reject that option. At four owners, check that the busiest destination's temporary routing buffers fit the allowance. Test a batch that sends many assignments to one owner.
+  - title: Trade a local exchange for fewer stages
+    text: |
+      At $T=2$, a group of four expert owners and their tensor partners occupies eight GPUs. It fits on one node. At $T=4$ it occupies 16 GPUs, so some routes can cross nodes. Assume the local plan takes 46 ms per stage interval. Give the shorter pipeline 54 ms per interval including the extra traffic. Use 220 ms for the final synchronization and update in both plans.
+
+      Both plans have $T \cdot P=16$. At 2,048 GPUs, $D=128$ and $m=32$. Each expert shard has 32 copies. The local plan takes $39 \cdot 46+220=2014$ ms. Four stages take $35 \cdot 54+220=2110$ ms. Keep the exchange local.
+
+      At 16,384 GPUs, $D=1024$, $m=4$ and each expert shard has 256 copies. Eight stages now take $11 \cdot 46+220=726$ ms. Four take $7 \cdot 54+220=598$ ms. The shorter pipeline wins for intervals below $(726-220)/7$, about 72.29 ms. Replay route counts from several data mixes to test that limit.
+
+      Compare GPU time as well as elapsed time. The faster plans give $2014/598=3.37$ times the throughput on eight times the GPUs. Each update costs about $8 \cdot 598/2014=2.38$ times as many GPU seconds. Choose the larger job only if the deadline or another constraint warrants that cost.
+worked:
+  problem: |
+    A 16,384 GPU job has 8,192 rows per update, one row per microbatch and no context split. Use 8 tensor ranks. A 96B dense model has 96 equal layers. Each GPU has 80 GB, of which 23 GB must stay free for other costs. Model state costs 16 bytes per parameter. Compare 2, 4 and 8 stages without extra sharding. Four stages take 104 ms per interval and 8 take 55 ms. Both add 110 ms after the pipeline drains.
+  steps:
+    - The state limit is $80-23=57$ GB. Total state is $96 \cdot 16=1536$ GB.
+    - Divide by $8P$. Two stages need 96 GB per GPU, four need 48 GB and eight need 24 GB. Reject two stages.
+    - Four stages give $D=16384/32=512$ and $m=8192/512=16$. Each stage has 24 layers.
+    - Eight stages give $D=16384/64=256$ and $m=8192/256=32$. Each stage has 12 layers.
+    - Four stages take $(16+3)\cdot104+110=2086$ ms. Eight take $(32+7)\cdot55+110=2255$ ms.
+    - To tie, eight stages need an interval of $1976/39=50.67$ ms.
+  answer: Choose four stages. The plan leaves 9 GB after the allowance and saves 169 ms per update. A shorter interval alone does not establish a faster step.
+exercise:
+  prompt: |
+    Keep the mixture model and its two layouts at 16,384 GPUs. A new data mix adds 12 GB of peak routing buffers beyond the 72 GB plan on the four-stage layout alone. Its interval rises to 68 ms. The eight-stage plan stays at 726 ms. Choose a layout. How much memory must you recover before timing the four-stage plan against it?
+  hint: Test capacity before you compare the seven intervals with the eleven intervals.
+  solution: |
+    The four-stage plan would take $7 \cdot 68+220=696$ ms. It needs 84 GB on an 80 GB GPU. Use eight stages until you can release at least 4 GB at the peak.
+
+    Try smaller dispatch chunks. Verify that all routes still run. The new interval must stay below $506/7$ ms with the same update cost to beat eight stages. Check peak memory on the busiest rank again.
+questions:
+  - id: rows
+    kind: number
+    prompt: A mesh uses 2,048 GPUs with tensor degree 4, pipeline degree 8 and context degree 2 on separate axes. An update has 3,072 rows and each replica starts 2 rows per microbatch. How many microbatches does each pipeline run?
+    answer: 48
+    unit: microbatches
+    tolerance: 0
+    check: 3072 / (2048 / (4 * 8 * 2)) / 2
+    difficulty: 2
+    why: The mesh has 32 data groups. Each round starts 64 rows. Counting context ranks as independent rows would halve the result.
+  - id: copies
+    kind: number
+    prompt: A 16,384 GPU mesh has tensor degree 4, eight stages and no context split. Groups of 8 on the data axis divide expert ownership. Each expert uses the same tensor split. How many copies of a particular expert weight shard exist?
+    answer: 64
+    unit: copies
+    tolerance: 0
+    check: 16384 / (4 * 8) / 8
+    difficulty: 2
+    why: The data axis has 512 groups. Only one group in each set of eight owns that expert. Shared weights have all 512 copies.
+  - id: capacity
+    kind: number
+    prompt: A model has 12B shared and 96B expert parameters at 16 bytes each. Tensor degree 4 and 4 stages split both evenly. Expert degree 8 divides only the experts. Add 18 GB of other storage. How many decimal GB per GPU are necessary without data sharding?
+    answer: 42
+    unit: GB
+    tolerance: 0
+    check: 16 * (12 + 96 / 8) / (4 * 4) + 18
+    difficulty: 2
+    why: Shared and local expert state each contribute 12 GB. Dividing shared parameters by eight would omit most of their storage.
+  - id: cut
+    kind: choice
+    prompt: Eight groups each send 1 GB through a common cut in one direction. A group alone sustains 40 GB/s. The cut sustains 100 GB/s in total. What is the tightest lower bound on elapsed time from these rates?
+    choices:
+      - 25 ms if each group sustains 40 GB/s
+      - 200 ms if the groups send in series
+      - 80 ms for all traffic across the cut
+      - 10 ms for a single group at 100 GB/s
+    answer: 2
+    difficulty: 2
+    why: The cut must carry 8 GB at 100 GB/s. The single group test does not give each group a separate path.
+  - id: fractional
+    kind: choice
+    prompt: A fixed batch has 512 rows. A layout has 1,024 independent data groups and no context split. Each group needs one full row per round. Each row can split across two context ranks. No padding, idle groups or changes of batch are allowed. Which change can make one round legal on the same GPUs?
+    choices:
+      - Double the rows per microbatch and keep all data groups
+      - Run two rounds of accumulation on each data group
+      - Halve the pipeline degree and double the data groups
+      - Double the context degree and halve the data groups
+    answer: 3
+    difficulty: 3
+    why: Each pair can process one row together. Accumulation increases the number of rows needed and cannot supply a fractional first round.
+  - id: crossover
+    kind: choice
+    prompt: Plan A takes 12 intervals of 50 ms plus 90 ms. Plan B takes 8 intervals of 65 ms plus 140 ms. Both fit. On a second network B alone adds 5 ms to each interval. Which choices minimize elapsed time?
+    choices:
+      - B on the first network and A on the second
+      - A on both networks because its intervals are shorter
+      - B on both networks because it uses fewer intervals
+      - A on the first network and B on the second
+    answer: 0
+    difficulty: 3
+    why: A takes 690 ms. B goes from 660 to 700 ms. Its 40 ms increase exceeds the initial 30 ms advantage.
+  - id: routing
+    kind: choice
+    prompt: A top-two model fits the mean route load. One GPU runs out of memory only on math batches. Expert weights stay fixed. Which input to the layout search is most likely missing?
+    choices:
+      - The mean number of active parameters per token
+      - Peak receive buffers for each destination and batch
+      - The total number of expert weights on the device
+      - The number of replicas for each shared weight
+    answer: 1
+    difficulty: 3
+    why: A change of routes can raise one destination's live storage without changing the total assignments. A mean active count misses that variation.
+  - id: price
+    kind: number
+    prompt: At fixed batch a step takes 4.5 s on 2,048 GPUs and 0.9 s on 16,384 GPUs. What is the ratio of GPU seconds per step on the larger job to the smaller job?
+    answer: 1.6
+    tolerance: 0.001
+    check: 16384 * 0.9 / (2048 * 4.5)
+    difficulty: 2
+    why: Eight times the GPUs give five times the step rate. Divide eight by five to include both the GPU count and the speedup.
+cards:
+  - id: mesh
+    kind: basic
+    front: What is the data degree on $N$ GPUs with separate tensor, stage and context axes?
+    back: $D=N/(TPC)$.
+  - id: discrete
+    kind: basic
+    front: What batch constraint must an equal schedule meet for $D$ data groups and $b$ rows each?
+    back: The global row count must be a positive multiple of $Db$.
+  - id: owners
+    kind: basic
+    front: With no context split, expert degree $E$ divides the data axis of size $D$. How many copies of one expert shard exist?
+    back: $D/E$ with the same tensor and stage split.
+  - id: state
+    kind: basic
+    front: Which expert parameters count toward memory on a GPU?
+    back: Every parameter the GPU stores, including experts that receive no tokens in this batch.
+  - id: cut
+    kind: basic
+    front: How do you bound transfer time through a shared cut?
+    back: Divide all bytes that must cross in one direction by the aggregate rate in that direction.
+  - id: stages
+    kind: basic
+    front: At fixed global batch and tensor degree, what happens to microbatches per pipeline when data degree doubles?
+    back: They halve if rows per microbatch stay fixed. The idle fraction can rise.
+  - id: cost
+    kind: basic
+    front: How do you compare GPU cost per fixed update at the same hourly rate?
+    back: Multiply elapsed step time by the number of reserved GPUs.
+interview:
+  - id: larger-mesh
+    level: staff
+    prompt: A 2,048 GPU mixture run can move to 16,384 GPUs. Its optimizer cannot take a larger batch. The fast links connect groups of eight. How would you decide on a layout and whether to move?
+    strong:
+      - Lists legal integer meshes and identifies which device axes the expert groups share.
+      - Fits all local weights and the largest route buffers. Places tensor partners and expert owners on physical links.
+      - Computes microbatches and fill time at both scales. Tests the busiest exchange while other groups use the same links. Measures the exposed update.
+      - Gives a threshold for the extra network time and compares GPU seconds with the deadline.
+    weak:
+      - Multiplies the number of ranks by the router's top-k.
+      - Projects throughput from the GPU count while holding the local batch fixed.
+    followUps:
+      - What if only one data mix causes a memory failure?
+      - Which comparison changes if optimizer state can be sharded within each node?

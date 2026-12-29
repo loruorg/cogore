@@ -1,0 +1,276 @@
+id: difficulty-and-curriculum
+track: environments
+title: Difficulty and curriculum
+minutes: 20
+depth: advanced
+summary: Allocate attempts to tasks the policy can learn from, raise the difficulty as it improves and measure progress on a fixed set.
+requires: [tasks-and-datasets, group-relative-policy-optimization, bandits-and-exploration]
+outcomes:
+  - Compute the learning signal of a task from its pass rate and the number of attempts.
+  - Build a sampler over difficulty buckets that keeps trying other buckets.
+  - Change the difficulty of a world with knobs and a simple rule.
+  - Detect saturation and forgetting behind a flat reward curve.
+sections:
+  - title: Where the signal is
+    text: |
+      The variance of a pass or fail is $p(1-p)$. It is 0.25 at a pass rate of 50 percent, 0.09 at 10 or 90 percent and 0.01 at 1 or 99 percent. This variance alone does not determine a policy gradient. With binary rewards and a group baseline, a group of identical results gives no relative signal.
+
+      With groups of 8 attempts the chance of a mixed group is 0.08 at 1 percent, 0.34 at 5, 0.94 at 30, 0.99 at 50, 0.57 at 90 and 0.08 at 99. Try a band from 10 to 80 percent and compare with 5 to 90. The exact borders matter little, since the curve is flat in the middle.
+
+      Take 512 attempts on tasks at 2 percent. With 64 groups of 8 you expect 9.6 mixed groups. With 16 groups of 32 you expect 7.6, each with a better estimate of its baseline. With 128 groups of 4 you expect 9.9. The number of mixed groups hardly depends on the size at low pass rates, so choose the size for other reasons: small groups give more variety, large ones reuse the prompt and the start state.
+    lab: difficulty-band
+  - title: Estimate the pass rate cheaply
+    text: |
+      The training attempts are free measurements. One visit with 8 attempts has a standard error of 16 points at a pass rate of 30 percent. That is too coarse for a decision about one task.
+
+      Two methods help. First, pool. Put tasks into 10 to 50 buckets by template and knob setting, and keep the statistics per bucket. A bucket with 20 visits has 160 attempts and an error of 3.6 points. Second, use old visits with a decay, because the policy changes. A factor of 0.9 per visit keeps a memory of about 10 visits, 80 attempts.
+
+      Start each bucket with one imagined pass and one imagined fail. Then a bucket with 0 of 8 has the estimate 10 percent and not 0, and the sampler comes back to it.
+
+      You can target tasks whose pass rate is rising, but the change in pass rate is a noisy measure of learning progress. The difference of two windows with 64 attempts each has an error of 8.8 points near 50 percent. The true change over a few steps is often 1 to 3 points. Use it only for large buckets.
+  - title: A sampler over buckets
+    text: |
+      Treat the buckets as arms of a bandit whose payoffs move. Give each bucket the weight
+
+      $$w = \epsilon + \big(1 - p^8 - (1-p)^8\big)$$
+
+      with the estimated pass rate $p$ and a floor $\epsilon$ of 0.1. The floor does two jobs. It finds buckets that have become solvable, and it keeps solved buckets under watch.
+
+      The code compares this rule with even sampling on four buckets, one of which is impossible. The model of learning is simple: a mixed group moves the pass rate up by 2 percent of the distance to 1. Over 40 runs the rule gives mixed groups in 69 percent of the steps against 55 percent, and the two middle buckets end 7 to 8 points higher. The impossible bucket still gets a few percent of the steps because of the floor. That is the price of exploration, and it is why broken tasks must leave the set by other means.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def signal(p, n=8):
+            """Chance that a group of n attempts holds both a pass and a fail."""
+            return 1 - p ** n - (1 - p) ** n
+
+        def train(weight, seed, steps=300):
+            rng = random.Random(seed)
+            skill = [0.90, 0.30, 0.03, 0.0]            # pass rate per bucket: easy to impossible
+            seen = [[1.0, 1.0] for _ in skill]          # passes and fails, with decay
+            mixed = 0
+            for _ in range(steps):
+                rates = [passed / (passed + failed) for passed, failed in seen]
+                bucket = rng.choices(range(4), [weight(p) for p in rates])[0]
+                passes = sum(rng.random() < skill[bucket] for _ in range(8))
+                seen[bucket] = [0.9 * seen[bucket][0] + passes, 0.9 * seen[bucket][1] + 8 - passes]
+                if 0 < passes < 8:                      # only a mixed group teaches
+                    mixed += 1
+                    skill[bucket] += 0.02 * (1 - skill[bucket])
+            return [mixed / steps] + skill
+
+        def average(weight, runs=40):
+            rows = [train(weight, seed) for seed in range(runs)]
+            return [round(sum(column) / runs, 2) for column in zip(*rows)]
+
+        print("signal: ", [round(signal(p), 2) for p in (0.01, 0.05, 0.3, 0.5, 0.9, 0.99)])
+        print("uniform:", average(lambda p: 1.0))
+        print("band:   ", average(lambda p: 0.1 + signal(p)))
+      output: |
+        signal:  [0.08, 0.34, 0.94, 0.99, 0.57, 0.08]
+        uniform: [0.55, 0.95, 0.83, 0.71, 0.0]
+        band:    [0.69, 0.95, 0.9, 0.79, 0.0]
+      caption: After the share of mixed groups come the final pass rates of the four buckets.
+  - title: Difficulty as knobs
+    text: |
+      A fixed task list runs dry. A generator with knobs does not. Good knobs for the help desk change how much the agent must do, one at a time:
+
+      | Knob | Easy | Hard |
+      |---|---|---|
+      | Orders of the customer | 1 | 40, on 3 pages |
+      | Facts missing in the ticket | 0 | 2, the agent must ask |
+      | Length of the policy | 200 tokens | 6,000 tokens with exceptions |
+      | Tool faults | 0 percent | 3 percent |
+      | Problems in one ticket | 1 | 4, with one refusal |
+
+      Change a knob by rule. Keep a level per template. When the pass rate over the last 64 attempts is above 70 percent, go up one level. Below 30 percent, go down one. Draw 70 percent of the tasks from the present level and 30 percent from the levels around it, so that a wrong step does not stop learning.
+
+      Test that a knob makes the task harder for the right reason. If the pass rate falls because 40 orders do not fit into the context limit, you train a limit. Read 10 failures at each new level.
+  - title: The flat curve
+    text: |
+      A sampler that keeps the pass rate near 50 percent keeps the reward curve near 0.5, by design. The curve says nothing about progress. Two numbers do:
+
+      - The pass rate on a fixed validation set, with the same mix of levels each time. Run 300 tasks every 25 steps.
+      - The mean level of the sampler. It should climb.
+
+      Saturation looks different. The level stops, the pass rate at the top level stays under 30 percent and the validation set is flat for 100 steps. Three causes are common. The top level holds broken tasks. The skill needs information that the policy never samples, so demonstrations are needed. Or the step from one level to the next is too large, and a level in between helps.
+
+      Forgetting hides behind the same mean. When a new template takes most of the attempts, an old one can fall from 95 to 70 percent. Reserve 10 percent of the attempts for solved buckets and raise an alarm on a drop of 5 points in a pool of 400 attempts. The standard error at 95 percent is 1.1 points, so 5 points are real.
+  - title: When no curriculum is better
+    text: |
+      A curriculum adds state, tuning and bugs. An even mix over tasks that you filtered once, with a pass rate between 5 and 90 percent, is a strong baseline. If it holds 60 percent of mixed groups or more, a perfect sampler can win at most a factor of 1.7.
+
+      Use a sampler when the task set covers a wide range or when a generator makes tasks on demand. The run must be long enough for the pass rates to move by tens of points. Use the plain mix for a run of 100 steps.
+
+      Adaptive samplers can favor tasks with noisy rewards because a flaky grader keeps producing mixed groups. Compare the weight of each bucket with its flake rate from the reference solution. This is the first place to look when a sampler spends 20 percent of the run on one bucket that never improves.
+worked:
+  problem: |
+    You have 512 attempts per step in groups of 8 and three buckets. The pass rates are 3 percent (2,000 tasks), 35 percent (600 tasks) and 92 percent (3,000 tasks). Compute the mixed groups per step for sampling in proportion to the number of tasks and for the weights 0.1 plus signal. How often is each task of the middle bucket visited in 300 steps with the second rule?
+  steps:
+    - "Signals: at 3 percent $1 - 0.97^8 = 0.216$. At 35 percent $1 - 0.35^8 - 0.65^8 = 0.968$. At 92 percent $1 - 0.92^8 = 0.487$."
+    - "In proportion to the tasks: shares 0.357, 0.107 and 0.536. Mean signal $0.077 + 0.104 + 0.261 = 0.442$, so 28 of 64 groups are mixed."
+    - "Weights: 0.316, 1.068 and 0.587, with sum 1.971. Shares: 0.160, 0.542 and 0.298."
+    - "Mean signal: $0.160 \\cdot 0.216 + 0.542 \\cdot 0.968 + 0.298 \\cdot 0.487 = 0.035 + 0.524 + 0.145 = 0.704$, so 45 of 64 groups are mixed."
+    - "Visits of the middle bucket: $0.542 \\cdot 64 \\cdot 300 / 600 = 17$ per task, 139 attempts."
+  answer: The sampler raises the mixed groups from 28 to 45 per step, a factor of 1.6. It also visits each of the 600 middle tasks 17 times, so the agent may start to memorize them. Generate more tasks at this level before you turn the sampler on.
+exercise:
+  prompt: |
+    Your adaptive sampler has run for 400 steps. The training reward is flat at 0.48. The mean level rose from 2.1 to 5.8 in the first 250 steps and then stopped. One bucket gets 24 percent of the attempts, and its pass rate has stayed between 40 and 60 percent since step 100. The validation pass rate went from 31 to 52 percent and is flat since step 260. Give the diagnosis and three actions in order.
+  hint: Which bucket gives mixed groups forever?
+  solution: |
+    The flat training reward is normal under this sampler. The validation set and the level both say that learning stopped near step 250.
+
+    The bucket with 24 percent of the attempts is suspicious. The rate alone cannot separate a difficult skill from a faulty grader. A constant rate near 50 percent points to chance: a flaky grader, a random key, or missing information that makes the agent guess between two orders.
+
+    Action 1: run the reference solution 20 times on 30 tasks of this bucket. If it does not pass every time, the grader or the world is flaky. If it always passes, check that it uses only observations. Remove the bucket from the mix today, which frees a quarter of the budget.
+
+    Action 2: look at the top level. Run a stronger model on 100 of its tasks. If it passes few of them, read the failures. Either the tasks are broken or the step from level 5 to 6 is too large.
+
+    Action 3: if the tasks are sound and a stronger model passes them, collect 200 passes on extra training tasks and use them as demonstrations, tune on them for a short time, and continue the run.
+
+    I also add the flake rate to the dashboard of the sampler, next to the weight of each bucket.
+questions:
+  - id: signal-five
+    kind: number
+    prompt: "A bucket has a pass rate of 15 percent. What percentage of its groups of 8 independent attempts holds both a pass and a fail?"
+    answer: 72.8
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.15 ^ 8 - 0.85 ^ 8)
+    difficulty: 2
+    why: The chance of no pass is $0.85^8 = 0.272$, and the chance of 8 passes is close to 0. So 73 percent of the groups give a signal.
+  - id: visit-error
+    kind: number
+    prompt: "A bucket has seen 100 independent attempts and 40 passes. What is the standard error of its pass rate, in points?"
+    answer: 4.9
+    unit: points
+    tolerance: 0.02
+    check: 100 * sqrt(0.4 * 0.6 / 100)
+    difficulty: 2
+    why: $\sqrt{0.24 / 100} = 0.049$. With 8 attempts the error is 17 points, so one visit cannot place a task in a band.
+  - id: flat-reward
+    kind: choice
+    prompt: With an adaptive sampler the training reward stays at 0.5 for 300 steps. A manager wants to stop the run. Which number do you show?
+    choices:
+      - The entropy of the policy over the same steps
+      - The number of different tasks that the sampler has visited
+      - The pass rate on a fixed validation set
+      - The best reward of any single step
+    answer: 2
+    difficulty: 2
+    why: The sampler holds the reward near 0.5 by design. Only a set that does not move with the policy shows progress. The number of visited tasks grows even when nothing is learned.
+  - id: endless-bucket
+    kind: choice
+    prompt: One bucket keeps a pass rate of 50 percent and takes 20 percent of the attempts for 200 steps. What do you test first?
+    choices:
+      - If the reference solution passes these tasks every time
+      - If a higher learning rate helps on this bucket
+      - If the floor of the sampler is too high
+      - If groups of 32 attempts give a better signal than groups of 8
+    answer: 0
+    difficulty: 3
+    why: A coin flip in the grader or in the task gives mixed groups forever and teaches nothing. The reference shows it in minutes. The floor cannot be the reason, because it gives each bucket an equal small share.
+  - id: group-size-at-low-rate
+    kind: choice
+    prompt: At a pass rate of 2 percent you have 512 attempts per step. What does a change from 64 groups of 8 to 16 groups of 32 do?
+    choices:
+      - It gives about four times as many mixed groups
+      - It gives slightly fewer mixed groups, on fewer tasks
+      - It removes the need for a baseline
+      - It gives the same number of mixed groups, on more different tasks
+    answer: 1
+    difficulty: 2
+    why: You expect 9.6 mixed groups with size 8 and 7.6 with size 32. A single group of 32 is mixed three times as often, but you have only a quarter of the groups.
+  - id: knob-wrong-reason
+    kind: choice
+    prompt: "You want to test order selection. With 60 orders instead of 5 the pass rate falls from 71 to 22 percent. Most failures hit the token limit during paging. Production has a search filter. How do you isolate selection skill?"
+    choices:
+      - Keep the level, because the agent must learn to be brief
+      - Reward the agent for each page that it reads
+      - Go back to 5 orders, because 60 orders are not realistic for one customer
+      - Give the search tool a filter or raise the limit, then measure the level again
+    answer: 3
+    difficulty: 3
+    why: The knob should test the choice among many orders, and the failures come from the token budget. If production has the same limit and no filter, then brevity is the skill and the level is right, but then say so in the task. A reward per page would pay for the loop.
+  - id: forgetting-alarm
+    kind: number
+    prompt: "A solved bucket had a pass rate of 96 percent. In 200 new independent attempts it passes 178. How many standard errors is it below the old rate, if you use the old rate for the error?"
+    answer: 5.05
+    unit: standard errors
+    tolerance: 0.02
+    check: (0.96 - 178 / 200) / sqrt(0.96 * 0.04 / 200)
+    difficulty: 2
+    why: The new rate is 89 percent and the error is 1.39 points. The drop of 7 points is far outside the noise, under a fixed baseline with independent attempts. Check for task or grader changes before diagnosing forgetting.
+  - id: need-a-sampler
+    kind: choice
+    prompt: "With even sampling, 78 percent of groups are mixed. The budget allows two weeks for a new sampler only if it can double the number of mixed groups with the same attempts. What do you recommend?"
+    choices:
+      - Skip it, because a bandit cannot work when the pass rates move
+      - Build it, because adaptive sampling always wins
+      - Build it, but only for the tasks with a pass rate above 80 percent
+      - Skip it, since it can gain at most a factor of 1.3
+    answer: 3
+    difficulty: 3
+    why: The limit of the gain is $1 / 0.78 = 1.28$. Two weeks of work are better spent on tasks or graders. Bandits do work with moving rates when they forget old data, so that is not the reason.
+cards:
+  - id: signal-peak
+    kind: cloze
+    front: "The variance of a binary reward is {{$p(1-p)$}}. It is largest at a pass rate of {{50 percent}}."
+  - id: useful-band
+    kind: cloze
+    front: "One starting band for training is {{10}} and {{80}} percent."
+  - id: buckets-not-tasks
+    kind: basic
+    front: "At a 30 percent pass rate, why pool tasks?"
+    back: "8 attempts have an error of about 16 points. A bucket with 160 attempts has 3.6."
+  - id: floor-jobs
+    kind: basic
+    front: "What are the two jobs of the floor in a task sampler?"
+    back: "It finds buckets that became solvable, and it watches solved ones for forgetting."
+  - id: flat-by-design
+    kind: basic
+    front: "Why is the training reward flat under an adaptive sampler?"
+    back: "The sampler holds the pass rate in the band. Read a fixed validation set and the mean level."
+  - id: flaky-magnet
+    kind: basic
+    front: "Which bad tasks does an adaptive sampler prefer?"
+    back: "Tasks with a flaky grader or a coin flip. They give mixed groups forever."
+  - id: level-rule
+    kind: cloze
+    front: "A simple level rule: up when the pass rate of the last 64 attempts is above {{70}} percent, down below {{30}} percent."
+  - id: gain-limit
+    kind: basic
+    front: "What is the largest gain of a better sampler?"
+    back: "1 divided by the present share of mixed groups. At 60 percent it is a factor of 1.7."
+interview:
+  - id: curriculum-design
+    level: staff
+    prompt: You have 40 task families with pass rates from 0 to 99 percent and a budget of 1,000 steps. Design the sampling.
+    strong:
+      - Removes broken and flaky families first and proves it with reference runs.
+      - Starts with a filter and a plain mix as baseline, and says what gain a sampler can bring.
+      - Uses pooled estimates with decay, a floor, and a limit on the share of one family.
+      - Defines progress on a fixed set and watches solved families for forgetting.
+      - Plans how new tasks enter when families are solved.
+    weak:
+      - Orders the families from easy to hard once and never looks again.
+      - Uses the training reward as the measure of progress.
+    followUps:
+      - One family takes 25 percent of the attempts. What do you check?
+      - How would the design change with 100 steps?
+  - id: stuck-at-zero
+    level: senior
+    prompt: A family has a pass rate of zero after 5,000 attempts. The business needs it. What are your options?
+    strong:
+      - Checks solvability with a reference that uses observations only.
+      - Builds easier versions with knobs, or starts episodes from a later state of the solution.
+      - Collects demonstrations from people or a stronger model and tunes on them first.
+      - Gives a price and a stop rule for each option.
+    weak:
+      - Raises the temperature or the number of attempts only.
+    followUps:
+      - Starting from later states works. How do you move back to the real start?
+related:
+  concepts: [priority-with-fairness]

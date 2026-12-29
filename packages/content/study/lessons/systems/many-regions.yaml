@@ -1,0 +1,206 @@
+id: many-regions
+track: systems
+title: Choose where a service can accept writes
+minutes: 23
+depth: advanced
+summary: Place a rental service across regions, estimate the cost of a remote commit and decide which operations can continue during a split.
+requires: [replication-and-reads, partition-and-hot-keys]
+outcomes:
+  - Calculate a latency floor from the required network trips.
+  - Compare a standby with active regions for a specific write rule.
+  - Test recovery time, data loss and residency against a region failure.
+sections:
+  - title: A bicycle can leave the dock once
+    text: |
+      A rental service has docks in two cities. In this example East and West have local app servers. Each city sees 2,000 map reads/s and 300 rental starts/s at peak. Each map reply carries 8 kB. Both cities together send 32 MB/s of map data. A start adds a 2 kB rental record. One remote copy of each start needs 1.2 MB/s before protocol traffic.
+
+      The map may be 15 s old. A rider can save favorite docks offline. A successful start grants exclusive use of a bicycle. The app must never issue two valid rental grants for the same bike. A start also has to reach the dock. A map marker alone gives no right to ride.
+
+      The first design accepts every operation at the nearest region and copies changes later. At 0 ms a network split begins. Both regions last saw bike 26 as free. At 20 ms a rider on a roaming connection reserves it through West. At 35 ms East grants it to a second rider. At 90 ms both apps show success. The dock can release the bike only once. When the link returns, picking the later record cannot honor both grants. A clock error of 50 ms can even reverse their apparent order.
+  - title: Count the trips on the critical path
+    text: |
+      Suppose the two sites are 6,000 km apart along the fiber. At an assumed 200,000 km/s the propagation floor is 30 ms each way, or 60 ms round trip. Assume the actual round trip takes 84 ms with network equipment and queueing. The rider wants a decision within 150 ms.
+
+      Allow 24 ms for the rider's round trip to a local gateway, 12 ms for a local commit and 18 ms for the dock exchange near the writer. A local start then takes 54 ms in this model. If the writer must wait for one additional serial 84 ms replication trip, the path takes 138 ms. Only 12 ms remain for other delays. Two serial remote trips take the path to 222 ms even with only one local commit.
+
+      A remote rider may already pay one trip to reach the bike's owner. If the owner sends another synchronous request back across the same link, that start misses the target even with empty queues. Move checks into one request at the owner. Where local disk and remote replication can overlap, use the longer duration for that part of the trace. Test the full client path under peak load. Adding separate p99 values does not predict its p99.
+  - title: Choose authority for each kind of data
+    text: |
+      In active-passive operation one region owns all starts and another waits to take over. This gives one place to check bike state. A remote dock still pays for distance. If the standby is asynchronous, a local success can be missing there. Promoting it without checking the dock risks another grant.
+
+      With active-active service, both regions serve users. Assign each bike one home region near its dock. East can start bike 26 while West starts bike 84. A request for 26 that reaches West must go to East or return unavailable. The two regions can continue local work during a split without both writing the same bike. Before moving a bike, close its old rental and transfer ownership under a new generation.
+
+      Commit a pending grant with the rider's request key before contacting the dock. Give each grant a sequence number within its generation. The dock records the command durably before it opens the lock. It rejects an old generation, a stale sequence or a second active grant. A repeat of the same command returns its recorded status without opening the lock again. Keep the last sequence after a return.
+
+      Suppose the dock opens at 80 ms and loses power at 81 ms before saving success. Storage and a physical latch cannot share a commit. Recover the pending grant from the dock journal and check the latch and bike sensor. If the result is unclear, block the bike for inspection. A delayed return must name the active grant or it could end the next rental.
+
+      Favorites have a cheaper rule. Give each add a unique ID. A remove records the add IDs it has seen. Merge the adds and removals from both replicas. A concurrent add survives. Keep removals until old replicas cannot replay the removed adds. The product team must accept that a dock can reappear after an offline edit.
+  - title: Recover without a second owner
+    text: |
+      The recovery time objective (RTO) limits time from loss of service to usable recovery. The recovery point objective (RPO) limits how far back the recovered state can fall. Set them by operation. Suppose maps and rental starts have a 2-minute RTO. Maps have a 15 s RPO. Recent route history can lose 30 s. A confirmed rental grant must survive any single region loss.
+
+      At 300 starts/s a West replica 4 s behind East may lack 1,200 starts, or 2.4 MB. A typical 4 s lag gives no upper bound during a split. For zero loss, keep a durable copy outside the failing region before confirming. One design commits the rental in a three-region consensus group with one voter per region. A majority needs two durable votes. Replicate the exclusive grant before release. The 138 ms estimate works only if a dock receipt can complete the request without another remote commit. If the receipt itself must survive the region, a second 84 ms trip plus another 12 ms commit gives 234 ms. The isolated region cannot commit alone. This choice gives up isolated local starts even for bikes that have a local owner.
+
+      On failover, elect a leader with the committed prefix. Install a higher generation at the dock without clearing any active grant. A new owner must prove its authority to the dock. Inspect pending starts and match them to dock records. Suppose detection takes 20 s, election and fencing 25 s, replay 40 s and client recovery 30 s in sequence. The 115 s total leaves 5 s under a 2-minute goal. Test that the survivor can handle both cities while it replays. For maps, 15 s of allowable data loss does not make a 115 s old observation fresh. Fetch current dock readings or mark availability unknown.
+  - title: Price the regions the contract allows
+    text: |
+      Now add a data residency rule. A city contract permits rider records only in East and a third region, North. West cannot receive them, even in backups, traces or queues. Separate public dock counts from rental records. Place copies, keys and recovery tools for restricted data in allowed locations. Test restore there. Route the affected clients directly to permitted sites. Inspect what the map can reveal about an individual trip before treating it as public.
+
+      With only two permitted regions, the three-region plan for rental records no longer fits. Require a durable copy in both for each confirmed start. If the link breaks, stop new confirmations for that class. A third voter that stores no rental data cannot supply the missing copy. For a takeover require proof that the old writer is fenced. A timeout alone gives no such proof. With one permitted region down, a takeover can serve reads. New grants need both copies again. The 2-minute write recovery goal now needs a third permitted site or a change to the contract.
+
+      For the two permitted regions, at a combined average of 150 starts/s, one 2 kB remote copy uses 777.6 GB in 30 days. At USD 0.05 per GB it costs USD 38.88. A warm standby at USD 1.20/hour adds USD 864 per 30 days. I would keep maps active in both cities and pay for the allowed standby for grants. I would measure the path to North before promising 150 ms. The 84 ms trip to West gives no timing for North. If the team wants starts during isolation, it must first agree whether a durable dock record can satisfy the recovery rule. Test loss of the dock and its region together before changing that rule.
+worked:
+  problem: |
+    A standby has 36 MB of unapplied map changes when the writer stops. Replay takes 3 MB/s. Detection takes 18 s, fencing 22 s and reconnect 35 s. These stages run in sequence. The last durable record on the standby is 6 s older than the last acknowledged write. Map traffic was 500 updates/s. Check a 90 s RTO and a 5 s RPO.
+  steps:
+    - Apply the local durable backlog in 36 / 3 = 12 s. No new work arrives during the stop.
+    - Recovery takes 18 + 22 + 12 + 35 = 87 s. The margin is 3 s.
+    - Durable history ends 6 s early. Up to 6 times 500 = 3,000 acknowledged updates are missing at that steady rate.
+    - The RPO allows 5 s, or 2,500 updates at that rate. The gap exceeds it by 1 s.
+  answer: Recovery passes the time limit and misses the recovery point. Faster replay helps the first limit. Only a more current durable copy can recover missing records.
+exercise:
+  prompt: |
+    Two serving regions can each handle 750 starts/s. Peak demand is 450/s in each. One fails. Clients can reach the survivor. A third site still supplies the required durable copy. What must change to accept the peak with 20 percent of survivor capacity unused?
+  hint: Apply the reserve to the surviving capacity, then compare it with combined demand.
+  solution: |
+    Peak demand is 900/s. With the reserve a survivor can accept 750 times 0.8 = 600/s. Each possible survivor needs 900 / 0.8 = 1,125/s. Add 375/s per serving region. Without more capacity, refuse 300/s after a loss and miss the full demand target. Check the dock and replication paths at 900/s. Spare compute cannot overcome an unreachable required copy.
+questions:
+  - id: light-time
+    kind: number
+    prompt: Fiber length is 7,500 km each way. Signals travel at 200,000 km/s. What is the propagation floor in ms for two serial round trips?
+    answer: 150
+    unit: ms
+    tolerance: 0.001
+    check: 7500 * 2 * 2 / 200000 * 1000
+    difficulty: 2
+    why: Each trip covers two legs. Four legs take 0.15 s. A single round trip gives only half the time.
+  - id: durable-gap
+    kind: number
+    figure:
+      kind: blocks
+      max: 5000
+      step: 10
+    prompt: "A leader confirms 640 writes/s. The backup lacks the final 2.5 s. It holds another 4 s of durable writes awaiting replay. How many confirmed writes did you lose?"
+    answer: 1600
+    unit: writes
+    tolerance: 0
+    check: 640 * 2.5
+    difficulty: 2
+    why: The last 2.5 s account for 1,600 writes. Replay time affects recovery time. The durable queue does not increase permanent loss.
+  - id: bandwidth
+    kind: number
+    prompt: A fleet averages 250 starts/s. Each start sends 1,600 bytes to each of two remote regions. What is the transfer bill for 30 days at USD 0.04 per decimal GB?
+    answer: 82.944
+    unit: USD
+    tolerance: 0.001
+    check: 250 * 1600 * 2 * 30 * 86400 / 1e9 * 0.04
+    difficulty: 2
+    why: Both copies together need 800,000 bytes/s. One copy alone would cost half as much.
+  - id: split-grant
+    kind: choice
+    prompt: A bike has one writer in East. West lost contact and has a free map marker 3 s old. No ownership transfer occurred. What can West promise now?
+    choices:
+      - An exclusive grant until East reconnects
+      - A recent map hint with no right to take the bike
+      - A grant if its local clock exceeds the marker time
+      - A grant after the normal replication delay passes
+    answer: 1
+    difficulty: 3
+    why: East can still accept a start. Waiting the usual delay cannot prove that writes stopped during a partition.
+  - id: copy-rule
+    kind: multi
+    prompt: A contract allows rental data only in East and North. Every confirmed rental must survive either region's loss. Which controls are necessary under that contract?
+    choices:
+      - Keep recovery copies containing rental data in permitted regions
+      - Confirm after a local commit if the previous minute had low lag
+      - Require durability in both regions before confirming a rental
+      - Send raw rental traces to West if they expire within an hour
+    answers: [0, 2]
+    difficulty: 3
+    why: Either region can disappear after confirmation. Both need durable data. The location rule covers short-lived traces and backups too.
+  - id: favorites
+    kind: choice
+    prompt: Removing a favorite records all observed add IDs. East removes add 7 while West adds the same dock under ID 9 offline. What does a merge show?
+    choices:
+      - The dock stays absent because a remove always wins
+      - The device with the later clock decides the result
+      - The dock returns because add 9 survives the merge
+      - The merge must wait for a single writer to choose
+    answer: 2
+    difficulty: 2
+    why: The remove covers 7 only. A rule that always favors removal would require different merge semantics.
+  - id: failover
+    kind: order
+    prompt: Order a planned transfer. The old owner must close before the final position is known. The dock accepts a new generation only after the new owner has verified that position.
+    items:
+      - Fence the old owner and drain accepted writes
+      - Record the final committed position
+      - Bring the new owner through that position and verify it
+      - Install the new generation at the dock
+      - Admit new starts under that generation
+    difficulty: 3
+    why: A stale route can outlive a routing change. A fixed prefix and a dock fence prevent late work from reviving the old owner.
+  - id: replay-spend
+    kind: choice
+    prompt: A service meets its RTO by 10 s but loses the last minute of acknowledged history against a 5 s RPO. Which change addresses the failed goal?
+    choices:
+      - Require a remote durable copy before acknowledgment
+      - Increase the standby replay rate by a factor of four
+      - Shorten client reconnect intervals after a region fails
+      - Start detection at the first missed health check
+    answer: 0
+    difficulty: 3
+    why: Replay can apply only data that survived. Faster detection and reconnect shorten downtime without recovering missing writes.
+  - id: old-return
+    kind: choice
+    prompt: Grant 31 ended. The same bike is out under grant 32. A delayed copy of the return for 31 reaches the owner. What prevents a third rider from getting the bike?
+    choices:
+      - Apply returns in the order the network delivers them
+      - Accept the return if its timestamp follows the map update
+      - Mark the bike free when both regions receive the return
+      - End a rental only if its active grant matches the return
+    answer: 3
+    difficulty: 3
+    why: Grant 32 remains active. Replicating the return to both sites only spreads the error if neither checks which rental ended.
+cards:
+  - id: rto
+    kind: basic
+    front: What clock does RTO limit?
+    back: Time from disruption to usable service.
+  - id: rpo
+    kind: basic
+    front: What gap does RPO limit?
+    back: How much recent data can be lost, expressed in time.
+  - id: trips
+    kind: basic
+    front: How do you estimate the propagation floor for one round trip?
+    back: Twice the one-way path length divided by signal speed.
+  - id: home
+    kind: basic
+    front: How can two active regions keep a single writer per bike?
+    back: Give each bike one home and route its starts there.
+  - id: older-writer
+    kind: basic
+    front: Why must the dock check the ownership generation?
+    back: An old writer can still send delayed commands after a transfer.
+  - id: missing-data
+    kind: basic
+    front: What can a voter without a data copy fail to protect?
+    back: Acknowledged records that were stored only in the failed region.
+interview:
+  - id: local-offline
+    level: staff
+    prompt: A city has 300 starts/s at 2 kB each. It wants rentals during a 30-minute network split and every confirmed start recoverable after loss of the entire city. What terms would you propose?
+    strong:
+      - Names the copy outside the city that must exist before confirmation.
+      - Distinguishes an isolated dock from a dock with an independent route to a permitted site.
+      - At 300 starts/s, sizes a second link for at least 600 kB/s of records. Checks its latency and handles a power loss between release and the dock receipt.
+      - States which service stays available if no permitted copy can be reached.
+    weak:
+      - Promotes the nearest replica after a timeout.
+      - Uses later timestamps to settle two valid grants.
+    followUps:
+      - Could prepaid grants cover the split without losing the record of who rode?
+      - How would you test the first rental after a takeover?
+related:
+  levels: [light-04, light-10, guard-10, guard-11, scale-18, quorum-04]

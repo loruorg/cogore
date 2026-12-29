@@ -1,0 +1,189 @@
+id: multi-tenant-gpu-platform
+title: A multi-tenant GPU platform for a research group
+area: infrastructure
+kind: design
+minutes: 60
+summary: 250 researchers share 4,096 GPUs that are half idle while queues are long. Design quotas, preemption, placement and the path to a first job.
+prompt: |
+  A research group has 4,096 GPUs in 512 nodes of 8, under 32 leaf switches. 250 researchers in 12 teams use them. Today each team owns a fixed set of nodes. Over the last quarter the GPUs did useful work 52 percent of the time, and yet the researchers complain about the wait. A large job waits days for its team to free nodes. A new researcher needs a week to run a first job.
+
+  Design the platform that replaces this. You own it with a team of six engineers. Tell me what you build first.
+clarify:
+  - ask: What does the work look like?
+    answer: "Of all cluster hours, interactive sessions reserve 20 percent. Large training jobs of 256 to 2,048 GPUs and small jobs of 1 to 16 GPUs use the remaining job hours in a ratio of 45 to 35."
+  - ask: Where are the idle hours?
+    answer: "Our sampling says: nodes held by teams with nothing queued, 25 points. Interactive sessions where the GPU does nothing, 15 points. Nodes broken or waiting for repair, 8 points."
+  - ask: Can every job be stopped and restarted?
+    answer: Large jobs save checkpoints, most every 30 minutes. Small jobs are mixed. Interactive sessions lose their state.
+  - ask: Who decides how many GPUs each team gets?
+    answer: The head of research sets a share per team each quarter. Nobody enforces it today, because each team owns hardware.
+  - ask: What tools exist?
+    answer: Slurm on part of the cluster, Kubernetes on another part, and scripts that each team wrote.
+  - ask: Are there data or security limits between teams?
+    answer: Two teams work with licensed data that other teams may not read. All teams trust each other otherwise.
+plan:
+  - phase: Goals and measures
+    minutes: 8
+    aim: Turn complaints into numbers. Choose what to measure and the targets.
+    cue: "Which complaints can we measure? What would a good week look like?"
+  - phase: Where the waste is
+    minutes: 7
+    aim: Price each source of idle time and choose the order of work.
+    cue: "Where do we lose the most money to idle time? What would you fix first?"
+  - phase: Sharing model
+    minutes: 15
+    aim: Design guaranteed shares, borrowing, preemption and priorities.
+    cue: "My team's out of capacity. Whose GPUs can we borrow? When do we give them back?"
+  - phase: Placement and health
+    minutes: 10
+    aim: Keep large jobs fast and small jobs from fragmenting the cluster.
+    cue: "How do you make room for a big job when small jobs are scattered across the cluster?"
+  - phase: The researcher's path
+    minutes: 10
+    aim: Make a first job take an hour, and make the right way the easy way.
+    cue: "I'm new here. Show me how I'd get my first job running in an hour."
+  - phase: Rollout and changes
+    minutes: 10
+    aim: Move 12 teams with no big-bang switch, then answer changes.
+    cue: "How would you move all 12 teams without switching everyone at once?"
+numbers:
+  - label: Cost of the cluster per month at USD 2 per GPU-hour
+    value: 5980000
+    unit: USD
+    check: 4096 * 730 * 2
+  - label: Value of one point of useful time per month
+    value: 59800
+    unit: USD
+    check: 4096 * 730 * 2 / 100
+  - label: Monthly value of the 25 points lost to held nodes
+    value: 1495000
+    unit: USD
+    check: 25 * 4096 * 730 * 2 / 100
+  - label: GPUs in the initial interactive pool
+    value: 256
+    unit: GPUs
+    check: 2 * 16 * 8
+    note: Sessions take 1, 2 or 4 GPUs. Interactive work is 20 percent of the hours, or about 800 GPUs today.
+  - label: Work lost per preemption with checkpoints every 30 minutes
+    value: 15
+    unit: minutes
+    check: 30 / 2
+  - label: GPU-hours lost per month to preemption, 2 percent budget
+    value: 59800
+    unit: GPU-hours
+    check: 4096 * 730 * 0.02
+    note: A 2-minute notice helps only if the save finishes in time. Count pause, reload and lost work.
+  - label: Leaves needed by a job of 2,048 GPUs
+    value: 16
+    unit: leaves
+    check: 2048 / 8 / 16
+  - label: Target useful time after one year
+    value: 82
+    unit: percent
+    check: 52 + 15 + 10 + 5
+    note: Held nodes give back 15 of their 25 points, because of queue gaps, drains for large jobs and preemption. Idle notebooks fall from 15 to 5 points, broken nodes from 8 to 3.
+walkthrough:
+  - title: Measure what researchers feel
+    text: |
+      "Use is 52 percent" and "the wait is long" are both true, and one platform can fix both only if I measure both. I set four numbers and publish them each week:
+
+      - Useful time: the share of GPU-hours in which a job does work. I count a GPU in an idle notebook as wasted.
+      - Wait for a job: median and 90th percentile, split by size. A 1-GPU job should start in under 5 minutes. A 1,024-GPU job within its team's share should start in under an hour.
+      - Time to a first job for a new researcher.
+      - Work lost to preemption and failures.
+
+      At USD 2 per GPU-hour and 730 hours per month, one point is worth about USD 60,000 in capacity. The cash bill may stay the same. That number lets me compare a feature with an engineer's time.
+  - title: Where the waste is and the order of work
+    text: |
+      The sampling gives three sources. Nodes held by teams with nothing queued cost 25 points, worth USD 1.5 million per month. Idle notebooks cost 15 points. Broken nodes cost 8.
+
+      The cause of the first one is ownership. As long as a team owns nodes, it keeps them free for the next run, and nobody else can use them. So the first thing that I build is the sharing model. The interactive pool comes second. Repair speed comes third, because it is a different team's process and I can push it in parallel.
+
+      I put one scheduler over the whole cluster. Running two, Slurm and Kubernetes, means two queues, and idle nodes in one cannot serve jobs from the other. I choose the one that most of the large jobs already use and give the others a migration path. The exact tool matters less than having one queue.
+  - title: Shares, borrowing and preemption
+    text: |
+      I set guarantees from healthy capacity after reserves. I agree how to reduce them during failures. For example, team A can reclaim 512 GPUs within an hour for a job that fits the agreed layout. When team A runs less, others may borrow its GPUs.
+
+      Borrowed GPUs carry a rule: the owner can take them back. A job that runs on borrowed capacity is preemptible. It gets a notice of 2 minutes, saves, and goes back to the queue. I test that the save finishes within the notice and measure the pause and reload. If it fails, a stop at a random time loses about half the checkpoint interval, 15 minutes on average. I provide the save on notice in the standard training library, so most jobs get it for free.
+
+      Priorities inside a team stay with the team. Between teams, the fair-share rule uses use over the last two weeks: a team that borrowed much goes behind a team that borrowed little.
+
+      Some jobs must not stop: a release run with a date, or a long evaluation for a deadline. They can run with no preemption only inside their own share. This keeps the promise to the owner and prevents a team from taking borrowed capacity for good.
+
+      The head of research still sets the shares. The platform enforces them. This changes the discussion from "who owns which nodes" to "what share does each goal need", which belongs to the head of research.
+  - title: Placement that keeps large jobs fast
+    text: |
+      Each leaf serves 16 nodes of 8 GPUs, or 128 GPUs. A job of 2,048 GPUs fits on 16 full leaves. I test the placement against measured link load and collective time. If 1-GPU jobs are spread over all nodes, no 16 free leaves will ever exist, and the large job waits forever with free GPUs all around.
+
+      So small jobs go first to a set of leaves that hold mostly small work, and they fill a node before they start on the next one. Large jobs take whole leaves from the other end. The scheduler stops new small jobs on the required leaves early enough for saves and cleanup before the promised start.
+
+      Interactive sessions get a starting pool of 2 leaves, 256 GPUs. Interactive work is 20 percent of the hours today, about 800 GPUs, of which about 615 are idle. That leaves about 205 active on average. I let the pool borrow up to 2 more leaves to test peak demand. Sessions get 1, 2 or 4 GPUs, and a session below 5 percent use for an hour gets a warning. I check for active CPU work and give the user 30 minutes to save before I close an idle session. Its files stay. If the pool is full at peak times, I first look at the idle share before I add GPUs.
+
+      Health checks run between jobs. A node that fails a short GPU and network test leaves the pool and goes to repair with the result. The target is a repair loop that brings broken nodes from 8 percent to about 3.
+    lab: fabric-paths
+  - title: A first job in an hour
+    text: |
+      A new researcher should run a small training job on the first day. I build one golden path:
+
+      - a template repository with a training script, a config, the standard data loader, checkpoints with save on notice, and logging to the shared tracker.
+      - one command to submit, which takes a config and a size and returns a link to logs and metrics.
+      - base images built and cached on every node, so a job starts in a minute, not after a 20 GB pull.
+      - one page of documents that lists the five things that people get wrong.
+
+      The path is not forced. Teams may use their own scripts. The golden path is the fastest way, and it gives save on notice, failure reports and placement for free. People take the easy path when it really is easier.
+
+      The two teams with licensed data get a separate storage space with access by team, and their jobs run with an identity that can read it. Other teams cannot mount it. I verify license terms before I share nodes. I isolate identities, caches and logs, and test cleanup before I assign a node to another team.
+  - title: Rollout and what success looks like
+    text: |
+      I do not switch 12 teams on one day. I start with two teams that complain most about the wait and give them guaranteed shares plus the ability to borrow. They should get more GPUs than before, which makes them the first advocates. The owners of the borrowed capacity get a promise of a fast return and the data to check it.
+
+      Each month I move more teams, and I publish the four numbers for every team. A team that sees its own wait fall does not want its old nodes back.
+
+      Success after one year looks like this: useful time from 52 to about 82 percent, the 90th percentile wait for a 1-GPU job under 5 minutes, a first job on the first day, and less than 2 percent of GPU-hours lost to preemption. The gain is about 30 points, worth about USD 1.8 million per month, in recovered capacity if demand fills it.
+turns:
+  - ask: A team lead says that preemption ruins their experiments, and they want their own nodes back.
+    answer: |
+      I ask for the jobs that were hurt. If they ran on borrowed capacity, they were preemptible by design, and the lead can run them inside the team's share without preemption. If they ran inside the share and were stopped, the platform broke its promise, and I fix that as a bug. I show the team its numbers: GPU-hours used before and after, and wait times. In most cases the team got more GPUs from borrowing than it lost to preemption.
+  - ask: The head of research wants 1,500 GPUs for one team for a month, starting next week.
+    answer: |
+      That is a change of shares, which is theirs to make. I show what it does: at most 2,596 GPUs remain for 11 teams before failures and reserves. I need the old share of the first team to compute the cut. I propose to start it on Monday, with a notice to all teams today, and to keep a small part of each team's share, so that no team stops completely. I check running jobs and the time to drain them before I confirm the date.
+  - ask: A job of one team saturates the shared file system and slows all others.
+    answer: |
+      A shared limit needs a quota, like the GPUs. I give each team a share of file system bandwidth and operations per second, measured per job, with a first step of alerts before limits. In this case I contact the team, because it is usually a data loader that reads small files. The golden path then gets a loader with large shards and local caching, so that the next team does not make the same mistake.
+rubric:
+  - id: measures
+    criterion: Turns complaints into measures and targets
+    weight: 0.15
+    weak: Talks about better tools with no numbers.
+    senior: Measures use and wait time.
+    staff: Defines useful time with idle notebooks as waste, sets wait targets by job size, prices one point of use, and publishes the numbers per team.
+  - id: diagnosis
+    criterion: Finds the real source of waste
+    weight: 0.2
+    weak: Proposes more GPUs or a new scheduler first.
+    senior: Ranks the sources of idle time.
+    staff: Sees that ownership of nodes causes most waste, so the sharing model comes before any tool work.
+  - id: sharing
+    criterion: Designs shares, borrowing and preemption that teams can trust
+    weight: 0.25
+    weak: One global queue by order of arrival, or fixed partitions.
+    senior: Quotas with borrowing and preemption.
+    staff: Guarantees with a time to return, save on notice in the standard library, fair share by recent use, and no-preempt only inside the own share.
+  - id: placement
+    criterion: Keeps large jobs placeable and the cluster healthy
+    weight: 0.15
+    weak: Ignores topology.
+    senior: Places large jobs on whole leaves.
+    staff: Separates small and large work, drains leaves for a waiting large job, sizes the interactive pool from use, and builds a repair loop.
+  - id: adoption
+    criterion: Gets 12 teams to move
+    weight: 0.25
+    weak: Announces a switch date for all teams.
+    senior: Builds documents and a template.
+    staff: Tests a job template with two teams, compares wait and useful time before and after, and states when to stop the move.
+pitfalls:
+  - Starting with the choice between Slurm and Kubernetes. The waste comes from ownership, which neither one fixes.
+  - Preemption with no save on notice. Teams lose work, then fight to get their nodes back.
+  - Letting small jobs land anywhere. The cluster then has many free GPUs and no place for a large job.
+  - Assuming team trust controls access to licensed data or clears local copies between jobs.
+lessons: [multi-tenant-platforms, job-scheduling, topology-aware-placement, capacity-and-cost, node-health-and-burn-in, containers-and-host-tuning, staff-scope]

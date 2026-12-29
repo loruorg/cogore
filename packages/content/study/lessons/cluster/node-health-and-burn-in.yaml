@@ -1,0 +1,219 @@
+id: node-health-and-burn-in
+track: cluster
+title: Node health and burn-in
+minutes: 20
+depth: core
+summary: Accept, watch, drain and repair nodes so that weak hardware fails in a test and not in the middle of a run.
+requires: [containers-and-host-tuning, probability-and-expectation]
+outcomes:
+  - Design an acceptance test with levels, thresholds and a duration.
+  - Turn error signals into one of four actions and compute the cost of false drains.
+  - Size the spare pool from the failure rate and the repair time.
+sections:
+  - title: Why new hardware fails first
+    text: |
+      Bad solder, dirty optical connectors and weak memory cells can fail under the first sustained load. Compare faults per server-hour in the first month with later months.
+
+      In a burn-in of 72 hours, a fault costs one server for a few days. In a job over 1,000 servers, the same fault stops 8,000 GPUs. If a restart costs 10 minutes and 5 minutes of lost work, that is 2,000 GPU-hours for one weak part.
+
+      A burn-in for 1,000 servers costs $8{,}000 \cdot 72 = 576{,}000$ GPU-hours. That is a high price, so run it as servers arrive and not at the end, and let real low-priority jobs do a part of it.
+  - title: Acceptance from chip to cluster
+    text: |
+      Test in layers. Each layer uses parts that already passed.
+
+      1. Inventory: count of GPUs, cards, memory and disks, firmware versions, PCIe width and speed.
+      2. One GPU: memory test, matrix product at full load with a known answer, memory bandwidth, temperature and clock under load.
+      3. One server: NVLink bandwidth between all pairs, a short training job with a known loss after 200 steps.
+      4. Pairs of servers: bandwidth on each rail, error counters before and after.
+      5. Groups: all-reduce at 32, 256 and all servers for several hours.
+
+      Set thresholds from the fleet and not from the data sheet. If the median server multiplies at 720 TFLOP/s and one gives 680, it is 5.6 percent slow. No data sheet calls this a fault, but in a synchronous job it slows every other server to its own speed. For example, investigate a repeatable gap of 3 to 5 percent. With deterministic kernels and fixed inputs, compare answers bit by bit, because a chip that computes fast and wrong passes every speed test.
+  - title: Signals and actions
+    text: |
+      Check the recovery action from the driver first. Collect logs before a reset. These examples depend on the GPU generation.
+
+      | Signal | Meaning | Action |
+      |---|---|---|
+      | Corrected memory errors, low rate | possible transient fault | log, watch the trend |
+      | Double-bit ECC error (Xid 48) | uncorrectable data | check related events and recovery action |
+      | Xid 94 | contained error | restart affected application, check device |
+      | Xid 95 | uncontained error | drain affected devices and recover before reuse |
+      | Row remap failed (Xid 64) | memory repair failed | drain, run diagnostics, escalate |
+      | GPU gone from the bus (Xid 79) | PCIe, power or the board | drain, reboot, repair if it repeats |
+      | NVLink error (Xid 74) | link or the peer GPU | drain, reset, test all links |
+      | Port goes down and up | optics or cable | drain the port, clean or swap |
+      | Clock limited by heat | cooling or a bad mount | drain after the job, inspect |
+      | Xid 13 or 31 | execution or address fault | check application and driver logs |
+
+      A memory fault caused by user code looks like a GPU event in the log. If it triggers a drain, one buggy job can empty the cluster in an hour. If the same GPU fails with unrelated programs, isolate it for tests.
+  - title: Automatic drain and its false alarms
+    text: |
+      Automation drains a node in seconds, a person in hours. It can also remove healthy nodes. Say a daily check has a false alarm rate of 1 percent. On 2,048 nodes it flags about 20 healthy nodes each day. If each spends a day in the repair queue, 1 percent of the cluster is always gone. If 4 nodes per day have faults and the check finds all of them, about 4 of 24 flagged nodes, or 16.4 percent before rounding the counts, have a fault.
+
+      A second, longer test on the flagged nodes repairs this. If the second test flags 1 percent of the healthy nodes that failed the first, 0.2 healthy nodes per day get through both tests.
+
+      Limit drains per hour, for example to 2 percent of the fleet. Mark a node with a running job and drain it at the next safe moment unless the fault is hard. Stop automatic drains across the system if many nodes fail the same check at once. In that case, the check, a switch or a rollout is the likely fault.
+  - title: The repair loop
+    text: |
+      A node is always in one state: in service, suspect, draining, in repair, in test. A person or a program moves it, and each move has a reason in a record. The path back to service goes through the same acceptance test as for a new node. "Rebooted, looks fine" is how the same node stops a run three times.
+
+      Put a time limit on each state. Without one, nodes collect in "suspect" and "in repair", and nobody sees that 6 percent of the fleet is gone. Report the number of nodes and the oldest node per state each day.
+
+      Keep the history by serial number of the part, not by host name, because boards move between servers. A node that fails twice in 30 days for the same reason gets a part replaced and not another reset.
+
+      The spare pool follows from Little's law: nodes out of service equal failures per day times days of repair. With 3 failures per day and 4 days of repair, 12 nodes are out on average. Failures come in bursts. If they are independent, the count is close to a Poisson variable with a standard deviation of $\sqrt{12} = 3.5$. For a Poisson count with mean 12, the 99th percentile is 21. That covers repairs at a random instant. To have a spare left for another failure at that point, provide 22. A repair time of 2 days lowers this to 12. Faster repair is often cheaper than more spares.
+worked:
+  problem: |
+    A run uses 2,048 nodes. Use a Poisson model with 2.5 node failures per day, and a repair takes 4 days. Each stop costs the run 15 minutes in total if a spare is ready. If none is ready, the run waits an additional 6 hours for a node. Estimate gross costs without overlap. Compare 10 spares with 18 spares. A node costs USD 24 per hour.
+  steps:
+    - "Nodes out on average: $2.5 \\cdot 4 = 10$, with a standard deviation of $\\sqrt{10} = 3.2$."
+    - "With 10 spares, the pool is empty when 10 or more nodes are out. For a Poisson variable with mean 10 that is 54 percent of the time. With 18 spares it is 18 or more out, which is 1.4 percent."
+    - "Each day 2.5 failures arrive. With 10 spares $2.5 \\cdot 0.542 = 1.36$ of them find no spare, with 18 spares 0.036."
+    - "The cost of a wait: 6 h x 2,048 nodes x USD 24 = USD 295,000. Per day that is USD 400,000 with 10 spares and USD 10,500 with 18."
+    - "The 8 extra spares cost 8 x 24 x 24 = USD 4,600 per day."
+  answer: Take 18 spares. They cost USD 4,600 per day more and avoid a loss of about USD 390,000 per day. The average number of failed nodes is the wrong size for a spare pool. Overlapping outages can make the actual saving smaller. Check it against failure and repair logs.
+exercise:
+  prompt: |
+    Your automation drains a node when the matrix product test falls below 97 percent of the data sheet value. On the first hot day of summer it drains 140 of 1,024 nodes in 20 minutes, and the main run stops. Review the design: what was wrong, what do you change, and which signal did the event contain?
+  hint: What do 140 nodes that fail one check in 20 minutes have in common?
+  solution: |
+    Three errors in the design. The threshold uses the data sheet and not the median of the fleet, so a small shift of all nodes looks like many faults. The automation has no limit on its rate. And it does not ask what the nodes share.
+
+    Heat is one hypothesis. Check inlet temperatures, clock limits and row locations against unaffected nodes. If heat explains the drop, open one incident with the facility team.
+
+    The changes: compare each node with the median of the fleet in the same hour, and with its own history. Allow at most 1 or 2 percent of drains per hour, and then page a person. Before any drain, group the failing nodes by rack, switch, power feed and software version. If one group holds most of them, open one incident for the group. Mark nodes with a running job and wait for a checkpoint, because a slow node is better than a stopped run, except after a hard fault.
+
+    For the run, keep slow nodes only within safe operating limits. Stop if the equipment reports a thermal fault.
+questions:
+  - id: spares-out
+    kind: number
+    prompt: A fleet has 5 node failures per day, and a repair takes 3 days on average. How many nodes are in repair on average?
+    answer: 15
+    unit: nodes
+    tolerance: 0.01
+    check: 5 * 3
+    difficulty: 1
+    why: Little's law gives arrivals per day times days in the system. Under Poisson arrivals a pool of 15 would be empty about half the time.
+  - id: flagged-share
+    kind: number
+    prompt: A daily check runs on 4,000 nodes. 8 nodes are bad, and the check finds all of them. It also flags 0.5 percent of the healthy nodes. What percentage of the flagged nodes is bad?
+    answer: 28.6
+    unit: percent
+    tolerance: 0.02
+    check: 8 / (8 + 0.005 * 3992) * 100
+    difficulty: 2
+    why: About 20 healthy nodes are flagged next to 8 bad ones, so 8 of 28. A check that is right for 99.5 percent of healthy nodes still produces mostly false alarms, because bad nodes are rare.
+  - id: burn-in-price
+    kind: number
+    prompt: You run a 48 hour burn-in on 500 servers with 8 GPUs each. How many GPU-hours does it use?
+    answer: 192000
+    unit: GPU-hours
+    tolerance: 0.01
+    check: 500 * 8 * 48
+    difficulty: 1
+    why: 4,000 GPUs for 48 hours. Compare it with the GPU-hours that one stop of a full-size job costs, times the number of early faults.
+  - id: user-bug-signal
+    kind: choice
+    prompt: The log shows illegal memory access events (Xid 31) on 60 GPUs in one hour. All of them run the same new user job. What should the automation do?
+    choices:
+      - Drain the 60 GPUs and run the acceptance test
+      - Reset the 60 GPUs without a drain
+      - Check the job and logs before a fleet drain
+      - Lower the clocks of the 60 GPUs
+    answer: 2
+    difficulty: 2
+    why: The new program is a shared cause to test. The code alone does not prove a hardware fault. A drain would let a bug remove capacity, and the job would then repeat it on the next 60 nodes.
+  - id: threshold-source
+    kind: choice
+    prompt: All servers pass the absolute speed limit. Which test directly finds a server that runs slower than its group?
+    choices:
+      - Performance below 90 percent of the data sheet value
+      - Any corrected memory error in the last week on any of its GPUs
+      - A GPU temperature above 60 degrees
+      - Repeated speed 4 percent below comparable peers
+    answer: 3
+    difficulty: 2
+    why: The job runs at the speed of its slowest member, so the comparison with the others matters. The data sheet limit misses a server that is 6 percent slow. A few corrected errors are normal in a large fleet.
+  - id: order-of-acceptance
+    kind: order
+    prompt: Put the parts of an acceptance test in the order in which a failure is easiest to locate.
+    items:
+      - Check inventory, firmware and link widths
+      - Test each GPU alone with known answers
+      - Test the NVLink pairs inside the server
+      - Test each rail between two servers
+      - Run a long all-reduce over all servers
+    difficulty: 2
+    why: Each step adds one level to parts that already passed. If the full all-reduce comes first, any of thousands of parts can be the cause.
+  - id: return-to-service
+    kind: choice
+    prompt: A node dropped a GPU from the bus twice in two weeks. After each reboot it passed a 2 minute check and went back into service. The flagship run needs nodes. What do you do?
+    choices:
+      - Put it back, because it passes the check
+      - Isolate the fault, repair it and repeat acceptance
+      - Put it back, but only for the flagship run, which saves often
+      - Put it back with a lower power limit
+    answer: 1
+    difficulty: 3
+    why: Two similar faults after resets show that the short test is insufficient. In a run over thousands of GPUs one more stop costs far more than one missing node. A short check cannot find a fault that appears once a week. The flagship is the worst place for it.
+  - id: faster-repair
+    kind: choice
+    prompt: Assume a Poisson count of nodes in repair. A fleet has 4 failures per day and a repair time of 5 days, and it needs about 31 spares to replace every node in repair at 99 percent of random checks. A local stock of parts would cut the repair time to 2 days. What happens to the need for spares?
+    choices:
+      - It stays at 31, because the failure rate is the same
+      - It falls to about 12, because it follows the repair time in proportion
+      - It falls to about 15, because bursts shrink more slowly
+      - It falls to 8, the mean number of nodes in repair
+    answer: 2
+    difficulty: 3
+    why: The mean falls from 20 to 8. The margin for bursts goes with the square root, so the 99 percent point falls from 31 to about 15. A proportional cut would ignore bursts, and 8 spares would be used up about half of the time.
+cards:
+  - id: little-spares
+    kind: cloze
+    front: "Nodes in repair on average = {{failures per day}} x {{days per repair}}."
+  - id: spare-margin
+    kind: basic
+    front: "A Poisson count of nodes in repair has mean 12. How many spares cover 99 percent of snapshots?"
+    back: "21. This is the smallest count with cumulative probability of at least 0.99."
+  - id: threshold-rule
+    kind: basic
+    front: "Against what do you compare the speed of a node?"
+    back: "The median of the same model in the fleet. Investigate a repeatable gap, for example 3 to 5 percent."
+  - id: xid-code-79
+    kind: basic
+    front: "What does Xid 79 say, and what do you do?"
+    back: "The GPU has fallen off the bus. Drain and reboot. Repair the node if it repeats."
+  - id: xid-user-codes
+    kind: cloze
+    front: "For Xid {{13}} and {{31}}, check the application before you blame the GPU."
+  - id: mass-failure
+    kind: basic
+    front: "Many nodes fail one check within minutes. What should automation do?"
+    back: "Stop draining, find what they share (rack, switch, feed, version) and page a person."
+  - id: return-rule
+    kind: basic
+    front: "What must a repaired node do before it returns to service?"
+    back: "Pass the full acceptance test, with its history kept by part serial number."
+  - id: known-answer
+    kind: basic
+    front: "Why does a GPU stress test need known answers?"
+    back: "A defective chip can run at full speed and compute wrong values with no error."
+interview:
+  - id: health-system
+    level: staff
+    prompt: You take over a cluster of 3,000 nodes where runs stop 6 times per day and nobody trusts the nodes. Build the health system. What do you do in week 1, and what exists after 3 months?
+    strong:
+      - Uses the first week to classify the stops by cause and to remove repeat offenders by hand.
+      - Defines node states, the acceptance test and the rule for the way back to service.
+      - Compares nodes with the fleet median and tests answers as well as speed.
+      - Limits automatic drains and computes false alarms from the base rate.
+      - Sizes spares from failure rate and repair time and reports stops per day as the result.
+    weak:
+      - Buys a monitoring product and adds alerts for each metric.
+      - Drains on every error in the log.
+    followUps:
+      - The vendor refuses to replace a GPU that is 6 percent slow. What do you do?
+      - How do you test nodes that run a job for three months?
+related:
+  levels: [fabric-07, metal-14]
+  concepts: [failure-domains, observability]

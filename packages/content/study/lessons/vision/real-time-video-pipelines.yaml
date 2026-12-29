@@ -1,0 +1,290 @@
+id: real-time-video-pipelines
+track: vision
+title: Real-time video pipelines
+minutes: 20
+depth: advanced
+summary: Keep a live stream fresh when the model is slower than the camera, with a bounded buffer, a drop rule and a latency budget per frame.
+requires: [tracking-by-detection, latency-and-goodput]
+outcomes:
+  - Compute how far a live stream falls behind and bound the age of a frame with a buffer rule.
+  - Choose between waiting, dropping the oldest, dropping the newest and a fixed stride.
+  - Write a latency budget from the sensor to the alarm and find the part to cut first.
+sections:
+  - title: A camera does not wait
+    text: |
+      A file waits until you read the next frame. A camera sends the next frame when its clock says so. If the model takes 50 ms per frame, it does 20 frames per second. A camera at 25 frames per second adds 5 more frames each second than you process.
+
+      After 10 minutes the backlog is $5 \cdot 600 = 3000$ frames. The frame that leaves the model now was captured about 120 seconds ago. Even with correct boxes and steady 50 ms calls, an alarm can arrive two minutes late.
+
+      Check memory too. A 1920 x 1080 frame as 8-bit RGB is 6.2 MB, so the backlog holds 18.7 GB.
+
+      To find the age of a result, subtract the capture time from the completion time. Also track the current age of the last result, which rises even if the stream stops. Alert on its 99th percentile per camera. Throughput and model latency cannot show this failure.
+  - title: Two threads and a bounded buffer
+    text: |
+      Use one thread to receive and decode and another to run the model, with a small buffer between them.
+
+      Keep the receiver running for a live alarm. Inter-frame compression uses other pictures as references. Skipping arbitrary compressed frames can break decoding until a suitable refresh point. When the receiver stalls, data can collect upstream or packets can be lost. Check how the source and transport handle overload.
+
+      A simple policy is to decode the stream and drop frames before color conversion and resize. Twelve cameras at 15 frames per second require 180 decoded frames per second. Benchmark that many streams at the actual codec, profile, resolution and bit depth with inference active. At 6.22 MB per frame, copying every decoded RGB frame to a device adds about 1.12 GB/s. Measure copies separately.
+  - title: What to do when the buffer is full
+    text: |
+      Let $B$ count waiting slots, excluding the running frame. One worker takes the oldest waiting frame as soon as it is free. At a tie it takes a queued frame before the next arrival. Assume arrivals every $a$ ms and service time $s > a$ ms. These bounds cover queue and service time only.
+
+      | Rule | Upper bound on result age | Use |
+      |---|---|---|
+      | Wait | no fixed bound if input continues upstream | files or a source that can pause |
+      | Drop newest | $(B + 1)s$ | when old frames must be finished in order |
+      | Drop oldest | $B a + s$ | live alarms |
+
+      With 25 frames per second, 50 ms of work and $B = 8$, the two drop rules give bounds of 450 ms and 370 ms. At 200 ms they give 1,800 ms and 520 ms. If you drop the newest frame, an accepted frame can wait for the running frame and $B-1$ others. If you drop the oldest, $B$ newer arrivals displace a waiting frame. Service time still counts in both cases.
+
+      One slot keeps only the latest waiting frame with drop oldest. A larger buffer absorbs bursts at the cost of age. The lab pauses capture in Wait mode. The code instead models a live source with an unlimited backlog. It accepts frames before the end time and counts completions through that time. The lab also admits arrivals exactly at the end. Its display measures age at the current time. The code measures age at completion. Add the time since completion to compare them.
+    code:
+      lang: python
+      text: |
+        from collections import deque
+
+        def run(times, end, work, policy, size=1):
+            if policy not in ("backlog", "drop newest", "drop oldest"):
+                raise ValueError("policy")
+            if size < 1 or work <= 0 or end < 0:
+                raise ValueError("invalid limits")
+            queue, peak, dropped = deque(), 0, 0
+            active, done, age, last = None, 0, None, None
+
+            def advance(now):
+                nonlocal active, done, age
+                while active is not None and active[1] <= now:
+                    start, finish = active
+                    done += 1
+                    age = finish - start
+                    active = (queue.popleft(), finish + work) if queue else None
+
+            for now in times:
+                if not 0 <= now < end or (last is not None and now <= last):
+                    raise ValueError("capture time out of order or range")
+                last = now
+                advance(now)
+                if active is None:
+                    active = (now, now + work)
+                    continue
+                if policy != "backlog" and len(queue) == size:
+                    dropped += 1
+                    if policy == "drop newest":
+                        continue
+                    queue.popleft()
+                queue.append(now)
+                peak = max(peak, len(queue))
+            advance(end)
+            return done, dropped, peak, age
+
+        end = 600_000  # ms
+        for policy, size in (("backlog", 1), ("drop newest", 8),
+                             ("drop oldest", 8), ("drop oldest", 1)):
+            stats = run(range(0, end, 40), end, 50, policy, size)
+            print(policy, "all" if policy == "backlog" else size, stats)
+      output: |
+        backlog all (12000, 0, 3000, 120040)
+        drop newest 8 (12000, 2992, 8, 440)
+        drop oldest 8 (12000, 2992, 8, 360)
+        drop oldest 1 (12000, 2999, 1, 80)
+      caption: Each tuple gives completions, drops, peak waiting count and age in ms of the last completed result. No result gives None.
+    lab: frame-buffer
+  - title: Drop by plan or drop by pressure
+    text: |
+      A drop rule responds to pressure. Under steady overload the model stays busy. After the queue fills in the 50 ms example, about one frame in five is lost. The gaps between processed captures are 40 or 80 ms.
+
+      One way to sample at a fixed stride is to take every second frame. This gives 12.5 frames per second at 62.5 percent load. The regular gaps of 80 ms simplify motion prediction, and spare time absorbs bursts. This open-loop plan ignores changes in model speed. If the accelerator gets hot and a call takes 90 ms, 12.5 frames per second is too much for one worker. An unbounded queue grows again.
+
+      Use both. For example, choose a stride that puts the model at 60 to 75 percent load, and keep a buffer of 1 or 2 with "drop oldest" as a safety net. Count its drops. In normal operation the count is near zero, and a rise tells you that the plan no longer fits.
+
+      With backpressure, the slow stage tells the source to send less. A camera cannot pause the world, but many cameras can change their frame rate or resolution. For a recorded file it is the right rule, and nothing is lost.
+
+      With many cameras, drop per camera. One shared queue with "drop oldest" lets a camera at 30 frames per second push out the frames of a camera at 5.
+  - title: The latency budget of one frame
+    text: |
+      Count from the light on the sensor to the alarm. For one dock, suppose the stages have these delays.
+
+      | Part | ms |
+      |---|---|
+      | Exposure and readout | 33 |
+      | Encoding in the camera | 40 |
+      | Network | 5 |
+      | Jitter buffer of the receiver | 100 |
+      | Decode | 8 |
+      | Wait for a batch | 20 |
+      | Resize and normalize | 4 |
+      | Detector | 25 |
+      | Tracking and rules | 3 |
+      | Alarm signal | 20 |
+      | Sum | 258 |
+
+      A forklift at 3 meters per second moves 0.77 meters in this time. A rule that asks for 3 frames in a row at 15 frames per second adds 133 ms and another 0.4 meters.
+
+      The detector takes about 10 percent of the 258 ms. Halving its time saves 12.5 ms. Read the receiver settings. A jitter buffer set to 100 ms can cost more than the detector. A configured limit is not a measurement. Reduce it in a test and check late packets and image errors. Film a clock and compare it with the alarm time on the same clock.
+
+      Batching follows the same logic. For 12 cameras, wait at most 20 ms and run what arrived. Never wait for a full batch, because one dead camera would stop all twelve.
+  - title: Handle stream failures
+    text: |
+      - Map capture times to a common clock. Use a monotonic local clock for durations. If clocks cannot be aligned, report age since arrival separately. It excludes camera and network delay. Reject out-of-order stamps. Reset the time mapping and tracker after a clock restart.
+      - Check for a frozen stream. For example, flag identical frames for 10 seconds. Compare source timestamps and sequence numbers with an independent sign of motion. Compression can also produce identical images in a still scene.
+      - Reconnect with growing pauses, for example 1, 2, 4 up to 30 seconds, and with random spread. Else 12 cameras come back in the same second after a switch restarts.
+      - Reset the tracker after a gap longer than its limit. Old speeds are wrong.
+      - Report "no view" as its own state. A system without frames has no false alarms, and a silent safety system looks perfect.
+
+      Define what the operator sees when the view is lost. Test the response with one disconnected stream and with delayed frames on all 12 streams.
+worked:
+  problem: |
+    One accelerator runs a detector that takes 14 ms per frame alone, 25 ms for 4 or 40 ms for 8. Twelve cameras send 15 frames per second. Alarms may be at most 300 ms old, and 206 ms of the path are fixed (camera, network, decode, tracking, alarm). Does single-frame processing fit? For evenly spaced arrivals, how long may you wait for 8? Compare with 4 at 10 frames per second per camera.
+  steps:
+    - "The input rate is $12 \\cdot 15 = 180$ frames per second. Single frames give $1000/14 = 71$ per second, so this fails by a factor of 2.5."
+    - "A batch of 8 in 40 ms gives 200 frames per second. The load is $180/200 = 0.9$."
+    - "With even spacing the first frame waits for 7 more. This takes 7/180 seconds, or 38.9 ms. Batches start 44.4 ms apart, so 40 ms of work fits."
+    - "The allowance is 300 - 206 - 40 = 54 ms for all waiting. With even spacing about 15.1 ms remain after filling the batch. Bursts can use this margin."
+    - "At 10 frames per second per camera the total is 120. Filling 8 takes 7/120 seconds, or 58.3 ms. Filling 4 takes 3/120 seconds, or 25 ms. Capacity is 4/0.025 = 160 frames per second. Load is 120/160 = 0.75."
+  answer: Single frames fail. Full batches of 8 meet the limit for even arrivals at 90 percent load. If 10 frames per second is enough, batches of 4 take 206 + 25 + 25 = 256 ms at 75 percent load. Limit all waiting to 69 ms for a 25 ms call. Test partial batches and synchronized bursts before promising the deadline.
+exercise:
+  prompt: |
+    A live system works well in the morning. In the afternoon the alarms come 40 seconds late, and after a restart they are on time again. Afternoon accelerator use is 100 percent, the call time is 45 ms in the morning and 58 ms in the afternoon, and the camera sends 20 frames per second. The team wants a restart each noon. Assume a steady slowdown, no drops and an initially empty queue. Explain the numbers, estimate how long the slow phase had lasted, and repair the design.
+  hint: Compare the time between frames with both call times.
+  solution: |
+    Frames arrive each 50 ms. At 45 ms the load is 45/50 = 0.9 and the queue stays short. At 58 ms the model does 17.2 frames per second, so 2.8 frames per second pile up. The cause of the slower call can be heat, a lower clock, or more boxes on busy frames.
+
+    The age of the frame that is processed grows by $1 - 50/58 = 0.138$ seconds per second. A delay of 40 seconds needs about 290 seconds, so the slow phase lasted about 5 minutes. A restart at noon only empties the queue. It does not stop the next slow phase.
+
+    With all arrivals admitted, one waiting slot and drop oldest bound queue plus service at 50 + 58 = 108 ms. Taking every second frame instead gives 10 frames per second and load 0.58. The arrival gap then becomes 100 ms. Measure age and drops per camera. Check clock speed, temperature and candidate counts during the slowdown.
+questions:
+  - id: backlog-age
+    kind: number
+    figure:
+      kind: blocks
+      max: 300
+      step: 1
+    prompt: "A camera sends 30 frames/s. The model takes 24/s in arrival order. Start with an empty queue and drop no frames. After 5 min, how old is the frame that leaves the model?"
+    answer: 60
+    unit: seconds
+    tolerance: 0.03
+    check: 300 - 300 * 24 / 30
+    difficulty: 2
+    why: The first 7,200 frames cover about 240 seconds of video. Their last result is about 60 seconds old. The 1,800 frames still waiting need 75 seconds of work. That is a different delay.
+  - id: drop-oldest-age
+    kind: number
+    prompt: Frames arrive each 40 ms. The model takes 120 ms. One worker takes the oldest waiting frame before admitting a simultaneous arrival. There are four waiting slots in addition to the worker. Drop the oldest on overflow. What is the tight upper bound on age at completion?
+    answer: 280
+    unit: ms
+    tolerance: 0.02
+    check: 4 * 40 + 120
+    difficulty: 2
+    why: The fourth newer arrival displaces a waiting frame. At a tie the worker can take it first, so it can wait 160 ms and then take 120 ms. With drop newest the bound is 5 x 120 = 600 ms, because the wait then depends on the slow model.
+  - id: forklift-distance
+    kind: number
+    prompt: The path from sensor to alarm takes 320 ms. The rule also needs a detection in 4 consecutive frames at 10 frames per second. How far does a forklift at 2.5 m/s move before the alarm, counted from the first of the 4 frames?
+    answer: 1.55
+    unit: m
+    tolerance: 0.02
+    check: 2.5 * (0.320 + 3 / 10)
+    difficulty: 2
+    why: Four frames span three gaps, so 300 ms. Together with the path it is 620 ms. A count of four gaps gives 1.8 m.
+  - id: bigger-buffer
+    kind: choice
+    prompt: "A 25 frame/s live stream fills a 4-slot queue. One worker takes 50 ms per frame. The queue drops the oldest frame on overflow. After an increase to 64 waiting slots, what happens under sustained load?"
+    choices:
+      - "Drops stop and the age stays below 250 ms"
+      - "Drops fall to 10 percent and age exceeds 2 seconds"
+      - "Drops stay at 20 percent and age stays below 250 ms"
+      - "Drops stay at 20 percent and age exceeds 2 seconds"
+    answer: 3
+    difficulty: 2
+    why: "The worker still completes 20 of 25 frames per second. Once full, 64 slots retain about 2.56 seconds of video. The age bound is 64 x 40 + 50 = 2,610 ms. More slots only postpone the first drop."
+  - id: skip-before-decode
+    kind: choice
+    prompt: "A stream uses reference pictures. Passing every third compressed frame to the decoder corrupts the image. The source and decoder settings are fixed. You must run inference on every third frame. Where do you discard frames?"
+    choices:
+      - "Drop every third packet before the decoder reads the stream"
+      - "Decode all frames and select one in three before resizing"
+      - "Keep only the largest compressed picture of every three"
+      - "Increase the jitter buffer before selecting compressed frames"
+    answer: 1
+    difficulty: 2
+    why: "The selected pictures can require missing references. Decoding first preserves those dependencies. A jitter buffer cannot recover pictures the application discarded."
+  - id: open-loop-plan
+    kind: choice
+    prompt: "A fixed stride sends 12.5 frames per second to an unbounded queue. Work rises from 48 to 95 ms per frame. No other stage changes. What happens to the frames admitted by the stride?"
+    choices:
+      - The queue grows and results get older without any further drops
+      - The number of dropped frames rises while the age stays constant
+      - The accelerator runs out of memory because the batches are larger
+      - The tracker loses IDs because the gaps between frames are irregular
+    answer: 0
+    difficulty: 2
+    why: "Admitted frames arrive every 80 ms. A 95 ms call puts load above 100 percent. The fixed stride cannot respond and the queue has no drop rule. The time gaps at capture stay regular."
+  - id: first-cut
+    kind: choice
+    prompt: "A 480 ms path includes 200 ms of receiver buffering, 30 ms of detection, 120 ms of batch wait, 50 ms of encoding and 80 ms elsewhere. Tests show packet loss below 60 ms of buffering and overload below 20 ms of batch wait. Which settings meet 300 ms and avoid both failures? Other times stay fixed."
+    choices:
+      - "Buffer 40 ms and allow 60 ms for a batch"
+      - "Buffer 80 ms and allow 80 ms for a batch"
+      - "Buffer 60 ms and allow 20 ms for a batch"
+      - "Buffer 100 ms and allow 10 ms for a batch"
+    answer: 2
+    difficulty: 3
+    why: "The fixed part is 160 ms, so at most 140 ms remain. The 60 and 20 ms settings give 240 ms total. The 80 and 80 ms pair gives 320 ms. The other pairs meet the time target but violate a measured limit."
+  - id: silent-camera
+    kind: choice
+    prompt: "At dock 9, 15 frames arrive per second and one truck box repeats at the same coordinates. A shift log shows several departures. Which test separates a frozen feed from a detector error before you retune?"
+    choices:
+      - "Compare truck thresholds across docks on the same shift"
+      - "Review track expiry at each reported departure"
+      - "Count worker misses on other cameras at night"
+      - "Compare input frames and source times across departures"
+    answer: 3
+    difficulty: 3
+    why: "The departures provide an independent change to check. Identical input across departures suggests a stale feed. Detection scores alone cannot show whether the scene changed."
+cards:
+  - id: age-metric
+    kind: basic
+    front: "What is the first metric of a live video system?"
+    back: "Subtract capture time from result time on a common clock. Watch the 99th percentile per camera."
+  - id: age-bounds
+    kind: cloze
+    front: "For $B$ waiting slots, regular gap $a$ and one worker taking $s > a$, drop oldest bounds the age by {{$Ba + s$}}, drop newest by {{$(B+1)s$}}."
+  - id: falls-behind
+    kind: cloze
+    front: "Rate in $r$, model rate $m < r$, no drops, empty start. After time $T$ the result is about {{$T(1 - m/r)$}} old."
+  - id: where-to-drop
+    kind: basic
+    front: "Where do you drop frames of a compressed live stream?"
+    back: "After the decoder, before color conversion and resize. Discarding a reference can corrupt later frames."
+  - id: plan-and-net
+    kind: basic
+    front: "How do you combine a fixed stride with a buffer rule?"
+    back: "For example, use a stride for 60 to 75 percent load, then a buffer of 1 or 2 with drop oldest. A rising drop count means the plan no longer fits."
+  - id: raw-frame
+    kind: cloze
+    front: "A 1920 x 1080 frame in 8-bit RGB is {{6.2 MB}}."
+  - id: file-or-live
+    kind: basic
+    front: "When is waiting the right rule for a full buffer?"
+    back: "When the source can pause, such as a file. With a live camera, waiting can move the backlog upstream."
+  - id: frozen
+    kind: basic
+    front: "How do you detect a camera that repeats its last frame?"
+    back: "Compare repeated pixels and source times during known motion. Identical frames alone can result from compression."
+interview:
+  - id: twelve-live-cameras
+    level: staff
+    prompt: You inherit a system with 12 live cameras and one GPU. Alarms are sometimes seconds late, and nobody can say when. How do you find the cause, and what does the repaired design look like?
+    strong:
+      - Checks clock alignment and measures age by stage and camera. States which delays an arrival timestamp misses.
+      - Computes the input rate against the model rate, and separates a steady overload from bursts.
+      - Bounds each queue, chooses the drop rule from the use of the result, and keeps drops separate per camera.
+      - Caps total queue time and checks capacity at the actual batch sizes, including when a camera fails.
+      - Defines degraded modes, such as blind, stale and overloaded, and says what the operator sees in each.
+    weak:
+      - Makes the model faster first, without the age of the frames.
+      - Adds larger buffers so that no frame is lost.
+    followUps:
+      - The legal team now needs each frame of an accident on record. What changes in the pipeline?
+      - How do you test the overload behavior before the busy season?
+related:
+  concepts: [backpressure, bounded-queue, load-shedding]

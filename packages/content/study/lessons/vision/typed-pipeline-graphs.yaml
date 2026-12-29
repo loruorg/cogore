@@ -1,0 +1,320 @@
+id: typed-pipeline-graphs
+track: vision
+title: Typed pipeline graphs
+minutes: 19
+depth: advanced
+summary: Build and version a vision pipeline with typed connections, match crops to their frames and check the graph before a run.
+requires: [small-objects-and-tiling, real-time-video-pipelines]
+outcomes:
+  - Give each connection a type and a depth, and reject a broken graph before the first frame.
+  - Fan out to crops and back without losing frames that have none.
+  - Batch crops of many cameras, price the fan-out, and version a graph so that a result can be repeated.
+sections:
+  - title: From a script to a graph
+    text: |
+      Consider a dock system with three sites. It finds trucks, cuts out the plate, reads the text, looks up the booking, tracks workers and raises alarms. Site 2 wants the same without plates. Site 3 wants another detector. Three copies of one script now differ in 40 places.
+
+      In a graph, each step has a kind, a version, settings, named inputs and one or more outputs. A connection says which output feeds which input. The engine derives the order, runs independent steps at the same time and reports the time of each one.
+
+      Give each connection a type such as image, boxes, text or event. For boxes, specify the coordinate frame and the type of score. Boxes in tile pixels and boxes in frame pixels are both four numbers, and a rule on the wrong ones gives alarms in the wrong place. Distinguish a raw score from a calibrated probability or a missing score.
+  - title: Fan out and return
+    text: |
+      One frame can hold no truck or four. A crop step turns each frame into 0 to $n$ images. Give each value an address, for example frame 7, crop 2. Depth counts indices after the frame key. Here frames have depth 0, crops have depth 1, and letters in a crop have depth 2.
+
+      Flatten crops from compatible branches into one batch. Require the same reader, input shape and preprocessing. Keep a unique address per crop. Across cameras, include camera, stream session, frame, branch and crop. The code uses one branch and local frame numbers. Its reader returns each address with the result.
+
+      If you group the results by the frames that occur in them, an empty frame disappears. The list of rows is then shorter than the list of frames, and a join by position can give each later frame the plates of its neighbor. So start from the list of frames and fill it. A frame with no truck must return an empty list, and an empty list is not the same as "the step failed" or "the step was skipped". Give these three states different values.
+    code:
+      lang: python
+      text: |
+        def read_plates(items, batch=8):
+            if batch < 1:
+                raise ValueError("batch size")
+            calls = [items[i:i + batch] for i in range(0, len(items), batch)]
+            return [(key, s.upper()) for call in calls for key, s in call], len(calls)
+
+        def gather(frames, results):
+            rows = [[None] * len(crops) for crops in frames]
+            pending = {(f, c) for f, row in enumerate(rows) for c in range(len(row))}
+            for key, text in results:
+                if key not in pending:
+                    raise ValueError("duplicate or unknown address")
+                pending.remove(key)
+                f, c = key
+                rows[f][c] = text
+            if pending:
+                raise ValueError("missing result")
+            return rows
+
+        frames = [["kx41"], [], ["bd07", "tr55", "aa12"], [], ["zz90"]]
+        items = [((f, c), s) for f, row in enumerate(frames) for c, s in enumerate(row)]
+        texts, calls = read_plates(items)
+        print(calls, "call for", len(items), "crops")
+        print(gather(frames, reversed(texts)))
+      output: |
+        1 call for 5 crops
+        [['KX41'], [], ['BD07', 'TR55', 'AA12'], [], ['ZZ90']]
+      caption: Five frames go in and five rows come out, although two frames have no truck.
+  - title: Check before the first frame
+    text: |
+      A camera starts at 5 in the morning. The first truck arrives at 6:40. A connection on the truck branch can fail 100 minutes after startup. Check the graph before deployment.
+
+      Use the graph description for the first five checks. Load the models for the final test.
+
+      1. Each input is connected and each source exists.
+      2. There is no cycle.
+      3. The type of each source fits the input.
+      4. Inputs have the same parent and depth, or the step defines a join.
+      5. Check settings. Verify model files, class names and zone coordinates. A probability threshold must be between 0 and 1.
+      6. One run on five stored frames passes, with one frame that has no object.
+
+      The code checks connections, cycles, basic types and parent paths. A gather removes one crop level. Reject it at frame level. Check score type, coordinates and settings separately. Test empty and crowded frames with the actual models. A test on five frames cannot prove that memory is sufficient for every scene.
+    code:
+      lang: python
+      text: |
+        STEPS = {  # kind: (inputs, output, change of depth)
+            "detect": ({"image": "image"}, "boxes", 0),
+            "crop":   ({"image": "image", "boxes": "boxes"}, "image", +1),
+            "read":   ({"image": "image"}, "text", 0),
+            "gather": ({"items": "text"}, "texts", -1),
+            "alarm":  ({"texts": "texts", "boxes": "boxes"}, "event", 0),
+        }
+
+        def check(graph):
+            """graph: name -> (kind, {input: source}). Returns the order or raises."""
+            made, order = {"frame": ("image", ())}, []
+            if "frame" in graph:
+                raise ValueError("reserved source")
+            todo = dict(graph)
+            while todo:
+                ready = [n for n, (_, wires) in todo.items()
+                         if all(s in made for s in wires.values())]
+                if not ready:
+                    raise ValueError(f"cycle or unknown source: {sorted(todo)}")
+                for name in ready:
+                    kind, wires = todo.pop(name)
+                    if kind not in STEPS:
+                        raise ValueError(f"unknown step {kind}")
+                    wanted, output, change = STEPS[kind]
+                    if wires.keys() != wanted.keys():
+                        raise ValueError(f"{name}: needs {sorted(wanted)}")
+                    for port, source in wires.items():
+                        if made[source][0] != wanted[port]:
+                            raise ValueError(f"{name}.{port}: wants {wanted[port]}, "
+                                             f"{source} gives {made[source][0]}")
+                    parents = {made[s][1] for s in wires.values()}
+                    if len(parents) != 1:
+                        raise ValueError(f"{name}: different parents")
+                    path = parents.pop()
+                    if change < 0 and not path:
+                        raise ValueError("gather without crops")
+                    if change:
+                        path = path + (name,) if change > 0 else path[:-1]
+                    made[name] = (output, path)
+                    order.append(name)
+            return order
+
+        good = {
+            "trucks": ("detect", {"image": "frame"}),
+            "plates": ("crop", {"image": "frame", "boxes": "trucks"}),
+            "codes": ("read", {"image": "plates"}),
+            "per_frame": ("gather", {"items": "codes"}),
+            "late": ("alarm", {"texts": "per_frame", "boxes": "trucks"}),
+        }
+        print(check(good))
+        for name, wires in (("codes", {"image": "trucks"}),
+                            ("late", {"texts": "codes", "boxes": "trucks"}),
+                            ("trucks", {"image": "plates"})):
+            try:
+                check(good | {name: (good[name][0], wires)})
+            except ValueError as error:
+                print(error)
+      output: |
+        ['trucks', 'plates', 'codes', 'per_frame', 'late']
+        codes.image: wants image, trucks gives boxes
+        late.texts: wants texts, codes gives text
+        cycle or unknown source: ['codes', 'late', 'per_frame', 'plates', 'trucks']
+      caption: One good graph and three broken ones. No model was loaded.
+  - title: Batch crops across frames
+    text: |
+      Twelve cameras each send a frame, with 3 trucks in each view. This gives 36 crops. Say the reader takes 4 ms for one crop and 10 ms for a batch of 4 to 8, including padding. Serial calls take 36 x 4 = 144 ms. The next set of frames comes after 67 ms at 15 frames per second, so this falls behind. One flat list needs $\lceil 36/8 \rceil = 5$ calls and 50 ms.
+
+      Batch compatible inputs from several frames and branches. Set a time limit on the oldest request. If one camera stalls, send a partial batch and account for its cost.
+
+      Fan-out makes the cost depend on the scene. A moment with 9 trucks in each view needs $\lceil 108/8 \rceil = 14$ calls and 140 ms. Set a limit per frame, take the crops with the highest value first, and count what you dropped. Measure the distribution of crops per round and the length of busy periods. A 99th percentile alone cannot bound waiting time.
+
+      If only "large" trucks go to the reader, do not remove the others from the list. Keep a mask, run the model on the selected addresses, and return "skipped" for the rest. Then a later step can join both branches by address.
+  - title: State, copies and failures
+    text: |
+      A stateless step keeps no history between calls. It can still depend on changing data or return a different result after a retry. A tracker needs separate state per camera and ordered updates. A late retry can apply the same frame twice. Commit the frame key with the state update and ignore repeats. Different cameras can run in parallel.
+
+      A packed 1920 x 1080 RGB frame at 8 bits per channel is 6.22 MB. At 180 frames per second, copying it once transfers 1.12 GB/s of payload. Actual memory traffic includes reads and writes. Compare shared memory with copying or compression. Retain the original buffer until every branch finishes reading it.
+
+      Decide for each step what a failure means. The booking lookup may fail, and the alarm must still run with "unknown". A failed worker detector must never become "no workers". For a bad crop in a batch of 8, isolate the failure. If the whole call fails, split and retry safe reads only while time remains. Return an explicit error for each unresolved address.
+  - title: Version changes and when to use a graph engine
+    text: |
+      Store a hash of the resolved graph with each event. Include connections, step versions, model file hashes, effective thresholds, zones and class lists. Pin the runtime and record input IDs. Exact replay also needs the inputs, prior state and external replies. A graph hash alone cannot recreate a booking lookup.
+
+      Change a step under a new version and leave the old one in place. Renaming an output breaks existing connections. A lower default threshold can change alarms even when all type checks pass.
+
+      Run the new graph on the same frames for a day without sending its alarms. Isolate writes and compare events. A new tracker can report parked trucks as new arrivals. Migrate compatible state or replay enough history to cover open visits. If the history is missing, flag incomplete visits. Plan how to restore the previous state on rollback.
+
+      For one pipeline at one site, start with typed functions and tests on stored frames. Consider an engine when sites need many variants or share scheduling. Compare the cost of the engine, version migrations and tooling with the cost of maintaining those variants.
+worked:
+  problem: |
+    A graph runs on 12 frames at a time, every 67 ms. The truck detector takes 30 ms for 12 frames. The mean number of trucks per frame is 2.5, and the 99th percentile of the sum over 12 frames is 66. The plate reader takes $2 + 1.0n$ ms for a batch of $n$ crops, with $n$ up to 16. Tracking and rules take 5 ms. Each truck has one crop. Assume full batches first and no other costs. All steps run one after the other. Does the graph keep up at the mean and at the 99th percentile? Which limit do you set?
+  steps:
+    - "A round with the mean count has 12 x 2.5 = 30 crops. One batch of 16 (18 ms) and one of 14 (16 ms), together 34 ms."
+    - "That round takes 30 + 34 + 5 = 69 ms. For the true mean, the average batch count is at least 30/16. Thus the mean time is at least 35 + 30 + 2 x 30/16 = 68.75 ms. Both exceed 67 ms."
+    - "At 66 crops there are 4 batches of 16 (72 ms) and one of 2 (4 ms), or 76 ms. The sum is 111 ms."
+    - "Track first and reuse a verified plate for the same visit. If 3 of 30 crops need a read, the call takes 5 ms and the total is 40 ms. Load for that round is about 60 percent."
+    - "Limit a round to 16 reads. One call then takes at most 18 ms. The round takes at most 30 + 18 + 5 = 53 ms. Keep a bounded list of pending visits and mark expired reads as missing."
+  answer: Even the lower bound on mean time exceeds 67 ms. The 99th percentile is 111 ms. A limit of 16 reads bounds compute at 53 ms under these assumptions. Check plate errors after ID changes, the age of pending reads and the share of visits with no successful read.
+exercise:
+  prompt: |
+    A pipeline reads plates and joins them with the truck boxes to log arrivals. In tests with one frame at a time it is right. In production with 8 frames per batch, about 5 percent of arrivals carry the plate of another dock, and it happens more at night. No step reports an error. Give a likely cause, a test for it, and two guards.
+  hint: What is different about frames at night?
+  solution: |
+    Check whether more night frames have no truck. Suppose the return from crops to frames groups the results by the frames that occur, so empty frames vanish and the rows shift. The next step joins row by row, and dock 5 gets the plate of dock 6. With one frame at a time there is nothing to shift.
+
+    Test a batch of three frames with 1, 0 and 2 trucks and known plates. The result must have three rows, and the second must be empty. Test all-empty inputs and replies in reverse order.
+
+    Join by address. Start the return step from the input frames. For a one-to-one join, require a result or an explicit failure per address. Reject duplicates and unknown keys. Equal lengths alone do not detect a swap.
+
+    If confirmed, find logged arrivals from batches with an empty frame, and mark them for review.
+questions:
+  - id: flat-calls
+    kind: number
+    prompt: Ten frames have 3, 0, 5, 1, 0, 9, 2, 4, 0 and 6 crops. Fill calls with up to 8 crops. Skip empty calls. How many calls do you save with one flat list, compared with calls for each frame alone?
+    answer: 4
+    unit: calls
+    tolerance: 0
+    check: (1 + 0 + 1 + 1 + 0 + 2 + 1 + 1 + 0 + 1) - ceil(30 / 8)
+    difficulty: 2
+    why: Frame by frame needs 8 calls, because the frame with 9 crops needs two and three frames need none. The flat list has 30 crops and needs 4.
+  - id: copy-rate
+    kind: number
+    prompt: Eight cameras send 1920 x 1080 frames with 3 bytes per pixel at 15 frames per second. Each frame is copied between processes 4 times. What payload rate in decimal GB/s do the copies transfer? Count each copy once.
+    answer: 2.99
+    unit: GB/s
+    tolerance: 0.02
+    check: 1920 * 1080 * 3 * 8 * 15 * 4 / 1e9
+    difficulty: 2
+    why: A frame is 6.22 MB. At 120 frames per second one copy transfers about 0.75 GB/s. Four transfer 2.986 GB/s. Counting both memory reads and writes gives a different measure.
+  - id: empty-frame
+    kind: choice
+    prompt: "A later step joins rows by frame position. Six frames succeed, two with no crops. What should the fan-in return?"
+    choices:
+      - Return four rows, since two frames had no crops to process
+      - Keep six rows and use empty lists for frames with no crops
+      - Copy the preceding row into each gap to preserve the row count
+      - Retry both frames without crops to fill in the missing plates
+    answer: 1
+    difficulty: 2
+    why: "An empty frame is a successful result. Omitting its row violates this contract. A copied row can invent a truck."
+  - id: static-check
+    kind: multi
+    prompt: "The graph declares types, class lists and depths. Each multi-input step requires identical input depths. Which faults can you find without images or inference?"
+    choices:
+      - A text output is connected to an image input
+      - The threshold is too high for the light at dock 9
+      - Two inputs of a step have different depths
+      - The zone names a class that the model does not have
+      - The detector misses workers in dark clothes
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: "The graph exposes mismatched types, depths and class names. It cannot tell whether a valid threshold works in low light."
+  - id: retry-tracker
+    kind: choice
+    prompt: "A timeout triggers a retry after 200 ms. The trace shows two successful state writes for frame 17 of one camera. The input boxes are identical. Which change prevents a duplicate update even if the first reply is lost?"
+    choices:
+      - "Keep one detector result in a cache for frame 17"
+      - "Double the timeout and process late replies in order"
+      - "Assign a new frame key to each retry attempt"
+      - "Reject seen keys in the same update that saves state"
+    answer: 3
+    difficulty: 3
+    why: "Reject a repeated key in the same transaction that updates state. A reply can be lost even after a longer timeout. Reusing boxes still lets the tracker advance twice."
+  - id: silent-default
+    kind: choice
+    prompt: "A step changes its default score limit from 0.5 to 0.3 with no version change. A site logs only the version and explicit settings. What risk applies to sites that rely on the default?"
+    choices:
+      - "Sites can see different alarms with the same logged configuration"
+      - The graph check fails at each site, because the default is part of the type
+      - "Suppression must run longer on every frame in each affected site"
+      - Sites that set their own threshold now get two values and use the lower one
+    answer: 0
+    difficulty: 2
+    why: "A box at 0.4 now passes. The type check still passes too. Runtime cost depends on the candidates and the order of filtering. Pin a new version and log resolved defaults."
+  - id: need-an-engine
+    kind: choice
+    prompt: "Three engineers maintain one six-step pipeline at one site. Only they edit it. They need type checks and replay tests this month. Which design meets those needs with the least new infrastructure?"
+    choices:
+      - "Build an engine and editor to share between future sites"
+      - "Add a visual editor before implementing validation"
+      - "Use typed functions and replay tests on recorded frames"
+      - "Keep the untyped script and review each change by hand"
+    answer: 2
+    difficulty: 3
+    why: "Typed functions and replay tests meet the current needs. An editor adds maintenance before there is a second kind of author. Manual review cannot replay the empty-frame case automatically."
+  - id: p99-crops
+    kind: choice
+    prompt: "A 67 ms round usually takes 40 ms. During 20 busy minutes, repeated plate reads on parked trucks take the total above 90 ms. Compute is fixed and each visit needs one good read. Which change bounds work and avoids stale results?"
+    choices:
+      - "Raise batch size until the daily average falls under 30 ms"
+      - "Cap reads, reuse verified plates per visit and expire late work"
+      - "Queue all pending crops and drain the queue after the busy period"
+      - "Move the reader to a separate process on the same accelerator"
+    answer: 1
+    difficulty: 3
+    why: "Limit per-round work and pending age. Check missed visits after expiry. A queue preserves repeated reads and increases delay. A separate process alone does not bound work or age."
+cards:
+  - id: address
+    kind: basic
+    front: "What does each crop carry so that it can return to its frame?"
+    back: "A unique frame key and branch and crop indices. Keep them with each result even when the batch order changes."
+  - id: empty-row
+    kind: basic
+    front: "What does a fan-in return for a frame with no crops?"
+    back: "An empty list in its own row. The number of rows equals the number of frames."
+  - id: three-states
+    kind: cloze
+    front: "A step must distinguish {{empty}} from {{skipped}} and {{failed}}."
+  - id: check-order
+    kind: basic
+    front: "What does a graph check test before a run?"
+    back: "Connections, cycles, types, depths and settings. Then one run on stored frames, one of them empty."
+  - id: type-content
+    kind: basic
+    front: "Which two facts about boxes belong in their type?"
+    back: "The coordinate frame (tile, crop or full frame) and the kind of score."
+  - id: stateful
+    kind: basic
+    front: "What is special about a tracker as a graph step?"
+    back: "It updates state in frame order for each stream. Reject duplicates or make a retry return the stored result."
+  - id: threshold-release
+    kind: basic
+    front: "Why is a new threshold a release?"
+    back: "It changes the alarms like a new model. Store the hash of models, settings and step versions with each event."
+  - id: fan-out-size
+    kind: basic
+    front: "Which number of crops do you size a fan-out for?"
+    back: "Measure crop counts and bursts against the time limit. Cap reads per round and count late or missing results."
+interview:
+  - id: pipeline-platform
+    level: staff
+    prompt: Forty sites run copies of a vision script, each with small changes. You are asked to build a platform for them. What do you build first, and what do you refuse to build?
+    strong:
+      - Reads the copies first and sorts the differences into settings, other models and real logic.
+      - Defines typed connections with coordinate frames, and a check that runs before a graph reaches a site.
+      - Shows how an empty frame keeps its address and how a retry avoids duplicate state changes. Estimates data transfer and peak compute.
+      - Pins versions, checks events in parallel with the old system and plans state migration and rollback.
+      - Tests whether settings cover the site differences before funding an editor or a new language.
+    weak:
+      - Starts with the editor or with the choice of a workflow product.
+      - Treats all steps as stateless and safe to repeat.
+    followUps:
+      - Two sites need the same step with a change that breaks the other 38. What do you do?
+      - How do you prove that the new platform gives the same alarms as the old scripts?
+related:
+  concepts: [dependency-pinning, shadow-traffic, parallel-fan-out]

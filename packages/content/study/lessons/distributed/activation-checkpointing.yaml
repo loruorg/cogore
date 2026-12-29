@@ -1,0 +1,194 @@
+id: activation-checkpointing
+track: distributed
+title: Activation checkpointing
+minutes: 21
+depth: advanced
+summary: Choose which forward results to keep, recompute or move to host memory under a limit on peak GPU memory.
+requires: [backpropagation, memory-budget-of-a-step]
+outcomes:
+  - Find the values that a backward operation must recover.
+  - Calculate the extra FLOPs and time for a replay.
+  - Choose a set of layers that meets a memory limit at minimum cost.
+  - Check the gradients of a block that makes random choices.
+sections:
+  - title: Work back from a weight gradient
+    text: |
+      A block computes $A=XW$, $H=\mathrm{GELU}(A)$ and $Y=HV$. Let $G$ be the gradient that arrives at $Y$. You need $H$ to compute the gradient $H^\top G$ for $V$, and you need the derivative at $A$ to continue through GELU. Both arrays can stay in GPU memory from forward until backward. An activation checkpoint gives you another way to get them.
+
+      Keep $X$ at the entrance to the block. Pass $Y$ to the next block and release the internal arrays. When $G$ arrives, use the original $W$ to rebuild $A$ and then $H$. You can now compute the same gradients. In this example no derivative needs the value of $Y$. A replay that stops when $H$ is ready can skip the final product. Replaying the whole block repeats that product.
+
+      Suppose $X$ has 2,048 rows of width 3,072. Both internal arrays have width 12,288. At 2 bytes per value, $X$ takes 12 MiB and the other two take 48 MiB each. Keeping only the input releases 96 MiB between passes if nothing else holds those arrays. During replay, allow room for them again. A restart after a machine failure needs a separate training checkpoint.
+  - title: Convert the replay to seconds
+    text: |
+      Count a multiply and add as two FLOPs. The first product above costs $2 \cdot 2048 \cdot 3072 \cdot 12288$, about 155 billion FLOPs. Suppose the GPU sustains 310 trillion FLOPs/s on that shape. The product takes about 0.50 ms. Add the time for GELU and any weight gather that replay triggers. For 24 such products in series the matrix work alone adds about 12 ms.
+
+      For a simple estimate, let forward cost $F$ FLOPs and backward cost $2F$. One replay of a fraction $r$ of the forward arithmetic raises the total from $3F$ to $(3+r)F$. With $r=1$, work rises by one third. At a fixed arithmetic rate with no other costs, throughput falls by $1-3/4=25\%$.
+
+      Time the full update at the same batch first. A fused kernel may already rebuild values in backward. Check the saved arrays before you count any savings. If a replay repeats a token exchange, inspect the bytes and wait time on that group. If the weights alone exceed the limit, no activation policy will make the model fit.
+  - title: Choose individual layers at the peak
+    text: |
+      In the lab, each of six layers keeps a 1 GB input. Their internal arrays total 20 GB. Store all gives a 26 GB peak and a 48 ms step. Select layer 6 alone. It releases 4 GB after its forward pass and needs them again at the start of backward. Both times it runs, the other five layers still hold all their arrays. You spend 3 ms and the peak stays at 26 GB.
+
+      Select only layer 3 instead. The peak falls to 21 GB for 2 ms. To reach 16 GB, you must release at least 10 GB before layer 6 runs. Layers 1, 3 and 5 release $4+5+2=11$ GB for $3+2+1=6$ ms. Check the replay peaks too. By the time layer 3 needs its 5 GB again, layers 4 through 6 have finished backward. The maximum stays at 15 GB. For 5 ms or less, the best pair is layers 1 and 3 at 9 GB. Even the three cheapest useful layers cost 5 ms and free only 9 GB.
+
+      Return to the GELU block. A selective policy can keep $A$ and rebuild $H$ from it. You save 48 MiB between passes and avoid repeating the 0.50 ms product. Check whether the kernel can feed GELU results directly to the weight gradient. If it writes all of $H$ to GPU memory during replay and reads it back once, those two operations still move 96 MiB. Rank each change by the drop in peak bytes per extra millisecond. Repeat the measurement after each change. Two operations can share one allocation, and a different part of the step can set the new peak.
+    lab: recompute-timeline
+  - title: Move a saved value to the host
+    text: |
+      Offload keeps a copy in host memory. Start a copy to the host after the last write. Keep the device storage until the copy and all local reads finish. Use a separate stream and a pool of pinned host buffers for asynchronous copies. Before backward, allocate space on the GPU and fetch the value. Wait for that copy before the first read.
+
+      Suppose a 360 MB array can move at 30 GB/s in each direction. Each copy takes 12 ms in decimal units. If the outward copy has 15 ms before the GPU needs its space, it meets that deadline. The return copy starts 8 ms before use. It adds 4 ms of waiting. A 3 ms replay saves 1 ms here. If you can start the return 5 ms earlier, offload can win. Check that the extra time in GPU memory still fits.
+
+      Test repeated steps with all ranks active. Eight GPUs that each send 360 MB every 60 ms need 48 GB/s in one direction from the host system. A shared path that sustains 36 GB/s cannot finish those writes on time. More buffers can delay the first stall.
+  - title: Verify replay before changing the batch
+    text: |
+      Take one input of 3 to inverted dropout with a keep probability of 0.5. A kept value becomes 6. With an incoming gradient of 1, its input gradient must be 2. A replay that drops the value gives a gradient of zero even if the original forward loss matches exactly.
+
+      For replay, restore the generator state from the block entrance. Afterwards, restore the caller's state from immediately before replay. Check custom generators and device changes separately.
+
+      In PyTorch, `checkpoint` with `use_reentrant=False` can stop replay early. Its default check compares shape, data type and device. Two different dropout masks can pass all three checks. Keep counters and updates to running statistics outside replay. For a routed layer, compare route IDs and their order as well as gradients. Replaying an extra collective on only some ranks can stop the group.
+
+      Run the same inputs from the same initial state with and without replay. Compare parameter gradients before clipping and check the next random draw. Then test a larger microbatch at fixed targets per update. For example, four passes at 38 ms each cost 152 ms. Two larger passes at 68 ms each with replay cost 136 ms. With equal update costs of 8 ms, throughput rises by $160/144-1$, or 11.1%.
+worked:
+  problem: |
+    A rank peaks at 53 GiB. Its limit is 47 GiB. Three regions A, B and C hold separate arrays of 4, 3 and 3 GiB at that peak. Replays take 5, 2 and 2.5 ms. Each region replays alone after other work releases 9 GiB. No other phase exceeds 47 GiB. The serial replays add to a 120 ms step. Find the fastest set that fits. Compute its throughput change at fixed batch.
+  steps:
+    - The rank must release $53-47=6$ GiB. No single region can do this.
+    - A and B free 7 GiB for 7 ms. A and C free 7 GiB for 7.5 ms.
+    - B and C free 6 GiB for 4.5 ms. All three take 9.5 ms. Choose B and C.
+    - The original peak falls to 47 GiB. Each replay needs at most $47-9+3=41$ GiB if other allocations stay fixed.
+    - The step now takes $120+4.5=124.5$ ms. The rate ratio is $120/124.5=0.9639$.
+  answer: Replay B and C. The peak is 47 GiB and throughput falls by 3.61%. This plan has no spare memory at the peak.
+exercise:
+  prompt: |
+    A gated layer keeps two 40 MiB projections and their 40 MiB product. Both projections must stay for other gradients. The next weight gradient needs the product. Repeating the multiply takes 0.08 ms. Offload moves 20 GiB/s each way. The outward copy can finish before the peak. The peak passes before the return or replay starts. The return can start 1.5 ms before use. Compare the two plans. What if a debug hook retains the product?
+  hint: Use 1,024 MiB per GiB. Check the last reference to the GPU storage.
+  solution: |
+    The return takes $1000 \cdot 40/(20 \cdot 1024)=1.953$ ms. That leaves 0.453 ms exposed. Rebuild the product in 0.08 ms from the two projections. Both plans release 40 MiB at the peak.
+
+    A hook that still holds the original GPU tensor prevents either saving. Remove the reference or record a scalar statistic. Check the live bytes again.
+questions:
+  - id: replay-work
+    kind: number
+    prompt: Forward costs 80 TFLOPs and backward costs 160 TFLOPs per step. A policy repeats 45% of the forward FLOPs once. By what percent does total arithmetic rise?
+    answer: 15
+    unit: percent
+    tolerance: 0
+    check: 100 * 0.45 * 80 / (80 + 160)
+    difficulty: 2
+    why: Replay adds 36 TFLOPs to 240. The 45% share uses forward alone as the denominator.
+  - id: copy-deadline
+    kind: number
+    prompt: A 540 MB activation returns from the host at 45 GB/s. The copy starts 7 ms before use. Ignore startup and use decimal units. How many ms does backward wait?
+    answer: 5
+    unit: ms
+    tolerance: 0
+    check: 540 / 45 - 7
+    difficulty: 2
+    why: The return takes 12 ms and 7 ms overlap. Adding a second transfer here would count the earlier outward copy.
+  - id: peak
+    kind: number
+    prompt: A policy releases 8 GiB at a 64 GiB forward peak. Backward originally peaks at 53 GiB and now needs 6 GiB more at that point. All other phases stay below 50 GiB. What is the new peak in GiB?
+    answer: 59
+    unit: GiB
+    tolerance: 0
+    check: max(64 - 8, 53 + 6)
+    difficulty: 2
+    why: Forward falls to 56 GiB. Backward reaches 59 GiB because the replay brings back live arrays.
+  - id: replay-stop
+    kind: choice
+    prompt: A block computes H = GELU(XW) and Y = HV. Only X, W and V remain. Backward receives the gradient for Y and needs the gradient for V first. What is the last operation needed in the shortest replay?
+    choices:
+      - Compute the product XW
+      - Apply GELU to the product XW
+      - Project H through the matrix V
+      - Compute the input gradient for H
+    answer: 1
+    difficulty: 2
+    why: The gradient for V is the transpose of H times the incoming gradient. XW alone lacks the activation. Computing HV again adds work after H is ready.
+  - id: mask
+    kind: choice
+    prompt: Forward losses match. Gradients differ only with dropout on. The next random draw also differs after backward. What should you test first?
+    choices:
+      - Check whether replay uses the original mask and restores the generator
+      - Check whether clipping runs after each microbatch or after accumulation
+      - Check whether the replay uses the original activation data type
+      - Check whether the optimizer restores both moment arrays
+    answer: 0
+    difficulty: 3
+    why: A second draw can change the mask and advance the generator. A change in activation precision could affect gradients, but it would not consume a random draw in ordinary deterministic arithmetic.
+  - id: last-layer
+    kind: choice
+    prompt: The forward peak occurs while the final layer uses its only temporary array. Earlier layers still hold saved arrays. The final layer releases its temporary array on exit. Which change can lower that peak?
+    choices:
+      - Recompute only the final temporary array in backward
+      - Offload the final array after its last forward use
+      - Release earlier outputs after the final forward pass
+      - Release earlier layers' saved arrays before the last layer
+    answer: 3
+    difficulty: 3
+    why: Earlier arrays occupy space while the final layer runs. A change that releases memory after this peak cannot reduce it.
+  - id: selective
+    kind: choice
+    prompt: Two policies each release 2 GiB at the peak. One repeats a 1 ms local product. The other repeats a 0.3 ms operation and an exposed 2 ms all-to-all. All costs add. Which plan wins and by how much?
+    choices:
+      - The exchange plan wins by 0.7 ms
+      - The local plan wins by 1.0 ms
+      - The local plan wins by 1.3 ms
+      - The exchange plan wins by 1.3 ms
+    answer: 2
+    difficulty: 3
+    why: The local path costs 1 ms against 2.3 ms. Counting only the 0.3 ms kernel omits the repeated communication.
+  - id: batch-rate
+    kind: number
+    prompt: A fixed update takes 5 passes of 30 ms with storage or 3 passes of 42 ms with replay. Both pay 6 ms for the update. By what percent does throughput rise with replay?
+    answer: 18.18
+    unit: percent
+    tolerance: 0.001
+    check: 100 * ((5 * 30 + 6) / (3 * 42 + 6) - 1)
+    difficulty: 2
+    why: The same work takes 132 ms instead of 156 ms. The 15.38% drop in elapsed time uses a different denominator.
+cards:
+  - id: boundary
+    kind: basic
+    front: What must remain available at the entrance to a checkpointed region?
+    back: Its inputs and the state needed to repeat its forward operations.
+  - id: full-replay
+    kind: basic
+    front: Forward costs $F$ and backward costs $2F$. What does a full forward replay add?
+    back: $F$ more FLOPs, or one third of the original work.
+  - id: early-stop
+    kind: basic
+    front: When can a partial replay stop?
+    back: When it has rebuilt the last value that backward needs.
+  - id: rank-cost
+    kind: basic
+    front: How do you rank replay candidates under a memory limit?
+    back: Compare the reduction in peak live bytes per extra millisecond of step time.
+  - id: final-peak
+    kind: basic
+    front: Why can replay of the last layer save no peak memory?
+    back: Its arrays can still be live at the peak inside its original forward pass.
+  - id: random-state
+    kind: basic
+    front: Which random state should the caller see after replay?
+    back: The state from immediately before replay. The repeated draws must not advance the caller's stream.
+  - id: host-return
+    kind: basic
+    front: How much time does a return copy expose if it starts $t$ seconds before use?
+    back: The excess of the copy time over $t$, with a minimum of zero.
+interview:
+  - id: replay-expert
+    level: staff
+    prompt: Checkpointing an expert layer frees 3 GB after forward. Peak memory falls by only 0.4 GB and step time rises by 18%. How would you change the policy?
+    strong:
+      - Locates the new peak and checks which allocations coexist during replay.
+      - Counts repeated dispatches and gathers. Tests keeping the dispatched inputs for local replay. Route IDs alone cannot supply those inputs.
+      - Compares route choices, gradients and the next random draw against a fixed run without replay.
+      - Times the best batch that fits each policy at the same targets per update.
+    weak:
+      - Predicts a 3 GB peak reduction from the forward snapshot.
+      - Assumes replay time is proportional to the FLOPs of the local expert.
+    followUps:
+      - Which values must you keep if the router uses noise?
+      - When could a host copy beat local replay?

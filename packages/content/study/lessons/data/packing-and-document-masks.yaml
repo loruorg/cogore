@@ -1,0 +1,230 @@
+id: packing-and-document-masks
+track: data
+title: Pack documents into training rows
+minutes: 20
+depth: core
+summary: Fit documents into fixed rows, count useful predictions and test whether each document gives the same result as a separate run.
+requires: [attention-masks, rotary-positions]
+outcomes:
+  - Compare packing rules by padding, lost targets and the number of attention pairs.
+  - Construct offsets, positions and labels from one set of segment lengths.
+  - Check that packing preserves the result of training on independent documents.
+sections:
+  - title: Measure the unused space
+    text: |
+      A dense batch of $B$ rows of width $T$ has $BT$ positions. With document lengths $l_i$ that include any markers, the fraction of padding is
+
+      $$1-\frac{\sum_i l_i}{BT}$$
+
+      For example, put documents of lengths 7, 6, 2 and 1 in four rows of width 8. The batch has 16 real tokens and 16 pads. If the model accepts different widths across batches, group the two long documents and pad them to 7. Group the two short ones and pad them to 2. The two batches now take 14 + 4 = 18 positions. Grouping by length saves 14 positions and leaves each document in its own row. Pass the real lengths to the batch builder. If it sees only rows already padded to 8, both groups keep that width.
+
+      Packing lets several documents share a row. The 16 real tokens need at least $\lceil 16/8\rceil=2$ rows. You can reach that bound only if the lengths fit together. Three documents of length 5 also have a lower bound of 2. They require 3 rows if you keep each whole. Count the length after adding markers. One extra token per document would raise the first example from 16 to 20 tokens and make two rows impossible.
+  - title: Choose which row to fill
+    text: |
+      The lab uses next fit. Append each document to the current row if it fits. Otherwise close the row and open the next one. In the starting order, 7 leaves one empty slot. The next row takes 6 and 2. The last document needs a third row. Padding is 8 of 24 positions.
+
+      Swap the documents of lengths 6 and 1. The order is now 7, 1, 2, 6. Both rows fill. With ordinary causal attention, the last token in row one can read 7 keys from another document. In the second row, 6 queries can each read 2 such keys. The total is 19 unwanted pairs. When you switch on isolation, the count should fall to zero.
+
+      First fit searches earlier rows for the first gap large enough. In the original order it puts 1 beside 7. Best fit chooses the smallest gap that can hold the next document. Either rule can sort a buffer by decreasing length before packing. These methods need more state than next fit and can reorder the data. For example, limit the search to 256 documents, break ties by original index and shuffle the completed rows. Check source shares by step if one source supplies most long documents.
+    lab: packing-rows
+  - title: Make one boundary list
+    text: |
+      Consider a row with 9 real tokens in three independent segments of lengths 2, 4 and 3. Store cumulative offsets `[0, 2, 6, 9]`. The segment with index 1 starts at 2 and ends before 6. A variable-length attention kernel can use these offsets on a buffer of real tokens. If the row occupies 12 slots in storage, the next row starts at slot 12. The next row starts at 9 only after you remove the 3 pads. Use the offsets for the layout the kernel reads. Give each occurrence a separate segment index even if two occurrences have the same source ID.
+
+      To match a separate run with learned absolute positions, subtract the segment start from each row index. The local positions are `0 1 0 1 2 3 0 1 2`. Without the reset, the first token of the last document would read position vector 6. In standard rotary attention with fixed frequencies, adding the same offset to both positions leaves their difference unchanged. The rotation in the dot product depends on that difference. A common offset can therefore leave the scores unchanged in exact arithmetic. Check for other uses of absolute positions before relying on this property.
+
+      For a query at row index $i$ in a segment starting at $s$, admit only keys $s \le j \le i$. Local position numbers alone repeat across segments. If you compare only local positions, each of the three position-zero tokens can read the other two. An end marker alone does not block attention to earlier documents.
+  - title: Check the shift at the last token
+    text: |
+      With next-token labels, a query at $i$ predicts the token at $i+1$. Keep the label only if that next token exists in the same segment. For the nine tokens above, keep predictions from row indices 0, 2, 3, 4, 6 and 7. The last queries at 1, 5 and 8 have no label. A single shift across the row gives eight targets, two of which cross a boundary.
+
+      A document with $l$ tokens gives $l-1$ internal predictions under this rule. A one-token document gives none. For example, a segment `start red end` gives two targets. Keep the label for `end` at the query `red`. Exclude the prediction from `end` to the next start. If the loss shifts labels internally, mark the first label of each segment to be ignored before that shift. If you supply shifted targets, ignore the last query of each segment. If you mask both ends of the unshifted labels, you lose the prediction of the end token. When padding and the end marker share an ID, identify pads by position. A mask based only on that ID removes every end target.
+
+      A stream packer can cut a document to fill a row. Splitting 13 tokens into independent segments of 8 and 5 gives 11 internal predictions instead of 12. To keep the missing transition, repeat the last token of the first row as context at the start of the second. This costs one position and restores one target. It supplies only one token of earlier context.
+    code:
+      lang: python
+      text: |
+        from itertools import accumulate
+
+        lengths = [2, 4, 3]
+        offsets = list(accumulate(lengths, initial=0))
+        positions = []
+        targets = []
+        for start, end in zip(offsets, offsets[1:]):
+            positions.extend(range(end - start))
+            targets.extend(range(start + 1, end))
+            targets.append(None)
+        print(offsets)
+        print(positions)
+        print(targets)
+      output: |
+        [0, 2, 6, 9]
+        [0, 1, 0, 1, 2, 3, 0, 1, 2]
+        [1, None, 3, 4, 5, None, 7, 8, None]
+      caption: Each target entry gives the row index to read for the label. None excludes a query from the loss.
+  - title: Test isolation and count the work
+    text: |
+      Run each segment alone with dropout off. Compare its logits with the corresponding packed slice within a tolerance for the numeric format. Then change only the tokens of the first segment and repeat. Later slices must stay unchanged for a decoder with independent examples. Reset recurrent state at the boundary if a layer carries state across tokens. A correct attention mask cannot stop that path.
+
+      Compare the sum of losses and the count of targets too. For the 9-token row the count must be 6. Matching logits with 8 scored targets points to the label shift. Test the gradients with the same weights. Divide each separate loss sum by 6 before you add its gradient. Averaging three segment means would give the only target of the first segment a third of the weight instead of a sixth.
+
+      Test the final partial row. For example, a reader that discards the remainder of every 1,030-token buffer at width 512 drops 6 tokens each time. Carry the remainder between buffers and check the emitted source ranges for gaps.
+
+      An isolated causal segment of length $l$ has $l(l+1)/2$ legal query-key pairs per head. The three segments have $3+10+6=19$ pairs. A full triangle has 45. A dense kernel can compute the whole triangle before it masks scores. A kernel that skips other segments can save work, subject to its tile size. Measure valid targets per second and the slowest worker time. A higher fill fraction alone gives no speed guarantee.
+worked:
+  problem: A packer takes documents of lengths 9, 8, 4 and 3, including end markers, in that order. The row width is 12. Keep each document whole. Compare next fit and first fit. For first fit, count internal targets and the extra pairs that a single causal triangle per row would allow.
+  steps:
+    - Next fit closes the first row after 9. It combines 8 and 4, then puts 3 in a new row.
+    - The three rows have 36 slots and 24 real tokens. The 12 pads cost one third of all slots.
+    - First fit puts 3 into the gap beside 9. The other row holds 8 and 4. Both rows fill.
+    - Each document loses its last query as a prediction site. The total is 24 - 4 = 20 targets.
+    - The second document in each row can read the first under a single causal triangle. This adds 9 times 3 + 8 times 4 = 59 pairs.
+    - Check by subtraction. Two triangles give 2 times 78 = 156 pairs. The four isolated counts are 45, 36, 10 and 6. Their sum is 97.
+  answer: First fit saves one row and all 12 pads. Keep 20 targets and exclude 59 cross-document pairs per head.
+exercise:
+  prompt: A row contains `start A end start B C end pad`. Each item is one token. The two documents must train as if separate. Give local positions and shifted target values for all real queries. Design two tests that distinguish an attention leak from a label error.
+  hint: A query can have a valid hidden state and still have no next target.
+  solution: |
+    The positions are `0 1 2 0 1 2 3`. The targets are `A end ignore B C end ignore`. Ignore the pad too. There are five scored targets.
+
+    Compare the second document with its separate run. Change A and compare again with fixed positions and dropout off. A change in the second document shows a path from the first. Inspect the allowed keys and any state carried by other layers.
+
+    Inspect the target vector independently. If the first end predicts the next start, the loss includes six targets even when the second document has the correct logits.
+questions:
+  - id: padding
+    kind: number
+    prompt: A batch has three rows of width 20. They contain 17, 15 and 10 real tokens including all markers. What percent of all positions are padding?
+    answer: 30
+    unit: percent
+    tolerance: 0
+    check: 100 * (60 - 17 - 15 - 10) / 60
+    difficulty: 1
+    why: The 18 pads occupy 18 of 60 slots. Dividing by 42 compares wasted positions with useful positions.
+  - id: choose-fit
+    kind: choice
+    prompt: The row width is 10. The document lengths in order are 8, 7, 3 and 2. Keep each document whole. Without sorting, how many rows do next fit and first fit use, respectively?
+    choices:
+      - 2 rows and 2 rows
+      - 2 rows and 3 rows
+      - 3 rows and 2 rows
+      - 3 rows and 3 rows
+    answer: 2
+    difficulty: 2
+    why: Both methods put 7 and 3 together. Only first fit can return to the gap after 8 for the final 2. Next fit closed that row when 7 arrived.
+  - id: targets
+    kind: number
+    prompt: Five independent nonempty segments occupy 39 real positions. Score every next-token transition inside a segment. No labels come from outside the row. How many targets are valid?
+    answer: 34
+    unit: targets
+    tolerance: 0
+    check: 39 - 5
+    difficulty: 2
+    why: Each segment has one final query without a target. A single shift over the row gives 38 labels, including four unwanted transitions.
+  - id: cross
+    kind: number
+    prompt: One row holds segments of lengths 2, 6 and 4. How many pairs per head must you remove from the causal triangle over the real tokens to isolate the segments?
+    answer: 44
+    unit: pairs
+    tolerance: 0
+    check: 2 * 6 + (2 + 6) * 4
+    difficulty: 2
+    why: The second segment adds 12 pairs with earlier keys and the last adds 32. Counting both directions would include pairs the causal rule already excludes.
+  - id: label-shift
+    kind: choice
+    prompt: Packed and separate logits agree. The loss function shifts an unshifted copy of the input IDs internally. At a boundary, which label must you ignore to exclude the cross-document target and keep the end prediction?
+    choices:
+      - The first ID of the next document
+      - The end ID of the previous document
+      - The last content ID before the end marker
+      - The second ID of the next document
+    answer: 0
+    difficulty: 3
+    why: The first ID becomes the target at the previous final query. Ignoring the end ID would remove the valid prediction of the end marker.
+  - id: positions
+    kind: choice
+    prompt: Two packed documents use local positions starting at zero. The kernel permits a key whenever its local position is no greater than the query's local position. What fault remains?
+    choices:
+      - Every query loses its own diagonal key
+      - The second document has no visible keys
+      - Only the final position can read the first document
+      - A query can read keys in a different segment
+    answer: 3
+    difficulty: 2
+    why: Both first tokens have position zero. Even the first query can read the other start token and its own key. Require equal segment indices too.
+  - id: shared-marker
+    kind: choice
+    prompt: A packed row contains `start X end start Y end pad pad`. End and pad use the same ID. The logits match separate runs. The only scored targets are X and Y. Which rule for selecting targets from the full row restores both missing targets without adding others?
+    choices:
+      - Train on every occurrence of the shared ID
+      - Select internal transitions by segment length
+      - Skip the query before each document end
+      - Score all next tokens except the two pads
+    answer: 1
+    difficulty: 3
+    why: Each segment of length 3 has two targets. Its end token is a valid target for the preceding query. Excluding only pads still lets the first end predict the next start.
+  - id: equal-fill
+    kind: choice
+    prompt: Worker A has four isolated 256-token segments. Worker B has one 1,024-token segment. Both rows fill. A kernel skips cross-segment pairs. Which measurement best tests a possible attention imbalance?
+    choices:
+      - The number of padded positions on each worker
+      - Per-worker sums of causal pairs and attention times
+      - The mean number of unique token IDs in each batch
+      - Total input positions per worker over the full epoch
+    answer: 1
+    difficulty: 3
+    why: A has 131,584 legal pairs and B has 524,800 per head. Neither row has padding. Compare times because a kernel can still process some masked positions within a tile.
+  - id: split
+    kind: choice
+    prompt: A long document crosses a row boundary. You need every adjacent transition once. Each row supplies its own targets. The second row has a free slot. What can restore the missing target at a cost of one extra input position?
+    choices:
+      - Keep the position numbers continuous between rows
+      - Add a new end token and score it at the first cut
+      - Start row two with the last token of row one
+      - Use the same segment index in the two separate rows
+    answer: 2
+    difficulty: 3
+    why: The repeated token supplies the query for the first new token. Continuous positions alone supply no query with the preceding content.
+cards:
+  - id: lower-bound
+    kind: basic
+    front: What is the row count lower bound for $N$ tokens at width $T$?
+    back: $\lceil N/T\rceil$. Whole documents may need more rows.
+  - id: next-fit
+    kind: basic
+    front: When does next fit stop using a row?
+    back: When the next document does not fit. The algorithm never returns to that row.
+  - id: offsets
+    kind: basic
+    front: How do you recover segment lengths from cumulative offsets?
+    back: Subtract each offset from the next.
+  - id: rotary
+    kind: basic
+    front: Why can a common position offset cancel inside an isolated segment with fixed rotary frequencies?
+    back: The dot product depends on the difference of the two positions.
+  - id: query
+    kind: basic
+    front: Which query in an independent segment lacks a shifted next-token target?
+    back: The last query.
+  - id: causal-cost
+    kind: basic
+    front: How many causal pairs does an isolated segment of length $l$ have per head?
+    back: $l(l+1)/2$ including the diagonal.
+  - id: throughput
+    kind: basic
+    front: Which throughput measure counts only valid predictions?
+    back: Scored targets per second.
+interview:
+  - id: migration
+    level: staff
+    prompt: A change to packing removes almost all padding. Training loss falls immediately and step time stays the same. What do you check before you keep the change?
+    strong:
+      - Verifies emitted record ranges, marker counts and source order.
+      - Compares logits, loss sums, target counts and gradients with separate runs. Changes one document and checks the other outputs.
+      - Checks position conventions and the location of the label shift.
+      - Compares valid targets per second and attention time by rank. Checks fixed validation data at equal target counts before accepting the change.
+    weak:
+      - Accepts the change from the training loss alone.
+      - Assumes that resetting positions blocks all earlier keys.
+    followUps:
+      - What happens if a recurrent layer shares state across the row?
+      - How does the test change if you intentionally allow context across documents?

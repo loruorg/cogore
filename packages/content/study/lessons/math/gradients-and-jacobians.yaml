@@ -1,0 +1,218 @@
+id: gradients-and-jacobians
+track: math
+title: Gradients and Jacobians
+minutes: 18
+depth: core
+summary: Handle slopes of many inputs at once, avoid the full Jacobian, and set the step size from the curvature.
+requires: [derivatives-and-chain-rule, matrices-as-maps]
+outcomes:
+  - Write the gradient of a linear layer in matrix form and check its shapes.
+  - Explain why training needs vector-Jacobian products and what they cost.
+  - Compute the largest stable step from the curvature and predict the gain of a step.
+sections:
+  - title: The gradient collects all slopes
+    text: |
+      For a loss with many weights, the gradient $\nabla L$ is the vector of all partial slopes. Each entry says what happens when you move one weight and hold the others. For a small step $\Delta$:
+
+      $$L(w + \Delta) \approx L(w) + \nabla L \cdot \Delta$$
+
+      For a fixed Euclidean step length, the dot product is lowest when $\Delta$ points against the gradient. So $-\nabla L$ is the steepest way down, if you measure the length of a step in the plain way, with every weight on the same scale. With another measure of length another direction wins. Adaptive optimizers and matrix optimizers are different answers to the question of how to measure a step.
+
+      Take $L = \frac{1}{2}(10a^2 + b^2)$ at $(1, 1)$. The gradient is $(10, 1)$. The minimum is in the direction $(-1, -1)$. The gradient points almost along $a$, so the steepest direction and the direct way differ by about 39 degrees. This gap makes plain gradient descent zigzag in a narrow valley.
+  - title: The Jacobian maps input moves to output moves
+    text: |
+      A layer has many outputs. The Jacobian $J$ of $y = f(x)$ holds $J_{ij} = \partial y_i / \partial x_j$. It has one row for each output and one column for each input. A small input move gives $\Delta y \approx J \Delta x$. For $y = Wx$ the Jacobian is $W$, while an element-wise function has a diagonal Jacobian.
+
+      The full matrix is far too large. A batch of 2,048 tokens with 4,096 entries has 8.4 million numbers going in and the same coming out. Its Jacobian has $7 \times 10^{13}$ entries, which is 281 TB in 32-bit floats, for one layer.
+
+      Reverse mode avoids this allocation. It multiplies the output gradient by the transposed Jacobian.
+
+      $$g_x = J^\top g_y$$
+
+      This is the vector-Jacobian product. Here $g_y$ is the gradient of the loss for the output, and $g_x$ is the gradient for the input. Every operation in an autograd library is a pair: the forward function, and a function that computes this product directly.
+  - title: One layer in matrix form
+    text: |
+      For a batch with tokens as rows, $Y = XW$ with $X$ of shape $T \times n$ and $W$ of shape $n \times m$. If $G = \partial L / \partial Y$ has shape $T \times m$, then
+
+      $$\frac{\partial L}{\partial W} = X^\top G, \qquad \frac{\partial L}{\partial X} = G W^\top$$
+
+      Use the chain rule. A change in $W_{ij}$ changes $Y_{tj}$ at rate $X_{ti}$. Sum the contributions $X_{ti}G_{tj}$ over tokens to get entry $(i,j)$ of $X^\top G$. Check the shape $n \times m$. Shapes alone cannot prove a gradient.
+
+      Each of the two products costs $2Tnm$ FLOPs, the same as the forward pass. So a backward pass costs about twice the forward pass, and a training step costs about three forward passes: 6 FLOPs for each parameter and token. The formula also shows the memory price. $X^\top G$ needs $X$, so the input of each layer must be saved or computed again.
+
+      The weight gradient is a sum over tokens of outer products $x_t g_t^\top$. Its rank is at most $T$. A batch with few tokens gives a gradient that touches few directions.
+  - title: Forward mode and reverse mode
+    text: |
+      A chain of Jacobians $J_3 J_2 J_1$ can be multiplied from either end. Start at the loss with one row vector, and each step costs one vector product. This is reverse mode. Start at the input with one column vector, and you get the effect of one input direction on all outputs. This is forward mode.
+
+      One reverse pass gives the slopes of one output for all inputs. One forward pass gives the slopes of all outputs for one input direction. A loss has one output and billions of inputs, so training uses reverse mode. For 7 billion parameters, forward mode would need 7 billion passes for the same gradient.
+
+      Forward mode wins when the inputs are few, and when memory is short, because it can discard activations after their last forward use. A typical use is the change of a whole model along one direction, for example the effect of a learning rate on the loss.
+  - title: Curvature limits the step
+    text: |
+      The gradient changes as you move. The Hessian $H$ holds the second derivatives, and the step $-\eta g$ changes the loss by
+
+      $$\Delta L \approx -\eta \lVert g \rVert^2 + \frac{\eta^2}{2}\, g^\top H g$$
+
+      Consider plain gradient descent on a positive definite quadratic. In a direction with eigenvalue $\lambda$, each step multiplies the signed error by $1 - \eta\lambda$. If $\eta > 2/\lambda$ the factor is below $-1$ and the distance grows. The direction of greatest curvature therefore sets the limit $\eta < 2/\lambda_{\max}$. The flattest direction sets the time: with $\eta = 1/\lambda_{\max}$ for a large condition number it needs about $\kappa \ln(1/\delta)$ steps to shrink by a factor $\delta$, where $\kappa = \lambda_{\max}/\lambda_{\min}$.
+
+      For a billion weights, $H$ has $10^{18}$ entries. Hold $v$ fixed and differentiate $g \cdot v$ to get $Hv$. Alternatively, use two gradients as below. Power iteration estimates the eigenvalue of largest magnitude if the start overlaps its direction and the magnitudes separate. Use $v^\top Hv$ for the signed estimate with unit $v$. Check convergence. The example has positive curvature and uses 20 iterations. A largest positive eigenvalue of 45 gives a local limit of 0.044. Failure at 0.05 is consistent with this estimate. Check the loss on the same batch after a smaller step. A changing Hessian, noise in the gradient and optimizer state can all affect stability.
+    code:
+      lang: python
+      text: |
+        def grad(w):
+            a, b = w
+            return (4 * a**3 + 2 * a * b, a * a + 6 * b)
+
+        def hvp(w, v, h=1e-5):
+            up = grad([x + h * d for x, d in zip(w, v)])
+            down = grad([x - h * d for x, d in zip(w, v)])
+            return [(p - q) / (2 * h) for p, q in zip(up, down)]
+
+        w, v = [1.0, 2.0], [1.0, 0.0]
+        for _ in range(20):
+            u = hvp(w, v)
+            size = sum(x * x for x in u) ** 0.5
+            v = [x / size for x in u]
+        print(f"largest curvature {size:.3f}, step limit {2 / size:.3f}")
+      output: |
+        largest curvature 16.385, step limit 0.122
+worked:
+  problem: |
+    The loss is $L = \frac{1}{2}(10a^2 + b^2)$ and you are at $(1, 1)$. Predict the loss after one step with $\eta = 0.05$, find the step that lowers the loss most, and find the upper boundary for convergence of plain gradient descent over many steps.
+  steps:
+    - "The loss is $\\frac{1}{2}(10 + 1) = 5.5$ and the gradient is $g = (10, 1)$ with $\\lVert g \\rVert^2 = 101$."
+    - "The Hessian is diagonal with 10 and 1, so $g^\\top H g = 10 \\cdot 100 + 1 \\cdot 1 = 1001$."
+    - "Predicted change: $-0.05 \\cdot 101 + \\frac{0.05^2}{2} \\cdot 1001 = -5.05 + 1.25 = -3.80$, so the new loss is 1.70."
+    - "Check directly: the new point is $(0.5, 0.95)$ and $L = \\frac{1}{2}(2.5 + 0.9025) = 1.70$. The formula is exact for a quadratic."
+    - "The best single step solves $-101 + 1001\\eta = 0$, so $\\eta = 0.101$."
+    - "Over many steps the limit is $2/10 = 0.2$. At $\\eta = 0.25$ the entry $a$ is multiplied by $1 - 2.5 = -1.5$ on each step and diverges, while $b$ still improves."
+  answer: The loss falls from 5.5 to 1.70. The best single step is 0.101, and convergence requires $0 < \eta < 0.2$. Divergence comes from the one steep direction, so a total loss that still falls for some steps is no proof of a stable rate.
+exercise:
+  prompt: |
+    Derive the gradient of $L = \frac{1}{2}\lVert XW - Y \rVert_F^2$ for $W$ and check its shape. $X$ has shape $T \times n$, $W$ has shape $n \times m$. With $T = 64$ tokens and $n = m = 4096$, what is the largest rank of the gradient, and what does it mean for an optimizer that looks at the full matrix?
+  hint: Write G for the gradient of the loss with respect to the prediction, and count the independent rows of X.
+  solution: |
+    The gradient for the prediction is $G = XW - Y$, with shape $T \times m$. The gradient for $W$ must be $n \times m$, and the chain rule gives $X^\top G = X^\top (XW - Y)$. To check it, take $T = n = m = 1$: $x(xw - y)$ is the known slope of $\frac{1}{2}(xw - y)^2$.
+
+    The rank is at most $\min(T, n, m) = 64$. The gradient of this batch lies in a small part of the 4,096 directions. An optimizer that rescales the singular values of the gradient could amplify rounding noise in the other 4,032 directions if it used a single small batch. In practice the momentum sums many batches, so its rank can rise. This is one reason why such optimizers act on the momentum and not on the raw gradient of a small batch.
+questions:
+  - id: gradient-shape
+    kind: choice
+    prompt: "$Y = XW$ with $X$ of shape $128 \\times 512$ and $W$ of shape $512 \\times 64$. $G$ is the gradient of the loss for $Y$. What is the gradient for $W$?"
+    choices: ["$G W^\\top$", "$X^\\top G$", "$G^\\top X$", "$X G^\\top$"]
+    answer: 1
+    difficulty: 1
+    why: "It must have the shape of $W$, $512 \\times 64$. $X^\\top G$ is $(512 \\times 128)(128 \\times 64)$. $G^\\top X$ is its transpose, and $G W^\\top$ is the gradient for $X$."
+  - id: jacobian-size
+    kind: number
+    prompt: An operation maps 1 million numbers to 1 million numbers. How many TB does its full Jacobian take at 4 bytes for each entry (1 TB is $10^{12}$ bytes)?
+    answer: 4
+    unit: TB
+    tolerance: 0.01
+    check: 1e6 * 1e6 * 4 / 1e12
+    difficulty: 1
+    why: The Jacobian has $10^{12}$ entries. The vector-Jacobian product that replaces it returns a vector of 1 million entries, or 4 MB, without storing the full matrix.
+  - id: step-gain
+    kind: number
+    prompt: "At a point $\\lVert g \\rVert^2 = 4$ and $g^\\top H g = 60$. What change in the loss does the second-order formula predict for a step with $\\eta = 0.05$?"
+    answer: -0.125
+    tolerance: 0.01
+    check: -0.05 * 4 + 0.05^2 / 2 * 60
+    difficulty: 2
+    why: The linear term gives $-0.2$ and the curvature gives back $+0.075$. At $\eta = 0.133$ the two terms cancel, and the formula predicts a rise for a larger step.
+  - id: stable-limit
+    kind: number
+    prompt: A positive definite quadratic has largest Hessian eigenvalue 80. At what learning rate does plain gradient descent first fail to contract the steepest direction?
+    answer: 0.025
+    tolerance: 0.01
+    check: 2 / 80
+    difficulty: 2
+    why: The factor $1 - \eta\lambda$ must stay above $-1$, so $\eta < 2/\lambda$. The value $1/80 = 0.0125$ removes the error in the steepest direction in one step. It is a good choice and not the limit.
+  - id: which-mode
+    kind: choice
+    prompt: A simulator has 3 input parameters and 50,000 outputs. You need the full Jacobian. Which way is cheapest?
+    choices:
+      - Reverse mode, one pass for each output
+      - Reverse mode, one pass in total
+      - Finite differences with one forward pass for each output
+      - Forward mode, one pass for each input
+    answer: 3
+    difficulty: 2
+    why: Forward mode gives one column of the Jacobian for each pass, so 3 passes are enough. Reverse mode gives one row for each pass and needs 50,000. One reverse pass is enough only for a single output such as a loss.
+  - id: training-step-cost
+    kind: number
+    prompt: A linear layer has 20 million weights and a batch has 4,096 tokens. How many TFLOPs do its forward and backward passes need together?
+    answer: 0.4915
+    unit: TFLOPs
+    tolerance: 0.02
+    check: 6 * 20e6 * 4096 / 1e12
+    difficulty: 2
+    why: The forward product costs 2 FLOPs for each weight and token. The backward pass has two products of the same size, one for the weights and one for the input. That gives 6 in total. If you count only one backward product you get 0.33.
+  - id: slow-direction
+    kind: choice
+    prompt: A quadratic model has curvatures between 0.01 and 100. With plain gradient descent at a rate of 0.01, the loss falls fast and then almost stops. The team asks for a learning rate 10 times larger. What do you recommend?
+    choices:
+      - Accept the larger rate, because the flat directions need it
+      - Test an optimizer that rescales the directions
+      - Stop the run, because the model has reached its minimum
+      - Lower the rate by 10 times, because the slow phase shows instability
+    answer: 1
+    difficulty: 3
+    why: "With $\\eta = 1/100$, the flat direction shrinks by $1 - 10^{-4}$ on each step and needs about 46,000 steps to fall 100 times. A tenfold increase diverges in the steep direction. Rescaling directions, normalization or momentum attack the ratio itself."
+  - id: hvp-use
+    kind: choice
+    prompt: Runs diverge after about 2,000 steps for every rate above 3e-2 with plain gradient descent. You can afford the time of 100 extra gradients. Which measurement tells you most about the cause?
+    choices:
+      - The full Hessian of the last layer
+      - The training loss with a smaller batch
+      - The largest positive curvature before failure
+      - The norm of the weights at the first step
+    answer: 2
+    difficulty: 3
+    why: "Budget for 20 central differences at two gradients each. Check whether a positive curvature approaches $2/0.03 = 66.7$ before failure. That would support a local instability. Check the sign because the largest magnitude can be negative. The last layer alone may miss the unstable direction."
+cards:
+  - id: layer-gradients
+    kind: basic
+    front: "$Y = XW$ and $G = \\partial L / \\partial Y$. What are the gradients for $W$ and $X$?"
+    back: "$X^\\top G$ and $G W^\\top$."
+  - id: vjp
+    kind: cloze
+    front: "Reverse mode never builds the Jacobian. It computes {{$J^\\top g$}}, the {{vector-Jacobian product}}."
+  - id: six-flops
+    kind: cloze
+    front: "A training step costs about {{6}} FLOPs for each dense parameter and token: {{2}} forward and {{4}} backward."
+  - id: mode-choice
+    kind: basic
+    front: "When does forward mode beat reverse mode?"
+    back: "When there are few inputs and many outputs, or when you need only one input direction. It need not save all intermediate values for a backward pass."
+  - id: step-limit
+    kind: cloze
+    front: "On a positive definite quadratic, gradient descent converges for positive $\\eta$ below {{2 divided by the largest eigenvalue of the Hessian}}."
+  - id: second-order-gain
+    kind: basic
+    front: "What change of the loss does a step $-\\eta g$ give, to second order?"
+    back: "$-\\eta \\lVert g \\rVert^2 + \\frac{\\eta^2}{2} g^\\top H g$"
+  - id: hvp-price
+    kind: basic
+    front: "How do you compute $Hv$, and what does it cost?"
+    back: "Differentiate $g \\cdot v$ with fixed $v$, or approximate it with two gradient evaluations. Neither needs the full Hessian."
+  - id: gradient-rank
+    kind: basic
+    front: "What is the largest rank of a weight gradient from $T$ tokens?"
+    back: "$T$, or the smaller side of the matrix if that is less. It is a sum of one outer product for each token."
+interview:
+  - id: derive-and-price
+    level: senior
+    prompt: Derive the backward pass of a linear layer on the board. Then tell me why training uses about three times the FLOPs of inference on the same tokens, and what must stay in memory.
+    strong:
+      - Applies the chain rule to derive both products. Checks both shapes.
+      - Counts one forward and two backward products of equal size.
+      - Says that the layer input stays in memory for the weight gradient, and that recomputation trades this memory for FLOPs.
+      - Notes that fixed input data need no gradient, and frozen weights need no weight gradient.
+    weak:
+      - Writes only scalar formulas and cannot give the shapes.
+      - Says that the backward pass costs the same as the forward pass.
+    followUps:
+      - You freeze the first half of the layers. What do you save?
+      - How would you estimate the largest curvature of this model?

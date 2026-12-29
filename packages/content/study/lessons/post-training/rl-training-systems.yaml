@@ -1,0 +1,228 @@
+id: rl-training-systems
+track: post-training
+title: RL training systems
+minutes: 19
+depth: frontier
+summary: Size the trainer, the rollout engines and the environment workers of an RL run, and find which queue leaves the GPUs idle.
+requires: [inference-for-rl]
+outcomes:
+  - Compute the sampling, training, sync and environment time of one step.
+  - Balance rollout and trainer GPUs, and find the bottleneck from queue lengths.
+  - Choose between a shared and a split cluster, and between ways to move the weights.
+sections:
+  - title: The parts and the loop
+    text: |
+      One step of a synchronous run goes through four parts.
+
+      1. The rollout engines sample answers with the current weights. They are inference servers.
+      2. The environment workers run tools, tests and graders. They need CPUs, memory and sandboxes.
+      3. The trainer computes gradients on the samples and updates the weights.
+      4. The weight sync sends the new weights to the rollout engines.
+
+      A coordinator holds the queue of tasks and the buffer of finished samples. Each sample carries the token IDs, the loss mask, the log probabilities from sampling, the reward and the version of the weights.
+
+      Sampling time depends on answer lengths. Tool calls can leave slots idle. Measure the time and queue length at each stage before you allocate GPUs.
+  - title: The time of one step
+    text: |
+      Take a dense 70B model, 512 prompts with 8 answers, and a mean of 4,000 tokens. That is 16.4 million tokens per step.
+
+      Sampling: 16 nodes with 8 GPUs give 20,000 tokens per second each, for example. In total 320,000 per second, so 51 s if all slots stay busy.
+
+      Training: $6 \cdot 7 \cdot 10^{10} \cdot 1.64 \cdot 10^7 = 6.9 \cdot 10^{18}$ FLOPs. 128 GPUs at $4 \cdot 10^{14}$ in practice need 134 s.
+
+      A single answer runs at about 60 tokens per second, and the longest of 4,096 answers hits the limit of 16,000 tokens. The step must wait at least 267 s for that answer. Assume every answer starts at once and each can maintain 60 tokens per second. The sampling phase then takes 267 s. Average output is 19 percent of the stated aggregate capacity. This is a throughput ratio, not a measure of GPU activity.
+
+      The larger of total work divided by capacity and longest stream time is a lower bound. Queuing, prefill and tools can add time. More engines help with queues but cannot shorten a single stream at a fixed rate.
+    code:
+      lang: python
+      text: |
+        def step(prompts=512, group=8, mean=4000, limit=16_000, params=70e9,
+                 nodes=16, node_rate=20_000, stream=60, trainers=128, flops=4e14):
+            tokens = prompts * group * mean
+            busy = tokens / (nodes * node_rate)
+            tail = limit / stream
+            train = 6 * params * tokens / (trainers * flops)
+            return round(busy), round(tail), round(train)
+
+        print("busy, tail, train:", *step())
+        print("double the engines:", *step(nodes=32))
+        print("limit 8,000 tokens:", *step(limit=8000))
+      output: |
+        busy, tail, train: 51 267 134
+        double the engines: 26 267 134
+        limit 8,000 tokens: 51 133 134
+      caption: Seconds per step. The mean length is kept in the last line, which is a simplification.
+  - title: One pool or two
+    text: |
+      In a shared pool the same GPUs sample and then train. No GPU waits for another pool, and the weights are already near. But each phase must free the memory of the other one. The trainer state of 70B at 14 bytes per parameter is 980 GB. At an assumed aggregate transfer rate of 100 GB/s, moving all 980 GB to host memory and back takes 19.6 s. Measure the bytes that actually move.
+
+      In a split cluster, trainer and engines have their own GPUs. Both can work at the same time when the run is asynchronous. In a synchronous run one side always waits for the other. Each side can use the hardware and the layout that fits: the engines want memory bandwidth and small groups, the trainer wants a fast network over many nodes.
+
+      Compare the cost of switching phases with the cost of idle GPUs in a split pool. For a pipeline with overlap, a starting ratio follows from the times: rollout GPUs to trainer GPUs as sampling work to training work, measured in GPU seconds. In the example this is $51 \cdot 128 = 6528$ to $134 \cdot 128 = 17152$, about 1 to 2.6, as long as the engines are kept full. Reasoning runs with slow decoding often turn this around.
+  - title: Move the weights
+    text: |
+      Storing 70B parameters in 16 bits takes 140 GB. How you transfer the weights matters more than their size.
+
+      Through a file system: write 140 GB, then let 16 nodes read them. At 20 GB/s in total for reads, 2.24 TB take 112 s. Through one rank that gathers and broadcasts, the link of one node is the limit. Directly from each trainer rank into the memory of the engines, all network cards work. A node with 8 cards of 400 Gb/s receives 400 GB/s at best, and at half of that the 140 GB take 0.7 s, plus the work to convert names, shards and precision. One trillion 16-bit parameters need 2,000 GB. At 200 GB/s a full copy takes at least 10 s. To finish in 1 s needs 2,000 GB/s across independent paths. Include all replicas and measure the slowest receiver.
+
+      Record the weight version in each sample. Score a fixed prompt in both engines. Compare log probability differences with a baseline from identical weights and settings. Clear the prefix cache or include the weight version in each cache key.
+
+      With adapters only the adapter moves, for example 0.4 GB in place of 140 GB. That can decide the design for a small team.
+  - title: Environments and queues
+    text: |
+      The number of environments at work follows from Little's law: work in progress equals rate times time. A step of 4,096 episodes per 270 s with 90 s of tool time each needs $4096/270 \cdot 90 = 1365$ sandboxes on average. If all episodes need a sandbox at once, the peak reaches 4,096. Measure concurrency before sizing the pool.
+
+      The tail counts here as well. If each sandbox independently has probability 0.001 of a hang for 10 minutes, then 98 percent of the steps with 4,096 episodes meet at least one. Retry infrastructure failures and track unresolved cases separately. A program that exceeds a stated task limit can be a real failure. Check how exclusions change the task mix.
+
+      To find the bottleneck, look at two queues. If the buffer of finished samples is full, the trainer is slow. If it is empty while requests wait at the engines, add engines or raise their batch. If it is empty while the engines have free slots, the environments or the longest answers are the limit, and no GPU will help.
+
+      First keep the engines full, since they often hold half of the GPUs. Next, reduce the wait for the longest answers before you work on faster synchronization. A sync of 20 s in a step of 270 s is 7 percent. In a step of 40 s it is half.
+worked:
+  problem: |
+    A synchronous step has 2,048 answers with a mean of 3,000 and a limit of 12,000 tokens. The engines give 150,000 tokens per second in total and up to 75 per stream. Training takes 45 s and sync takes 15 s. Assume the longest stream starts immediately, reaches each limit and sustains 75 tokens per second. All other streams finish by then. Keep training and sync times fixed. Find the ideal step time, the use of the engines during a step, and the gain from a limit of 6,000 tokens if the mean falls to 2,800.
+  steps:
+    - "Tokens: $2048 \\cdot 3000 = 6.14$ million. Busy time: $6.14 \\cdot 10^6/150000 = 41$ s."
+    - "Tail: $12000/75 = 160$ s. Sampling takes the larger value, 160 s."
+    - "Step: $160 + 45 + 15 = 220$ s. The engines deliver $41/220 = 19$ percent of their nominal token capacity over the whole step."
+    - "With the lower limit: tail $6000/75 = 80$ s, busy $2048 \\cdot 2800/150000 = 38$ s."
+    - "Step: $80 + 45 + 15 = 140$ s, so $220/140 = 1.57$ times more steps per hour."
+  answer: The step falls from 220 s to 140 s. Count how many correct answers would be cut before accepting the limit.
+exercise:
+  prompt: |
+    A split cluster has 64 trainer and 192 rollout GPUs. A step takes 300 s: sampling 220 s, training 50 s, sync 30 s. The engines show 95 percent of their slots in use for the first 60 s, then the use falls to below 10 percent. The team asks for 128 more rollout GPUs. What do you answer, and what are your first three changes?
+  hint: What are the engines doing between second 60 and second 220?
+  solution: |
+    Even if the first 60 s scale perfectly, they fall to 36 s with 320 rollout GPUs. With the rest unchanged, the step takes 276 s. That saves 8 percent for 50 percent more GPUs in total.
+
+    First change: do not wait for the last answers. Start the next prompts in the free slots and let long answers finish in a later step, with a limit on their age. Measure achieved throughput, sample age and score per hour. A slot count alone cannot predict the gain.
+
+    Second: raise the speed of the single stream for the tail, by a smaller batch per engine, a wider split of the model or speculative decoding.
+
+    Third: cut the sync of 30 s. It currently costs 10 percent of the step. Send shards directly from the trainer ranks to the engines.
+
+    After that the trainer may be the limit, at 50 s of work per batch. Move 32 GPUs from the engines to the trainer before you buy any.
+questions:
+  - id: sync-seconds
+    kind: number
+    prompt: You send 32B parameters in 16 bits to an engine node. It receives with 8 cards of 200 Gb/s at 60 percent of their speed. How many seconds does the transfer take?
+    answer: 0.533
+    unit: seconds
+    tolerance: 0.02
+    check: 64 / (8 * 200 / 8 * 0.6)
+    difficulty: 2
+    why: 64 GB over 120 GB/s. Mind the units, 200 Gb/s are 25 GB/s. In practice the conversion of shards and precision often costs more than the wire.
+  - id: tail-sets-time
+    kind: number
+    prompt: "The longest answer has 20,000 tokens at 50 tokens per second. Total work at peak throughput takes 90 s. What is the lower bound on sampling time in seconds?"
+    answer: 400
+    unit: seconds
+    tolerance: 0.01
+    check: max(20000 / 50, 90)
+    difficulty: 2
+    why: The step waits for its last answer. Twice as many engines would lower the 90 s to 45 and change nothing for the 400.
+  - id: sandboxes
+    kind: number
+    prompt: A run finishes 3,000 episodes every 200 s. Each episode uses a sandbox for 120 s. How many sandboxes are in use on average?
+    answer: 1800
+    unit: sandboxes
+    tolerance: 0.01
+    check: 3000 / 200 * 120
+    difficulty: 2
+    why: Little's law, 15 episodes per second times 120 s. If all episodes start at the same time the peak is up to 3,000.
+  - id: hang-probability
+    kind: number
+    prompt: Each episode independently hangs with probability 1 in 5,000. A step has 2,048 episodes and waits for all. What percent of the steps are delayed by at least one hang?
+    answer: 33.6
+    unit: percent
+    tolerance: 0.02
+    check: 100 * (1 - (1 - 1 / 5000) ^ 2048)
+    difficulty: 2
+    why: $1 - 0.9998^{2048}$. An error rate that looks tiny per episode hits a third of the steps, so each call needs a timeout.
+  - id: read-the-queues
+    kind: choice
+    prompt: All prompts have been dispatched and sync is complete. The sample buffer is empty, the trainer waits, and the engines show 35 percent of their slots in use with no waiting requests. Where is the limit?
+    choices:
+      - In the trainer, because it is idle and cannot keep up with its input
+      - In the engines, because their use is low and more of them would help
+      - In the environments or in the longest answers of the batch
+      - In the weight sync, because an empty buffer means that the weights are late
+    answer: 2
+    difficulty: 2
+    why: Free slots and no waiting requests mean that the engines have nothing to do. The open episodes wait for tools or for a few long streams. More engines would have more free slots.
+  - id: timeout-as-zero
+    kind: choice
+    prompt: Infrastructure stalls cause timeouts in 4 percent of the episodes, mostly in tasks with large builds. The system gives these a reward of 0. What will the policy learn, and what do you change?
+    choices:
+      - "No preference change. Keep the zeros in the baseline"
+      - "Avoid builds. Retry and track system failures"
+      - "Build faster. Raise all time limits and keep the zeros"
+      - "Write shorter answers. Assign the group mean instead"
+    answer: 1
+    difficulty: 3
+    why: "A zero penalizes the choice to build. Retry infrastructure failures and exclude unresolved results from the reward. Dropping them without checking can also bias the task mix."
+  - id: shared-or-split
+    kind: choice
+    prompt: "A team trains an 8B model on short math answers with 16 GPUs. Another trains a 400B mixture model on agent tasks of 20 minutes with 1,024 GPUs. Which layouts do you suggest?"
+    choices:
+      - A shared pool for the first, a split cluster with overlap for the second
+      - A split cluster for both, because each side can then choose its own hardware
+      - A shared pool for both, because no GPU then waits for another pool
+      - A split cluster for the first, a shared pool for the second, because of the size of the weights
+    answer: 0
+    difficulty: 3
+    why: "For the small synchronous job, first measure the cost of switching phases. For long tasks, split pools allow overlap. Splitting both jobs can leave the first trainer idle during sampling. Measure sync time and sample age before scaling."
+  - id: stale-cache
+    kind: choice
+    prompt: "After a sync change, ratios differ from 1 only when the engine reuses long system prefixes. Recomputing the same token IDs from scratch restores agreement. What do you suspect?"
+    choices:
+      - The new weights reached only some layers of the engine
+      - The trainer uses another chat template for the system part than the engine does
+      - The clip range is too narrow for prompts with a long system part
+      - The prefix cache still holds keys and values from the old weights
+    answer: 3
+    difficulty: 3
+    why: "The same IDs work after a fresh prefill. That makes template drift unlikely. Clear cached keys and values after a sync or use separate cache entries per weight version."
+cards:
+  - id: four-parts
+    kind: basic
+    front: "Four parts of an RL training system?"
+    back: "Rollout engines, environment workers, trainer and weight sync, joined by a task queue and a sample buffer."
+  - id: sync-step-time
+    kind: cloze
+    front: "A lower bound on synchronous sampling time is the larger of {{total tokens / total rate}} and {{longest answer / stream rate}}."
+  - id: little
+    kind: basic
+    front: "How many sandboxes does a run need on average?"
+    back: "Episodes per second times seconds of sandbox time per episode. Measure peak concurrency separately."
+  - id: queue-diagnosis
+    kind: basic
+    front: "Sample buffer empty, engine slots free. What is the limit?"
+    back: "The environments or the longest answers. More GPUs do not help."
+  - id: sync-checks
+    kind: basic
+    front: "Three checks of each weight sync?"
+    back: "Record the version, compare log probabilities against a fixed baseline, and invalidate cached prefixes from older weights."
+  - id: sample-record
+    kind: basic
+    front: "What must each RL sample carry?"
+    back: "Token IDs, loss mask, sampling log probabilities, reward and weight version."
+  - id: system-error
+    kind: basic
+    front: "How do you score an episode that failed because of the system?"
+    back: "Retry infrastructure failures and track exclusions. A task that violates its stated limits can be a real failure."
+interview:
+  - id: size-the-run
+    level: staff
+    prompt: You get 512 GPUs to train a 70B model with RL on software tasks. Lay out the system and tell me what will be the bottleneck.
+    strong:
+      - Estimates tokens per step, sampling rate, tail length, training time and tool time before drawing boxes.
+      - Tests whether long episodes or sandbox waits limit throughput and estimates the cost of overlap.
+      - Gives a first ratio of engines to trainers and says how the queues will correct it.
+      - Plans direct weight transfer with versions and a cache reset.
+      - Separates infrastructure faults from program timeouts under the task limits.
+    weak:
+      - Gives most GPUs to the trainer, as in pretraining.
+      - Has no number for the environment side.
+    followUps:
+      - The engines are at 30 percent use. What do you look at first?
+      - What changes if episodes take two hours?

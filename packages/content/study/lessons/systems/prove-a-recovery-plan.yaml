@@ -1,0 +1,197 @@
+id: prove-a-recovery-plan
+track: systems
+title: "Prove a recovery plan"
+minutes: 35
+depth: advanced
+summary: "Time a regional outage with a missing dependency and use client receipts to prove which writes survived the switch."
+requires: [many-regions]
+outcomes:
+  - "Measure the interruption through the first sustained service at the promised load."
+  - "Find a gap in restored writes even when the newest write is present."
+  - "Decide when to resume writes and how to test the return."
+sections:
+  - title: "Start with the promise to the client"
+    text: |
+      Suppose a booking service runs in two regions. East accepts changes. West keeps a copy. The operations lead, Priya, promises to restore service within 20 minutes of losing East. The database team expects to promote West in 6 minutes. The booking team wants proof that a seat cannot go to two passengers.
+
+      Define the recovery time objective for this drill. Start at the first failed client operation. Require West to take 40 new bookings a minute for 3 full minutes, with a correct read after each booking. Stop the clock at the end of that interval. Include detection and the time to get permission to switch.
+
+      Give the service a separate recovery point objective. In this example every acknowledged booking through 60 seconds before the fault must survive. The team must resolve each more recent confirmation against a separate receipt record before making its seat available. A missing confirmation inside that last minute can meet the time limit for data loss and still block a sale.
+
+      Use a test inventory and an independent client that records every request ID, assigned seat and reply time. Keep those records outside both regions. Use one clock for the client and the fault signal. Check that the client can still write its record after East goes away.
+  - title: "Remove the dependency that makes a promotion look fast"
+    text: |
+      At 09:00, cut access to East in the exercise. Leave its process running so that a late writer can try to commit. The monitor reports the failure at 09:02. At 09:04 Priya orders a switch. The normal download for the routing file depends on an endpoint in East.
+
+      The network lead wants to load yesterday's file. Compare its destination list with the last approved version. Suppose one sales channel moved yesterday evening. An old file could send that channel back to East when the network returns. Require a copy whose revision matches the independent release record.
+
+      In the drill, a second operator retrieves a verified copy from the release archive at 09:13. Meanwhile the database team blocks the old writer by 09:07 and finishes promotion at 09:10. Both branches must finish before the routing change. The later one sets the start at 09:13. Adding 9 minutes for the file to 6 for the database would count concurrent time twice.
+
+      Record who can obtain the copy on a night shift. If only the engineer who built the system can do it, repeat the drill with that engineer unavailable. A file in West is of little use if its access approval still depends on East.
+  - title: "Reconcile the writes before opening seats"
+    text: |
+      Take a small part of the test record. Suppose the client confirms these five bookings on different seats. No one cancels during the exercise.
+
+      | ID | Seconds before failure | In West |
+      | --- | ---: | --- |
+      | 41 | 100 | Yes |
+      | 42 | 75 | No |
+      | 43 | 65 | Yes |
+      | 44 | 35 | No |
+      | 45 | 5 | Yes |
+
+      The latest confirmation is only 5 seconds old. A report based on that row would hide booking 42, which is 15 seconds outside the allowed loss window. Booking 44 also needs repair. Report the two missing IDs and the one violation of the 60-second rule.
+
+      Compare all required records by ID and expected contents. One copy of 42 with the wrong seat is still a failure. Also group live bookings by seat. A second ID on the same seat can pass the first comparison. For a service that allows cancellations, reconstruct the final state from the confirmed sequence for each booking.
+
+      A client timeout has no receipt of success. Look up that request separately before trying again. If the original write committed and only the reply went missing, a second request with a new ID can reserve an extra seat. Test a repeat with the original ID and verify that exactly one reservation remains.
+  - title: "Put a deadline on the repair"
+    text: |
+      Suppose routing takes 2 minutes after both branches finish. At 09:15 the test client can reach West. Repairs can start at 09:10 after promotion and take 8 minutes. Keep public sales closed until the bookings match and the old writer cannot commit.
+
+      At 09:18 both routes and data are ready. Three full minutes at 40 bookings a minute require 120 correct bookings and reads. The earliest pass is 09:21, one minute late. Record the initial restore gap separately from the repaired state. An operator who repairs 42 before opening can protect the customer without proving that replication met its target.
+
+      Priya can move the routing file to West and save 3 minutes on the routing branch. With the same repair time, sales still start at 09:18. The faster route gives room for another delay, but the team must cut at least one minute from the repair branch to pass.
+
+      Try a second run with a prepared list of affected seats. Count how long it takes to produce and verify that list. If the list depends on East during the outage, the proposed saving will disappear in the same drill.
+  - title: "Reconnect the old writer"
+    text: |
+      Keep a client connected to East through an old route. After West becomes the writer, send that client a change. Verify at the storage boundary that East cannot commit it. A failed reply alone cannot distinguish a rejected write from a lost response.
+
+      For example, each write transaction checks the current writer generation in a common authority that can reject stale commits. West now holds generation 18. Resume a transaction that East started under 17 and paused before commit. It must fail even if it passed an earlier check. If the authority cannot rule out a second writer, keep the affected seats closed.
+
+      West has taken 120 new bookings during the test. Before switching back, copy those changes to East and repeat the comparison. Block West from committing, account for the final changes and grant East a new generation. Check one old West client as well. Leave West in charge if East cannot show the full set.
+worked:
+  problem: "The first failure occurs at minute 0. Command starts at minute 3. From then, promotion takes 7 minutes and route preparation takes 11 in parallel. Routing takes 2 more after both. Reconciliation starts after promotion and takes 5 minutes. Proving service takes 4 minutes after both routing and reconciliation. The limit is 19. Can a faster reconciliation alone meet it?"
+  steps:
+    - "Promotion ends at minute 10. Route preparation ends at minute 14."
+    - "Routing ends at minute 16. Reconciliation ends at minute 15."
+    - "The later finish is 16. Four minutes of proof end at 20."
+    - "Even an instant reconciliation would leave routing at 16. To meet 19, both branches must finish by 15."
+  answer: "No. Save at least one minute on the route to service. If routing ends at 15, the unchanged reconciliation also finishes at 15."
+exercise:
+  prompt: "Spend 10 minutes on a drill report. \"West has the latest booking. The database recovered in 6 minutes. Pass.\" The first failed request was at noon. The routing archive was unavailable. Sales resumed at 12:16. A 2-minute load test then passed. The limit was 18 minutes including the test. Receipts at 90, 70 and 20 seconds before noon show three confirmations. Only the first and last are present. The copy may lose at most the last 45 seconds. East still accepts writes through an old connection. Decide what to stop and what to retest."
+  hint: "Give separate results for elapsed time, the restored records and the number of active writers."
+  solution: |
+    Stop new sales until one writer remains and the owners reconcile both histories. The load test ended at 12:18, exactly at the time limit. It cannot establish correct service with two writers. The receipt for the missing booking is 70 seconds old, 25 seconds outside the permitted window.
+
+    Restore the booking or isolate any seat with a conflict. Check every receipt and each seat in both histories. In a fresh drill, pause an East transaction before commit. Switch to West and prove that the paused transaction cannot commit. Repeat the timed load test with the same missing dependency.
+questions:
+  - id: join
+    kind: number
+    prompt: "At minute 4 two parallel tasks begin. They take 9 and 12 minutes. After both, a 3-minute check must finish. At what minute can the exercise first pass?"
+    answer: 19
+    unit: "minutes"
+    tolerance: 0
+    check: "4+12+3"
+    figure:
+      kind: blocks
+      max: 30
+      step: 1
+    difficulty: 2
+    why: "The longer branch finishes at 16. Adding the shorter one would charge twice for overlap."
+  - id: gap
+    kind: number
+    prompt: "A restore may lose the final 30 seconds. Confirmations missing from the copy were 12, 30, 31 and 80 seconds old. The rule protects every confirmation at least 30 seconds old. How many protected ones are missing?"
+    answer: 3
+    unit: "bookings"
+    tolerance: 0
+    check: "4-1"
+    figure:
+      kind: blocks
+      max: 10
+      step: 1
+    difficulty: 2
+    why: "The boundary includes the one at 30. Only the one at 12 is outside the protected set."
+  - id: latest
+    kind: choice
+    prompt: "Two partitions replicate independently. The newest receipt is present. Which check proves that every protected confirmation survived with the right seat? No cancellations occurred."
+    choices:
+      - "Compare the newest timestamp on each partition to the time of failure"
+      - "Match the total number of live bookings to the number of confirmations"
+      - "Match each protected receipt to its stored booking and seat"
+    answer: 2
+    difficulty: 3
+    why: "A later row can arrive before an earlier one. A total can hide one missing ID and one unexpected booking."
+  - id: writer
+    kind: choice
+    prompt: "An old transaction passed its writer check before a switch. Which test detects a check that occurs too early?"
+    choices:
+      - "Resume its commit and inspect both stores"
+      - "Start a new transaction through the public route"
+      - "Verify that the new writer can read its first update"
+    answer: 0
+    difficulty: 3
+    why: "A new transaction can fail an early check even if the paused one can still commit."
+  - id: timeout
+    kind: choice
+    prompt: "One booking timed out during promotion. The service preserves every committed request ID and its booking across the switch. Repeating an ID returns the stored result. How can the client recover the result without booking twice?"
+    choices:
+      - "Issue a fresh request for the same journey after a delay"
+      - "Repeat the same request under its original ID"
+      - "Treat the timeout as a rejection and select another seat"
+    answer: 1
+    difficulty: 3
+    why: "The result record lets a repeated ID return the first booking. A different ID can reserve a second seat."
+  - id: load
+    kind: number
+    prompt: "A drill needs 35 successful writes per minute for 4 full minutes. Each requires a separate successful read. How many successful operations does that require at minimum?"
+    answer: 280
+    unit: "operations"
+    tolerance: 0
+    check: "35*4*2"
+    figure:
+      kind: blocks
+      max: 400
+      step: 5
+    difficulty: 2
+    why: "There are 140 writes and one read for each. A total of 280 still needs the required rate in each minute."
+  - id: return
+    kind: choice
+    prompt: "West accepted writes after promotion. East now responds to probes but lacks some of those writes. Which action allows continued sales without losing the new records?"
+    choices:
+      - "Restore the original routes and let East catch up under load"
+      - "Divide new writes across the regions until their counts match"
+      - "Keep West as sole writer while East catches up"
+    answer: 2
+    difficulty: 3
+    why: "A probe shows that East responds. It cannot establish that East knows which seats West sold."
+cards:
+  - id: clock
+    kind: basic
+    front: "When does the interruption start in a client recovery drill?"
+    back: "At the first failed client operation under the agreed rule."
+  - id: receipt
+    kind: basic
+    front: "What evidence can reveal a hole behind the latest restored row?"
+    back: "An independent record of acknowledged operations with their IDs and expected effects."
+  - id: parallel
+    kind: basic
+    front: "When can a step with two required parallel inputs start?"
+    back: "When the later input is ready."
+  - id: unknown
+    kind: basic
+    front: "What does a timeout tell you about a commit?"
+    back: "The client lacks a result. The write can still have committed."
+  - id: fence
+    kind: basic
+    front: "Which old transaction tests whether writer authority lasts too long?"
+    back: "One that passed a check before the switch and tries to commit after it."
+  - id: return
+    kind: basic
+    front: "Which writes must a returning region acquire before taking over?"
+    back: "Every required change through the final write by the current owner."
+interview:
+  - id: prove-a-recovery-plan-round
+    level: staff
+    prompt: "Your standby came up in 6 minutes. A customer has a receipt for a booking it cannot find. How do you run the next drill?"
+    strong:
+      - "Defines the interruption from the client and sets a separate loss window."
+      - "Reconciles receipts and seats, including a request with a lost reply."
+      - "Attempts a late commit and tests the return with fresh writes."
+    weak:
+      - "Checks only the newest replica time."
+      - "Accepts a working route as proof that the former writer stopped."
+    followUps:
+      - "The routing operator is unavailable. What can the backup do?"
+      - "Which improvement would change the finish time?"

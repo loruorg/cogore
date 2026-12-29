@@ -1,0 +1,208 @@
+id: requirements-to-numbers
+track: systems
+title: Turn requirements into numbers
+minutes: 19
+depth: foundation
+summary: Size a live departure board from passenger counts and decide which part of a station update can fit on one link.
+requires: []
+outcomes:
+  - Turn a user action into a rate for each service.
+  - Calculate peak bandwidth, retained bytes and monthly cost from different time windows.
+  - Set a test that can change the design.
+sections:
+  - title: Agree on what the passenger sees
+    text: |
+      "Build a live departure board for a million passengers." Start with the passenger who opens the app as a train arrives. Ask what must appear first. Check whether the passenger needs the next three trains at one station or a trip across the city. Ask who can see the same answer. Two people at one station can share a board. They may have different trips.
+
+      Suppose a million people use the app each day. The first screen shows public departures for one station. It needs no account or map. In each busy hour, at least 99% of opens must show a valid board within 400 ms of the tap. Count errors and timeouts as failures. With 180,000 opens in one hour, at most 1,800 may fail that test.
+
+      The station sends a new snapshot every 5 s. At display time, data older than 20 s must lose the live label. Show the timetable and the last update time instead. Count that as a failure of the live view. This rule covers a broken feed even when the API answers in 10 ms.
+  - title: Count the requests behind one open
+    text: |
+      Suppose each passenger opens the board twice a day. Each visit lasts 60 s. Fetch on entry and every 10 s thereafter, through second 50. That gives 6 reads per visit. The daily volume is $10^6 \times 2 \times 6 = 12$ million reads. Divide by 86,400 s for a mean of 139 reads/s.
+
+      Ask for the number of open screens during the busiest minute. Suppose 80,000 screens are active at any instant. Each new visit replaces one that ends. At steady state, a 60 s visit gives 80,000 new visits/minute. Six reads per visit give 480,000 reads/minute. That is 8,000/s, about 58 times the daily mean. The six reads include the first fetch. Adding an extra read for every open would count some requests twice.
+
+      Check shorter windows. When a concert ends, people can send 20,000 first reads in one second. If 60,000 other screens refresh at 6,000/s, that second needs 26,000 reads. Record arrivals before any rate limit. A server that refuses half its traffic can report a stable rate of completed work.
+  - title: Find the limit on the first design
+    text: |
+      The first app reuses a station endpoint that sends departures and a map together. Each compressed reply takes 24 kB. The API runs on a 4 vCPU host with 8 GiB of RAM and a 1 Gbit/s output limit. It reads the latest board by station ID from a database. Use decimal units for traffic.
+
+      Test the link before you tune the query. At 8,000/s the API must send 192 MB/s, or 1.536 Gbit/s. Even with no overhead the link carries only 125 MB/s. If the server queues the excess, 67 MB waits after one second. At full link speed those bytes take 536 ms. If the buffer fills first, passengers get errors or wait for retries. Both outcomes put the 400 ms target at risk.
+
+      Measure bytes per response by station and time. A large station may also have the most readers. Sum rate times bytes for each station. Multiplying an equal-weight mean over stations by the total traffic can miss this effect.
+
+      In the board exercise "The 1 Gbps pipe", estimate the rate for 100 images/s at 2 MB each. Move the image traffic and check which link carries it now.
+  - title: Separate the update path from the read path
+    text: |
+      Send only the 4 kB of public departures. At 8,000/s they require 32 MB/s. At 26,000/s they need 104 MB/s. Reserve 20% of the link for other traffic and overhead. That leaves 100 MB/s, or 25,000 replies/s. With enough API capacity, a one-second burst adds 4 MB to the queue. The last reply waits about 40 ms. If demand returns to 32 MB/s, the queue drains in about 59 ms at 68 MB/s.
+
+      Suppose one API host can complete at most 12,000 reads/s with 4 kB replies over persistent connections. At that limit the one-second burst leaves 14,000 requests waiting if the server accepts them all. The last request waits over a second. Adding API hosts could send 26,000 queries/s to the database for only 500 distinct boards.
+
+      Build one board per station when a snapshot arrives. With 500 stations and one update every 5 s, the system builds 100 boards/s on average. Test 500 simultaneous updates too. Keep the latest boards in memory on each API host. The payloads take 2 MB per host. Replace each board as a unit and keep the source timestamp. Test a missed update and a host restart.
+
+      Allocate 120 ms to network travel, 80 ms to service and queues, 100 ms to transfer and 100 ms to display. These are budgets. Measure the total on each device. Separate 99th percentiles can describe different passengers. Track data age at display too. A 5 s feed interval and 10 s poll interval can use 15 s of the 20 s allowance before a network delay.
+  - title: Price the alternatives over a month
+    text: |
+      Suppose the service keeps every 4 kB board for 7 days to diagnose errors. At 100/s it adds 400 kB/s. Seven days hold $400{,}000 \times 604{,}800 / 10^9 = 241.92$ GB before indexes. Two full copies at an example USD 0.04 per GB per month cost USD 19.35 per month at steady state.
+
+      Use the daily volume for transfer. Over 30 days the phones receive 360 million replies. At 24 kB each that is 8,640 GB. At 4 kB it is 1,440 GB. An example rate of USD 0.05 per GB gives USD 432 or USD 72. Moving the map to another call saves those bytes only for passengers who skip it.
+
+      For example, each API host costs USD 80 per month. Suppose each host can serve 12,000 boards/s from memory within the 80 ms service budget while updates arrive. Three hosts cover 26,000/s. Four cover it with one down. Delivery and hosts cost USD 392 per month. Assume an edge service charges USD 240 to cache boards near passengers and deliver them. Two origin hosts add USD 160. Both plans also need the feed and history.
+
+      Test both plans with one host down. Three city hosts each need about 8,667 replies/s and 34.7 MB/s under even load. Check the shared uplink. If it has the same 100 MB/s budget, the 40 ms burst wait uses half the service budget. Repeat the burst with the real arrival times. A burst concentrated in 100 ms can fill that queue much faster.
+
+      The edge costs USD 8 more per month. Try it if the city hosts miss the network budget. With one origin left, the edge must serve or combine at least 14,000 of the 26,000 requests in the peak second to avoid a backlog. Test simultaneous expiry at several sites. Compare the share of opens that meet both the age and time limits. Keep the city hosts if they pass and the edge offers no measurable gain.
+worked:
+  problem: |
+    A second city has 45,000 open screens. Each refreshes every 15 s at a random phase. Another 9,000 people open the app uniformly over 3 s. Each reply is 10 kB. A 2 vCPU host has 400 Mbit/s of usable output. Assume it can serve 4,000 cached boards/s. Size the pool for the mean rate during the burst with one host down. Hosts cost USD 65 per month.
+  steps:
+    - Existing screens send 45,000 / 15 = 3,000 reads/s on average.
+    - New opens add 9,000 / 3 = 3,000/s. Plan for 6,000/s over the overlap.
+    - The pool sends 6,000 times 10,000 bytes/s, or 60 MB/s and 480 Mbit/s.
+    - Each host can transmit 400 million / 80,000 = 5,000 replies/s. Its CPU limits it to 4,000/s.
+    - Two live hosts give 8,000/s. Install three so two remain after a failure.
+  answer: Three hosts cost USD 195 per month. Check that the shared uplink can carry 480 Mbit/s and test the variation within each second.
+exercise:
+  prompt: |
+    The station feed stops for 45 s after a fresh update at second 0. A phone polls at seconds 0, 10, 20, 30 and 40. The feed resumes with a fresh board at second 45. The next poll is at 50. Data older than 20 s cannot appear live. Design the display and the alarm. Ignore transfer time.
+  hint: The display can cross the age limit between two replies.
+  solution: |
+    Set a local timer from the source time and the remaining age allowance. Account for clock error in a real client. At second 20 the board is still within the limit. Immediately after 20, show the timetable. Polls at 30 and 40 must not restart the timer with a full 20 s.
+
+    The phone spends about 30 s without a live board. The outage on the feed ends 5 s before the phone recovers. Alert on the age of the latest station update and count live views at the client. A probe that checks HTTP status alone stays green.
+questions:
+  - id: first-question
+    kind: choice
+    prompt: Two teams estimate a million users. One expects 200 reads/s and the other expects 20,000. Which input most directly settles the busy-minute rate for a polling app?
+    choices:
+      - Active screens and fetches per screen in that minute
+      - Total registered accounts and daily sign-ups
+      - Maximum connections per host and the number of API hosts
+      - Daily active users and the average size of a station board
+    answer: 0
+    difficulty: 2
+    why: Multiply active screens by their fetches and divide by 60 s. Daily users do not tell you how many screens overlap.
+  - id: timer
+    kind: number
+    prompt: A site gets 720,000 visits a day. Each lasts exactly 40 s. Fetch on entry and every 8 s while the screen is open. It closes before the fetch at second 40. How many reads per day do these visits generate?
+    answer: 3600000
+    unit: reads
+    tolerance: 0
+    check: 720000 * (40 / 8)
+    difficulty: 1
+    why: The five reads occur at seconds 0, 8, 16, 24 and 32. Adding a sixth counts a closed screen.
+  - id: weighted-bytes
+    kind: number
+    prompt: One station gets 3,000 reads/s of 18 kB each. Another gets 1,000 reads/s of 2 kB each. How many decimal Mbit/s do the payloads need?
+    answer: 448
+    unit: Mbit/s
+    tolerance: 0.001
+    check: (3000 * 18 + 1000 * 2) * 8 / 1000
+    difficulty: 2
+    why: The stations send 54 and 2 MB/s. An equal mean of 10 kB per station would give only 320 Mbit/s.
+  - id: spend
+    kind: number
+    prompt: A service sends 8 million replies each day for 30 days. Each shrinks by 5 decimal kB. Delivery costs USD 0.06 per GB. How many USD does the service save?
+    answer: 72
+    unit: USD
+    tolerance: 0.001
+    check: 8e6 * 30 * 5000 / 1e9 * 0.06
+    difficulty: 2
+    why: The change removes 1,200 GB over the month. Using the busiest second for every second overstates the bill.
+  - id: live
+    kind: multi
+    prompt: A valid live board must appear within 400 ms of the tap and be at most 20 s old at display. Which opens fail?
+    choices:
+      - A 30 ms error with a timetable in place of live data
+      - A 360 ms display with data exactly 20 s old
+      - A 250 ms display of a snapshot from 24 s ago
+      - A 405 ms display with data from 1 s ago
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: An open must pass both limits and return live data. Exactly 20 s still satisfies the age limit. A fast error fails.
+  - id: find-hosts
+    kind: order
+    prompt: Starting with peak reads/s and bytes per reply, size a pool by link capacity alone. Each host has the same usable link. Allow one host loss.
+    items:
+      - Multiply peak reads/s by bytes per reply
+      - Convert the total bytes/s to bits/s
+      - Divide that bit rate by usable bits/s per host
+      - Round up to a whole number of live hosts
+      - Add one spare to that whole number
+    difficulty: 2
+    why: The units must match before division. The rounded count must remain available after one host fails.
+  - id: hidden-tail
+    kind: choice
+    prompt: In 10,000 opens, 90 have a slow network and 90 have a slow server. Either fault alone breaks the target. The sets do not overlap. All other opens pass. Does a 99% target hold?
+    choices:
+      - Yes, each stage passes on 99.1% of opens
+      - Yes, average the two stage failure rates
+      - No, only 98.2% of opens pass
+      - No, exactly 98% of opens pass
+    answer: 2
+    difficulty: 3
+    why: The two sets contain 180 distinct failures. A failure rate of 2% would require 200 failures. Each stage has 90 failures, fewer than the 100 allowed.
+  - id: burst
+    kind: choice
+    prompt: A shared link serves 20,000 replies/s. It starts empty and receives 25,000/s for 4 s with no drops. How long does it take to clear the backlog if arrivals then fall to 16,000/s?
+    choices:
+      - 1 s
+      - 1.25 s
+      - 4 s
+      - 5 s
+    answer: 3
+    difficulty: 3
+    why: The queue gains 5,000 replies/s for 4 s. Only 4,000 replies/s of spare capacity remain after the burst. Clearing 20,000 takes 5 s. A 1 s estimate assumes arrivals stop.
+  - id: shared-limit
+    kind: choice
+    prompt: Four API hosts each serve 10,000 reads/s. All share one uplink with 600 Mbit/s of usable output. Replies take 5 decimal kB. Peak demand stays at 18,000/s for a minute. Which change alone removes the capacity deficit with one host down?
+    choices:
+      - Raise each host to 15,000 reads/s at the same reply size
+      - Send 3 kB of public fields per reply on the same uplink
+      - Add two more hosts on the same shared uplink
+      - Put a database cache behind the four API hosts
+    answer: 1
+    difficulty: 3
+    why: Three hosts already cover 30,000/s. The link needs 720 Mbit/s at 5 kB and 432 Mbit/s at 3 kB. A database cache leaves the same outgoing bytes.
+cards:
+  - id: arrivals
+    kind: basic
+    front: Where do you count demand when the service rejects requests?
+    back: At the entry point before rejection. Count retries separately from new actions.
+  - id: daily
+    kind: cloze
+    front: Divide the daily request count by {{86,400}} for the mean requests/s.
+  - id: wire
+    kind: basic
+    front: How many decimal MB/s fit on a 1 Gbit/s link before overhead?
+    back: 125 MB/s. Each byte has 8 bits.
+  - id: window
+    kind: basic
+    front: Which volume sets the monthly transfer bill at a flat rate per GB?
+    back: The total bytes sent during the month.
+  - id: age
+    kind: basic
+    front: Which time starts the age of a live snapshot?
+    back: The source observation time. Serving a copy does not renew it.
+  - id: overlap
+    kind: basic
+    front: Why can two stages each pass 99% of requests while the service fails its 99% target?
+    back: Different requests can fail at each stage. Measure the full action.
+interview:
+  - id: station-launch
+    level: staff
+    prompt: Design the departure board for a city. You have a daily user count and a fixed launch date. Tell me which estimate could change your design.
+    strong:
+      - Defines a valid display, its time limit and the action when the station feed stops.
+      - Converts overlapping visits to reads and tests a synchronized burst.
+      - Prices delivery from total volume and sizes the surviving hosts by the first resource to fill.
+      - Sets a threshold for moving delivery to the edge. Tests expiry at several sites with one origin down.
+    weak:
+      - Divides the population by seconds per day and sizes every part from that rate.
+      - Counts successful API responses without checking age at display.
+    followUps:
+      - What changes if every response contains a private ticket?
+      - The busiest station sends ten times as many bytes per board. What do you measure?
+related:
+  levels: [signal-06, signal-20]

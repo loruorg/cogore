@@ -1,0 +1,218 @@
+id: replication-and-reads
+track: systems
+title: Choose which replica can answer
+minutes: 22
+depth: advanced
+summary: Route reads for a dispatch service, bound the work to catch up and decide which route edits must survive a leader failure.
+requires: [api-and-data-model, one-machine-first]
+outcomes:
+  - Separate a durable log record from a change that a reader can see.
+  - Keep a dispatcher from reading an older route after a save.
+  - Calculate exposure to lost writes and state what a quorum proves.
+sections:
+  - title: Follow a route edit to the next screen
+    text: |
+      A dispatcher removes a stop from route 52. The service returns success for revision 18. The map refreshes and shows revision 17 with the stop still present. The dispatcher removes it again. The database now sees a second edit based on an old map.
+
+      The first design sends writes to one leader and shares all reads between two followers. For example, give each host 8 vCPUs, 32 GiB of RAM and a durable SSD volume. A route edit updates one stop and the route revision in one transaction. Each follower receives the leader's log, flushes it to storage and applies the changes in order. A new snapshot can see an edit only after the follower applies its commit.
+
+      Suppose the leader replies after its local flush at 6 ms. A follower receives the record at 9 ms, flushes it at 14 ms and applies it at 85 ms. A new read there at 20 ms misses the edit. Even at the instant of the follower flush, 71 ms remain before visibility. An acknowledgment also needs time to travel back to the leader. Measure the durable and applied positions separately.
+
+      Give route browsing and route publication different contracts. A dispatcher must see at least the last revision they saved. A driver requesting the latest published route needs a current read. A dashboard that counts routes can accept a delay of 5 s.
+  - title: Route a read with evidence of progress
+    text: |
+      Return a token with a successful save. Include the log history and a position at or after the commit. The next read carries that minimum. Use a follower only after it applies through the position. Open a fresh snapshot on that same follower after the check. An old transaction can still see revision 17 on a current host.
+
+      Suppose a map read has 80 ms left. Reserve 35 ms for a leader read and 15 ms for the return path. Give the follower at most 30 ms to catch up and answer. A request at 20 ms in the example must leave the follower by 50 ms. It cannot wait until 85 ms. Fall back to a leader that can prove its authority and the required history. If the leader cannot do so in time, return a retryable error.
+
+      This is read-your-writes. Another dispatcher may already have saved revision 19. A follower at 18 still passes the first dispatcher's check. To prevent a later read from going backward after seeing 19, advance the session minimum on reads too. Carry it across devices through shared session state if that is part of the promise.
+
+      In the board exercise "Where is my post", reduce the replica delay from 2 s. Test a read immediately after a save. Compare the result with routing by session progress.
+  - title: Convert the log gap into time and cost
+    text: |
+      Suppose the leader commits 800 edits/s. Each adds 1,250 bytes to the log, or 1 MB/s in decimal units. Two followers that each receive a full copy need 2 MB/s of leader output. At this sustained rate over 30 days, that is 5,184 GB. At an example USD 0.01 per GB between zones, transfer costs USD 51.84.
+
+      A follower stops applying for 45 s but keeps flushing. Its apply gap grows to 45 MB. At 2.5 MB/s of replay with 1 MB/s still arriving, recovery takes $45/(2.5-1) = 30$ s. A 45 s gap in visibility can coexist with no missing durable log. Use a periodic marker in the log to measure time since the last applied update on an idle route. An old route timestamp alone can mean nobody edited it. If the receive path stops too, retain enough log at the source to resume or prepare a new copy.
+
+      Suppose the map sends 6,000 reads/s for single routes. A mixed load test leaves the leader room for 900 extra reads/s after writes and required current reads. A 10% fallback sends 600/s. At 20% it sends 1,200/s. Above 15% the leader cannot sustain the extra work. Limit fallback across all API hosts. Drop dashboard refreshes first and return errors if necessary. Test a replay stall on one follower while the other still serves traffic.
+  - title: State what can disappear on promotion
+    text: |
+      With asynchronous replication the leader can acknowledge a local commit before any follower has it. Suppose the most advanced surviving durable log lacks the final 250 ms of acknowledged edits at a constant 800/s. Losing the leader disk can lose 200 edits. Do not estimate that number from the apply gap. A promoted node can replay records it has already flushed.
+
+      A timeout can mean a broken link while the old leader still runs. Suppose detection takes 3 s, election 2 s and replay 5 s in sequence. That is 10 s without service, or 8,000 attempted edits at peak rate. Give retries stable IDs and spread them over time. If the old system accepts writes on one host alone, isolate that writer before promotion. An election elsewhere cannot stop it from acknowledging a local write.
+
+      For publications, require a majority to commit under a protocol that preserves committed entries across elections. The isolated leader then lacks enough votes. Fence external actions too. Register the new leader's higher generation at the route publisher before it sends commands. Require the publisher to reject older generations and accept only committed publications.
+
+      Before serving reads, the new leader must apply the required entries. Compare client tokens against the surviving history. Position 950 on a different branch cannot prove it includes position 940 on the old branch. Rebuild a divergent former leader before it serves again. Test a network split with clients on both sides, followed by reconnection.
+  - title: Count the copies and the wait
+    text: |
+      For a fixed set of $N$ replicas, write to $W$ distinct members and read from $R$ distinct members. If $W + R > N$, the two sets overlap in at least $W + R - N$ members. For three copies with two writes and two reads, at least one respondent took the completed write. The reader must compare versions. Returning the first response can still return older data.
+
+      Intersection cannot order concurrent writers, resolve a partial write after a timeout or validate a change in membership. Use the leader protocol's linearizable read path for drivers. For example, in Raft the leader first commits an entry in its own term. For a new read, it records the committed position, confirms authority with a majority and waits for local apply through that position. It then reads a new snapshot. This includes changes that completed before the read began. A session minimum alone can miss another dispatcher's update.
+
+      In a separate timing example, the leader flushes at 6 ms. The two remote durable acknowledgments reach it at 14 and 48 ms from the start. With parallel sends, the leader plus one follower takes 14 ms. Requiring all three takes 48 ms and blocks writes if either follower fails.
+
+      If every published route must survive one host loss, place the three voters on independent hosts. A majority commit fits a 20 ms replication budget in this trace. Taking all three misses it. Without a majority, stop publication. Decide separately whether a dispatcher may keep editing a pending draft. A local draft stays available but can conflict with a later dispatch. If merging conflicting drafts costs more than waiting, block edits too.
+worked:
+  problem: |
+    A route service has five fixed replicas. A write must reach three durable copies. Reads compare versions from a fixed number of replies. Assume one ordered writer, no partial writes, no concurrent edits and readable durable versions. Find the smallest read count that intersects every write. A read gets replies at 4, 6, 19, 23 and 70 ms. Estimate its wait.
+  steps:
+    - A completed write can leave 5 minus 3 = 2 members without the new value.
+    - A read of two could reach exactly those two. Three replies must include at least one written member.
+    - The minimum overlap is 3 + 3 minus 5 = 1.
+    - With parallel requests to all five, the third reply arrives at 19 ms. Choose the highest valid version among the three.
+  answer: Wait for three replies, or 19 ms in this trace. The fastest pair can both be stale. These assumptions exclude failed writes and changes of membership.
+exercise:
+  prompt: |
+    A three-member service acknowledges a commit after two durable copies. Its log positions are consecutive entry numbers. The old leader acknowledged through position 1,200. Follower A flushed through 1,200 and applied through 1,050. Follower B flushed and applied through 1,180. Both share the same log prefix. The old leader is unreachable. Design the recovery and say when a client with a token for 1,200 can read.
+  hint: The copy that can answer the most reads now may have less recoverable history.
+  solution: |
+    A and B form a majority. Under the election rules, B must not win with a shorter log that omits committed entries. Elect A and bring B up to date. Establish authority in the new term and fence the old publisher. B had applied more changes, but lacks entries 1,181 through 1,200.
+
+    A must apply 150 entries to reach the token. Verify the history and committed position. Wait for the serving copy to apply through 1,200, then open a new snapshot. If the service cannot preserve the token, fail the read explicitly. Test that the old leader cannot publish a conflicting route when it returns.
+questions:
+  - id: catch-up
+    kind: number
+    figure:
+      kind: blocks
+      max: 180
+      step: 1
+    prompt: "A follower applies 24 MB/s as new records arrive at 18 MB/s. How many seconds to clear a 360 MB backlog?"
+    answer: 60
+    unit: s
+    tolerance: 0.001
+    check: 360 / (24 - 18)
+    difficulty: 2
+    why: Only 6 MB/s close the gap. Dividing by 24 gives 15 s and assumes the leader stops writing.
+  - id: lost-window
+    kind: number
+    prompt: A failed leader acknowledged 1,600 edits/s at a constant rate. No surviving copy has the last 125 ms of acknowledged log. How many acknowledged edits are missing?
+    answer: 200
+    unit: edits
+    tolerance: 0
+    check: 1600 * 125 / 1000
+    difficulty: 2
+    why: Multiply by 0.125 s of missing durable history. Unapplied records on a surviving disk would still be recoverable.
+  - id: own-write
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "A new snapshot must include write 82. Each follower has flushed through 86. Which follower has the lowest applied position that permits the read?"
+    choices:
+      - "A · 79"
+      - "B · 86"
+      - "C · 83"
+      - "D · 81"
+    answer: 2
+    difficulty: 3
+    why: "A flush protects the log. The write becomes visible after replay. C and B can serve the read, and C has the smaller applied position."
+  - id: overlap
+    kind: number
+    prompt: Seven fixed replicas hold a key. Each completed write reaches four distinct replicas. How many distinct responses must a read collect at minimum to overlap every completed write set?
+    answer: 4
+    unit: replicas
+    tolerance: 0
+    check: 7 - 4 + 1
+    difficulty: 2
+    why: Three replicas can all lie outside a set of four. The fourth reply forces overlap. Equality of the sum and the set size is insufficient.
+  - id: claim
+    kind: multi
+    prompt: Three fixed replicas A, B and C store one key. A write completes on A and B. A reader collects replies from B and C. Which facts follow without an extra protocol?
+    choices:
+      - B belongs to the read and write sets
+      - C must have applied the completed write
+      - The two sets prove a total order for concurrent writers
+      - Every pair of two-member sets in this cluster overlaps
+      - The first response could be from C
+    answers: [0, 3, 4]
+    difficulty: 3
+    why: Membership forces overlap but says nothing about C's state or response time. A shared node alone does not decide which concurrent write wins.
+  - id: timeline
+    kind: order
+    prompt: The leader waits for a follower flush. The follower applies only after it sends that acknowledgment. Order events on this follower for a new read that requires the edit.
+    items:
+      - Receive the log record
+      - Flush the record to durable storage
+      - Send the durable acknowledgment
+      - Apply the commit to the local state
+      - Open the required read snapshot
+    difficulty: 2
+    why: The acknowledgment proves durability under this policy. A reader must also wait for apply and start with a new snapshot.
+  - id: fallback
+    kind: choice
+    prompt: A leader has room for 400 extra reads/s. Both followers stop applying changes. Of their combined 5,000 reads/s, 15% need a revision neither can apply in time. Which policy respects the deadline and the required revision without overloading the leader?
+    choices:
+      - Cap fallback and return a retryable error for excess reads
+      - Route every stale read to the leader and wait for the queue
+      - Increase the follower wait limit beyond the full client deadline
+      - Clear the session minimum for reads from the slower follower
+    answer: 0
+    difficulty: 3
+    why: Fallback demand is 750/s. Sending it all exceeds available capacity by 350/s. Clearing the minimum breaks the read promise.
+  - id: next-user
+    kind: choice
+    prompt: A dispatcher published revision 18. Another published revision 19 before the first dispatcher opened a new map. Both writes completed. A follower returns 18. Which guarantee does this read meet?
+    choices:
+      - A read of the latest completed publication
+      - Immediate visibility of both dispatchers' edits
+      - A delay of at most one second on this follower
+      - Read-your-writes for the dispatcher who saved revision 18
+    answer: 3
+    difficulty: 3
+    why: The first dispatcher sees their own revision. A current read must also reflect revision 19. A gap of one revision tells you nothing about elapsed time.
+  - id: branch
+    kind: choice
+    prompt: A leader acknowledged a local save at position 500 before copying it. After promotion the new leader has applied through 540. The histories diverged at 490. What can the service promise from those numbers alone?
+    choices:
+      - Waiting until position 550 will restore the missing edit
+      - It must first establish whether the save survived
+      - It can serve the read because the new position exceeds 500
+      - A follower in the new history can confirm the original save
+    answer: 1
+    difficulty: 3
+    why: Position numbers order records only within a history. The new log can pass 500 without the same edit. Check the committed history or reconcile the operation by ID.
+cards:
+  - id: durable
+    kind: basic
+    front: What does a follower flush prove about a log record?
+    back: It reached durable storage on that follower. Replay may still be pending.
+  - id: visibility
+    kind: basic
+    front: When can a follower serve a read with a required commit position?
+    back: After the follower applies through that position in the same history and the reader opens a fresh snapshot.
+  - id: overlap-rule
+    kind: cloze
+    front: With fixed membership, the write and read sets must overlap when {{W + R > N}}.
+  - id: replay-rate
+    kind: basic
+    front: What rate closes an apply gap while writes continue?
+    back: The apply rate minus the incoming log rate, if positive.
+  - id: timeout
+    kind: basic
+    front: Why does a leader timeout require fencing before a replacement can safely act?
+    back: A network failure can leave the former leader running and reachable by other clients.
+  - id: session
+    kind: basic
+    front: How can a session avoid going backward after reading another user's newer edit?
+    back: Advance its minimum required position after reads as well as writes.
+  - id: lost
+    kind: basic
+    front: Which gap exposes acknowledged edits to loss after a leader disk failure?
+    back: The gap between the acknowledged history and the recoverable durable history on survivors.
+interview:
+  - id: split
+    level: staff
+    prompt: A dispatcher can reach the former leader during a network split. Drivers can reach the majority and need the latest published route. No acknowledged publication may be lost. Which reads and writes do you allow?
+    strong:
+      - Distinguishes a pending local draft from an acknowledged publication.
+      - Requires majority commits for publication. Explains how the election preserves them and how the publisher rejects an old leader.
+      - Checks the driver's read against current authority. Checks the dispatcher's token against the surviving history and applied position.
+      - Bounds fallback traffic and tests reconnection with divergent histories.
+    weak:
+      - Promotes whichever follower has the lowest read latency.
+      - Treats a flushed record as visible to every read.
+    followUps:
+      - Which measurements distinguish an unapplied edit from one that no surviving disk holds?
+      - What would make you wait for every replica before acknowledging a write?
+related:
+  levels: [store-08, quorum-01, quorum-08]

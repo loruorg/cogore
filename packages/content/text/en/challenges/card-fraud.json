@@ -1,0 +1,84 @@
+{
+  "title": "Card fraud detection",
+  "brief": "Score every card payment before it reaches the card network. Start with rules, move to a model, give it features as of the payment time, set its threshold with money, and retrain it when attackers change.",
+  "focus": "Real-time ML",
+  "burnIn": "A card-testing burst lifts payments x1.5 for 12 h on day 20 of a 30-day run. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Rules at 5,000 payments/s",
+      "brief": "Card payments arrive at 5,000/s, and at 9,000/s for 10 s at 0:20. Before the card network sees a payment, a scorer must flag fraud: catch 70 percent of fraud, flag at most 30 percent of good payments, p99 under 40 ms. Budget: 70 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Recall is 0 percent. No part makes a fraud decision.",
+        "A rule set is a cheap scorer: 0.2 ms of CPU per payment. Every payment must pass through it before the network.",
+        "Put a scorer between the gateway and the card network. 9,000 payments/s at 0.2 ms need about 2 vCPU."
+      ],
+      "explanation": "The gateway sent payments straight to the card network, so nothing was flagged: recall 0 percent. A scorer on the path flags 79 percent of fraud and 21 percent of good payments. A logistic scorer costs 0.2 ms of CPU, so 9,000 payments/s need 1.8 vCPU. One vCPU saturates at the spike.",
+      "concept_card": "A scorer on the payment path turns each payment into a decision. A rule set is a cheap scorer: 0.2 ms of CPU per payment, so 5,000 payments/s need 1 vCPU. It is weak: it flags 79 percent of fraud and 21 percent of good payments. Put it inline, before the card network, and size it for the peak.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "A better model in 50 ms",
+      "brief": "Rules flag 21 percent of good payments. Now catch 97 percent of fraud and flag at most 2 percent of good payments, with p99 under 50 ms at the same spike. A stronger model costs more CPU per payment. Budget: 100 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Rules miss too much fraud and flag too many good payments. Lowering the threshold does not fix both.",
+        "Boosted trees flag 3 percent of good payments. A small neural net is sharper, but it costs 3 ms of CPU per payment.",
+        "Use the small neural net. Batch 64 payments per call to cut its CPU per payment from 3 ms to 1.2 ms."
+      ],
+      "explanation": "Rules reach recall 79 percent at 21 percent false flags. Boosted trees give 97 percent and 3.1 percent: too many false flags. A small neural net gives 99.7 percent and 0.3 percent, but costs 3 ms of CPU per payment. A batch of 64 cuts that to 1.2 ms, so 11 vCPU carry the 9,000/s spike.",
+      "concept_card": "A stronger model separates fraud from good payments better, at a CPU price: 0.2 ms for rules, 1 ms for boosted trees, 3 ms for a small neural net. Batching shares the cost of a call: a batch of 64 cuts 3 ms to 1.2 ms per payment. Pick the cheapest model that meets both the recall and the false flag target.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Features as of the payment",
+      "brief": "The model now reads card history features. Training rows were built from a daily export that also holds values from after each payment, so the model looks good offline and misses fraud live. Keep recall 97 percent and false flags 2 percent. Budget: 130 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Recall fell to 84 percent with no change to the model. Look at where its features come from.",
+        "Training must see each feature as of the payment time, never later. A feature store can serve values as of a time.",
+        "Add a feature store before the scorer and turn on its point-in-time reads."
+      ],
+      "explanation": "Leaked training features cut the live skill of the model by 30 percent: recall 84 percent and 16 percent false flags. A feature store with point-in-time reads gives the model values as of each payment time, so the live skill matches the tests: recall 99.7 percent. The store adds about 4 ms to p99.",
+      "concept_card": "A model trained on feature values from after the event looks 30 percent better offline than it is live. A feature store with point-in-time reads joins each training row with the values known at that moment. Without it recall fell from 99.7 to 84 percent. With it the live model keeps its test skill.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "One threshold per stream",
+      "brief": "Online payments from the web shop arrive at 800/s. They have 1 percent fraud and a miss costs 300 USD. Card-present payments cost 110 USD per miss. A review costs 1.8 USD, a false flag 0.5 USD. Keep fraud and review loss under 2,900 USD and 2,950 USD in 60 s.",
+      "pager": null,
+      "hints": [
+        "Both streams pass the recall targets, but the loss of one stream is too high.",
+        "A higher threshold flags less: fewer reviews, more misses. The best threshold depends on the cost of a miss against the cost of a review.",
+        "Give online payments their own scorer. Try about 0.58 for card-present and 0.49 for online."
+      ],
+      "explanation": "Loss per payment is misses times the miss cost, plus flags times the review cost. For card-present payments the best threshold is near 0.58: 2,576 USD in 60 s. For online payments it is near 0.49: 2,632 USD. One shared threshold of 0.50 costs 3,872 USD on card-present payments, and 0.58 costs 4,010 USD on online payments.",
+      "concept_card": "The best threshold depends on money, not on accuracy. A missed fraud costs 110 USD or 300 USD, a review 1.8 USD. Card-present payments reach their lowest loss at threshold 0.58, 2,576 USD in 60 s. Online payments reach theirs at 0.49, 2,632 USD. Each stream needs its own scorer and threshold.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Retrain when attacks change",
+      "brief": "Over 30 days, new attack patterns start on day 6 and day 17. Each cuts the model skill by 20 percent until a retrain. A retrain takes 6 h and costs 40 USD. Keep recall over 95 percent, detection under 2 h and loss under 160 million USD per stream. Budget: 125 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Recall slides after day 6 and never comes back.",
+        "The model needs a monitor that alerts when its skill drops, and a trainer that can send it a new version.",
+        "Turn on the drift monitor of each scorer. Link a trainer to a registry, and the registry to each scorer."
+      ],
+      "explanation": "A model that nobody watches loses 20 percent of its skill at each new pattern: 3,250 million USD of loss against 131 million. A drift monitor alerts within 48 min. The alert starts a retrain only if a trainer links to the scorer, for example trainer, registry, scorer. The new model is live 6 h later.",
+      "concept_card": "A model decays when attackers change. A drift monitor alerts when skill falls by 10 percent. A trainer linked to the scorer retrains it: 6 h and 40 USD per retrain. With both, loss was 131 million USD in 30 days. With neither, it was 3,250 million. With a monitor and no trainer, nothing improved.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

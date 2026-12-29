@@ -1,0 +1,216 @@
+id: preference-data
+track: post-training
+title: Preference data
+minutes: 16
+depth: core
+summary: Collect comparisons that carry signal, estimate their noise from agreement, and spend a label budget where the model is unsure.
+requires: [probability-and-expectation, entropy-and-kl]
+outcomes:
+  - Estimate the accuracy of raters from their agreement and decide how many votes a pair needs.
+  - Choose where prompts and answers come from, and say what each source teaches by accident.
+  - Audit a preference set for length, style and coverage before anyone trains on it.
+sections:
+  - title: Why compare
+    text: |
+      For many tasks nobody can write a perfect answer, but most people can say which of two answers is better. A comparison is also more stable than a score. One rater's 7 is another rater's 5, and the same rater moves over the day. "A is better than B" needs no scale.
+
+      A record holds a prompt $x$, a chosen answer $y_w$, a rejected answer $y_l$, and facts about how it was made: the rater, the time, both source models, the position on the screen, and the strength of the preference.
+
+      A binary vote holds at most 1 bit. Assume equally likely winners and independent symmetric errors. If the raters pick the better answer 75 percent of the time, it holds $1 - H(0.75) = 0.19$ bits. The number of pairs you need also depends on task diversity and label quality. Estimate it from a pilot.
+  - title: Measure the noise first
+    text: |
+      Give 500 pairs to two independent raters. Say they agree on 70 percent. Assume one correct answer per pair and independent errors at a fixed accuracy above chance. If each rater is right with probability $q$ on a two-way choice, the agreement is $q^2 + (1-q)^2$. Solve it: $q = (1 + \sqrt{2 \cdot 0.7 - 1})/2 = 0.82$.
+
+      Under this model a perfect predictor of true quality matches a single vote 82 percent of the time on average. A higher score can reflect sampling error, predictable rater habits or data leakage. Check on independent expert labels.
+
+      A majority vote among three raters raises label accuracy from 0.82 to 0.91 and triples the cost. The same budget could cover three times as many pairs with one rating each. For training, compare the value of coverage with the cost of noise. For an evaluation set, extra votes can make individual labels more reliable. One pilot design uses one vote for training and three to five for evaluation.
+
+      The formula assumes independent errors. Two raters with the same wrong habit, such as a liking for long answers, agree with each other and are both wrong.
+    code:
+      lang: python
+      text: |
+        from math import comb, sqrt
+
+        def rater_accuracy(agreement):
+            return (1 + sqrt(2 * agreement - 1)) / 2
+
+        def majority(q, votes):
+            need = votes // 2 + 1
+            return sum(comb(votes, k) * q**k * (1 - q) ** (votes - k) for k in range(need, votes + 1))
+
+        for agreement in (0.60, 0.70, 0.85):
+            q = rater_accuracy(agreement)
+            print(agreement, *(round(majority(q, votes), 2) for votes in (1, 3, 5)))
+      output: |
+        0.6 0.72 0.81 0.87
+        0.7 0.82 0.91 0.95
+        0.85 0.92 0.98 1.0
+      caption: Agreement of two raters, then label accuracy with 1, 3 and 5 votes.
+  - title: Which pairs to label
+    text: |
+      A pair with a large difference teaches little. The model knows already that an empty answer loses. A pair with no difference gives a coin flip. The best pairs lie between, and they come from the model that you train now.
+
+      Sample two to eight answers from the current policy at a temperature near 1. Pick pairs where a present reward model gives a win probability between 0.3 and 0.7, and add a random part of about 20 percent, so that you also see what the reward model gets wrong with confidence.
+
+      Data from other models has a trap. If chosen answers come from a strong model and rejected ones from a weak model, the easiest signal is the style of the strong one: its headings, its opening phrase, its length. A model can then predict the source from the style. Train a small classifier on the first 20 tokens alone. If it predicts the winner far above 50 percent, check whether the set rewards source style over quality. Use pairs from the same model, or mix the sources on both sides.
+  - title: People, models and what each costs
+    text: |
+      Use a pilot to measure time per pair. For example, at USD 30 per hour, 2 to 5 minutes costs USD 1 to 2.50. At USD 120 per hour, 15 to 40 minutes costs USD 30 to 80. For a model judge include token costs, repeats and audits.
+
+      Use models for volume and people for direction. People write the guidelines, label a fixed anchor set and settle the disputes. The judge labels the rest. Measure the judge against people as you measure people against each other. For example, 78 percent agreement between experts and 76 percent between a judge and an expert warrants a paired comparison by domain. Similar rates can hide different mistakes.
+
+      The guideline has more effect than the choice of rater. "Pick the better answer" favors long, polite answers. Ask raters to check correctness first, then completeness and finally brevity. Give ten worked examples and specify when to choose "no difference". Ask for a reason in one line. Raters who must write one are more careful, and the reasons show where the guideline fails.
+  - title: Audit before you train
+    text: |
+      Check five numbers on each delivery:
+
+      1. The share of pairs in which the longer answer won. At 70 percent, check whether length predicts the vote after you control for quality.
+      2. The share in which the left answer won. Far from 50 percent means a position habit or a broken shuffle.
+      3. The agreement on hidden repeats of the same pair with the sides swapped.
+      4. The mix over tasks, languages and lengths, against your real traffic.
+      5. The time per pair. Labels made in 10 seconds for answers of 800 words need an audit.
+
+      Coverage is the item that hurts later. A reward model is trusted everywhere and trained in one place. If 2 percent of the pairs are about tool use and 40 percent of the reward calls are, test that domain before you rely on the scores.
+
+      The last decision is what to throw away. Dropping the 20 percent of pairs with the lowest agreement often raises the test accuracy, and it also removes the subjects where people differ for good reasons. Keep those pairs apart. For a question of taste, the right output may be a system with a setting and not one winner.
+worked:
+  problem: |
+    You have USD 60,000 for labels at USD 1.50 each. Two raters agree on 74 percent of the pairs. Assume independent votes with the same fixed accuracy above chance. Compare plan A, 40,000 pairs with one vote, with plan B, where 1,000 pairs get 5 votes for a test set and the rest goes to single votes. What accuracy does each kind of label have?
+  steps:
+    - "Rater accuracy: $q = (1 + \\sqrt{0.48})/2 = 0.846$."
+    - "Five votes: the chance of three or more right is $10 q^3 (1-q)^2 + 5 q^4 (1-q) + q^5 = 0.972$."
+    - "Plan B: 5,000 votes for the test set cost USD 7,500. USD 52,500 remain, which is 35,000 single votes."
+    - "Error of a measured accuracy with 1,000 test pairs near 0.75: $\\sqrt{0.75 \\cdot 0.25/1000} = 1.4$ points."
+    - "In plan A a test set must come from single votes. A perfect model would match about 84.6 percent of single votes in expectation."
+  answer: Take plan B. It gives up 12.5 percent of the training pairs and gets a test set with labels that are 97 percent right. Check for shared errors on a separate expert sample.
+exercise:
+  prompt: |
+    A reward model reaches 93 percent on held-out pairs. The raters agree with each other on 72 percent. The chosen answers come from a strong model and the rejected ones from last year's model. After training against it, the policy writes long answers with many headings. Explain each fact and design the next set.
+  hint: Check how the winner was assigned in the held-out set before you apply the rater model.
+  solution: |
+    Under the independent error model, 72 percent agreement implies about 83 percent accuracy per vote. But here the source determines the winner. A classifier that detects source style can score 93 percent without judging quality.
+
+    The policy got more reward for looking like the strong model, and headings and length are the cheapest part of that look. The test set has the same flaw, so it could not warn you.
+
+    Next set: sample both answers from the current policy, in the same format. Let raters or a judge pick, with the order "correct, complete, short". Balance the pairs so that the longer one wins about half of the time on tasks where length does not matter. Hold out a test set from another source. Before training, fit a classifier on length and on the first 20 tokens. Compare its accuracy with chance on a balanced set and investigate any gap.
+questions:
+  - id: accuracy-from-agreement
+    kind: number
+    prompt: Two independent raters agree on 82 percent of two-way comparisons. With the same fixed accuracy above chance on each pair, how often is one rater right?
+    answer: 0.9
+    tolerance: 0.005
+    check: (1 + sqrt(2 * 0.82 - 1)) / 2
+    difficulty: 2
+    why: Solve $q^2 + (1-q)^2 = 0.82$. Agreement counts the cases where both are wrong too, so it lies below the accuracy here.
+  - id: majority-three
+    kind: number
+    prompt: Each rater is right with probability 0.8, independent of the others. How often is the majority of three right?
+    answer: 0.896
+    tolerance: 0.005
+    check: 0.8 ^ 3 + 3 * 0.8 ^ 2 * 0.2
+    difficulty: 2
+    why: All three right (0.512) plus exactly two right (0.384). The errors fall from 20 to 10.4 percent for three times the price.
+  - id: too-good
+    kind: choice
+    prompt: "On 10,000 comparable pairs, independent raters agree 70 percent of the time. A model matches 90 percent of single labels. What should you audit first?"
+    choices:
+      - "Whether to replace the raters with this model"
+      - "Whether to collect more labels from the same source"
+      - "Label leakage and predictable rater bias"
+      - "Sampling noise from the small test set"
+    answer: 2
+    difficulty: 2
+    why: "Equal independent errors above chance predict about 82 percent agreement with a perfect model. On 10,000 pairs a gap of 8 points is too large for ordinary sampling noise. Check the noise assumptions too."
+  - id: pair-choice
+    kind: choice
+    prompt: "You want both close comparisons on the current policy and a chance to catch confident reward errors. Which sampling plan gives both?"
+    choices:
+      - "Uncertain pairs plus a random sample"
+      - "Pairs with the largest reward differences"
+      - "Pairs from the strongest and weakest models"
+      - "Only pairs where two judges disagree"
+    answer: 0
+    difficulty: 2
+    why: Unsure pairs carry the most information, and the random part finds confident errors. Clear pairs alone miss close calls. Pairs across models teach the source style. Pure disagreement collects the noisy and unsolvable cases.
+  - id: vote-or-pairs
+    kind: choice
+    prompt: Your budget allows 30,000 labels for training a reward model. Raters are right 80 percent of the time. You need maximum coverage with at least 80 percent expected label accuracy. How do you spend it?
+    choices:
+      - 6,000 pairs with 5 votes, because clean labels train better models
+      - 10,000 pairs with 3 votes, because it balances both
+      - 30,000 pairs with 1 vote, because the model averages the noise
+      - 30,000 votes on 1,000 pairs, because the win rates are then exact
+    answer: 2
+    difficulty: 2
+    why: Training noise averages over similar pairs, and coverage grows with the number of pairs. Repeated votes give less new information per label. The answer changes for a test set, or when the model memorizes single noisy pairs.
+  - id: length-audit
+    kind: choice
+    prompt: In a new delivery the longer answer wins 71 percent of the pairs. What do you do before training?
+    choices:
+      - "Accept the result as a quality gain"
+      - "Vary length at fixed answer quality"
+      - "Cut every answer at the same token limit"
+      - "Shorten outputs only after training"
+    answer: 1
+    difficulty: 3
+    why: Part of the preference may be real, so you must separate it from habit. Compare votes on equivalent versions with and without extra words. A hard cut destroys good long answers, and an output limit truncates answers without a change of what the policy wants to write.
+  - id: judge-replaces-people
+    kind: choice
+    prompt: "Experts agree on 77 percent of chats and 81 percent of law pairs. A cheaper judge agrees with experts on 75 and 62 percent. You can pay experts for one domain. The gap limit is 5 points. Which plan meets it?"
+    choices:
+      - Use the judge for both, because 62 percent is above chance
+      - Use people for both, so that the labels come from one source
+      - Use the judge for both, and train more on law to make up for the noise
+      - Use the judge for chat with regular checks, and pay experts for law
+    answer: 3
+    difficulty: 3
+    why: "The chat gap is 2 points. Keep audits there. The law gap is 19 points. More model labels cannot show whether the errors are systematic."
+  - id: bits-in-label
+    kind: number
+    prompt: A rater picks the better answer with probability 0.9 for either order. How many bits of information does one label carry at most, when both answers are equally likely to be better?
+    answer: 0.531
+    unit: bits
+    tolerance: 0.01
+    check: 1 + 0.9 * log2(0.9) + 0.1 * log2(0.1)
+    difficulty: 2
+    why: One bit minus the entropy of the error, 0.469 bits. At an accuracy of 0.75 only 0.19 bits remain, so a rater of 0.9 is worth almost three of those.
+cards:
+  - id: agreement-to-accuracy
+    kind: basic
+    front: "Two raters agree with rate $a$. How often is one right?"
+    back: "$q = (1 + \\sqrt{2a - 1})/2$ for independent errors with the same fixed accuracy above chance. At a = 0.7 it is 0.82."
+  - id: label-ceiling
+    kind: basic
+    front: "What limits a reward model that is tested on single labels?"
+    back: "With independent, equally accurate votes above chance, a perfect model matches the rater accuracy in expectation. Check larger scores for bias or leakage."
+  - id: votes
+    kind: cloze
+    front: "Use {{one vote per pair}} for training data and {{three to five votes}} for test data."
+  - id: source-shortcut
+    kind: basic
+    front: "Chosen answers come from a strong model and rejected ones from a weak one. What is learned?"
+    back: "The style of the source. Test it with a classifier on the first 20 tokens or on length alone."
+  - id: best-pairs
+    kind: basic
+    front: "Which pairs are worth a label?"
+    back: "Two answers of the current policy with a predicted win rate of 0.3 to 0.7, plus about 20 percent random pairs."
+  - id: five-checks
+    kind: basic
+    front: "Five audit numbers for a preference delivery?"
+    back: "Longer-wins share, left-wins share, agreement on hidden repeats, task mix against traffic, time per pair."
+interview:
+  - id: label-program
+    level: staff
+    prompt: You get USD 500,000 to build preference data for a coding assistant. How do you spend it?
+    strong:
+      - Starts with a pilot of independently double-labeled pairs to measure noise, before the large order.
+      - Reserves a part for a test set with several votes and for anchors that repeat each week.
+      - Uses unit tests where an answer can be checked, and assigns expert review where the tests miss important requirements.
+      - Samples pairs from the current policy and renews them as it changes.
+      - Tracks shortcuts such as length and source with a simple classifier.
+    weak:
+      - Plans one large purchase of pairs from outside models.
+      - Treats every label as true.
+    followUps:
+      - Experts disagree on 35 percent of design questions. Is this noise?
+      - In month two the judge model gets an update. What do you check?

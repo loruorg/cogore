@@ -1,0 +1,178 @@
+id: coding-agent-environment-platform
+title: A coding-agent environment platform for a trainer
+area: environments
+kind: design
+minutes: 60
+summary: An RL trainer needs 4,096 coding episodes in real repositories every 10 minutes. Design sandboxes, grading, scale and the guards that keep the reward honest.
+prompt: |
+  A post-training team trains a coding agent with reinforcement learning. Each step of the trainer samples 512 tasks and 8 attempts per task, so 4,096 episodes. In an episode the model works in a real repository: it reads files, runs commands and edits code, then a grader runs tests. The trainer uses 512 GPUs and wants one step every 10 minutes.
+
+  Today the team runs episodes in containers on a few large machines with a script. The GPUs wait for the environments about half of the time. Design the platform that serves these environments.
+clarify:
+  - ask: Where do the tasks come from?
+    answer: 2,000 repositories at fixed commits, each with several tasks. A task is an issue text plus hidden tests that pass after a correct fix.
+  - ask: What does an episode look like in numbers?
+    answer: The median is 25 tool calls. The mean duration is 4 minutes, including grading. 1 percent run longer than 15 minutes. Most tool calls are short commands. Running the test suite can take a minute.
+  - ask: What does one sandbox need?
+    answer: About 2 vCPU and 4 GB of memory. Images are 3 GB on average after the dependencies are installed.
+  - ask: Does the trainer need the episodes of a step at the same time?
+    answer: Today yes. The team would accept some staleness if it helps, up to one step.
+  - ask: May the sandbox reach the internet?
+    answer: No. Package installs happen when the image is built.
+  - ask: What does CPU capacity cost compared with the GPUs?
+    answer: "About USD 0.04 per vCPU-hour, and USD 2 per GPU-hour."
+plan:
+  - phase: Requirements
+    minutes: 8
+    aim: Turn the step target into a rate, concurrency and latency targets.
+    cue: "How many tasks have to run at once for us to hit the step target?"
+  - phase: Capacity and cost
+    minutes: 8
+    aim: Size the CPU fleet and compare its cost with idle GPUs.
+    cue: "What will those CPUs cost us? Compare that with leaving the GPUs idle."
+  - phase: Sandbox and images
+    minutes: 12
+    aim: Design start time, isolation, limits and the image pipeline.
+    cue: "Walk me through the first few seconds of a new task. How do you keep it isolated?"
+  - phase: Grading and reward integrity
+    minutes: 12
+    aim: Make the reward hard to fake and the errors visible.
+    cue: "Suppose the agent finds a way to fool the grader. How would you spot it?"
+  - phase: Interface with the trainer
+    minutes: 10
+    aim: Handle the slow tail, staleness and environment errors.
+    cue: "One task is taking much longer than the others. What's the trainer doing?"
+  - phase: Changes
+    minutes: 10
+    aim: Answer changes from the interviewer.
+    cue: "Which part of your plan would you change if the tasks got harder to run?"
+numbers:
+  - label: Episodes per hour
+    value: 24576
+    unit: episodes
+    check: 4096 * 6
+  - label: Mean concurrent episodes at 4 minutes each
+    value: 1638
+    unit: sandboxes
+    check: 4096 * 6 * 4 / 60
+  - label: Peak sandboxes if a step runs all episodes at once
+    value: 4096
+    unit: sandboxes
+    check: 512 * 8
+  - label: CPU cost per hour for 4,096 sandboxes
+    value: 328
+    unit: USD
+    check: 4096 * 2 * 0.04
+  - label: GPU cost per hour of the trainer
+    value: 1024
+    unit: USD
+    check: 512 * 2
+  - label: Image storage for 2,000 repositories
+    value: 6
+    unit: TB
+    check: 2000 * 3 / 1000
+  - label: Episodes per step lost to 0.5 percent environment errors
+    value: 20.5
+    unit: episodes
+    check: 0.005 * 4096
+  - label: Chance of at least one episode over 15 minutes in 4,096 independent attempts, rounded
+    value: 1
+    unit: probability
+    check: round(1 - 0.99^4096)
+walkthrough:
+  - title: From the step target to numbers
+    text: |
+      The trainer needs 4,096 episodes every 10 minutes, so 24,576 per hour. With a mean of 4 minutes, Little's law gives about 1,640 sandboxes busy on average.
+
+      If each step starts all 4,096 episodes at once and waits for the last one, the platform needs 4,096 sandboxes at the peak, and the step lasts as long as the slowest episode. 1 percent of episodes take more than 15 minutes. Among 4,096 there are about 41 of them, and under independence the chance of none is near zero. With these times a synchronous step cannot reliably meet 10 minutes. This is the main finding, and it changes the interface with the trainer before it changes any machine.
+
+      The cost picture sets the priority. 4,096 sandboxes at 2 vCPU cost about USD 330 per hour. The trainer costs USD 1,024 per hour. Each minute that the GPUs wait costs more than a minute of a large CPU fleet. So I size the CPU side with plenty of headroom and spend my design effort on the tail.
+    lab: rollout-fleet
+  - title: Stop waiting for the slowest episode
+    text: |
+      I change the contract with the trainer in two ways.
+
+      First, a time limit for each episode, which is part of the task and the same for every attempt: for example 12 minutes of wall time and 60 tool calls. Reaching a task limit ends the task. I grade the final state under its rules. A platform cutoff is a separate truncation. A limit set by the task is fair. A limit set by the load of the cluster is not, because the same attempt would get a different reward on a busy day.
+
+      Second, a pool instead of a barrier. The platform runs episodes all the time, and I assign 512 groups of 8 attempts to each update before launch. Each group uses one policy version. I start work one update ahead and reject versions more than one step old. Taking only the fastest groups would favor short tasks. I track missing groups by task and measure the effect of the delay on learning.
+
+      I start with the mean of 1,640 and test 3,000 slots under replayed load. I include startup and grading. I measure queue time and GPU wait before I promise a rate.
+  - title: Sandboxes and images
+    text: |
+      Each episode runs in its own sandbox with 2 vCPU, 4 GB, a disk limit, a limit on the number of processes and no network. Agent code is untrusted: it is written by a model that is being trained to reach a goal. I use a microVM or a container with a user-space kernel, not a plain container on a shared kernel. The cost is some start time and some speed, and I measure both.
+
+      Images are built once per repository at its fixed commit, with all dependencies installed, and tested: the old tests pass, the hidden tests fail before the fix. A repository whose image fails this check never enters training. 2,000 images of 3 GB are 6 TB. Each node keeps a local cache of the images it ran recently, and the scheduler sends episodes of a repository to nodes that already have its image. A cold pull of 3 GB over a fast network takes seconds, but 1,000 nodes that pull at the same time make an outage of the registry, so pulls go through a cache on each rack.
+
+      Start time matters at this rate. 24,576 starts per hour are about 7 per second. I keep a warm pool of started sandboxes for the most used images and target a start under 2 seconds.
+  - title: How to test the grader
+    text: |
+      The reward is the result of the hidden tests. A policy can learn shortcuts that raise this number, so the grader must assume an opponent.
+
+      - The hidden tests never enter the sandbox while the agent works. After the episode the platform accepts only permitted source edits to regular files. It rejects path escapes, links and changes to the runner. It applies the edits to a clean copy in a fresh sandbox.
+      - A trusted process outside that sandbox sends inputs and checks outputs. It requires every expected test result. Guest logs and exit codes alone cannot prove success. Tests that must import the patch in the same process are weaker. I check those with independent cases and audit the passes.
+      - The grader records a reason for each result: passed, failed, test error, timeout, build error. A sudden rise in one reason is an alarm.
+
+      Each week a person reads a sample of 50 high-reward episodes from the latest policy. Reading costs a few hours and catches what metrics miss. When a new shortcut appears, it becomes a test case for the grader.
+
+      I also keep a set of tasks that the trainer never sees, graded the same way. If the training reward rises and this set stays flat, I pause and check for a weak grader, overfitting or a change in task mix.
+  - title: Errors are not failures
+    text: |
+      I check who caused a failure. If the agent exceeds its disk quota, the task rules apply. A host outage is an environment error. If it counts as reward 0, the trainer learns from noise, and it learns to avoid repositories that are flaky.
+
+      At an error rate of 0.5 percent, 20 episodes of each step would carry a wrong 0. The platform marks each episode with an outcome type. I retry confirmed platform errors with the same task and policy and a fixed retry limit. I track missing groups. Allowing the policy to discard bad attempts by causing an error would bias training. A dashboard shows the error rate per repository, and a repository with more than 2 percent errors leaves the pool until somebody fixes it.
+
+      Flaky tests are the hardest case. Before a task enters the pool, I run its hidden tests 10 times on the correct fix and on the original code. I isolate tasks with inconsistent results and check that each retained task still rejects the original and accepts the fix. Ten repeats can miss rare errors.
+  - title: Operate it
+    text: |
+      I measure what the trainer feels: the time that GPUs wait for episodes, as a share of the step. The target is below 5 percent. Under it I track start time, episode time by repository, error rate by type, and the share of truncated episodes.
+
+      When the platform falls behind, it applies back pressure: it tells the trainer, which can slow down sampling or wait, instead of making the environments slow or dropping groups at random. Drops that depend on duration can change the mix of tasks.
+
+      Each episode stores its full trajectory: tool calls, outputs, the final diff and the grade, with the image version and the policy version. I budget retention, remove secrets and test that I can replay a sample.
+turns:
+  - ask: The team wants tasks with a browser and a database next to the repository.
+    answer: |
+      An episode then needs several processes and more memory, perhaps 4 vCPU and 8 GB, and its start time grows. I keep the same contract: one sandbox per episode with all its services inside, built as one image and reset by starting a fresh copy. I would size again with the new mean time and check the start time first, because a slow start for 7 episodes per second becomes the new bottleneck.
+  - ask: Halfway through training the reward jumps by 15 points in 20 steps.
+    answer: |
+      I treat it as a grader question first. I look at the held-out set: if it did not move, I check both grader errors and overfitting. Then I read 50 of the new high-reward episodes and compare the reason codes of the grader before and after. I also check if the jump comes from a few repositories, which would point at a weak test suite there. The trainer pauses or keeps the last good checkpoint until I know, because the policy keeps learning whatever caused the jump.
+  - ask: The budget for CPU is cut by half.
+    answer: |
+      Half of 3,000 sandboxes is 1,500, below the average of 1,640. The GPUs would wait. Before I accept that, I look for cheaper CPU: shorter test runs by running only the tests near the change during the episode, a smaller sandbox for repositories that need less, and fewer truncated episodes that waste time. If the cut stands, I show the trade in money: cutting 1,500 slots saves USD 120 per hour. Extra GPU wait costs that much at about 11.7 percent of the hour. I also check whether slower steps still meet the deadline.
+rubric:
+  - id: sizing
+    criterion: Sizes the fleet from the trainer's needs
+    weight: 0.2
+    weak: Asks for a large number of machines with no computation.
+    senior: Computes the rate, concurrency and cost of the CPU fleet.
+    staff: Compares CPU cost with idle GPU cost and sizes with headroom because GPU time is the expensive resource.
+  - id: tail
+    criterion: Handles the slow tail
+    weight: 0.2
+    weak: Makes each sandbox faster and keeps the barrier.
+    senior: Adds timeouts per episode.
+    staff: Quantifies the tail, limits policy age and checks for bias toward short tasks.
+  - id: integrity
+    criterion: Keeps the reward honest
+    weight: 0.25
+    weak: Runs the tests in the sandbox where the agent worked.
+    senior: Hides tests and runs them after the episode.
+    staff: Separates untrusted code from result checks, tests false passes and compares audits with a held-out set.
+  - id: errors
+    criterion: Separates environment errors from agent failures
+    weight: 0.15
+    weak: Counts all failures as reward 0.
+    senior: Retries failed sandboxes.
+    staff: Distinguishes quota violations from outages, limits retries and checks for missing groups by task.
+  - id: isolation
+    criterion: Isolates untrusted code and keeps starts fast
+    weight: 0.2
+    weak: Plain containers on shared hosts with network access.
+    senior: Limits resources and blocks the network.
+    staff: Uses a stronger isolation layer with its cost measured, caches images near the nodes, and keeps a warm pool for the start rate.
+pitfalls:
+  - Building a faster sandbox while the barrier on the slowest episode sets the step time.
+  - Grading in the sandbox that the agent controlled.
+  - A time limit that depends on the load of the cluster. The same attempt then gets different rewards.
+  - Retrying environment errors silently. The policy then trains on a changed task distribution.
+lessons: [serve-environments-at-scale, sandboxes, code-and-computer-use-environments, write-a-grader, defend-against-reward-hacks, episode-control, rl-training-systems, asynchronous-rl]

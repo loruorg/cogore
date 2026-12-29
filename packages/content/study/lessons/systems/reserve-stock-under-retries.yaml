@@ -1,0 +1,237 @@
+id: reserve-stock-under-retries
+track: systems
+title: Reserve the last unit under retries
+minutes: 22
+depth: advanced
+summary: Protect a stock count when two buyers race, a reply goes missing and a payment arrives after a hold expires.
+requires: [api-and-data-model, choose-a-store, replication-and-reads]
+outcomes:
+  - Find a double sale even when the stock count never goes below zero.
+  - Put a request key and a stock check in one transaction.
+  - Choose between waiting for a lock and repeating work after a conflict.
+sections:
+  - title: Two receipts for one lens
+    text: |
+      A camera shop has one lens left at the airport branch. A buyer can hold it for 5 minutes before payment. In this example the shop gets 2,000 new hold requests/s at noon. A promotion sends 30 percent to one lens at one branch. Each request is 450 bytes. The whole service receives 0.9 MB/s of request data. One stock row gets 600 decisions/s.
+
+      The first design reads the count, checks it in the app, then saves the new count and a receipt. Each buyer runs those steps in a transaction at read committed isolation. Both read from the primary.
+
+      | Time | Buyer A | Buyer B |
+      |---|---|---|
+      | 0 ms | Reads 1 | |
+      | 1 ms | | Reads 1 |
+      | 3 ms | Writes 0 and inserts hold 71 | |
+      | 4 ms | Commits | |
+      | 5 ms | | Writes the computed value 0 and inserts hold 72 |
+      | 6 ms | | Commits |
+
+      The second write sets the count to a constant. It can succeed after the first lock clears. A constraint on negative stock passes. The shop has promised two lenses. For a batch with no returns or restocks, check that free units plus units on hold plus units sold equal the units received. Here the sum is 2 and the shop received 1.
+  - title: Make the stock row decide
+    text: |
+      Give each branch and product pair one row. Check the quantity at the API and require a positive integer. In the transaction, subtract the quantity only if the row still has enough units. The statement below uses PostgreSQL at read committed isolation. Its parameters are branch, product and quantity.
+
+      If B reaches a row while A changes it, B waits. After A commits, the database tests the condition again on the new value. With 0 left, B changes no rows. Create a hold only for a returned row. Commit the decrement and the hold together. If the insert fails, roll back both. A missing stock row must have a defined meaning. Here it means the branch does not carry that product.
+
+      For a kit with a lens and a body, lock both rows in a fixed order with `SELECT FOR UPDATE`. Check both counts before making either change. Every path that takes both locks must use the same order. Handle a deadlock or a serialization failure by repeating the whole transaction within the request deadline.
+
+      A rule across rows needs its own protection. If each of two branches sees 2 units in total, both can sell their last unit. They update different rows, so neither sees a write conflict. This is write skew. To keep one unit for repairs, decrement a shared sales quota with the same guard. Or run all sales at serializable isolation and retry aborted transactions.
+    code:
+      lang: sql
+      text: |
+        UPDATE stock
+        SET available = available - $3
+        WHERE branch_id = $1 AND product_id = $2
+          AND $3 > 0 AND available >= $3
+        RETURNING available
+  - title: Recover the result of a lost reply
+    text: |
+      Repeat the race with the guarded update. At 8 ms A commits hold 71. At 9 ms the connection closes. A repeats the request at 150 ms. A correct stock check alone now says sold out. If the branch had two units, the same retry could consume the second one.
+
+      An idempotent operation has the same effect whether it runs once or several times. The client saves an idempotency key before the first send. It keeps that key across app restarts. Put a unique constraint on account, operation and key. Use the signed-in account. Store normalized inputs such as branch, product and quantity with the key.
+
+      Start by inserting that key in the stock transaction. Use an insert that does nothing on a unique conflict. If it inserted a row, run the stock check and save the outcome, including a refusal. Commit before replying. If another attempt owns the key, wait for its transaction to finish. On a committed conflict, read the result in a fresh statement on the primary. Reject changed inputs. If the first attempt rolled back, a waiting insert can win.
+
+      Keep the original result separate from current status. A retry at minute 6 still refers to hold 71. A status read can show that it expired. A new purchase needs a new key. Route every copy of one request to the same key store, even after a deployment. Require the failover policy to preserve confirmed holds and their keys together. A primary that acknowledges before replication can lose both at once.
+  - title: End the hold once
+    text: |
+      The expiry worker scans an index on state and expiry time. A scan can find hold 71 at 12:05:00 while a payment worker still has a copy marked active. Each worker must lock the hold and check its current state. Suppose the payment transaction starts at 12:04:59 but acquires the lock at 12:05:01. In PostgreSQL, `now()` still reports 12:04:59. Read `clock_timestamp()` after taking the lock. Accept authorization only if the hold is active and this time is strictly before expiry.
+
+      If either worker finds an active hold due, change it to expired and return the unit in one transaction. A second worker finds no active hold and returns zero units. On timely authorization, change active to capturing and record a capture request in the same transaction. Count a unit in this state as held. On confirmed capture, change capturing to sold. The unit already left free stock at reservation. Do not subtract it again. A definitive capture failure needs a separate, guarded cancellation that returns the unit.
+
+      Send the capture outside the lock. Use one stable key per order and payment action at a provider that supports it. If the reply is lost, look up the action or repeat it within the provider's key lifetime. A timeout leaves the result unknown. Block cancellation that would release the lens while capture is uncertain. Save a void request for a late authorization on an expired hold. If the payment worker stops before saving it, recover the approval by checking outstanding authorizations. A repeated approval for an order already in capture must never trigger a void.
+  - title: Choose a conflict policy for the promotion
+    text: |
+      Size the opening of the promotion, when the branch still has 2,000 units. Suppose a successful update holds the hot row for 2 ms through commit. While units last, the ceiling is 500 such updates/s. At 600/s, a 3 s burst adds 300 requests to an initially empty queue in a uniform flow model. The tail waits about 600 ms. The shop promises a decision within 200 ms. Waiting longer costs sales even when stock remains.
+
+      An optimistic check reads a version, computes a change and writes only if the version still matches. It helps when work outside the lock costs 20 ms and conflicts are rare. If 50 buyers read version 8, at most one can change it to 9. The other 49 must read again or stop. Even two valid sales of different units can conflict. The conditional subtraction can accept both in sequence.
+
+      For this sale, use the conditional update with a bounded wait. If 80 ms remain for lock wait alone, at most 40 updates fit ahead at 2 ms each with no variation. Admit fewer and measure the wait. On a lock timeout roll back the key claim and return busy. Allow a retry with that key. A sold-out result is final for that key.
+
+      Price the saved results too. At an average 100 new keys/s and 240 bytes each, 48 hours take 4.1472 GB. Three copies at USD 0.20 per GB-month cost about USD 2.49 per month before indexes. For a 24-hour retry contract, bind the key to a server-issued expiry. Reject expired keys even after cleanup. A fresh login must not make an old key valid again.
+worked:
+  problem: |
+    A branch gets 360 distinct reservation requests/s for 5 s. All can succeed if they wait. One row stays locked for 4 ms per sale. Start with no queue. Use uniform flow. The reply limit is 180 ms, with 60 ms outside the stock stage. Find the queue without limits and a bound on how many can finish the stock stage on time.
+  steps:
+    - The row serves 1,000 / 4 = 250 sales/s. Demand totals 360 times 5 = 1,800.
+    - In 5 s the row can finish 1,250 sales. The queue grows to 550. The last sale needs another 550 / 250 = 2.2 s.
+    - Allow 180 - 60 = 120 ms for the stock stage, including its own update. That fits 30 sales, with 29 full updates ahead.
+    - Even the last arrival must finish this stage by 5.12 s. At most 5.12 times 250 = 1,280 can finish by then.
+  answer: At least 520 requests must miss the limit or receive a busy reply. The bound assumes no stalls. A queue with no limit makes many earlier requests late too.
+exercise:
+  prompt: |
+    Two buyers want the last rental kit. A kit needs one camera and one lens. A locks the camera first. B locks the lens first. At 4 ms each asks for the other lock. Give a safe retry plan if one transaction stops and the survivor loses its reply.
+  hint: Distinguish a known rollback from a connection loss at commit.
+  solution: |
+    Each waits for the other. The database can abort one transaction. On that error discard both reads and retry the full transaction with its original key and a short random delay. Use the same row order on every path, such as ascending product ID.
+
+    The survivor commits its key, both decrements and its kit receipt together. A lost reply leaves commit uncertain. Repeat the same keyed operation on the primary. It returns that receipt if the commit survived. The other buyer sees too little stock. Check that the two free counts are zero and exactly one kit exists.
+questions:
+  - id: missing-sale
+    kind: choice
+    prompt: Two holds commit for one lens. The count is 0. Both transactions read the primary and wrote a literal 0. Which change closes this race?
+    choices:
+      - Check the count again before starting the write transaction
+      - Require the stock count to stay at or above zero on commit
+      - Subtract only if enough remains and check the affected rows
+      - Send all reads for the same product to one database connection pool
+    answer: 2
+    difficulty: 2
+    why: A conditional subtraction tests the value at the write. A nonnegative constraint accepts both literal zeros and misses the extra promise.
+  - id: wait-budget
+    kind: number
+    figure:
+      kind: blocks
+      max: 24
+      step: 1
+    prompt: "Updates hold the same lock for 6 ms each. Yours must finish within 96 ms. How many full updates can run ahead of yours?"
+    answer: 15
+    unit: updates
+    tolerance: 0
+    check: floor(96 / 6) - 1
+    difficulty: 2
+    why: Sixteen updates fit including yours. Sixteen ahead would put the end of your update at 102 ms.
+  - id: changed-quantity
+    kind: choice
+    prompt: An account repeats a successful hold key with quantity 3 instead of 1. The branch still has 10. What should the API do?
+    choices:
+      - Reject the change and keep the original hold
+      - Return the first receipt as success for 3
+      - Add 2 units to the hold under the same key
+      - Treat the new quantity as a separate request
+    answer: 0
+    difficulty: 2
+    why: The stored key identifies one intent. Replaying its receipt without checking inputs can tell the caller that three units are ready when only one is held.
+  - id: key-space
+    kind: number
+    prompt: The shop stores 250 new results/s at 320 bytes each for 36 hours. How many decimal GB do two copies need before indexes?
+    answer: 20.736
+    unit: GB
+    tolerance: 0.001
+    check: 250 * 320 * 36 * 3600 * 2 / 1e9
+    difficulty: 2
+    why: One copy grows by 80,000 bytes/s for 129,600 seconds. A result replay uses the existing row. The second copy doubles 10.368 GB.
+  - id: payment-race
+    kind: multi
+    prompt: Expiry committed before an authorization arrived. A second worker also read the old active state. Which actions preserve the stock and payment rules?
+    choices:
+      - Void the late authorization with a stable action key
+      - Return one unit for each worker that saw the active state
+      - Require an active hold at the expiry write before returning stock
+      - Capture because the authorization started before the deadline
+    answers: [0, 2]
+    difficulty: 3
+    why: Only the successful state change can release stock. An earlier start gives no right to a unit after another buyer can reserve it.
+  - id: receipt-order
+    kind: order
+    prompt: Order the successful path for a new key. The transaction stores the exact receipt that it returns.
+    items:
+      - Save the client key and send the request
+      - Claim that key in the stock transaction
+      - Run the guarded decrement for the winning claim
+      - Build the hold and store its receipt from the successful update
+      - Commit the transaction
+      - Send the saved receipt
+    difficulty: 2
+    why: The claim protects the decrement and the commit protects the reply. Sending first can promise a hold that a rollback removes.
+  - id: repair-reserve
+    kind: choice
+    prompt: Two branches must keep one lens between them. Each has one. Both transactions read both rows from a snapshot and subtract from different rows. Which change protects the rule under snapshot isolation with write conflict detection?
+    choices:
+      - Add a version check on each branch's own stock row
+      - Guard and decrement one shared sales quota row
+      - Read both branch counts again from the same snapshot
+      - Add a separate nonnegative constraint to each branch row
+    answer: 1
+    difficulty: 3
+    why: Guard the shared quota and retry a write conflict on a fresh snapshot. Independent version checks miss the conflict because the sellers change different rows.
+  - id: optimistic-work
+    kind: number
+    figure:
+      kind: blocks
+      max: 64
+      step: 1
+    prompt: "Eight buyers compete. Each round, all remaining buyers read one version. One wins and leaves. How many version checks fail before all eight succeed?"
+    answer: 28
+    unit: failures
+    tolerance: 0
+    check: 8 * 7 / 2
+    difficulty: 3
+    why: The rounds lose 7, 6, 5, 4, 3, 2, 1 and 0 checks. Counting only the first seven losers omits their later conflicts.
+  - id: lock-clock
+    kind: choice
+    prompt: A hold expires at 12:05:00. Approval arrives at 12:04:59. The payment worker starts a transaction then and locks the active hold at 12:05:01. No expiry worker has run. The shop tests time under the lock. What should the worker do?
+    choices:
+      - Capture because the transaction began before expiry
+      - Capture because the hold still has the active state
+      - Extend the hold by the time spent waiting for the lock
+      - Expire the hold once and arrange to void the approval
+    answer: 3
+    difficulty: 3
+    why: The decision time is one second late. A transaction start time or a stale state alone would let a slow worker extend the sale window.
+cards:
+  - id: conserve
+    kind: basic
+    front: Which stock total detects two holds for one unit in a closed batch?
+    back: Free plus held plus sold must equal units received.
+  - id: conditional
+    kind: basic
+    front: What proves that a conditional stock subtraction succeeded before commit?
+    back: It changed the expected row. A successful SQL call can change zero rows.
+  - id: ambiguous
+    kind: basic
+    front: What does a lost commit reply establish?
+    back: The result is unknown. Resolve it with the original key.
+  - id: scope
+    kind: basic
+    front: What scopes a reservation key?
+    back: The signed-in account and operation. Bind the key to the normalized inputs.
+  - id: wait
+    kind: basic
+    front: What caps successful updates per second on one exclusive row?
+    back: One divided by mean lock time in seconds while the row stays busy.
+  - id: expire
+    kind: basic
+    front: When can an expiry worker return a unit?
+    back: When it changes an active, due hold to expired in the same transaction as the return.
+  - id: optimism
+    kind: basic
+    front: When does a version check waste the most work?
+    back: Many writers compute from the same version. Only one can advance it.
+interview:
+  - id: split-the-stock
+    level: staff
+    prompt: The branch has 800 identical units. Each sale holds the stock lock for 2 ms. You can split stock into eight quotas. Would you do it for a 4 s sale at 700 requests/s?
+    strong:
+      - Finds 500 sales/s on one row. At one unit per sale it needs 1.6 s to sell out. Eight balanced quotas could sell out in about 1.14 s at this demand.
+      - Asks for a wait target. At 700/s, 800 buyers arrive in 1.14 s. The last winner waits about 0.46 s on one row. A busy quota alone cannot prove a sellout.
+      - Keeps each request on one durable claim across quota changes and tests a lost reply.
+      - Compares a waiting room with the cost of moving unused quota safely.
+    weak:
+      - Assumes eight counters give eight times as many sales.
+      - Retries against another quota on every timeout.
+    followUps:
+      - How does the answer change if the shop sells pairs?
+      - What evidence would make you keep the single row?
+related:
+  levels: [quorum-16, quorum-17, quorum-18, chain-03]
+  code: [movie-tickets, inventory]

@@ -1,0 +1,220 @@
+id: policy-gradients
+track: rl
+title: Policy gradients
+minutes: 18
+depth: core
+summary: Derive the REINFORCE update, compute it by hand for a bandit and estimate how many samples you need to reduce noise.
+requires: [returns-and-values, gradients-and-jacobians]
+outcomes:
+  - Derive the policy gradient with the log-derivative trick and say why the world model drops out.
+  - Compute one update of a softmax policy by hand.
+  - Estimate the noise of the gradient and choose between more samples and a better estimator.
+sections:
+  - title: The problem with sampling
+    text: |
+      You want the parameters $\theta$ that maximize the expected reward $J(\theta) = \mathbb{E}_{x \sim \pi_\theta}[R(x)]$. The reward can come from a test, a person or a compiler. Assume it has no direct dependence on the policy parameters. The parameters sit in the distribution that you sample from, so you cannot push the gradient through the samples.
+
+      Write the expectation as a sum and use $\nabla \pi = \pi \nabla \ln \pi$:
+
+      $$\nabla J = \sum_x R(x) \nabla \pi_\theta(x) = \sum_x \pi_\theta(x)\, R(x)\, \nabla \ln \pi_\theta(x) = \mathbb{E}\big[R(x)\, \nabla \ln \pi_\theta(x)\big]$$
+
+      This is the log-derivative trick. The right side is an average over samples, so you can estimate it. Sample $x$, get $R(x)$, compute the gradient of its log probability and multiply. The reward enters only as a number.
+  - title: From one choice to a trajectory
+    text: |
+      First take an episode with no discount. Its log probability is a sum. The transition terms do not contain $\theta$, so they vanish:
+
+      $$\nabla J = \mathbb{E}\Big[\sum_t \nabla \ln \pi_\theta(a_t \mid s_t)\, G_t\Big]$$
+
+      Here $G_t$ is the reward to go. For the discounted objective $J = \mathbb E[\sum_t \gamma^t r_t]$, use $\gamma^t G_t$ with the discounted return from step $t$. The outer factor measures time from the start. For example, at index 2 with $\gamma = 0.9$, the factor is 0.81. Earlier rewards have zero expected contribution because the current action cannot affect them. This estimator is REINFORCE.
+
+      In code the update is a weighted cross-entropy. For each sampled token take $-\ln p$, multiply by a weight that is a constant for the gradient, then sum within each episode and average over episodes. Supervised fine-tuning is the case where all weights are 1 and the tokens come from a data set. So a training stack for one can run the other. Two differences matter: the data must come from the current policy, and the loss value means nothing. It can rise while the reward improves. Watch the reward.
+
+      One more trap sits in the average. If you sum over all tokens and divide by a number for the whole batch, each token weighs the same, and long answers get a larger share of the update. If you first average inside each answer, each answer weighs the same, and a token of a long answer weighs less. For the expected reward per answer, divide the sum of token terms by the number of answers. Dividing each answer by its length changes its weight. A random total token count can also bias the batch estimate. The best learning rate and the drift of the answer length depend on it.
+  - title: A bandit by hand
+    text: |
+      Take a softmax policy over three actions with scores $\theta = (0, 0, 0)$. Each probability is 1/3. For a softmax the gradient is $\nabla_{\theta} \ln \pi(a) = e_a - \pi$, where $e_a$ is the one-hot vector of the action.
+
+      You sample action 2 and get a reward of 6. The gradient estimate is $6 \cdot (-\tfrac13, \tfrac23, -\tfrac13) = (-2, 4, -2)$. With step size 0.1 the scores become $(-0.2, 0.4, -0.2)$ and the probability of action 2 rises from 0.333 to 0.477.
+
+      Now suppose that all three actions give 6. Action 2 is not better, but it still gained. The next samples hit it more often, and it gains again. On average the pushes cancel. In one run with few samples they do not, and the policy can collapse on an arbitrary action. For one isolated sample with a positive reward, the gradient raises the log probability of the sampled action to first order. Only a comparison tells the policy what is better.
+    lab: policy-bandit
+  - title: How noisy it is
+    text: |
+      Two actions have probability 0.5 each and rewards 10 and 12. The gradient for the first score is $10 \cdot 0.5 = 5$ when you sample the first action and $12 \cdot (-0.5) = -6$ when you sample the second. The mean is $-0.5$, which is right. The standard deviation is 5.5, eleven times the signal.
+
+      To bring the standard error down to half of the signal you need $(5.5/0.25)^2 = 484$ samples. Now subtract 11 from both rewards. The two cases give $-0.5$ and $-0.5$. The mean is the same and the variance is zero. The noise came from the shared level of the reward, which carries no information about the choice.
+
+      In practice, rewards can vary for the same action, so the variance does not vanish. The variance of the mean falls as $1/n$ with independent samples. It can grow with the length of the trajectory, because each step adds a random term.
+    code:
+      lang: python
+      text: |
+        import random
+        import statistics as st
+
+        def gradient(rng, baseline):
+            first = rng.random() < 0.5
+            reward = 10 if first else 12
+            return (reward - baseline) * ((1 if first else 0) - 0.5)
+
+        rng = random.Random(0)
+        for baseline in (0, 10, 11):
+            draws = [gradient(rng, baseline) for _ in range(100_000)]
+            print(baseline, round(st.mean(draws), 1), round(st.pstdev(draws), 1))
+      output: |
+        0 -0.5 5.5
+        10 -0.5 0.5
+        11 -0.5 0.0
+  - title: Why the data must be fresh
+    text: |
+      The expectation runs over the current policy. After one update the old samples come from another distribution. If you use them again without a correction, the estimate can be biased. The old batch underrepresents actions that became more likely. The direction of the gradient error also depends on their returns.
+
+      A run with 512 prompts, 8 samples and 2,000 tokens each uses 8.2 million tokens for one update, then throws them away. Measure how much of the update time goes to sampling. You can get more information from each batch with a better estimator or take several careful steps per batch with an importance ratio. You can also reduce the cost of sampling.
+
+      Decide by measuring. Compute the gradient on two halves of the batch and take the cosine between them. Split by independent prompts. Repeat across batches. A cosine near 0 can mean noise or conflicting tasks. Compare similar task groups. If agreement stays high, try smaller batches and compare held-out progress per token.
+
+      There is also a limit on what any estimator can do. Only sampled answers have a measured reward. If success has probability $10^{-6}$, the chance of at least one success in 4,096 independent draws is about 0.41 percent. Shared parameters can still change the probability of unseen answers. Try demonstrations, easier tasks or a hint before you spend more on the optimizer.
+worked:
+  problem: |
+    A softmax policy has two actions with scores (1, 0). You sample action B, the second one, and get reward 4. Compute the REINFORCE gradient, do a step of size 0.5 and give the new probability of B.
+  steps:
+    - "Probabilities: $e^1/(e^1 + 1) = 0.731$ for A and 0.269 for B."
+    - "Gradient of the log probability of B: $(0 - 0.731,\\ 1 - 0.269) = (-0.731, 0.731)$."
+    - "Multiply by the reward 4: $(-2.924, 2.924)$."
+    - "Step of 0.5: the new scores are $(1 - 1.462,\\ 0 + 1.462) = (-0.462, 1.462)$."
+    - "New probability of B: $1/(1 + e^{-0.462 - 1.462}) = 1/(1 + e^{-1.924}) = 0.873$."
+  answer: One sample moves B from 0.269 to 0.873. This large change from a single draw warrants a smaller step or a check on policy drift. The rare action also got the larger push, because its gradient is $1 - \pi$.
+exercise:
+  prompt: |
+    A run uses rewards of 0 or 1 and plain REINFORCE. The mean reward is 0.9. A colleague says that successes teach almost nothing now and failures teach nothing at all. Check both claims and propose a change of the reward that fixes the problem without a second network.
+  hint: What is the weight of a failed sample when the reward is 0?
+  solution: |
+    A failure has weight 0, so its gradient is zero. That claim is right for plain REINFORCE. A success has weight 1 and pushes up whatever was sampled. Nine of ten samples do that, so the update is mostly a push toward the average behavior, with noise. On average the part that is shared cancels, because $\mathbb{E}[\nabla \ln \pi] = 0$.
+
+    For a fixed baseline, subtract the known mean of 0.9. A success then has weight 0.1 and a failure has weight -0.9. The mean of the estimate does not change. The failures now carry the information, which fits: at a pass rate of 0.9 they are the rare event.
+
+    Estimate the mean from other samples of the same prompt. If the sample itself is part of the mean, the update shrinks by a factor of $(K-1)/K$ for $K$ independent samples. For $K = 1$ it vanishes. If $K$ varies, this changes the relative weight of prompts.
+questions:
+  - id: softmax-gradient
+    kind: number
+    prompt: A softmax policy gives an action a probability of 0.2. You sample it and get reward 3. What is the REINFORCE gradient for the score of this action?
+    answer: 2.4
+    tolerance: 0.005
+    check: 3 * (1 - 0.2)
+    difficulty: 2
+    why: The gradient of the log probability with respect to the sampled action's score is $1 - \pi = 0.8$, times the reward 3. The value 15 is 3/0.2, the gradient for the probability and not for the score.
+  - id: samples-for-signal
+    kind: number
+    prompt: One gradient coordinate has a mean of 0.02 and a standard deviation of 0.5 per sample. How many independent samples give a standard error of 0.01?
+    answer: 2500
+    unit: samples
+    tolerance: 0.01
+    check: (0.5 / 0.01) ^ 2
+    difficulty: 2
+    why: $n = (\sigma/SE)^2 = 50^2$. Even then the signal is only two standard errors. Half the noise would need a quarter of the samples.
+  - id: missing-transition
+    kind: choice
+    prompt: Why does REINFORCE need no model of the environment?
+    choices:
+      - It learns the model inside the policy network
+      - The transitions are deterministic in most tasks, so their log is zero
+      - The reward already contains the transition probabilities
+      - The transition terms of the log do not depend on the parameters
+    answer: 3
+    difficulty: 1
+    why: The gradient of a constant is zero. The transitions still shape which samples you see, but sampling from the world handles that. It holds for random transitions too.
+  - id: shifted-reward
+    kind: choice
+    prompt: A one-step bandit picks either action with probability 0.5. Both pay 1. You add 100 to both rewards. What happens to the plain REINFORCE gradient for the first logit?
+    choices:
+      - Nothing, because the order of the actions is the same
+      - The mean of the gradient stays and its variance rises sharply
+      - The mean of the gradient grows and its variance stays
+      - The gradient changes its sign for the actions that are weaker than average
+    answer: 1
+    difficulty: 2
+    why: The shift multiplies $\mathbb{E}[\nabla \ln \pi] = 0$, so the mean is the same. The two gradients change from +0.5 and -0.5 to +50.5 and -50.5. The variance grows by a factor of 10,201.
+  - id: loss-up
+    kind: choice
+    prompt: In a policy gradient run the logged loss rises from -0.2 to 0.1 while the mean reward rises from 0.41 to 0.52. What do you conclude?
+    choices:
+      - The learning rate is too high, because the loss goes up
+      - The sign of the loss is wrong, because loss and reward should move in opposite directions
+      - Nothing from the loss, because its value has no meaning across different batches
+      - The policy forgets its first skills, because the log probabilities fall
+    answer: 2
+    difficulty: 2
+    why: The loss is a device whose gradient is right for one batch. Its value depends on the sampled tokens and the weights of that batch. Check the sign on a fixed example. A rise in the sampled reward alone does not verify it.
+  - id: stale-batch
+    kind: choice
+    prompt: To save sampling cost, a team does 20 gradient steps on one batch with the plain REINFORCE weight. Rewards come from fixed tests with no learned baseline. Which assumption fails after the first update that changes the action probabilities?
+    choices:
+      - The samples no longer come from the current policy
+      - The 20 steps overfit the reward model on a batch that is too small
+      - The gradient noise adds up over the 20 steps and hides the signal
+      - The baseline is out of date after the first step
+    answer: 0
+    difficulty: 3
+    why: The estimate assumes samples of the current policy. Repeated updates can give too much weight to the same sampled tokens. A stale baseline cannot explain this case because the update uses none. An importance ratio with a limit on the change allows a few steps.
+  - id: split-batch-test
+    kind: choice
+    prompt: Across repeated random splits of 4,096 independent trajectories, gradient cosine averages 0.03. Rewards share a large offset. Compute is fixed. Which change do you try first?
+    choices:
+      - Raise the learning rate by 10, because the gradient is small
+      - Halve the batch and do twice as many steps, because the steps are cheap
+      - Train on the same batch for 8 epochs, because the data is underused
+      - Improve the baseline, because noise fills the update
+    answer: 3
+    difficulty: 3
+    why: Weak agreement suggests noise. The common offset adds variance with no expected signal. Smaller batches and larger steps follow the noise more. More epochs fit the same noise. Test a fixed baseline from earlier data and measure the change in variance.
+  - id: update-tokens
+    kind: number
+    prompt: One update uses 256 prompts with 16 samples of 3,000 tokens each. A rollout engine gives 20,000 tokens per second on each of 32 GPUs. How long does sampling take?
+    answer: 19.2
+    unit: seconds
+    tolerance: 0.01
+    check: 256 * 16 * 3000 / (20000 * 32)
+    difficulty: 2
+    why: 12.3 million tokens at 640,000 tokens per second is 19.2 s. In practice the longest samples finish last, so the real time is higher.
+cards:
+  - id: log-trick
+    kind: basic
+    front: "State the log-derivative trick."
+    back: "$\\nabla \\pi = \\pi \\nabla \\ln \\pi$, so $\\nabla \\mathbb{E}[R] = \\mathbb{E}[R \\nabla \\ln \\pi]$."
+  - id: softmax-score
+    kind: basic
+    front: "Gradient of $\\ln \\pi(a)$ for the scores of a softmax policy?"
+    back: "One-hot of the action minus the probabilities: $e_a - \\pi$."
+  - id: zero-score
+    kind: cloze
+    front: "The expectation of $\\nabla \\ln \\pi(a)$ under the policy is {{zero}}, so a constant added once to the episode return can change the {{variance}}."
+  - id: reinforce-loss
+    kind: basic
+    front: "How do you write REINFORCE as a loss?"
+    back: "Mean over episodes of the sum of $-\\ln p(\\text{token}) \\cdot w$, with the weight $w$ (reward or advantage) detached from the gradient."
+  - id: watch-reward
+    kind: basic
+    front: "Which curve shows progress in a policy gradient run?"
+    back: "The reward and a held-out score. The loss value has no meaning across batches."
+  - id: split-half
+    kind: basic
+    front: "Cheap test for gradient noise in RL?"
+    back: "Cosine between the gradients of two halves of the batch. Repeated values near 0 suggest noise or conflicting tasks."
+  - id: fresh-data
+    kind: basic
+    front: "Why does REINFORCE need fresh samples after each update?"
+    back: "The expectation runs over the current policy. Old samples without a ratio give a biased gradient."
+interview:
+  - id: derive-it
+    level: senior
+    prompt: Derive the policy gradient for a language model that gets one reward per answer. Then tell me what makes it hard in practice.
+    strong:
+      - Writes the expectation, applies the log trick and splits the log probability into tokens without help.
+      - Says why the transition terms vanish.
+      - Shows that a constant in the reward changes only the variance, and moves to a baseline.
+      - Names sample cost and fresh data as the practical limit, with a token count.
+    weak:
+      - Quotes the final formula and cannot justify the step from gradient to expectation.
+      - Reads the loss curve as progress.
+    followUps:
+      - All 8 samples of a prompt fail. What does this prompt add to the gradient?
+      - How would you find out if your batch is too small?

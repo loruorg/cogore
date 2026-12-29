@@ -1,0 +1,223 @@
+id: request-routing
+track: inference
+title: Request routing and overload
+minutes: 17
+depth: advanced
+summary: Send each request where it finishes first, keep prefix hits without hot spots and stay useful when demand is above capacity.
+requires: [paged-and-prefix-caches, latency-and-goodput]
+outcomes:
+  - Score replicas by queue, load and prefix hit in one unit, seconds.
+  - Predict the effect of a lost replica on prefill load.
+  - Design admission, shedding and retry rules that prevent collapse.
+sections:
+  - title: Requests are not equal
+    text: |
+      A web balancer sends requests in turn or to the server with the fewest connections. For a language model this is a poor choice. Compare two requests with a factor of 300 in prompt length and 200 in output length. They have 200 uncached tokens and 20 outputs against 60,000 and 4,000.
+
+      Balance work without counting requests. On arrival, you know the prefill time from the number of uncached prompt tokens divided by the prefill rate. You must estimate how many output tokens the request will generate while it holds a slot and memory.
+
+      The router needs three numbers from each replica: uncached prompt tokens in the queue, running sequences, and the share of used cache blocks. They are old by the time they arrive. If 20 routers send all traffic to the replica that looked empty 500 ms ago, they overload it together. Two remedies: each router adds its own recent decisions to the numbers, and it picks two replicas at random and takes the better one. Random pairs remove most of the imbalance and avoid the herd.
+  - title: Prefix hits change the best choice
+    text: |
+      Say 16 replicas serve chat. A session has 20,000 tokens and adds 500 per turn. With random routing, the next turn finds its cache with a chance of 1 in 16 at first. The server prefills 20,500 tokens (0.46 s at 45,000 tokens/s) in place of 500 (11 ms).
+
+      But a hit is not worth any wait. Put both on one scale, the expected time to the first token:
+
+      $$\text{score} = \text{queue time} + \frac{\text{uncached tokens}}{R_p}$$
+
+      A replica with the cache and a queue of 0.3 s scores 0.31 s. An empty one without it scores 0.46 s. Take the hit. At a queue of 0.6 s take the empty one, and the prefix now lives on two replicas.
+
+      This rule spreads a hot prefix without a special case. When the home of a popular system prompt gets busy, others compute it once and share the load. Pure affinity does the opposite and builds a hot spot.
+
+      Add a cost for the work that you give to the cluster. A miss uses 0.44 s of replica time that a hit does not. At high load weight the uncached tokens by more than 1, for example 2, because this work delays others.
+    code:
+      lang: python
+      text: |
+        RATE = 45_000  # prefill tokens per second
+
+        def choose(prompt, replicas, weight=1.0):
+            def score(name):
+                queue, cached = replicas[name]
+                return queue + weight * (prompt - cached) / RATE
+            best = min(replicas, key=score)
+            return best, round(score(best), 3)
+
+        print(choose(20_500, {"home": (0.3, 20_000), "empty": (0.0, 0)}))
+        print(choose(20_500, {"home": (0.6, 20_000), "empty": (0.0, 0)}))
+        print(choose(20_500, {"home": (0.6, 20_000), "empty": (0.0, 0)}, weight=2))
+      output: |
+        ('home', 0.311)
+        ('empty', 0.456)
+        ('home', 0.622)
+  - title: How the router knows the caches
+    text: |
+      The cheapest option is session affinity. Hash the session ID to select a replica. This works for chats and agents without information about the caches. It does not find prefixes that sessions share, and a hash that ignores load makes hot replicas. Use consistent hashing with a load limit: if the home has more than, for example, 1.25 times the mean load, go to the next one on the ring.
+
+      The next step is an approximate tree in the router. It remembers which prefixes it sent where and assumes that they are still there. It is wrong after an eviction, and then the request is only slower.
+
+      The exact way is a stream of events: each replica reports stored and evicted blocks, and an index maps block hashes to replicas. With 45,000 tokens/s and blocks of 64 tokens, a replica makes about 700 insertion events per second. For 200 replicas that is 140,000 per second, before evictions. Test the index at peak load.
+
+      Start with affinity. Go further when you can show from logs that the exact index would raise the token hit ratio by several points. A remote cache tier changes the question again, because then each replica can fetch the prefix.
+  - title: Overload needs a plan
+    text: |
+      Above capacity the queue grows without limit. If you accept everything, every request misses its target and goodput falls to zero, while the GPUs run at 100 percent.
+
+      Admit by time. If the estimated TTFT is above the target, refuse at once with a clear status and a time to retry. A refusal after 5 ms is better for the client than a timeout after 30 s. A queue limit follows from the target: with a TTFT target of 1 s and 45,000 tokens/s, more than 45,000 uncached tokens in the queue cannot be served in time.
+
+      Shed in an order that you wrote down before: first batch jobs, then free users, then paid traffic above its quota. Cheaper answers are also possible, such as a lower limit of output tokens or a smaller model. Tell the client when you do this.
+
+      Work that nobody waits for is waste. When a client disconnects, stop its sequence and free its blocks. In an overload, a large part of the queue belongs to clients that gave up. Check the deadline of a request before its prefill starts.
+  - title: Retries and lost replicas
+    text: |
+      A client with 3 retries sends up to 4 requests for one task. If each try fails with conditional probability $f$, the load is multiplied by $1 + f + f^2 + f^3$. At $f = 0.5$ this is 1.9. At $f = 1$ it is 4. An overload of 10 percent then feeds itself, and the service stays down after the cause is gone.
+
+      Give clients a retry budget, for example at most 10 percent of their requests. Use waits that grow and vary at random. Never retry a refusal at several layers, because 3 tries at each of 3 layers make 27.
+
+      A lost replica costs more than its share of the traffic. Its sessions lose their caches. Say 10 replicas run at a token hit ratio of 90 percent. One dies. Its 10 percent of the traffic now misses completely for one turn. The uncached tokens go from 10 to $0.9 \times 10 + 0.1 \times 100 = 19$ percent: prefill load nearly doubles on 9 replicas, so each one gets 2.1 times its old prefill work. Plan the spare capacity for this and not for 11 percent more traffic. The same happens when you add replicas and the hash moves sessions, and at each deployment. Move traffic in small steps, and drain a replica before you stop it.
+worked:
+  problem: |
+    Three replicas prefill 40,000 tokens/s each. A request has 32,000 prompt tokens. Replica A holds 30,000 of them and has 24,000 uncached tokens in its queue. Replica B holds 8,000 and has 4,000 in its queue. Replica C holds none and its queue is empty. Score them by time to first token. Then score them with a weight of 2 on the new work.
+  steps:
+    - "A: queue $24{,}000 / 40{,}000 = 0.60$ s. New work $2{,}000 / 40{,}000 = 0.05$ s. Score 0.65 s."
+    - "B: queue 0.10 s. New work $24{,}000 / 40{,}000 = 0.60$ s. Score 0.70 s."
+    - "C: queue 0. New work 0.80 s. Score 0.80 s."
+    - "With weight 1, A wins by 0.05 s."
+    - "With weight 2: A has $0.60 + 0.10 = 0.70$, B has $0.10 + 1.20 = 1.30$, C has 1.60. A wins clearly."
+    - "GPU work created: 0.05 s on A against 0.60 s on B and 0.80 s on C."
+  answer: Send it to A in both cases. The first token arrives a little sooner there, and the cluster does 12 to 16 times less work for it. If the queue of A grew by 2,000 tokens, weight 1 would be a tie with B, and weight 2 would still choose A.
+exercise:
+  prompt: |
+    Your service has 12 replicas and pure customer affinity. The mean load is 60 percent, but two replicas run at 100 percent and their users wait 8 s. Agents of one large customer have the same 30,000-token prefix in all sessions, and the customer ID is the hash key. Assume 45,000 prefill tokens/s and 320 KiB of KV per token. Explain it and change the routing in two steps.
+  hint: How many different hash keys does the large customer have?
+  solution: |
+    All sessions of the customer have one key, so they land on one replica. A second busy replica has another large customer or simply bad luck. Affinity without a load limit cannot move them.
+
+    Step 1, today: hash the session ID in place of the customer ID, and limit each replica to 1.25 times the mean load. The sessions of the customer spread over all replicas. Each replica computes the shared prefix once (0.67 s) and then keeps it, so the hit ratio stays high. The cost is 12 copies of the prefix, 9.8 GB each.
+
+    Step 2, next: score by queue time plus uncached tokens over the prefill rate. Keep the session as a tie-breaker. The number of replicas that hold the prefix then follows the load by itself.
+
+    Check afterwards: maximum over mean load, the token hit ratio, and p95 TTFT for the large customer and for all others.
+questions:
+  - id: score-hit
+    kind: number
+    prompt: A replica prefills 50,000 tokens/s and has a queue of 0.2 s. It holds 35,000 of the 40,000 prompt tokens. What is the expected time to first token in seconds, with no other delays?
+    answer: 0.3
+    unit: s
+    tolerance: 0.01
+    check: 0.2 + (40000 - 35000) / 50000
+    difficulty: 1
+    why: Only 5,000 tokens need prefill, which takes 0.1 s after the queue. Without the cache it would be 1.0 s.
+  - id: queue-break-even
+    kind: number
+    prompt: Replica A holds 24,000 cached tokens of a request. Replica B is empty and holds none. Both prefill 40,000 tokens/s. At which queue time on A in seconds do their TTFT estimates match?
+    answer: 0.6
+    unit: s
+    tolerance: 0.01
+    check: 24000 / 40000
+    difficulty: 2
+    why: The hit saves 24,000 tokens, or 0.6 s. The rest of the prompt costs the same on both. Beyond this queue the empty replica starts sooner.
+  - id: retry-load
+    kind: number
+    prompt: Clients try a request again up to 2 times after a failure. Each attempt fails independently with probability 0.6. By what factor do the retries multiply the load?
+    answer: 1.96
+    unit: times
+    tolerance: 0.01
+    check: 1 + 0.6 + 0.6^2
+    difficulty: 2
+    why: "Each request makes one try, 60 percent make a second and 36 percent a third. More load gives more failures, so the factor climbs toward 3."
+  - id: lost-replica
+    kind: number
+    prompt: 5 replicas with equal prompt traffic serve sessions with a token hit ratio of 80 percent. One dies, and its sessions miss completely on their next turn. By what factor does the uncached work of the whole service rise for that turn?
+    answer: 1.8
+    unit: times
+    tolerance: 0.01
+    check: (0.8 * 0.2 + 0.2 * 1) / 0.2
+    difficulty: 2
+    why: 80 percent of the traffic still has 20 percent misses, and 20 percent has 100 percent. That is 36 against 20 percent. Only 4 replicas share it, so each one gets 2.25 times its old prefill work.
+  - id: herd
+    kind: choice
+    prompt: Twenty routers read the load of 40 replicas once per second and always choose the least loaded one. The load on single replicas swings between 20 and 100 percent. What is the best simple change?
+    choices:
+      - Read the load every 10 s, so that the numbers are calmer
+      - Send requests in turn to all replicas, because old numbers are worse than none
+      - Choose two replicas at random and take the less loaded of the two
+      - Let one router make all decisions with a global lock
+    answer: 2
+    difficulty: 2
+    why: All routers see the same old numbers and pick the same target. Random pairs break the agreement and still use the load. Taking turns ignores the difference in request cost.
+  - id: accept-all
+    kind: choice
+    prompt: Demand is 130 percent of capacity for an hour. Clients time out after 20 s. The server processes all requests in arrival order even after timeout. The product manager says that no user should see an error, so the queue has no limit. What happens?
+    choices:
+      - All users wait a little longer, and all get an answer
+      - Soon most of the work is for clients that already left
+      - 30 percent of the users get no answer, and the others see no change
+      - The batch grows until throughput reaches the demand
+    answer: 1
+    difficulty: 2
+    why: The queue grows by 0.3 s per second and passes 20 s after about 70 s. From then on each request is too old when it starts. A refusal at the door would keep about 100 percent of the capacity useful.
+  - id: index-decision
+    kind: choice
+    prompt: Session affinity gives a token hit ratio of 86 percent. A replay of the logs shows that a perfect index would give 88 percent. Prefill is 30 percent of the GPU cost. The index and its on-call team would cost 6 percent of the GPU bill. What do you decide?
+    choices:
+      - Build it, because 2 points more hits are 2 percent less total cost each month
+      - Build it, because affinity cannot serve agents
+      - Do not build it, because a higher hit ratio never lowers cost
+      - Keep affinity. The saving is below the cost of the index
+    answer: 3
+    difficulty: 3
+    why: "Misses fall from 14 to 12 percent, so prefill work falls by 14 percent, and $(2/14) \\times 30 \\approx 4.3$ percent of the cost. Even a perfect index cannot recover 6 percent here. The saving is real, so the third choice is false."
+  - id: rolling-restart
+    kind: choice
+    prompt: You deploy a new engine version to 20 replicas. The model is the same. Hit ratio is 90 percent and prefill runs at 50 percent use. Caches live only in GPU memory. Traffic is steady and evenly split. Finish within 2 days. How do you roll out?
+    choices:
+      - Drain and replace one replica at a time, and wait until the hit ratio is back
+      - Replace all at once at night, because the new version is compatible
+      - Replace half, then the other half, because this needs only two steps and one night
+      - Replace one replica per day, because each lost cache is a risk
+    answer: 0
+    difficulty: 3
+    why: "One of 20 raises the uncached share from 10 to 14.5 percent for a short time. On 19 replicas prefill use goes to about 76 percent. Half of the fleet at once would raise the uncached work 5.5 times. A step per day is safe, but a bug fix then needs three weeks."
+cards:
+  - id: route-score
+    kind: cloze
+    front: "Score a replica by {{queue time}} + {{uncached tokens / prefill rate}}."
+  - id: two-choices
+    kind: basic
+    front: "How do you avoid that many routers choose the same replica?"
+    back: "Pick two at random and take the better one. Add your own recent decisions to the old load numbers."
+  - id: bounded-affinity
+    kind: basic
+    front: "How do you keep session affinity without hot replicas?"
+    back: "Consistent hashing with a load limit, for example 1.25 times the mean. Above it, go to the next replica on the ring."
+  - id: queue-limit
+    kind: cloze
+    front: "Before allowing for the new prompt, the queue upper bound is {{TTFT target × prefill rate}} uncached tokens."
+  - id: retry-factor
+    kind: cloze
+    front: "With $r$ retries and conditional failure probability $f$, the load is multiplied by {{$1 + f + \\dots + f^r$}}."
+  - id: replica-loss
+    kind: basic
+    front: "Why does a lost replica cost more than its share of traffic?"
+    back: "Its sessions lose their caches. At a 90 percent hit ratio, 1 lost of 10 nearly doubles the uncached work."
+  - id: overload-rule
+    kind: basic
+    front: "What keeps goodput up in an overload?"
+    back: "Refuse early, shed by a written order, drop requests past their deadline and limit retries."
+interview:
+  - id: design-router
+    level: staff
+    prompt: Design the router for 300 replicas of one model that serve chat, agents and batch jobs.
+    strong:
+      - Defines the cost of a request in seconds of GPU work and uses it in the score.
+      - Explains how the router learns about caches and what happens when this knowledge is old.
+      - Prevents hot spots and herds.
+      - Has an overload plan with classes, deadlines and a retry budget.
+      - Plans deployments and failures with the loss of caches in mind.
+      - Starts simple and says what evidence would justify an exact index.
+    weak:
+      - Uses the fewest connections.
+      - Treats affinity as free.
+    followUps:
+      - One customer sends the same 100,000-token prefix 200 times per second. What does your router do?
+      - The router itself fails. What do clients see?

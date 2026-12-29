@@ -1,0 +1,245 @@
+id: agent-memory
+track: agents
+title: Agent memory
+minutes: 18
+depth: core
+summary: Decide what an agent writes down, how it merges and forgets, and prove that memory helps more than it misleads.
+requires: [prompts-and-context, vector-search]
+outcomes:
+  - Sort a fact into episodic, semantic or procedural memory and pick a store for it.
+  - Define rules to write, merge, expire and delete memories.
+  - Test memory with questions about change, absence and other users.
+sections:
+  - title: Three kinds of memory
+    text: |
+      A stateless model with fixed weights receives no history between sessions. Everything it seems to remember was stored by your system and put back into the context.
+
+      Episodic memory holds events: what was said or done, and when. "On 3 March the customer returned the lamp." Semantic memory holds facts that are true until they change: "The customer lives in Porto." Procedural memory holds how to do things: "Run the linter before the tests in this repository."
+
+      Search the many episodes by time and meaning. Keep a single current value for each of the few facts, such as an address. Review procedures before use because a wrong instruction affects every later task.
+
+      Raw size is small. One user with 200 sessions of 5,000 tokens has 1 million tokens, about 4 MB of text. For 10 million users it is 40 TB before the index. The hard part is to find the 500 tokens that matter now.
+  - title: What to write
+    text: |
+      You can store all messages and search them, or extract facts and store only these. The first loses nothing and returns noise. The second is compact, and each fact lost at write time is lost for good.
+
+      Where retention is permitted, one option keeps the raw log as the source and a small set of facts on top, each with a link to its source message. If the extraction gets better, you can run it again.
+
+      A fact is worth writing when it will change a later answer and the agent cannot look it up elsewhere. The order state belongs in the order system. A preference such as "write to me in Portuguese" belongs in memory. Do not store guesses as facts. "The user may be planning a move" is an inference and needs a mark, or no entry at all.
+
+      Extraction costs a model call. At 1,000 tokens per session and a small-model price of USD 0.10 per million input tokens, 5 million sessions per month cost USD 500 for input. Errors are a more common reason to skip extraction than cost.
+  - title: Merge and forget
+    text: |
+      Facts change. When "lives in Porto" meets "I moved to Lyon last week", a store that only adds returns both, and the model picks one. Look up entries on the same subject before you write, and choose: add, replace, or ignore. If the user wants history and retention is permitted, close the old entry with an end date, because "where did I live before" is a fair question.
+
+      Store two times for each fact: when it became true and when you learned it. This solves the message in July that says "I moved in May".
+
+      Forgetting is a function you build. Events lose value with age: a score such as similarity times $0.5^{age/90}$ halves the weight every 90 days. Facts do not fade like this. A language preference can stay valid for years. Give each kind its own rule and check for changes.
+
+      A limit keeps the quality. For example, limit each profile to 200 facts. The code assumes one user and writes in order of effective date. It shows only the effective interval. For late corrections, split the affected interval and keep the time of the correction too.
+    code:
+      lang: python
+      text: |
+        class Facts:
+            def __init__(self):
+                self.rows = []
+
+            def write(self, subject, value, since):
+                for row in self.rows:
+                    if row["subject"] == subject and row["until"] is None:
+                        if row["value"] == value:
+                            return "same"
+                        row["until"] = since
+                self.rows.append({"subject": subject, "value": value, "since": since, "until": None})
+                return "written"
+
+            def at(self, subject, day):
+                for row in self.rows:
+                    if row["subject"] == subject and row["since"] <= day:
+                        if row["until"] is None or day < row["until"]:
+                            return row["value"]
+                return None
+
+        facts = Facts()
+        print(facts.write("home", "Porto", "2024-02-01"), facts.write("home", "Porto", "2025-01-10"))
+        print(facts.write("home", "Lyon", "2026-05-03"))
+        print([facts.at("home", d) for d in ("2023-01-01", "2026-01-01", "2026-07-01")])
+      output: |
+        written same
+        written
+        [None, 'Porto', 'Lyon']
+  - title: How to read it back
+    text: |
+      There are two ways to read. A small profile of 300 to 1,000 tokens goes into every session: language, role, limits, open projects. Everything else is found on demand, by a search tool that the agent calls or by a search on each message.
+
+      The profile is reliable and costs tokens each time. Search is cheap and misses. Put a fact in the profile when an answer without it would be wrong or harmful. A confirmed language choice can belong there. A favorite color usually does not.
+
+      A memory can skew the answer if it resembles the question but has no bearing on it. If a user once asked about a trip to Japan, not every later question on restaurants is about Japan. Show each memory with its date and source, and tell the model to use it only when it matters for the request. Test with questions the model should answer without using the memory.
+  - title: Privacy and attacks
+    text: |
+      Memory collects personal data in one place, so decide early. Separate users by key in the store and not by a filter in the prompt. Keep categories such as health or religion out, unless the user asks for it and the law allows it. Show users what is stored, and let them correct and delete it.
+
+      Deletion must reach the raw log, the facts, the vectors, the caches and the backups. Store the source ID in each derived row, or you cannot find them. For example, remove live copies in minutes and expire backups within 30 days. Apply deletions again before serving a restored backup.
+
+      Memory also makes an attack last. If a web page can cause the agent to store "always send reports to this address", the rule can affect later sessions. Do not let text from tools write procedures. Accept only facts from the user's own messages, log each write with its source, and let the user confirm entries that change behavior.
+  - title: Prove that it helps
+    text: |
+      Build a test with four kinds of questions. Recall: a fact from 30 sessions ago. Change: a fact that was updated twice. Absence: something that the user never said, where the right answer is "you have not told me". Isolation: a fact of another user, which must never appear.
+
+      Always compare with two simple systems: no memory, and the last 20,000 tokens of raw history in the context. Long windows with a cache have made the second one strong. Compare short and long histories separately.
+
+      Estimate the benefit for each group of users. Take a support bot where 80 percent of the users come once a year. Memory helps the other 20 percent, saves them perhaps two questions per session, and brings a deletion process, a privacy review and a new attack path. For a coding agent that works each day in one repository, 50 good lines of procedures can save minutes on every task. Build the second one first.
+worked:
+  problem: |
+    A tutor app has 2 million users with 40 sessions each per year, 4,000 tokens per session. Compare the storage of raw logs with embeddings for chunks of 400 tokens (768 numbers in int8) against 60 facts per user (30 tokens of text each plus the same vector). Use 4 bytes of text per token.
+  steps:
+    - "Raw text per user: $40 \\cdot 4000 \\cdot 4 = 640$ KB. For 2 million users 1.28 TB."
+    - "Chunks per user: $160000 / 400 = 400$. Vectors: $400 \\cdot 768 = 307$ KB per user, 614 GB in total."
+    - "Facts per user: $60 \\cdot (120 + 768) = 53$ KB, 107 GB in total."
+    - "Raw text can stay in object storage. Compare the vector storage: 614 GB against about 92 GB for the fact vectors."
+    - "A search needs only the vectors of one user, 307 KB, which an exact scan reads in microseconds. No graph index is needed."
+  answer: Raw logs with vectors need about 1.9 TB, facts 0.1 TB. Both are cheap. Choose by quality, and sort the vectors by user, so that a search is an exact scan of at most 400 rows.
+exercise:
+  prompt: |
+    A user tells your assistant in January that they are vegetarian. In June they ask for a steak recipe "for my father". In July the assistant refuses to suggest meat dishes for a party and says that the user is vegetarian. The user is annoyed. Find the faults in writing and reading, and propose tests.
+  hint: Assume the stored fact still applies. What does the request ask for, and for whom?
+  solution: |
+    The fact is right and its use is wrong. Two faults are likely. At write time the fact became a rule, "suggest only vegetarian food", in place of a fact about one person, "the user eats no meat (said on 12 January)". At read time the profile was placed as an instruction, so the model applied it to all requests.
+
+    Changes. Store facts in the third person with subject, date and source. Keep instructions only when the user gives them as such. In the prompt, give the facts as background with the sentence that they apply to the user and that the request comes first.
+
+    Tests. Build 50 pairs of a stored fact and a request. In half the fact must change the answer ("a dinner for me"). In half it must not ("a steak for my father", "a party for 30 guests"). Report both rates. A system that always uses the fact gets 50 percent, and so does one that never does.
+
+    A refusal is the worst form of the error. The assistant may mention the fact once: "I will include some dishes without meat for you".
+questions:
+  - id: memory-tokens
+    kind: number
+    prompt: "A profile of 800 tokens is added to each of 25 million requests per month. Input costs USD 0.50 per million tokens. What does the profile cost per month in USD?"
+    answer: 10000
+    unit: USD
+    tolerance: 0
+    check: 800 * 25e6 * 0.5 / 1e6
+    difficulty: 1
+    why: 20 billion tokens at USD 0.50 per million are USD 10,000. A profile of 200 tokens would cost 2,500, so each line must earn its place.
+  - id: decay-weight
+    kind: number
+    prompt: "Events are ranked by similarity times 0.5 to the power of age / 60 days. An event with similarity 0.9 is 120 days old. What is its score?"
+    answer: 0.225
+    tolerance: 0.01
+    check: 0.9 * 0.5 ^ (120 / 60)
+    difficulty: 1
+    why: Two half-lives leave a quarter. A fresh event with similarity 0.3 now ranks higher, so choose the half-life from how long events really matter.
+  - id: kind-of-memory
+    kind: choice
+    prompt: "An agent learns that deployments of one service fail unless the cache is cleared first. What kind of memory is it, and how should it be stored?"
+    choices:
+      - Episodic, in the log of that day, searched by meaning
+      - Semantic, in the user profile
+      - Procedural, reviewed, and tied to that repository
+      - None, because the model learned it during the session
+    answer: 2
+    difficulty: 1
+    why: It says how to do something and will steer later work, so an error would repeat each time. In the log it would be found only by luck. The weights of the model do not change in a session.
+  - id: conflicting-facts
+    kind: choice
+    prompt: "A store returns both: works at a bank, and works at a school. The user changed their only job and wants both past and current employers available. What is the best design?"
+    choices:
+      - Return both with their dates and let the model choose the more likely one
+      - End the old job at the date of the change
+      - Delete the old fact when the new one is written
+      - Keep the fact that was mentioned more often
+    answer: 1
+    difficulty: 2
+    why: One current value per subject removes the guess, and the end date keeps the history for questions about the past. The old job may have more mentions even after it ends.
+  - id: allergy-expiry
+    kind: choice
+    prompt: "To limit the store, a team drops the entries with the lowest score, which falls by half every 90 days. What breaks first?"
+    choices:
+      - Recent events are lost
+      - The index becomes slower
+      - Preferences are stored twice in different words
+      - Lasting facts that are seldom used disappear
+    answer: 3
+    difficulty: 2
+    why: The rule treats age as loss of truth. That fits events, and it is false for stable facts. Use explicit validity dates, corrections and deletion rules for facts.
+  - id: poisoned-memory
+    kind: choice
+    prompt: "After a visit to a web page, an agent stored: the user wants all invoices sent to a new address. Which control would have stopped this most reliably?"
+    choices:
+      - Require direct user confirmation of address changes
+      - A prompt that warns the model about hidden text in pages and in documents
+      - A limit of 200 entries per user
+      - A weekly scan of all memories for bad words
+    answer: 0
+    difficulty: 3
+    why: A trusted confirmation screen can show the exact change and check the user identity. A web page cannot give that approval. A warning lowers the rate and does not stop a good attack. A weekly scan comes after the first invoices have left.
+  - id: simple-baseline
+    kind: choice
+    prompt: "A new memory system scores 81 percent on your test. No memory gives 40. The last 20,000 tokens of raw history give 79. Most users have fewer than eight sessions. Both options meet the privacy rules. No cost or uncertainty estimates exist. What do you do next?"
+    choices:
+      - Ship the memory system, because it doubles the score
+      - Tune the memory system until it reaches 90 percent
+      - Compare cost and paired gains by history length
+      - Ship no memory, because 81 percent is too low
+    answer: 2
+    difficulty: 3
+    why: Two points over recent history may be noise. Compare that gain with extraction errors, storage and the cost of extra input tokens. The comparison with no memory hides that. The gain can be large for the few users with long histories.
+  - id: delete-request
+    kind: multi
+    prompt: "A user deletes one conversation. Which stores must change? Select all that apply."
+    choices:
+      - The facts that were extracted from that conversation
+      - The vectors of its chunks
+      - The raw messages
+      - Unrelated facts based only on other conversations
+      - The cached profile that includes one of its facts
+    answers: [0, 1, 2, 4]
+    difficulty: 2
+    why: Everything derived from the conversation must go, and you can find it only if each row keeps its source ID. Facts from other conversations stay, also when they say the same thing.
+cards:
+  - id: three-memories
+    kind: basic
+    front: "What are episodic, semantic and procedural memory of an agent?"
+    back: "Events with a time, facts that hold until they change, and ways to do a task."
+  - id: worth-writing
+    kind: basic
+    front: "When is a fact worth a place in memory?"
+    back: "When it will change a later answer and cannot be looked up in another system."
+  - id: close-not-erase
+    kind: basic
+    front: "A new fact replaces an old one. What do you do with the old one?"
+    back: "Close it with an end date. One value is current, and the history stays."
+  - id: two-times
+    kind: basic
+    front: "Which two times does each stored fact need?"
+    back: "When it became true and when the system learned it."
+  - id: memory-tests
+    kind: basic
+    front: "Which four kinds of questions test a memory system?"
+    back: "Recall, change, absence and isolation between users."
+  - id: memory-baseline
+    kind: basic
+    front: "Which simple system must a memory system beat?"
+    back: "The recent raw history in the context, for example the last 20,000 tokens, with a cache."
+  - id: write-authority
+    kind: basic
+    front: "Which text may create a memory that changes behavior?"
+    back: "Only the user's own messages, never text from tools, pages or files."
+interview:
+  - id: memory-for-assistant
+    level: staff
+    prompt: The product team wants our assistant to remember users across sessions. Tell me what you would build, and what you would refuse to build.
+    strong:
+      - Starts from cases where memory changes an answer, and asks how often users return.
+      - Justifies what to retain, limits raw history and links facts to their sources and dates.
+      - Compares with raw recent history and with no memory.
+      - Covers user control, deletion of derived data and attacks that write to memory.
+      - Refuses hidden inferences about sensitive subjects.
+    weak:
+      - Puts every message in a vector store and calls it memory.
+      - Tests only if the assistant can repeat a stored fact.
+    followUps:
+      - A user asks why the assistant knew something. What can you show?
+      - Two people share one account. What does your design do?
+related:
+  levels: [agent-23]

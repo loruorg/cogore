@@ -1,0 +1,245 @@
+id: prompts-and-context
+track: agents
+title: Prompts and context
+minutes: 20
+depth: core
+summary: Treat the context window as a budget, order it for the cache, compact it without losing the task, and version it like code.
+requires: [tokens-to-logits]
+outcomes:
+  - Write a token budget for a prompt and price it with and without caching.
+  - Order a prompt so that the stable part stays a shared prefix.
+  - Decide when to compact a long session and what must survive.
+sections:
+  - title: The window is a budget
+    text: |
+      A model sees one sequence of tokens. System rules, tool definitions, examples, documents, the history and the question all compete for the same window and the same attention.
+
+      Write the budget as a table before the prompt. For an agent with a window of 200,000 tokens it can look like this:
+
+      | Part | Tokens | Changes |
+      |---|---|---|
+      | System rules | 2,000 | per release |
+      | 25 tool definitions | 10,000 | per release |
+      | Memory of the user | 1,000 | per session |
+      | History and tool results | up to 130,000 | per turn |
+      | Current task and spare space | 41,000 | per turn |
+      | Reserve for the answer | 16,000 | |
+
+      A window that is large on paper is not equally good over its length. Many models find a single planted fact at any position and still lose accuracy when the task needs several facts from 100,000 tokens. Measure with your own task: put the same 10 facts in 5,000, 50,000 and 150,000 tokens of real history and compare. The largest length that keeps the quality is your real window, often far below the limit in the data sheet.
+  - title: Write rules that can be tested
+    text: |
+      A good system prompt states the goal, the limits, the output and what to do when something is missing. Give the reason for a rule when the model must apply it to new cases. "Do not promise dates, because the warehouse confirms them later" also covers "it should be there by Friday".
+
+      Prefer one clear rule to three weak ones. Each new rule is read by all requests, also by the 99 percent that do not need it. For example, 100 incident fixes of 60 tokens each add 6,000 tokens. Check for conflicts before adding a rule.
+
+      Examples teach the form faster than words. Three to five that differ are a good start. The model copies more than you want, such as the length and the order of the labels. If all examples have the label "billing" last, expect a pull to "billing".
+
+      Mark each part with a clear border, for example a tag or a heading, and name what is data. This helps the model and does not make foreign text safe.
+  - title: Order for the cache
+    text: |
+      A server can reuse the KV cache of a prefix only when the tokens are identical from the first one on. One changed token makes everything after it new. So put the stable parts first: rules, tools, long documents, history, then the newest message.
+
+      Three small things break the cache. A date with seconds at the top of the prompt. Tool definitions that come from a map in random order. A counter such as "step 7 of 40" in the system part.
+
+      The price is large. Cached input often costs a tenth of the normal price or less. Some providers charge about 1.25 times the normal price to write the cache. Take an agent with 40 turns, a fixed prefix of 12,000 tokens and 2,000 new tokens per turn. Over the session it sends 2.12 million input tokens. At USD 2 per million this is USD 4.24 without a cache. With a cache at a tenth of the price and writes at 1.25 times it is about USD 0.64.
+
+      The time falls as well. Prefill of 90,000 tokens at 20,000 tokens per second takes 4.5 s. With the prefix cached only 2,000 tokens are new, which takes 0.1 s.
+    code:
+      lang: python
+      text: |
+        def session(turns, fixed, added, price, read=0.1, write=1.25):
+            plain = cached = 0.0
+            for turn in range(turns):
+                old = fixed + added * turn if turn else 0
+                size = fixed + added * (turn + 1)
+                plain += size
+                cached += old * read + (size - old) * write
+            return round(plain / 1e6, 2), round(plain * price / 1e6, 2), round(cached * price / 1e6, 2)
+
+        print(session(40, 12_000, 2_000, price=2.0))
+        print(session(40, 12_000, 2_000, price=2.0, read=1.0, write=1.0))
+      output: |
+        (2.12, 4.24, 0.64)
+        (2.12, 4.24, 4.24)
+  - title: Compact a long session
+    text: |
+      An agent that reads files and logs fills the window in 30 to 100 turns. There are three ways to make room, from cheap to costly.
+
+      Clear old tool results only when the agent can recover them safely, for example by reading a fixed file version. Keep a line that describes each result. This often frees half of the window.
+
+      Write to a file. The agent keeps the plan, decisions and open points in a note and reads it when needed.
+
+      Have a model summarize the history and continue the session from that summary. A summary of 2,000 tokens in place of 150,000 drops 98.7 percent, so say what must survive: the goal in the words of the user, limits that the user set, decisions with reasons, files changed, tests that fail, and the next step. The usual damage is a limit from turn 3, such as "do not touch the public API", that is gone after the summary.
+
+      A prefix cache can still reuse the tokens before the first change. The next call must process the suffix again. Compact the history in large, infrequent steps. For example, go from 150,000 to 20,000 tokens in one step instead of removing 5,000 tokens each turn.
+  - title: Prompts are code
+    text: |
+      A prompt changes the product as much as a commit. Keep it in the repository, give it a version, and log the version, the model and the settings with each request. Without the log you cannot explain why Tuesday was worse than Monday.
+
+      Before a change goes live, run it against a fixed set of cases, for example 200 cases in total, including past incidents. Compare case by case with the old version. A change that fixes 12 cases and breaks 9 is a trade that somebody must look at, although the mean moved by only 1.5 points.
+
+      Roll out to 5 percent first and keep the old version ready. A new model is a change of the same kind: a prompt tuned over months for one model often holds rules against bugs that the next model does not have. Try the new model with a short version of the prompt first.
+  - title: When to stop writing prompts
+    text: |
+      Estimate the cost of prompts at the expected call volume.
+
+      A prompt cannot guarantee compliance. If "never refund more than USD 100" must always be true, check it in code before the tool runs. If the output must parse, use constrained decoding. If a style must hold over millions of calls and costs 3,000 tokens of examples each time, tuning can be cheaper. At 10 million calls per month these 3,000 tokens are 30 billion, which is USD 60,000 at USD 2 per million, or 6,000 with a cache.
+
+      Use this order: fix the information in the context, then the rules, then move hard rules to code, then consider another model or tuning. Most failures that look like a weak model are a context without the needed fact. Print the exact prompt of a failed case and read it as a new colleague. If you could not solve the task from this text, the model could not either.
+worked:
+  problem: |
+    A support agent has a fixed prefix of 8,000 tokens: rules and tools. A session has 10 turns, and each turn adds 1,500 tokens. Input costs USD 3 per million, cached reads 0.30, cache writes 3.75. Each turn sends the full history. A developer adds a different timestamp at the start of each turn and still requests a cache write. Ignore the few extra tokens. Assume no prefix can be reused. What does the line cost per session, and per month at 500,000 sessions?
+  steps:
+    - "Input per session without a cache: $\\sum_{t=1}^{10} (8000 + 1500t) = 80000 + 1500 \\cdot 55 = 162500$ tokens, or USD 0.4875 at the normal price."
+    - "With a working cache the new tokens are $8000 + 10 \\cdot 1500 = 23000$, written for $23000 \\cdot 3.75 / 10^6$, which is USD 0.0863."
+    - "The cached reads are $162500 - 23000 = 139500$ tokens, USD 0.0419. Together USD 0.128."
+    - "With the time in front, no prefix ever matches. If the client still asks for a cache write, each token costs 3.75: $162500 \\cdot 3.75 / 10^6$, which is USD 0.609."
+    - "The difference is USD 0.481 per session, or about USD 241,000 per month."
+  answer: The line costs about USD 0.48 per session and USD 241,000 per month. Put the time in the newest message, or give only the date in a late part.
+exercise:
+  prompt: |
+    A coding agent works for two hours. At 150,000 tokens the system replaces the history with a summary, and right after it the agent deletes a test that the user had asked it to keep. Write the compaction policy that prevents this: triggers, what is kept word for word, what is dropped, and a test.
+  hint: Which kinds of text can the agent get back by itself, and which can it never get back?
+  solution: |
+    Split the history by whether it can be recovered. Preserve user requirements and any state you cannot reproduce. A file can change. A command with side effects may be unsafe to repeat.
+
+    Policy. At 60 percent of the window clear tool results older than 20 turns and leave a line with the command. At 80 percent summarize. Keep word for word: the first request, every later message of the user, and any limit marked by the user. These are often below 3,000 tokens in total. Keep as a list: decisions with reasons, files changed, failing tests, the next step. Drop the rest. Keep the last 5 turns unchanged, so that the agent does not lose its place.
+
+    Test: record 30 sessions with a limit set early. Force a compaction, then give a task that tempts the agent to break the limit. Count the breaks with and without compaction. Also run each task to the end both ways and compare success and tokens.
+
+    For limits with a high price, do not trust the summary. A rule that protects the test folder belongs in the permission check of the edit tool.
+questions:
+  - id: session-tokens
+    kind: number
+    prompt: "An agent has a fixed prefix of 10,000 tokens and adds 1,000 tokens in each of 20 turns. Each turn sends the full context, with its own 1,000 included. How many input tokens does the session send in total?"
+    answer: 410000
+    unit: tokens
+    tolerance: 0
+    check: 20 * 10000 + 1000 * 20 * 21 / 2
+    difficulty: 2
+    why: The prefix is sent 20 times and the history adds $1000 \cdot 210$. The final size of 30,000 hides that a session pays for the sum over all turns.
+  - id: cache-saving
+    kind: number
+    prompt: "Of 410,000 input tokens in a session, 380,000 are cached reads at a tenth of the price and 30,000 are written at 1.25 times the price. What share of the price without a cache do you pay?"
+    answer: 0.184
+    tolerance: 0.02
+    check: (380000 * 0.1 + 30000 * 1.25) / 410000
+    difficulty: 2
+    why: The reads count as 38,000 and the writes as 37,500, together 75,500 of 410,000. The few new tokens cost as much as all the reads.
+  - id: broken-prefix
+    kind: choice
+    prompt: "After a release the cache hit rate falls from 90 percent to 4. The prompt text looks the same in review. What is the most likely cause?"
+    choices:
+      - The model provider has less capacity
+      - Users ask longer questions than before
+      - The answers became longer, so the cache is full before the next turn comes
+      - Tool definitions now come from an unordered map, so their order changes
+    answer: 3
+    difficulty: 2
+    why: The cache needs identical tokens from the start. A changed order near the front makes all later tokens new. Longer questions sit at the end and leave the prefix valid.
+  - id: hard-limit
+    kind: choice
+    prompt: "The system prompt says: never send more than one email per customer and day. In 2 of 10,000 sessions the agent sends two. What is the right fix?"
+    choices:
+      - Write the rule in capital letters and repeat it at the end
+      - Enforce one send per customer per day with an atomic check
+      - Lower the temperature to zero
+      - Add three examples in which the agent sends one email and then stops for the day
+    answer: 1
+    difficulty: 2
+    why: A prompt changes a probability, and code can enforce a limit. Capitals and examples may lower the rate and cannot bring it to zero. Temperature zero makes the same mistake repeat.
+  - id: when-to-compact
+    kind: choice
+    prompt: "An agent trims 3,000 old tokens from the start of the history at every turn to stay at 100,000. The window supports 150,000 tokens. Quality holds to 120,000. The bill is high because cache hits fell. What do you change?"
+    choices:
+      - Trim more often, in steps of 500 tokens
+      - Clear in one large step to about 30,000 when the window reaches 120,000
+      - Use a model with a larger window and never trim
+      - Turn the cache off, because it cannot help an agent whose history keeps changing
+    answer: 1
+    difficulty: 3
+    why: Each trim changes the prefix, so nearly all of the 100,000 tokens are new at each turn. One large step breaks the cache once in many turns. Without any trim the bill per turn keeps growing, and quality can fall.
+  - id: mean-hides-breaks
+    kind: choice
+    prompt: "A prompt change passes 171 of 200 cases, the old one 168. Case by case, 15 are newly right and 12 newly wrong. What is the best conclusion?"
+    choices:
+      - It is an improvement of 1.5 points, so ship it
+      - It is worse, because 12 cases broke
+      - No clear gain is shown, so read the 27 cases that changed before you decide
+      - The test set is too small to say anything, so ship it to all users and watch
+    answer: 2
+    difficulty: 3
+    why: A split of 15 to 12 is what chance would often give. The changed cases show whether a new kind of error came in, for example in payments. The mean alone hides both facts.
+  - id: missing-fact
+    kind: choice
+    prompt: "An agent gives a wrong delivery date in 8 percent of the chats. What do you do first?"
+    choices:
+      - Check ten failed prompts for the correct date
+      - Move to a larger model and run the same chats again
+      - Add the rule that dates must be correct
+      - Collect 5,000 chats for tuning
+    answer: 0
+    difficulty: 2
+    why: If the date is absent or stale in the context, no model and no rule can help. The check takes 15 minutes and tells you if the fault is in the data or in the model.
+  - id: stable-first
+    kind: order
+    prompt: The server requires system rules first. Order the remaining parts to maximize prefix reuse between users and turns.
+    items:
+      - System rules
+      - Tool definitions that change with each release
+      - Notes about this user, loaded once per session
+      - History of the session
+      - The newest message with the current time
+    difficulty: 1
+    why: Parts that change less often come first. The rules and tools are shared by all users, the notes by one session, and the newest message by nobody. If two parts change together, the cache alone does not determine their order.
+cards:
+  - id: prefix-rule
+    kind: cloze
+    front: "A prefix cache works only while the tokens are identical from the {{first}} token on. Put {{stable}} parts first."
+  - id: cache-price
+    kind: basic
+    front: "What example prices can you use to estimate cache cost?"
+    back: "For example, use 0.1 times the input price for reads and 1.25 times for writes. Check the actual rates."
+  - id: cache-breakers
+    kind: basic
+    front: "Name three things that break a prefix cache without notice."
+    back: "A timestamp at the top, tool definitions in random order, and a counter in the system part."
+  - id: compaction-keep
+    kind: basic
+    front: "What must survive a compaction word for word?"
+    back: "The request and user limits. Keep any state that you cannot recover safely."
+  - id: compact-rarely
+    kind: basic
+    front: "Why compact rarely and in large steps?"
+    back: "Each edit invalidates the cached suffix from the first changed token."
+  - id: prompt-or-code
+    kind: basic
+    front: "When does a rule belong in code and not in the prompt?"
+    back: "When it must hold every time. A prompt only shifts a probability."
+  - id: quadratic-session
+    kind: basic
+    front: "How do the input tokens of a session grow with the number of turns?"
+    back: "As the square, because each turn sends the full history again."
+  - id: effective-window
+    kind: basic
+    front: "What is the real window of a model for your task?"
+    back: "The largest length at which your measured quality holds. It is often far below the published limit."
+interview:
+  - id: long-agent-context
+    level: staff
+    prompt: Our coding agent gets worse and more expensive after about an hour of work. How do you find out why, and what do you build?
+    strong:
+      - Plots quality and cost against context length on real sessions, not only on a needle test.
+      - Checks the cache hit rate by turn and finds what breaks the prefix.
+      - Separates text that can be read again from text that cannot, and designs compaction from that.
+      - Tests that limits set early still hold after compaction.
+      - Moves limits with a high price into the tool layer.
+    weak:
+      - Asks for a larger window without measuring errors by length.
+      - Summarizes at every turn without a look at the cache.
+    followUps:
+      - Your summary loses one decision in twenty. Is that acceptable?
+      - How do you test a prompt change when each session takes an hour?
+related:
+  levels: [agent-01, agent-06]
+  concepts: [prefix-cache]

@@ -1,0 +1,231 @@
+id: kv-cache-offload
+track: inference
+title: KV cache offload
+minutes: 17
+depth: frontier
+summary: Decide when to keep a KV cache in host memory, on disk or in a remote pool, and when to compute it again.
+requires: [paged-and-prefix-caches, interconnects]
+outcomes:
+  - Compute the bandwidth at which a fetch beats recompute.
+  - Compute how long a cached prefix is worth its storage.
+  - Choose tiers, write rules and keys for a real workload.
+sections:
+  - title: Why GPU memory is not enough
+    text: |
+      A prefix hit saves prefill only if the blocks are still there. GPU memory also serves running requests, so idle prefixes leave first.
+
+      Take a server with 500 GB for the cache and 320 KiB per token: 1.5 million tokens. An agent session has 100,000 tokens, so 15 sessions fill it. If a person needs 3 minutes to answer and the server sees one new session every 10 s, 18 sessions are in the pause at any time. With eviction by least recent use and equal pauses, each returns to a cold cache.
+
+      Offload moves idle blocks to a cheaper place. Host memory of 2 TB holds 6.1 million tokens, or 61 sessions. Local NVMe of 30 TB holds 915. A remote pool holds as many as you pay for and is visible to all servers.
+
+      Compare fetch time and cost with recompute time and cost for each tier.
+  - title: The break-even bandwidth
+    text: |
+      Recompute costs $1/R_p$ seconds per token. A fetch costs the bytes per token $s$ divided by the bandwidth $B$. The fetch wins when
+
+      $$B > s \cdot R_p$$
+
+      For example, on eight H100 SXM GPUs with a 70B model, $s = 327{,}680$ and $R_p = 45{,}000$, so the limit is 14.7 GB/s. For a session of 100,000 tokens (32.8 GB), with example rates per node:
+
+      | Source | Rate | Time |
+      |---|---|---|
+      | Recompute, at least | - | 2.2 s |
+      | Host memory over eight PCIe 5 links | 400 GB/s | 0.08 s |
+      | Remote pool over eight 400 Gbit/s cards | 300 GB/s | 0.11 s |
+      | Local NVMe, 8 drives | 50 GB/s | 0.66 s |
+      | Object storage | 5 GB/s | 6.6 s |
+
+      At 100,000 tokens attention can nearly double the work. If recompute takes 4 s, the limit falls to 32.8 / 4 = 8.2 GB/s. The limit also depends on the model. At the original rate, a latent cache of 70,272 bytes per token needs 3.2 GB/s. A smaller cache makes slow storage useful. Compression to 8 or 4 bits for storage acts in the same direction.
+    code:
+      lang: python
+      text: |
+        def limit(bytes_per_token, prefill_rate):
+            return bytes_per_token * prefill_rate / 1e9
+
+        print(round(limit(327_680, 45_000), 1), round(limit(70_272, 45_000), 1))
+
+        session = 100_000 * 327_680
+        for name, rate in (("host", 400), ("remote", 300), ("nvme", 50), ("object", 5)):
+            print(name, round(session / rate / 1e9, 2))
+      output: |
+        14.7 3.2
+        host 0.08
+        remote 0.11
+        nvme 0.66
+        object 6.55
+  - title: Time is not the only price
+    text: |
+      A fetch and a recompute use different resources. Recompute blocks GPUs. A fetch can run beside decode and uses the network or the bus. So a fetch that takes as long as recompute is still a gain when the GPUs are busy.
+
+      Because a token needs only the tokens before it, the GPU can compute from the start of the prefix while the fetch brings blocks from its end, and they stop where they meet. At equal speeds and with independent resources this can halve the wait. You can also overlap work by layer. Fetch all tokens for layer 1, compute the new tokens of layer 1, and fetch layer 2 in the meantime.
+
+      Long fetches need care in the scheduler. A request that waits for 0.7 s of NVMe reads must not hold a decode slot. Give it a state of its own, reserve its blocks, start the fetch from the queue and admit it when the blocks arrive. If the fetch is late or fails, fall back to recompute. A cache is an optimization and must never cause an error.
+  - title: How long to keep it
+    text: |
+      Storage costs money per hour, and a recompute costs money once. For one reuse, divide the recompute cost minus the fetch cost by storage cost per hour. Use a 720-hour month and example prices below. Assume idle I/O capacity with negligible extra cost.
+
+      Take a prefix of 10,000 tokens and GPUs at, for example, USD 3 per hour. Eight GPUs cost USD 24 per hour, and 0.22 s of work cost USD 0.0015. The cache has 3.28 GB.
+
+      - NVMe at an example price of USD 0.08 per GB and month costs USD 0.00036 per hour. Break-even after 4 hours.
+      - Host memory at an assumed USD 2 per GB and month costs USD 0.0091 per hour. Break-even after 10 minutes.
+      - GPU memory: 3.28 GB are 0.5 percent of the 640 GB in an H100 node, so USD 0.12 per hour. Break-even after 43 s.
+
+      Both prices grow with the length of the prefix, so the ages change little for short ones. For very long prefixes attention makes recompute dearer, and the ages grow. They tell you the tiers: seconds in GPU memory, minutes in host memory, hours on NVMe. This is an economic limit for a reuse that surely comes. If only half of the prefixes return, halve the ages.
+
+      Log the time between two uses of each prefix. If 80 percent of the returns come within 10 minutes, host memory catches most of them, and a disk tier adds little.
+  - title: Write rules, keys and wear
+    text: |
+      Measure the share of blocks used again. If you write each block to disk, you wear out the drives for nothing. At 45,000 tokens/s a node creates 14.7 GB/s of cache, which is 1.27 PB per day. A drive of 3.84 TB rated for one full write per day accepts 3.84 TB per day. Even 8 such drives take 31 TB, or 2.4 percent.
+
+      So write by rule: only blocks that had a second use, or prefixes of clients that are known to return, such as agents. Copy to host memory first and let the disk take what survives there.
+
+      The key must hold everything that changes the numbers: model version, adapter, token IDs, precision, position scheme, and the tenant salt. After a model update, all old blocks are useless. Plan for the hour after a release, when the hit ratio starts from zero and prefill load jumps. At a normal token hit ratio of 80 percent, it is 5 times higher. Roll out in steps.
+
+      A cached block holds information about the text of the user. Treat a KV store as user data: encrypt it, limit its age and delete it when the user deletes the conversation.
+worked:
+  problem: |
+    A model has 160,000 bytes of cache per token and prefills 60,000 tokens/s on a node that costs USD 30 per hour. NVMe in the node reads 40 GB/s and costs USD 0.10 per GB and month (720 hours). Should a prefix of 50,000 tokens that returns after 2 hours go to NVMe? Check time and money. Assume reads and writes overlap other work at no extra cost.
+  steps:
+    - "Break-even bandwidth: $160{,}000 \\times 60{,}000 = 9.6$ GB/s. The drive gives 40 GB/s, so a fetch is 4.2 times faster."
+    - "Size: $50{,}000 \\times 160{,}000 = 8$ GB. The fetch takes 0.20 s. Recompute takes 0.83 s."
+    - "Recompute price: $0.833 / 3{,}600 \\times 30$ = USD 0.0069."
+    - "Storage price: $8 \\times 0.10 / 720$ = USD 0.0011 per hour. Two hours cost USD 0.0022."
+    - "Break-even age: $(5/720) / (0.8/720) = 6.25$ hours."
+  answer: Yes, if at least about one third of such prefixes really return. A sure return at 2 hours saves USD 0.0047 and 0.63 s. At a return rate below 32 percent the storage costs more than it saves.
+exercise:
+  prompt: |
+    A team adds an object store as a cache tier for the 70B model of this page. It delivers 8 GB/s per node. The hit ratio rises from 60 to 75 percent of prompt tokens. TTFT p95 gets worse, from 0.8 to 1.9 s, while GPU use falls. Explain it, and say what to keep and what to change.
+  hint: Compare 8 GB/s with the break-even bandwidth. Then ask which resource is scarce.
+  solution: |
+    The break-even bandwidth is 14.7 GB/s. At 8 GB/s a fetch takes 1.8 times longer than recompute. The 15 points of new hits come from this slow tier, and can raise TTFT when fetches cannot overlap queue time. Check actual recompute time for long prefixes.
+
+    GPU use falls because prefill work fell from 40 to 25 percent of the tokens. So the tier trades latency for GPU time.
+
+    If GPUs are scarce at the peak, the trade can be right for traffic with no latency target, such as batch jobs. For chat it is wrong.
+
+    Changes: fetch from the object store only for batch jobs, or when the estimated queue plus recompute time is longer than the fetch. For chat, put a tier of host memory or NVMe in front. Test 8-bit storage for quality and conversion cost. At half the size the limit falls to 7.4 GB/s, and the fetch is then slightly faster than recompute. Always compute both times per request and take the shorter one.
+questions:
+  - id: break-even
+    kind: number
+    prompt: A model has 100,000 bytes of cache per token. A server prefills 80,000 tokens/s. Above which bandwidth in GB/s is a fetch faster than recompute?
+    answer: 8
+    unit: GB/s
+    tolerance: 0.01
+    check: 100000 * 80000 / 1e9
+    difficulty: 1
+    why: The server creates 8 GB of cache per second. A store that delivers more than this wins. The length of the prefix cancels out.
+  - id: host-sessions
+    kind: number
+    prompt: Host memory gives 1.5 TB to the cache. A session has 40,000 tokens at 250,000 bytes per token. How many sessions fit?
+    answer: 150
+    unit: sessions
+    tolerance: 0.01
+    check: 1.5e12 / (40000 * 250000)
+    difficulty: 1
+    why: A session holds 10 GB, so 150 fit.
+  - id: keep-hours
+    kind: number
+    prompt: A prefix costs USD 0.020 to recompute. It has 60 GB, and storage costs USD 0.12 per GB and month of 720 hours. At how many hours does storage cost as much as one recompute?
+    answer: 2
+    unit: hours
+    tolerance: 0.01
+    check: 0.020 / (60 * 0.12 / 720)
+    difficulty: 2
+    why: "Storage costs $60 \\times 0.12 / 720$ = USD 0.01 per hour. Two hours cost the same as one recompute, and that is for a return that surely comes."
+  - id: cache-shrinks
+    kind: choice
+    prompt: A new model has a cache per token that is 5 times smaller, at the same prefill rate. What happens to the offload tiers?
+    choices:
+      - Slower storage becomes useful, because the break-even bandwidth is 5 times lower
+      - Offload becomes useless, because five times more sessions now fit in GPU memory
+      - Nothing changes, because the prefill rate is the same
+      - Faster storage is needed, because more tokens move per second
+    answer: 0
+    difficulty: 2
+    why: The limit is bytes per token times prefill rate. A smaller cache lowers it and lets each tier hold 5 times more tokens. GPU memory still fills up with enough sessions.
+  - id: write-all
+    kind: choice
+    prompt: A team writes each finished block to local NVMe. After two months the drives report 90 percent wear, and only 3 percent of the written blocks were read again. What is the best change?
+    choices:
+      - Buy drives with 3 times the endurance, and keep the policy because reads are cheap
+      - Use smaller blocks, so that each write is shorter
+      - Write a block to disk only after a second use or for clients that return
+      - Move the write to the time of eviction from GPU memory
+    answer: 2
+    difficulty: 2
+    why: 97 percent of the writes had no value. A filter on proven or probable reuse removes most of them. Writes at eviction still store nearly all blocks, only later.
+  - id: release-hour
+    kind: choice
+    prompt: At a normal token hit ratio of 85 percent, prefill nodes run at 50 percent use. You replace the model everywhere at once. Traffic stays fixed. Can the fleet absorb the first wave of cold requests?
+    choices:
+      - Prefill use rises to about 65 percent, because 15 percent more tokens miss
+      - Prefill needs more than 3 times its capacity, because all tokens miss
+      - Nothing, because the old blocks stay valid for the same prompts
+      - Decode slows down, because it reads the blocks from disk
+    answer: 1
+    difficulty: 3
+    why: Misses go from 15 to 100 percent, which is 6.7 times more work. From 50 percent use this is 333 percent. The old blocks belong to the old weights and must not match. Roll out in steps or warm the cache.
+  - id: slow-tier-choice
+    kind: choice
+    prompt: A prefix can come from a remote disk in 1.5 s, or be computed again in 1.0 s. The GPUs are fully loaded, and requests already wait 2 s in the queue. The request is a chat turn. Free cache blocks and network bandwidth are available. What should the server do?
+    choices:
+      - Recompute, because 1.0 s is shorter than 1.5 s
+      - Do both and use the one that ends first
+      - Refuse the request, because the queue is longer than both times
+      - Start the fetch while the request waits in the queue
+    answer: 3
+    difficulty: 3
+    why: The fetch uses the 2 s of queue time and no GPU, so the request loses nothing and the GPU does 1 s less work, which also shortens the queue. The plain comparison of 1.0 and 1.5 s ignores the queue. Doing both spends the scarce resource.
+  - id: fetch-order
+    kind: order
+    prompt: Put the life of a request with a hit in a slow tier in order.
+    items:
+      - Find the longest prefix over all tiers
+      - Compare the time to fetch with the time to recompute
+      - Reserve GPU blocks and start the fetch from the queue
+      - Prefill the tokens that no tier holds
+      - Join the decode batch
+    difficulty: 2
+    why: The decision needs the length of the match first. The slot in the decode batch comes last, so that a slow fetch never holds it.
+cards:
+  - id: fetch-rule
+    kind: cloze
+    front: "A KV fetch beats recompute when the bandwidth is above {{KV bytes per token × prefill tokens per second}}."
+  - id: seventy-b-limit
+    kind: cloze
+    front: "At 320 KiB per token and 45,000 tokens/s of prefill, the break-even bandwidth is about {{15 GB/s}}."
+  - id: keep-age
+    kind: cloze
+    front: "For one certain return and free transfers, the break-even age of a cached prefix is {{the price of one recompute}} / {{the storage price per hour}}."
+  - id: tier-ages
+    kind: basic
+    front: "Roughly how long is a KV prefix worth its place in GPU memory, host memory and NVMe?"
+    back: "Seconds, minutes and hours. The exact ages follow from your prices."
+  - id: write-rule
+    kind: basic
+    front: "Which blocks go to disk?"
+    back: "Blocks with a second use, or prefixes of clients that are known to return. Writing all of them wears out the drives."
+  - id: key-parts
+    kind: basic
+    front: "What must the key of a stored KV block contain?"
+    back: "Model version, adapter, token IDs of the full prefix, precision, position scheme and tenant salt."
+  - id: failed-fetch
+    kind: basic
+    front: "What does a server do when a KV fetch is late or fails?"
+    back: "It recomputes. The cache may never cause an error."
+interview:
+  - id: tier-design
+    level: staff
+    prompt: Coding agents return to a session after pauses between 10 seconds and 1 hour. Design the cache tiers.
+    strong:
+      - Starts with the distribution of pause times and the size of a session.
+      - Computes the break-even bandwidth and the break-even age for each tier.
+      - Chooses write rules and explains the wear and the network flow.
+      - Starts fetches from the queue and falls back to recompute.
+      - Covers model updates, tenant isolation and deletion of user data.
+    weak:
+      - Adds an object store with no look at its bandwidth.
+      - Assumes that a higher hit ratio always lowers TTFT.
+    followUps:
+      - Sessions can move between servers. Local tiers or a remote pool?
+      - How does a latent cache change your design?

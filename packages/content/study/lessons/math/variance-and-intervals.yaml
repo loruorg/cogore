@@ -1,0 +1,240 @@
+id: variance-and-intervals
+track: math
+title: Variance and intervals
+minutes: 18
+depth: core
+summary: Put an error bar on a mean, compare two models with paired tests, and avoid false wins from many comparisons.
+requires: [probability-and-expectation]
+outcomes:
+  - Compute the standard error and a 95 percent interval for a mean and a pass rate.
+  - Use a paired comparison and a bootstrap that respects the structure of the data.
+  - Correct for many comparisons and for items that come in groups.
+sections:
+  - title: The error of a mean
+    text: |
+      Variance is the mean squared distance from the mean: $\text{Var}(X) = \mathbb{E}[(X - \mu)^2]$. The standard deviation $\sigma$ is its root and has the units of $X$.
+
+      For the mean of $n$ independent samples with equal variance the variances add and the factor $1/n$ is squared:
+
+      $$\text{Var}(\bar X) = \frac{\sigma^2}{n}, \qquad \text{SE} = \frac{\sigma}{\sqrt n}$$
+
+      For a pass rate $p$ each item has variance $p(1-p)$. A model that passes 70 percent of 500 items has $\text{SE} = \sqrt{0.21/500} = 0.0205$. A 95 percent interval is about $\pm 1.96$ SE, so $\pm 4.0$ points. This interval alone cannot establish a 2-point gain over another model. Check the paired differences.
+
+      The rule of thumb near $p = 0.5$: with $n$ items the 95 percent interval is about $\pm 1/\sqrt n$. 100 items give $\pm 10$ points, 10,000 give $\pm 1$.
+
+      The normal interval fails near 0 and 1. A model that passes 0 of 30 items need not have a pass rate of exactly 0. The rule of three gives an approximate one-sided 95 percent upper bound of $3/n = 10$ percent. For small counts use a Wilson interval or an exact binomial interval.
+  - title: Pair the comparison
+    text: |
+      To compare models A and B, run both on the same items and look at the differences item by item. The variance of a difference is
+
+      $$\text{Var}(A - B) = \text{Var}(A) + \text{Var}(B) - 2\,\text{Cov}(A, B)$$
+
+      Items differ a lot in difficulty, so model scores often have positive covariance. Pairing then reduces noise. For binary scores only disagreements contribute a nonzero difference.
+
+      Suppose that on a test of 1,000 items, A passes 70 percent and B passes 65 percent. An unpaired view gives an SE of the difference of $\sqrt{0.21/1000 + 0.2275/1000} = 0.021$. Count the disagreements. Only A passes on 100 items and only B passes on 50. The difference is 0.05, and the paired SE is
+
+      $$\frac{1}{\sqrt n}\sqrt{\frac{100 + 50}{1000} - 0.05^2} = 0.012$$
+
+      The interval is 1.7 times narrower. Equivalently, the same certainty needs about 3 times fewer items. Always report paired results when the items are shared. Report the counts of disagreement too, because they show how much evidence there is.
+  - title: Bootstrap what you cannot derive
+    text: |
+      For a median, a ratio of two sums, or a rating from pairwise votes, there is no simple formula. The bootstrap gets the spread from the data: draw $n$ items with replacement, compute the statistic, repeat 1,000 to 10,000 times, and take the 2.5 and 97.5 percentiles.
+
+      The main rule: resample the units that are independent. In a paired comparison, draw items and keep both scores of each item together. Drawing A and B separately throws away the pairing and gives the wide unpaired interval.
+
+      Suppose a benchmark has 50 documents with 20 questions each. Resample whole documents because the questions on each document share its difficulty. With an intra-group correlation $\rho$ and groups of size $m$, the variance of the mean grows by the design effect
+
+      $$\text{DE} = 1 + (m - 1)\rho$$
+
+      With $m = 20$ and $\rho = 0.3$ it is 6.7. The 1,000 questions are worth about 150 independent ones, and the interval is 2.6 times wider than a naive one.
+
+      The bootstrap cannot repair a small sample. With 20 groups a percentile interval can be too narrow. It also cannot see noise that is not in the data, such as the variation between training seeds.
+    code:
+      lang: python
+      text: |
+        import random
+
+        random.seed(1)
+        a_only, b_only, both, neither = 100, 50, 600, 250
+        items = ([(1, 0)] * a_only + [(0, 1)] * b_only
+                 + [(1, 1)] * both + [(0, 0)] * neither)
+        n = len(items)
+        diffs = []
+        for _ in range(4000):
+            draw = random.choices(items, k=n)
+            diffs.append(sum(a - b for a, b in draw) / n)
+        diffs.sort()
+        low, high = diffs[int(0.025 * 4000)], diffs[int(0.975 * 4000)]
+        print(f"difference 0.050, 95 percent interval {low:.3f} to {high:.3f}")
+      output: |
+        difference 0.050, 95 percent interval 0.025 to 0.074
+  - title: Seeds are samples too
+    text: |
+      A score depends on the items and on the run: the seed of training, the order of data, the sampling temperature at evaluation. Variation between seeds is often as large as the effect being claimed. For example, two small fine-tuning runs might differ by 1 to 2 points on a benchmark with only the seed changed. Item noise does not show this, because each run is evaluated on the same items.
+
+      If you train only one run of each variant, you cannot separate the effect from the seed. Start with a pilot, for example 3 independent seeds per setting. Choose the final count from the precision you need. The SE of the mean over $k$ seeds is $\sigma_{\text{seed}}/\sqrt k$.
+
+      If several large runs cost too much, measure the seed spread on smaller runs of the same recipe, and state the claim as conditional on that spread.
+  - title: Many comparisons, false wins
+    text: |
+      At a 5 percent level, each exact test of a true null gives a false rejection with probability 0.05. Twenty independent tests give at least one false rejection with probability $1 - 0.95^{20} = 0.64$. Shared data can make tests dependent, so this calculation need not hold for a sweep.
+
+      The simple fix is Bonferroni: test each at $0.05/m$. For 20 tests the level is 0.0025, which needs about 3.02 standard errors instead of 1.96 for a two-sided normal test. It is strict and safe. When many tests are run and some false wins are acceptable, control the false discovery rate instead.
+
+      The cleaner fix is a holdout. Use one set of items to choose the setting, and a fresh set to measure the winner once. The winner of a sweep is biased upward on the set that chose it, because it won partly by luck. The size of this bias grows with the number of options and the noise.
+
+      Peeking is the same problem in time. If you check a running comparison every day and stop when it is significant, the false win rate is far above 5 percent. Fix the sample size in advance, or use a sequential test that is built for repeated looks.
+
+      Power is the other side. To detect a true gain of 2 points at 50 percent with an unpaired test, 80 percent power and a 5 percent level, you need about $(1.96 + 0.84)^2 \cdot 2 \cdot 0.25 / 0.02^2 = 9{,}800$ items for each model. For a paired design replace $2 \cdot 0.25$ with the variance of the paired differences. It is the disagreement rate minus the squared difference in pass rates. If you cannot afford the items, do not run the comparison: report that the test cannot see effects below some size.
+worked:
+  problem: |
+    Model A passes 412 of 600 items, model B passes 381. On 80 items A passes and B fails, and on 49 items B passes and A fails. The items come from 60 source documents with 10 items each, and the intra-document correlation of the differences is 0.2. Give the difference, its paired SE, the SE after the design effect, and a decision at the 95 percent level.
+  steps:
+    - "The difference is $(412 - 381)/600 = 0.0517$, which is also $(80 - 49)/600$."
+    - "The paired SE is $\\frac{1}{\\sqrt{600}}\\sqrt{129/600 - 0.0517^2} = 0.0408 \\cdot 0.461 = 0.0188$."
+    - "The design effect is $1 + (10 - 1) \\cdot 0.2 = 2.8$, so the SE grows by $\\sqrt{2.8} = 1.67$ to 0.0315."
+    - "The 95 percent interval is $0.0517 \\pm 1.96 \\cdot 0.0315$, from $-0.010$ to $0.113$."
+  answer: The difference is 5.2 points. With independent items its interval would be 1.5 to 8.9 points, a win. With the groups taken into account it is -1.0 to 11.3 points, so the data do not show a winner. Resample documents in a bootstrap to confirm, and add documents rather than items per document, because new documents add more information.
+exercise:
+  prompt: |
+    Your team runs a sweep over 12 learning rates and 3 data mixes with one seed each, and reports the best of the 36 runs as a gain of 1.1 points over the baseline on a benchmark of 2,000 items. Write the three questions you ask, and the cheapest plan that would convince you.
+  hint: Think about selection, seeds and the item noise separately.
+  solution: |
+    First: what is the spread between seeds of one setting? If it is near 1 point, a gain of 1.1 from one seed is inside the noise.
+
+    Second: how was the winner chosen? Picking the best of 36 on the same items inflates its score. With 36 independent normal draws with the same mean and variance the best is expected about 2 standard deviations above its true value.
+
+    Third: what is the paired SE on the items? For 2,000 items near 60 percent with 15 percent disagreement it is about $\sqrt{0.15/2000} = 0.0087$, so near 0.9 points alone.
+
+    One pilot plan: take the winning setting and the baseline, train 3 new seeds of each, and evaluate them on a holdout set that was not used in the sweep. Report the mean difference over seeds with a paired interval on items, and the seed spread. That is 6 runs and one evaluation, much less than the sweep, and it shows whether you need more seeds or items.
+questions:
+  - id: se-pass-rate
+    kind: number
+    prompt: A model passes 80 percent of 400 independent items. What is the standard error of the pass rate?
+    answer: 0.02
+    tolerance: 0.01
+    check: sqrt(0.8 * 0.2 / 400)
+    difficulty: 1
+    why: "The variance of one item is $p(1-p) = 0.16$, so the SE is $\\sqrt{0.16/400} = 0.02$. A 95 percent interval is then about $\\pm 3.9$ points."
+  - id: items-for-one-point
+    kind: number
+    prompt: Near a pass rate of 50 percent, how many independent items give a 95 percent interval of about plus or minus 1 point? Use 2 standard errors.
+    answer: 10000
+    unit: items
+    tolerance: 0.02
+    check: (2 * 0.5 / 0.01) ^ 2
+    difficulty: 2
+    why: "Solve $2\\sqrt{0.25/n} = 0.01$, so $n = 10{,}000$. The SE falls with $1/\\sqrt n$, so twice the precision costs four times the items."
+  - id: paired-se
+    kind: number
+    prompt: "On 2,000 independent shared items, A passes and B fails on 120 items, B passes and A fails on 80. What is the paired SE of the difference in pass rates?"
+    answer: 0.00706
+    tolerance: 0.02
+    check: sqrt(200/2000 - (40/2000)^2) / sqrt(2000)
+    difficulty: 2
+    why: "The difference is 0.02, and 200 differences are nonzero. The SE is about 0.7 points, so the 2-point gain is about 2.8 SE. An unpaired SE ignores covariance. You cannot compute it from the disagreement counts alone."
+  - id: design-effect
+    kind: number
+    prompt: An evaluation has 40 conversations with 25 turns each, and the intra-conversation correlation is 0.1. How many independent items are the 1,000 turns worth?
+    answer: 294
+    unit: items
+    tolerance: 0.02
+    check: 1000 / (1 + 24 * 0.1)
+    difficulty: 2
+    why: "The design effect is $1 + 24 \\cdot 0.1 = 3.4$. The interval is $\\sqrt{3.4} = 1.84$ times wider than one that treats the turns as independent."
+  - id: false-wins
+    kind: number
+    prompt: You test 30 variants with no true effect, each with an independent one-sided test that gives a false win with probability 0.05. What is the chance of at least one false win?
+    answer: 0.7854
+    tolerance: 0.01
+    check: 1 - 0.95 ^ 30
+    difficulty: 1
+    why: "Each test passes cleanly with probability 0.95, and all 30 with $0.95^{30} = 0.21$. Subtract that probability from 1. Adding 30 rates would count some outcomes twice."
+  - id: bootstrap-unit
+    kind: choice
+    prompt: A benchmark has 100 code repositories with 15 tasks each. Repositories are independent. Tasks in each repository share sources of error. You compare two agents with a bootstrap. What do you resample?
+    choices:
+      - Tasks, with replacement, separately for each agent
+      - Tasks, with replacement, keeping both scores of each task together
+      - Repositories, keeping both scores of each task together
+      - Agents, because the variation between agents is what you want to measure
+    answer: 2
+    difficulty: 2
+    why: Tasks in one repository share setup and difficulty, so the repository is the independent unit. Keeping both agents together keeps the pairing. Resampling tasks gives an interval that is too narrow.
+  - id: zero-of-forty
+    kind: choice
+    prompt: A safety test finds 0 failures in 40 independent tries at a fixed rate. Which approximate one-sided 95 percent bound follows from the rule of three?
+    choices:
+      - The rate is below 2.5 percent with 95 percent confidence
+      - The rate is below 7.5 percent with 95 percent confidence
+      - The rate is exactly 0 percent, because no failure was seen at all
+      - The rate cannot be bounded without at least one failure
+    answer: 1
+    difficulty: 2
+    why: "The rule of three gives $3/40 = 7.5$ percent. Zero failures is consistent with a real rate of several percent. The value 2.5 percent is $1/40$ and is too optimistic."
+  - id: one-seed-claim
+    kind: choice
+    prompt: A new data filter gives +0.8 points on a benchmark with 5,000 items in one run. The paired item SE is 0.3 points. Small runs of this recipe show a seed spread of 0.7 points. What do you conclude?
+    choices:
+      - The gain is significant, because it is 2.7 item SEs
+      - The gain is real, because the benchmark is large
+      - The gain is noise, because 0.8 points is too small to matter
+      - Estimate the filter effect across more seeds
+    answer: 3
+    difficulty: 3
+    why: "The item SE covers only the noise of the items. A seed spread of 0.7 points is close to the gain, and one run of each cannot separate them. Three seeds of each give a mean difference with an SE near $0.7 \\sqrt{2/3} = 0.57$, which is still marginal."
+  - id: daily-peek
+    kind: choice
+    prompt: An online comparison runs for 30 days. An analyst checks it every day and stops on the first day with p below 0.05. What is wrong, and what is the fix?
+    choices:
+      - Nothing, because each daily test uses the 5 percent level
+      - The sample is too small, so run it for 60 days
+      - Test once at a fixed end or use a sequential test
+      - The test should be one-sided, which halves the false win rate
+    answer: 2
+    difficulty: 3
+    why: "Each look is another chance for noise to cross the line, so the total false win rate grows with the number of looks. A longer run with daily peeks is worse. A sequential test spends the 5 percent across the looks."
+cards:
+  - id: se-mean
+    kind: cloze
+    front: "The standard error of a mean of $n$ independent samples is {{$\\sigma/\\sqrt n$}}."
+  - id: rule-of-thumb
+    kind: basic
+    front: "What is the 95 percent interval of a pass rate near 50 percent with $n$ items?"
+    back: "About $\\pm 1/\\sqrt n$. 100 items give 10 points, 10,000 give 1."
+  - id: rule-of-three
+    kind: cloze
+    front: "With 0 failures in $n$ tries, the 95 percent upper bound on the rate is about {{$3/n$}}."
+  - id: paired-variance
+    kind: basic
+    front: When does pairing shrink the interval of a difference?
+    back: "$\\text{Var}(A - B) = \\text{Var} A + \\text{Var} B - 2\\text{Cov}(A, B)$. Shared item difficulty can give positive covariance, which reduces variance."
+  - id: design-effect-card
+    kind: cloze
+    front: "Groups of size $m$ with correlation $\\rho$ multiply the variance by {{$1 + (m-1)\\rho$}}."
+  - id: bootstrap-rule
+    kind: basic
+    front: "What is the main rule of the bootstrap?"
+    back: "Resample the independent units, and keep paired scores together."
+  - id: many-tests
+    kind: cloze
+    front: "20 independent tests of null effects with a 5 percent false win rate give at least one false win with probability {{0.64}}."
+  - id: sweep-bias
+    kind: basic
+    front: "Why is the winner of a sweep biased?"
+    back: "It won partly by luck on the items that chose it. Measure it again on a fresh holdout."
+interview:
+  - id: is-it-real
+    level: staff
+    prompt: A team reports that their model beats the baseline by 1.5 points on a benchmark of 1,200 items, and wants to put it in the release notes. How do you decide if the gain is real?
+    strong:
+      - Asks for the paired difference with the counts of disagreement, and computes or requests the paired interval.
+      - Asks whether items come in groups and whether the interval resamples the groups.
+      - Asks about seeds, how the checkpoint was chosen, and whether the items were used for tuning.
+      - Proposes a small plan with numbers, such as more seeds or a holdout, and says what would change the decision.
+    weak:
+      - Accepts the gain because the benchmark is well known.
+      - Uses an unpaired interval and calls the result noise or significant without discussion.
+    followUps:
+      - The gain holds for 3 seeds but not on a holdout set. What happened?
+      - How many items would you need to see a 1-point gain?

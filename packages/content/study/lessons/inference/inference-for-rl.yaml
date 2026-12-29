@@ -1,0 +1,240 @@
+id: inference-for-rl
+track: inference
+title: Inference for reinforcement learning
+minutes: 19
+depth: frontier
+summary: Run rollout engines beside a trainer, move new weights in seconds and keep log-probabilities that the trainer can trust.
+requires: [sampling-and-constrained-decoding, continuous-batching]
+outcomes:
+  - Size a rollout fleet and explain why the longest answer sets the pace.
+  - Compute the time of a weight update and choose its path.
+  - Find and measure a mismatch between the sampler and the trainer.
+sections:
+  - title: A different customer
+    text: |
+      Reinforcement learning for language models needs samples from the current model. A step looks like this: sample answers to a set of tasks, score them, update the weights, give the new weights to the sampler. In many runs sampling takes more GPU time than the update, often more than half of the total for long reasoning. Measure the share in your run.
+
+      The rollout engine is an inference server with another customer. Nobody reads the stream, so TTFT and TPOT have no target. Throughput counts: fill the memory with sequences and accept a TPOT of 50 ms or more. Prompts repeat, because each task is sampled 8 or 64 times, so prefix sharing is nearly perfect.
+
+      The weights change every few minutes, and the trainer needs the probability of each sampled token. The result must be statistically correct because a small numerical error that a chat user would never notice can stop learning.
+  - title: The longest answer sets the pace
+    text: |
+      In a synchronous loop, the trainer waits for all answers of the step. Count decode steps after the first token and ignore prefill in the timing examples. Say answers need 8,000 steps on average and the longest needs 64,000, with a TPOT of 20 ms. The mean answer takes 160 s and the longest 1,280 s. If finished slots stay empty, the fleet makes useful tokens for 12.5 percent of the time.
+
+      Four remedies:
+
+      - Give each engine more tasks than slots, so that new work fills the free ones. The tail still remains at the end of the step.
+      - Limit the length, and score a cut answer as a failure. The model then learns to be short. This can be good or bad.
+      - Overlap the steps. Start the tasks of step $n+1$ while the last answers of step $n$ run. These answers come from older weights.
+      - Go fully asynchronous. Engines sample all the time, and the trainer takes what is finished.
+
+      Overlap creates staleness, the number of updates between the weights that sampled and the weights that train. Teams limit it to a few versions, for example 4, and drop or correct older samples. A small limit costs GPU time and a large one costs learning. Also watch the bias: short answers finish first, so an asynchronous trainer sees too many of them at the start. Track the length distribution of what you train on against what you started.
+  - title: Move the weights in seconds
+    text: |
+      A model with 671B parameters has 671 GB in FP8. Compare the paths to one replica of 8 GPUs:
+
+      | Path | Rate | Time |
+      |---|---|---|
+      | Checkpoint to a shared file system and back | 2 GB/s | 336 s each way |
+      | GPU to GPU over eight 400 Gbit/s cards | 400 GB/s at best | 1.7 s |
+      | The same at 30 percent efficiency | 120 GB/s | 5.6 s |
+      | Adapter only, 1 GB | 120 GB/s | 0.01 s |
+
+      With an update every 300 s, the first path is impossible and the direct path costs 2 percent.
+
+      The trainer splits bf16 weights for training, but the sampler needs FP8, fused matrices and a different split. Compute the plan once: which slice of which tensor goes from which rank to which rank. Convert on the trainer side, so that fewer bytes travel. With many replicas, send to a few and let them pass the pieces on.
+
+      The order on the engine: stop admission, finish or pause the running sequences, swap the weights, clear the prefix cache, set the version number, continue. Check the prefix cache first. Its blocks belong to the old weights, and an engine that keeps them samples from a mix of two models. For a paused answer, rebuild its entire active cache under the new weights before resuming. Record the sampling version per token or finish the answer on the old version.
+  - title: The probabilities must match
+    text: |
+      Policy-gradient methods compare the new probability of a token with the one at sampling time. The ratio is $e^{\ln p_{new} - \ln p_{old}}$. If the trainer computes $p_{old}$ itself, with the same weights, it should get the value of the sampler. It does not, for these reasons:
+
+      - Other kernels, another split and another batch change the order of sums. The usual error per token is small.
+      - The sampler runs FP8 weights or an 8-bit cache, and the trainer runs bf16. This can add systematic error.
+      - The sampler used temperature, top-p or a mask, and the trainer uses the plain softmax. This is a wrong formula and no rounding.
+      - The text was decoded and tokenized again. The tokens can differ from the sampled ones. Always pass token IDs.
+      - A mixture model chooses other experts after a tiny change of the scores.
+
+      Small errors add up. Take independent errors of 0.02 nats per token. The sum over $T$ tokens has a spread of $0.02\sqrt{T}$: 0.2 nats for 100 tokens and 2.0 for 10,000. An error of one standard deviation can change a full-answer ratio by a factor of $e^{2} = 7.4$. A positive error of 0.02 gives a token ratio of 1.02. This is one reason why practical losses work per token and clip.
+    code:
+      lang: python
+      text: |
+        from math import exp, sqrt
+
+        noise = 0.02   # spread of the error per token, in nats
+        for tokens in (1, 100, 1_000, 10_000):
+            spread = noise * sqrt(tokens)
+            print(tokens, round(spread, 2), round(exp(spread), 2))
+
+        def sync_share(gigabytes, rate, period):
+            return gigabytes / rate / period
+
+        for rate in (2, 120):
+            print(rate, "GB/s", round(100 * sync_share(671, rate, 300), 1), "%")
+      output: |
+        1 0.02 1.02
+        100 0.2 1.22
+        1000 0.63 1.88
+        10000 2.0 7.39
+        2 GB/s 111.8 %
+        120 GB/s 1.9 %
+  - title: Test the mismatch, then decide
+    text: |
+      Before the first update, run a zero-step test. Load equal weights on both sides, sample 1,000 answers, compute the log-probabilities on the trainer and compare per token. Look at the mean difference, the spread and the largest values. A mean outside the sampling uncertainty can indicate a mismatch: temperature, a mask, precision or a shift by one token. A zero mean can hide errors of opposite sign. Check each task and position. A few huge values often come from special tokens or from a second tokenization.
+
+      Repeat the test after every update of the engine, and log the difference in each training step. Compare the same weight version. After a jump, check for missing tensors and old cache entries.
+
+      Then choose how to treat the rest. You can recompute $p_{old}$ on the trainer. This makes the ratio consistent, but the samples still come from the sampler, so the gradient keeps a bias. You can use the stored values of the sampler, which describe the real sampling policy, and correct with limited weights. Or you can pay for equal kernels on both sides, so that the numbers agree to the last bit. That costs speed and engineering.
+
+      Evidence on how much mismatch a run survives is mixed. It depends on the method, the length of the answers and the precision. Set an alarm by experience, for example a mean absolute difference that doubles against the baseline of your own run, and do not trust one universal threshold.
+worked:
+  problem: |
+    A step needs 512 answers with a mean of 6,000 decode steps. The longest needs 30,000. Ignore prefill. A rollout replica runs 64 sequences at a TPOT of 16 ms. Weights of 200 GB arrive at 100 GB/s, plus 3 s to drain and clear. The trainer needs 60 s per step and the trainer and the samplers take turns. How many replicas keep sampling near 200 s? Does the longest answer allow it?
+  steps:
+    - "Tokens per step: $512 \\times 6{,}000 = 3.07$ million."
+    - "Rate of a full replica: $64 / 0.016 = 4{,}000$ tokens/s."
+    - "Replicas for 200 s: $3{,}072{,}000 / (4{,}000 \\times 200) = 3.84$, so 4 replicas and 192 s if all slots stay full."
+    - "The longest answer takes $30{,}000 \\times 0.016 = 480$ s. A synchronous step cannot end before that."
+    - "Weight update: $200 / 100 + 3 = 5$ s."
+    - "Minimum synchronous step: $480 + 60 + 5 = 545$ s. The replicas do useful work for at most $192 / 545 = 35$ percent."
+  answer: Four replicas have enough throughput for 192 s, but the longest answer sets a lower bound of 545 s. More replicas cannot beat it. Overlap the steps or limit the length. The weight update of 5 s is not the problem.
+exercise:
+  prompt: |
+    An RL run learns well for 200 steps. Then the engine team turns on an 8-bit KV cache and prefix caching to save GPUs. Sampling gets 40 percent faster. The reward stops rising and falls after 50 more steps. The logged difference between sampler and trainer log-probabilities went from a mean of 0.000 to -0.004 nats per token, with jumps right after each weight update. What do you do, in order?
+  hint: Two changes went in together. Which one fits the jumps, and which one fits the constant mean?
+  solution: |
+    First stop the loss of GPU time: go back to the last good checkpoint and the old engine settings. Two changes in one step were the process error.
+
+    The jumps after each update fit the prefix cache. Blocks of the old weights are still used. Check that the engine clears the cache, or puts the weight version in the block key. Test: sample a prompt, change the weights, sample again, and compare with an engine that was started fresh.
+
+    The constant mean of -0.004 fits the 8-bit cache. It is systematic: over 5,000 tokens it adds up to -20 nats for an answer. Run the zero-step test with only the 8-bit cache on.
+
+    Then turn on prefix caching alone, with the fix. It gives a large part of the speed, because each task is sampled many times, and it is exact apart from rounding.
+
+    Try the 8-bit cache in a short side run with a comparison of the reward curve. Check the sampling probabilities in the loss. Run enough paired seeds to exclude a reward drop larger than the agreed limit.
+questions:
+  - id: longest-answer
+    kind: number
+    prompt: A synchronous step has one answer that needs 40,000 decode steps at a TPOT of 25 ms. What is the shortest sampling time of the step in seconds, ignoring prefill and other delays?
+    answer: 1000
+    unit: s
+    tolerance: 0.01
+    check: 40000 * 0.025
+    difficulty: 1
+    why: One sequence makes one token per step. More replicas raise the total rate and leave this time as it is.
+  - id: sync-overhead
+    kind: number
+    prompt: Weights of 400 GB go to each replica at 80 GB/s. Draining and clearing take 5 s. Updates come every 250 s. What percent of the time is lost for sampling?
+    answer: 4
+    unit: percent
+    tolerance: 0.01
+    check: (400 / 80 + 5) / 250 * 100
+    difficulty: 2
+    why: The copy takes 5 s and the rest 5 s, so 10 of 250 s. At 2 GB/s the copy alone would take 200 s.
+  - id: ratio-noise
+    kind: number
+    prompt: The log-probability of each token has an independent error with a spread of 0.01 nats. What is the spread of the summed error over an answer of 2,500 tokens, in nats?
+    answer: 0.5
+    unit: nats
+    tolerance: 0.01
+    check: 0.01 * sqrt(2500)
+    difficulty: 2
+    why: Independent errors add as the root of the count, so $0.01 \times 50 = 0.5$. An error with a constant sign would add to 25 nats, which is why a mean that is not zero is worse than noise.
+  - id: stale-cache
+    kind: choice
+    prompt: After each weight update, the first answers have a large mismatch between sampler and trainer. It fades after some minutes. What is the most likely cause?
+    choices:
+      - The learning rate is too high, so each update changes the model too much
+      - The engine still uses prefix blocks that the old weights produced
+      - The trainer uses bf16 and the sampler uses FP8
+      - The first answers after an update are shorter than the rest
+    answer: 1
+    difficulty: 2
+    why: Compare a repeated prompt with a cold run. Eviction of stale blocks would explain the recovery. A fixed precision gap alone does not explain why the error fades after each update. The size of an update does not matter, when both sides should hold the same new weights.
+  - id: retokenize
+    kind: choice
+    prompt: A pipeline stores the answers as text and tokenizes them again for training. 0.3 percent of the tokens show a huge difference in log-probability. What do you change?
+    choices:
+      - Clip the ratio of these tokens to 1.2
+      - Drop all answers that contain such a token
+      - Lower the sampling temperature, so that rare tokens vanish
+      - Store the sampled token IDs and train on them
+    answer: 3
+    difficulty: 1
+    why: The same text can have several tokenizations, and the model did not always sample the standard one. Clipping hides the fault for these tokens, and the tokens after them have a wrong context too.
+  - id: zero-step
+    kind: choice
+    prompt: "In a zero-step test with equal weights, the mean difference per token is 0.11 nats, and it is larger for tokens with a low probability. The sampler uses temperature 0.8. What do you suspect?"
+    choices:
+      - One side computes the log-probability without the temperature
+      - Rounding noise from another batch size
+      - Some experts of the mixture model are routed in another way on one side
+      - The weights arrived with some layers missing
+    answer: 0
+    difficulty: 2
+    why: Temperature changes low probabilities more than high ones, and it gives a mean that is not zero. Rounding noise has a mean near zero. Check temperature first by comparing both sides at 1. Missing layers need a separate weight check.
+  - id: async-bias
+    kind: choice
+    prompt: You move to asynchronous sampling with a staleness limit of 2 versions. Older answers are dropped. GPU use rises from 35 to 85 percent. Over 300 steps the mean length of the training answers falls by half, while the length distribution before the filter stays fixed. What is happening?
+    choices:
+      - The model learned to answer in a shorter way, because short answers score better
+      - The engine runs out of cache and cuts long answers
+      - Long answers take more than 2 versions, so the limit removes them and biases the sample
+      - Higher GPU use lowers TPOT, so more tokens fit in each step
+    answer: 2
+    difficulty: 3
+    why: The unfiltered answers have the old length distribution, so the policy has not become shorter. The filter acts on time, and time follows length. Raise the limit for long answers with a correction, or make versions rarer. Dropping them can underrepresent difficult tasks.
+  - id: rollout-settings
+    kind: choice
+    prompt: The rollout fleet copies the settings of the chat service, with 32 sequences per server, TPOT of 8 ms and a token budget of 512. Memory for 300 sequences exists. One server must produce 20,000 answers of 4,000 decode tokens each. At batch 128, TPOT is 16 ms. What do you change first?
+    choices:
+      - Lower the batch, so that the longest answer finishes sooner
+      - Raise the batch and the token budget, and let TPOT rise
+      - Add a speculative draft model at once
+      - Use a stricter limit on the gap between tokens
+    answer: 1
+    difficulty: 3
+    why: The fleet has far more answers than slots, so total throughput sets the time, and the tested larger batch doubles the rate from 4,000 to 8,000 tokens/s. For 80 million tokens, full batches take 20,000 s at batch 32 or 10,000 s at batch 128. The extra 32 s for one answer is small here. A draft can help later, but it gains little at a full, compute-heavy batch.
+cards:
+  - id: rollout-goal
+    kind: basic
+    front: "Which rate matters for a rollout engine?"
+    back: "Useful samples per second at acceptable staleness. Check whether long answers delay the next update."
+  - id: step-floor
+    kind: cloze
+    front: "Ignoring prefill, a synchronous sampling step takes at least {{longest decode step count × TPOT}}, with any number of GPUs."
+  - id: staleness
+    kind: basic
+    front: "What is staleness in asynchronous RL?"
+    back: "The number of weight updates between the version that sampled an answer and the version that trains on it."
+  - id: swap-order
+    kind: basic
+    front: "What must an engine do when new weights arrive?"
+    back: "Stop admission, finish or pause sequences, swap the weights, clear the prefix cache, set the version and rebuild KV for paused sequences before resuming."
+  - id: noise-sum
+    kind: cloze
+    front: "Independent log-probability errors of $\\sigma$ per token give a spread of {{$\\sigma\\sqrt T$}} over $T$ tokens. A constant bias gives {{bias × $T$}}."
+  - id: token-ids
+    kind: basic
+    front: "Why pass token IDs and not text from the sampler to the trainer?"
+    back: "The same text can be tokenized in another way, so the trainer would score tokens that were never sampled."
+  - id: zero-step-test
+    kind: basic
+    front: "What is the zero-step test?"
+    back: "Equal weights on both sides, sample, recompute the log-probabilities and compare. Check both bias and spread against repeat runs."
+interview:
+  - id: rl-throughput
+    level: staff
+    prompt: Your RL run uses 512 GPUs, and they are busy with useful work for only 30 percent of the time. How do you raise this without harm to the learning?
+    strong:
+      - Asks for a timeline of a step with sampling, tail, reward, update and weight transfer.
+      - Checks long answers and slow environments against the timeline.
+      - Compares overlap, length limits and asynchronous sampling, with the staleness and bias of each.
+      - Protects correctness with a log-probability check and version numbers.
+      - Rebalances GPUs between sampler and trainer after the tail is fixed.
+    weak:
+      - Adds rollout GPUs first.
+      - Ignores the effect of old samples on the learning.
+    followUps:
+      - You now see a mismatch of 0.01 nats per token with a constant sign. Is it safe?
+      - When would you let the trainer and the sampler share the same GPUs?

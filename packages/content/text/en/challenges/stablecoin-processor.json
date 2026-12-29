@@ -1,0 +1,69 @@
+{
+  "title": "Stablecoin processor",
+  "brief": "Take stablecoin deposits from two chains: index blocks within a provider quota, credit only after finality, send payouts in nonce order, and ride out a provider outage.",
+  "focus": "Finality in payments",
+  "burnIn": "A provider fails for 30 s while deposits rise x1.3 and chain B blocks x1.25. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Follow the chain",
+      "brief": "Your tracker sees 5 new blocks/s, and 2,600 blocks are still unread. Each block needs one provider call of 250 ms and 20 ms of decoding. The provider allows 30 calls/s. Index every block by 1:58 and lose none. Budget: 40 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the completion time. Does the provider quota or the number of workers limit you?",
+        "One worker takes 270 ms per block, 3.7 blocks/s. Workers on separate blocks add up, to the quota of 30 calls/s and no further.",
+        "Put a durable queue of block numbers in front of the indexer, with 8 consumers."
+      ],
+      "explanation": "One reader takes 270 ms per block, about 3.7 blocks/s. The backlog and the live blocks need 31 blocks/s. A queue gives each block to a free consumer. 8 consumers reach 29.6 blocks/s, just under the quota of 30 calls/s. More consumers gain nothing. With 7 consumers the work ends at 121 s, too late.",
+      "concept_card": "An indexer is limited by round trips and by the provider quota. One consumer indexes 3.7 blocks/s. 8 consumers index 29.6 blocks/s, close to the quota of 30 calls/s, and more consumers gain nothing. A durable queue of block numbers keeps every block until its events are stored.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Credit when final",
+      "brief": "Deposits arrive at 800/s for 150 s. Credit each one only when its block is 12 blocks deep, 144 s later. The ledger stops for 8 s at 2:50. Lose no deposit, credit none early, and finish within 345 s. Budget: 80 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the limits. A credit before its due time breaks the rule.",
+        "A queue can hold a message until it is due. It must also keep trying while the ledger is down: 5 tries last 1.5 s.",
+        "Put a delayed, durable queue before the credit worker. Allow 30 tries, or turn dead letters on."
+      ],
+      "explanation": "A reorganization can replace the newest blocks, and a deposit in a replaced block may vanish. After 12 blocks that is unlikely, so each credit waits 144 s. A normal queue delivers at once and breaks the rule. A delayed queue holds 115,200 deposits at the peak. When the ledger stops for 8 s, 5 tries last 1.5 s and 4,000 credits are lost. 30 tries, or dead letters, keep them.",
+      "concept_card": "Finality is a wait. After 12 blocks of 12 s, a credit is safe from a short reorganization, so it waits 144 s. At 800 deposits/s, 115,200 deposits sit in a delayed queue. A normal queue credits at once and breaks the rule. When the ledger fails for 8 s, 5 tries lose 4,000 credits and 30 tries lose none.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Payout order",
+      "brief": "The exchange sends 600 payouts/s from 64 hot addresses. 8 signers take 6 ms each. Payouts of one address must reach the chain in nonce order. The signers stop for 4 s at 0:30. Keep the lag below 5 s, lose none, and keep the order. Budget: 120 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the payout lag. How many signers work at the same time?",
+        "A log gives one reader to each partition, and a key sends all payouts of one address to the same partition.",
+        "Put a log with 8 partitions, keyed by address, in front of the 8 signers."
+      ],
+      "explanation": "A log with 1 partition has one owner, so one signer works: 166 payouts/s and a lag of 254 s. With 8 keyed partitions, each address goes to one signer, which keeps its nonces in order, and the 8 signers share the load: the lag stays at 4 s after the stop. An unkeyed log lets 2 signers take the same address, and 11,000 payouts arrive out of order.",
+      "concept_card": "A nonce is the order of the transactions of one address. A log keyed by address keeps it: one partition, one owner. With 1 partition, 7 of 8 signers are idle and the lag reaches 254 s. With 8 keyed partitions the lag is 4 s. An unkeyed log puts 11,000 payouts out of order.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Two chains",
+      "brief": "A second chain brings 20 blocks/s of live tail and 300 deposits/s that wait 50 s. Two providers serve it, 30 calls/s each. At 1:00 the first one fails for 20 s. Keep chain B errors below 1 percent and p99 below 1.5 s. Earlier targets stay. Budget: 160 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the errors on chain B when its first provider stops.",
+        "Two direct links send half of the calls to a dead provider. A balancer with a health check moves them. A 5 s check leaves errors for 15 s.",
+        "Put a balancer before both providers, with a 0.2 s check and 2 failures. Send chain B deposits to the same queue."
+      ],
+      "explanation": "Two direct links give each provider half of the calls, so 10 percent of the calls fail during the outage. A balancer stops sending to a provider when its checks fail: 0.4 s with 0.2 s checks, 15 s with the default 5 s checks. The other provider carries 20 calls/s, within its quota of 30. Deposits from chain B wait 50 s in the same delayed queue as the 144 s of chain A.",
+      "concept_card": "Each chain has its own wait: 144 s on chain A, 50 s on chain B, and one delayed queue holds both. A provider is a single point of failure. Two providers behind a balancer with 0.2 s checks cut chain B errors from 10 percent to 0.2 percent. The one that stays must carry the whole load: 20 calls/s of its 30.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

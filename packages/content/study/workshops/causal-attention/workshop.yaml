@@ -1,0 +1,48 @@
+id: causal-attention
+title: Scaled dot-product attention with a causal mask
+minutes: 40
+level: interview
+summary: Write attention with several heads, a causal mask and padding, and prove that no token sees the future.
+needs: [numpy]
+brief: |
+  Use NumPy to implement a causal mask, attention and multi-head self-attention. Keep track of the batch axes as you work.
+
+  To compute $\text{softmax}(QK^T/\sqrt{d})\,V$, check both the shapes and the mask. A reshape can mix up heads and tokens even when the output shape is correct. The model can still train, but it learns less. The checks compare your result with loops over each batch, head and token. They also change future tokens and check that earlier outputs stay the same.
+
+  In all masks True means "may look". Weights multiply from the right, so the queries are `x @ wq`. In an interview, name the axes as you work (batch, heads, length, size).
+tasks:
+  - title: The mask
+    ask: Write `causal_mask(queries, keys)`. The queries are the last positions of the keys. So the function works for a full pass and also for new tokens behind a cache.
+  - title: Attention
+    ask: Write `attention` for any number of batch axes. Each row of the weights adds up to 1, and hidden keys get exactly 0. A query that may look at nothing gets an output of 0 and never NaN. If the input is float32, the output is float32.
+  - title: Several heads
+    ask: Write `multi_head`. Split the width into heads, run attention once for all of them, join the heads and multiply by `wo`. Combine the causal mask with the padding mask `real`.
+hints:
+  - Write the shape of each array as a comment next to its line before you run anything.
+  - The mask acts on the scores, before the softmax. For the heads, one axis of the width becomes two, and then two axes change places.
+  - Set the hidden scores to minus infinity. Reshape to (batch, length, heads, size), and then transpose to (batch, heads, length, size). A direct reshape to the last shape mixes tokens and heads.
+  - A padding mask with the shape (batch, length) is about the keys, so it becomes (batch, 1, 1, length). For a row with no visible key, the sum of the powers is 0, so divide by 1 there.
+notes: |
+  If the parts of a query and a key are independent with a variance of 1, their product over $d$ channels has a variance of $d$. For $d = 64$ the scores have a spread of 8, the softmax puts nearly all weight on one key, and its gradient is close to 0. The division by $\sqrt{d}$ brings the spread back to 1. The $d$ here is the size of one head, not the width of the model.
+
+  The mask belongs in front of the softmax. If you set weights to 0 after it, the hidden keys have already taken their share, and the row adds up to less than 1. The size of the missing part also tells the model something about the future.
+
+  The cost is $O(T^2 d)$ time. The weights need $h T^2$ numbers for each layer: with 32 heads, 8,192 tokens and 2 bytes that is 4.3 GB for one sequence. Fast kernels therefore compute the scores in tiles, use them and throw them away.
+
+  What the checks catch:
+  - A reshape without the transpose. The shape is right and the content is mixed.
+  - A large negative number such as $-10^9$ in place of minus infinity. It works until a row has no visible key. Then the softmax gives equal weights to hidden keys.
+  - A padding mask on the queries in place of the keys.
+  - `np.sqrt(d)`, which is a float64 number and turns float32 arrays into float64. In a real model such a slip doubles the memory.
+
+  Causal attention needs no mask for padding on the right, because a real token never looks to its right. Generation in batches uses padding on the left, so that all last tokens stand in the same column, and there the mask is needed. The positions must start at the first real token too.
+
+  Follow-up questions for practice
+  - How do you test a mask? Change one token and check that earlier outputs stay the same. This can reveal a leak even if you cannot inspect the kernel.
+  - Give fewer heads to keys and values. Repeat each of them for a group of queries. The cache shrinks by the same factor.
+  - Several documents share a row. The mask becomes a block of triangles, and most kernels take the start of each document in place of a full mask.
+extend:
+  - Add groups of queries that share keys and values, and test that one group for each head equals your version.
+  - Add rotary positions, and test that a shift of all positions by 100 changes nothing.
+  - Compute attention in blocks of 256 queries, and compare the peak memory for 8,192 tokens.
+lessons: [attention-math, attention-masks, multi-head-variants, einsum-and-shapes, ml-coding-round]

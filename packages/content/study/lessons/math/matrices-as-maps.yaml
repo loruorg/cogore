@@ -1,0 +1,216 @@
+id: matrices-as-maps
+track: math
+title: Matrices as maps
+minutes: 17
+depth: foundation
+summary: Read a matrix product as one map after another, count its rank and FLOPs, and pick the cheapest order.
+requires: [vectors-and-similarity]
+outcomes:
+  - Predict the shape, a rank bound and the FLOP cost of any chain of matrix products.
+  - Pick the order of multiplication that costs least.
+  - Spot a broadcast that turns a small vector into a large wrong matrix.
+sections:
+  - title: A matrix moves vectors
+    text: |
+      A matrix $W$ with $m$ rows and $n$ columns takes a vector with $n$ entries and returns one with $m$ entries. There are two ways to see the product $y = Wx$, and you need both.
+
+      By rows: $y_i$ is the dot product of row $i$ with $x$. Each row is a pattern, and each output says how well the input matches it.
+
+      By columns: $y = x_1 w_1 + x_2 w_2 + \dots$ is a weighted sum of the columns. Column $j$ is the place where the $j$-th unit vector lands. So the columns tell you every output the matrix can produce.
+
+      Take $W = \begin{pmatrix} 2 & 1 \\ 0 & 3 \end{pmatrix}$ and $x = (1, 2)$. By rows: $2 + 2 = 4$ and $0 + 6 = 6$. By columns: $1 \cdot (2,0) + 2 \cdot (1,3) = (4, 6)$.
+
+      In a transformer the row view explains the last layer: each row of the output matrix belongs to one token, and the score of a token is a dot product with the hidden state. The column view explains a layer that writes to the hidden state: its output always lies in the span of its columns.
+  - title: The product is one map after another
+    text: |
+      $AB$ means: apply $B$ first, then $A$. Shapes must meet in the middle: $(m \times k)(k \times n)$ gives $m \times n$. The order matters, because $AB$ and $BA$ can be different maps. In exact arithmetic the grouping does not change the result, because $(AB)C = A(BC)$. It changes the cost.
+
+      One entry of an $m \times n$ result is a dot product of length $k$. The product costs about
+
+      $$2\,m\,k\,n \text{ FLOPs}$$
+
+      Apply two square matrices with $n = 4096$ to one vector. If you multiply the matrices first, the cost including the final vector product is $2n^3 + 2n^2 \approx 1.4 \times 10^{11}$ FLOPs. If you apply them to the vector one at a time, you pay $4n^2 = 6.7 \times 10^{7}$. The same answer costs 2,000 times less.
+
+      The transpose reverses the order: $(AB)^\top = B^\top A^\top$. You need this rule for every backward pass, because gradients pass through the transposed matrices in the opposite order.
+  - title: Rank counts the directions that survive
+    text: |
+      The rank of a matrix is the number of independent directions in its output. A $4096 \times 4096$ matrix can have rank 4,096. If you build it as $BA$ with $A$ of shape $16 \times 4096$ and $B$ of shape $4096 \times 16$, everything passes through 16 numbers, so its rank is at most 16. In general
+
+      $$\text{rank}(AB) \le \min(\text{rank } A, \text{rank } B)$$
+
+      Later layers cannot recover a direction that a projection removed. If a layer squeezes 4,096 entries to 1,024 with no nonlinearity and no bypass, then a chain of linear maps after it has rank at most 1,024. A nonlinearity can expand the span but cannot distinguish inputs the projection made identical.
+
+      The pair $BA$ stores $2 \cdot 16 \cdot 4096 = 131{,}072$ numbers in place of 16.8 million, which is 0.8 percent. Low-rank adapters use this factorization. At run time you can merge $W + BA$ into one matrix with no extra matrix product per token after the merge, or keep them apart and pay 0.8 percent more FLOPs in that layer. Merge when you serve one adapter. Keep them apart when one batch mixes requests for many adapters, because a merged matrix serves only one of them.
+  - title: Batches turn vectors into matrices
+    text: |
+      Real code applies one weight matrix to many tokens at once. With tokens as rows, $X$ has shape $T \times n$ and the layer is $Y = X W^\top$. The FLOPs are $2Tmn$: each weight is used once for each token, with one multiplication and one addition. Ignoring attention scores and other work, a dense forward pass costs about 2 FLOPs for each parameter and token. A model with 70 billion parameters needs about 140 GFLOPs for each token.
+
+      Batch size changes how often you read each weight from memory while the FLOPs per token stay the same. With one token, each weight is read and used once. At 8 bits per weight, 70 GB must move for each token. A GPU with 3.35 TB/s of memory bandwidth then makes at most 48 tokens per second, and uses $48 \cdot 140 = 6.7$ TFLOPs per second out of about 1,000 available. With 100 tokens in the batch, one pass over the weights serves all of them.
+
+      Batching raises the number of FLOPs per byte. A matrix product can still be limited by bandwidth. At batch 100 the weight traffic alone gives $100 \times 140/70 = 200$ FLOP per byte. A 1,000 TFLOP/s GPU at 3.35 TB/s needs about 299 FLOP per byte to reach peak.
+  - title: Broadcasting hides shape bugs
+    text: |
+      A batched product treats the last two axes as the matrix and repeats over the others: $(B, T, d) \times (d, k)$ gives $(B, T, k)$. Libraries also stretch axes of size 1, and they add missing axes on the left. This can give a valid shape for the wrong calculation.
+
+      Predictions have shape $(n, 1)$ and targets have shape $(n)$. The difference has shape $(n, n)$: every prediction against every target. No error appears. The mean of the squares is a finite number, it even falls during training, and the model learns to predict the average of all targets.
+
+      Two habits prevent it. Name the shape of each tensor in a comment or an assertion where it enters a function. Test with sizes that are all different, such as $B = 2$, $T = 3$, $d = 5$, because a wrong transpose of a square matrix is silent and a wrong transpose of a $3 \times 5$ matrix is an error.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        target = np.array([1.0, 2.0, 3.0, 4.0])
+        prediction = target.reshape(4, 1)
+        wrong = prediction - target
+        right = prediction[:, 0] - target
+        print(wrong.shape, (wrong ** 2).mean())
+        print(right.shape, (right ** 2).mean())
+      output: |
+        (4, 4) 2.5
+        (4,) 0.0
+worked:
+  problem: |
+    A frozen layer has a weight matrix of $4096 \times 4096$. You add an adapter $BA$ with rank 32. A batch holds 2,048 tokens. Count the FLOPs of the base layer, of the adapter in the good order and in the bad order, and decide whether to merge.
+  steps:
+    - "Base layer: $2 \\cdot 2048 \\cdot 4096 \\cdot 4096 = 6.87 \\times 10^{10}$ FLOPs."
+    - "Adapter in the good order, first $A$ on the tokens and then $B$: $2 \\cdot 2048 \\cdot 4096 \\cdot 32 = 5.37 \\times 10^{8}$ for each step, so $1.07 \\times 10^{9}$ in total. That is 1.6 percent of the base."
+    - "Bad order, first the product $BA$: $2 \\cdot 4096 \\cdot 32 \\cdot 4096 = 1.07 \\times 10^{9}$ to build it. Then the full matrix is applied to the tokens for another $6.87 \\times 10^{10}$. The total is 65 times the good order."
+    - "Merging costs the $1.07 \\times 10^{9}$ FLOPs of the product once, plus 16.8 million additions. Counting matrix products plus the merge addition, it breaks even at 2,080 tokens. This ignores the per-token addition of the separate outputs."
+    - "Memory: the adapter has $2 \\cdot 32 \\cdot 4096 = 262{,}144$ parameters. A merged copy has 16.8 million, 64 times more for each adapter."
+  answer: Keep the adapter apart when many adapters share a server, because 1.6 percent more FLOPs is cheaper than 64 times more memory for each one. Merge when one adapter serves all the traffic. For this batch, avoid forming $BA$ inside the forward pass.
+exercise:
+  prompt: |
+    A colleague replaces a square linear map with a projection from 1,024 to 256 and back to 1,024 between two layers, to save parameters. There is no nonlinearity and no residual path. Training loss gets stuck at a higher value. Explain it with rank, propose one change that keeps the saving, and name the test that tests your explanation before you retrain.
+  hint: How many independent directions can the second layer see, whatever its size is?
+  solution: |
+    The composed map through the projection has rank at most 256. The second layer receives vectors from a space of at most 256 dimensions. The map removes at least 768 independent input directions. The data may not use them all. A larger layer after it cannot bring them back.
+
+    A change that keeps the saving: add a residual path around the projection. The identity has full rank, and the low-rank part becomes a correction to it.
+
+    The test: collect the 1,024-entry activations before the projection for about 20,000 tokens. Compute their covariance and its eigenvalues, and find the share of variance outside the top 256 directions. A loss of 30 percent of variance warrants a closer check. Even a loss of 1 percent can affect predictions. The test needs one forward pass and an eigenvalue problem of size 1,024, which takes seconds.
+
+    Variance is only a proxy, because a direction with little variance can matter for the loss. The stronger test replaces the activations with their projection on the top 256 directions in the old model and measures how much the loss rises.
+questions:
+  - id: product-shape
+    kind: choice
+    prompt: "$A$ has shape $32 \\times 512$, $B$ has shape $64 \\times 512$. Which product gives a $32 \\times 64$ matrix?"
+    choices: ["$AB$", "$A^\\top B$", "$AB^\\top$", "$BA^\\top$"]
+    answer: 2
+    difficulty: 1
+    why: "$(32 \\times 512)(512 \\times 64)$ gives $32 \\times 64$. $BA^\\top$ holds the same numbers, but its shape is $64 \\times 32$."
+  - id: chain-cost
+    kind: number
+    prompt: "$A$ is $1000 \\times 20$, $B$ is $20 \\times 1000$ and $x$ is a vector with 1,000 entries. How many FLOPs does $A(Bx)$ cost, with 2 FLOPs for each multiply and add pair?"
+    answer: 80000
+    unit: FLOPs
+    tolerance: 0.01
+    check: 2 * 20 * 1000 + 2 * 1000 * 20
+    difficulty: 2
+    why: "$Bx$ costs $2 \\cdot 20 \\cdot 1000$ and the product with $A$ costs the same. $(AB)x$ costs $4 \\times 10^7$ for $AB$ plus $2 \\times 10^6$ to apply it, over 500 times more for the same result."
+  - id: rank-limit
+    kind: number
+    figure:
+      kind: blocks
+      max: 2048
+      step: 8
+    prompt: "A full-rank 2,048 by 2,048 map feeds a 2,048 by 64 projection and then a 64 by 2,048 projection. With row inputs and no other operations, what is the largest possible rank?"
+    answer: 64
+    tolerance: 0
+    check: min(2048, 64, 2048)
+    difficulty: 1
+    why: The rank of a product is at most the smallest rank in the chain. The last matrix has 2,048 outputs, but they depend on only 64 numbers.
+  - id: flops-per-token
+    kind: number
+    prompt: A dense model has 32 billion parameters. Use the rule of 2 FLOPs for each parameter and token. How many TFLOPs does a prompt of 6,000 tokens need?
+    answer: 384
+    unit: TFLOPs
+    tolerance: 0.02
+    check: 2 * 32e9 * 6000 / 1e12
+    difficulty: 2
+    why: "$2 \\cdot 32 \\times 10^9 = 64$ GFLOPs for each token, times 6,000. If you forget the addition you get 192. The rule leaves out the attention scores, which add more at long context."
+  - id: memory-bound-tokens
+    kind: number
+    prompt: A model has 40 GB of weights. A GPU reads memory at 4.8 TB/s. With one token at a time, every weight is read once for each token. What is the upper limit in tokens per second?
+    answer: 120
+    unit: tokens per second
+    tolerance: 0.01
+    check: 4800 / 40
+    difficulty: 2
+    why: 4,800 GB per second divided by 40 GB for each token gives 120. More FLOPs per second would not help, because the arithmetic waits for the weights. A batch shares one read among many tokens.
+  - id: silent-broadcast
+    kind: choice
+    prompt: A regression model trains with no error message. The loss falls and then stops at the variance of the targets. Predictions are all close to the mean target. Predictions have shape (256, 1) and targets have shape (256). The code squares and averages the broadcast difference. What explains the result?
+    choices:
+      - The learning rate is too low to leave the starting point
+      - Broadcasting compares every pair of examples
+      - The model has too few parameters to fit 256 examples
+      - The targets must be normalized to unit variance before training
+    answer: 1
+    difficulty: 2
+    why: "The difference has shape (256, 256). The best constant answer to all targets is their mean, and the loss that remains is their variance. A low learning rate gives a slow curve, not a stop at exactly this value."
+  - id: merge-or-not
+    kind: choice
+    prompt: A service hosts 400 adapters of rank 16 for one base model with square layers of width 4,096. Each batch mixes requests for about 30 adapters. GPU memory fits one base and the adapters. Which design do you choose?
+    choices:
+      - Merge each adapter and hold 400 full copies of the weights in GPU memory
+      - Merge the adapter of each request just before its forward pass, then undo it
+      - Keep the base shared and apply $B(Ax)$ for each request beside it
+      - Average the 400 adapters into one and merge the average
+    answer: 2
+    difficulty: 3
+    why: "The shared base lets one batch serve all requests, and rank 16 adds under 1 percent FLOPs in wide layers. Merging for each request rewrites whole weight matrices and allows only one adapter in each batch, so the batch falls apart."
+  - id: bottleneck-diagnosis
+    kind: choice
+    prompt: To save memory, a team factors a $4096 \times 4096$ layer as $4096 \times 512$ times $512 \times 4096$ and trains from scratch. Quality is slightly worse. There is no bypass. Can doubling the next layer recover distinctions the projection erased?
+    choices:
+      - Yes, because the next layer can compute the lost directions again
+      - No. Test a larger inner rank with the saved memory
+      - Yes, because the parameter count is what decides quality
+      - No, because factored layers cannot be trained with gradient descent
+    answer: 1
+    difficulty: 3
+    why: "Information that the rank removes is gone, whatever comes later. Test a larger inner size, for example 1,024, which still halves the parameters. A larger next layer adds capacity after the loss, not before it."
+cards:
+  - id: matmul-flops
+    kind: cloze
+    front: "The product $(m \\times k)(k \\times n)$ costs about {{$2mkn$}} FLOPs."
+  - id: per-token-rule
+    kind: cloze
+    front: "A dense forward pass costs about {{2}} FLOPs for each parameter and token, so 70 billion parameters need about {{140 GFLOPs}} per token."
+  - id: rank-product
+    kind: basic
+    front: "What limits the rank of $AB$?"
+    back: "The smaller of the two ranks. A direction that one factor removes never comes back."
+  - id: transpose-order
+    kind: basic
+    front: "$(AB)^\\top = $"
+    back: "$B^\\top A^\\top$. The order reverses."
+  - id: column-view
+    kind: basic
+    front: "What do the columns of $W$ tell you about $y = Wx$?"
+    back: "$y$ is a weighted sum of the columns. They span every output that the matrix can produce."
+  - id: vector-or-matrix
+    kind: basic
+    front: "Why is matrix times vector slow on a GPU, compared with its peak FLOPs?"
+    back: "Each weight is read from memory for one use. Memory bandwidth sets the speed. A batch reuses each read."
+  - id: broadcast-loss
+    kind: basic
+    front: "Predictions (n, 1) minus targets (n) gives what shape, and what does the model learn?"
+    back: "(n, n). The model learns the mean of the targets, and the loss stops at their variance."
+interview:
+  - id: count-out-loud
+    level: senior
+    prompt: Estimate how fast one GPU can generate text with a 70 billion parameter model for a single user, and then for 64 users at once. Assume 8-bit weights and 3.35 TB/s. Say what limits each case.
+    strong:
+      - Computes 140 GFLOPs and the bytes of weights for each token, and compares the time of each with the hardware.
+      - Concludes that one user is limited by memory bandwidth, near 48 tokens per second at 8 bits and 3.35 TB/s.
+      - Explains that 64 users share each read of the weights, so total throughput could grow up to 64 times until arithmetic or cache traffic becomes the limit.
+      - Mentions that the key-value cache also needs memory and bandwidth, which bounds the batch.
+    weak:
+      - Divides peak FLOPs by FLOPs per token and stops there.
+      - Says that a batch reduces the FLOPs for each token.
+    followUps:
+      - At which batch size does arithmetic become the limit?
+      - What changes if the weights use 4 bits?

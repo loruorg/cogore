@@ -1,0 +1,202 @@
+id: residual-connections
+track: networks
+title: Residual connections
+minutes: 16
+depth: core
+summary: See how adding the input back keeps gradients alive, and treat the residual stream as memory that all layers share.
+requires: [normalization]
+outcomes:
+  - Explain with numbers how a residual path can reduce gradient loss.
+  - Predict how much one block can change the stream at each depth.
+  - Find the design errors that block or scale the identity path.
+sections:
+  - title: Learn a change
+    text: |
+      A residual block computes $x_{l+1} = x_l + f_l(x_l)$. The branch $f_l$ only has to learn the difference between its input and a better one. If a block has nothing useful to do, it can output zero, and the information passes unchanged.
+
+      A plain layer must learn the identity to pass information on, and that is hard for a stack of matrices and nonlinearities. If the extra layers can express the identity, a deeper network can match the shallow one. Higher training loss then points to an optimization problem. Check validation loss separately for overfitting.
+  - title: A direct path for the gradient
+    text: |
+      The Jacobian of a residual block is $I + J_l$. For the whole stack:
+
+      $$\frac{\partial x_L}{\partial x_0} = (I + J_L)(I + J_{L-1}) \cdots (I + J_1)$$
+
+      Multiply this out and you get $2^L$ terms. One of them is $I$: the gradient that skips every branch. In a plain stack the only term is $J_L \cdots J_1$, and it vanishes if each factor is small.
+
+      The code sends a gradient of length 1 back through 100 random linear layers. Each matrix shrinks a vector by about half. In the plain stack the result is $10^{-31}$, too small to affect a unit weight at ordinary rates. In the residual stack, where each branch adds 0.2 times such a matrix, the gradient keeps a size near 1.
+
+      The product can also grow. If each branch adds a part of relative size $r$ in a random direction, the expected squared length grows by $(1 + r^2)^L$. With $r = 0.1$ and 100 layers this is a factor of 2.7. With $r = 1$ it is $2^{100}$. The identity term helps, but other terms can cancel it. For example, a branch with Jacobian $-I$ blocks the gradient. Check for both growth and decay.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        d, layers = 256, 100
+        for residual in (False, True):
+            g = rng.standard_normal(d)
+            g /= np.linalg.norm(g)
+            for _ in range(layers):
+                w = rng.standard_normal((d, d)) * 0.5 / d ** 0.5
+                back = w.T @ g
+                g = g + 0.2 * back if residual else back
+            print("residual" if residual else "plain", f"{np.linalg.norm(g):.0e}")
+      output: |
+        plain 4e-31
+        residual 2e+00
+  - title: The stream is shared memory
+    text: |
+      In a pre-norm transformer each branch reads a normalized copy of the stream and adds its result: $x \leftarrow x + f(\text{norm}(x))$. No block overwrites the stream. It is a sum of the embedding and of everything that was written so far.
+
+      The stream stores information in a memory of width $d$. Each block reads some directions through its input matrices and writes others through its output matrix. It can use information from any earlier block or remove it by writing its negative.
+
+      With $d = 4096$ and 60 blocks with two branches each, 120 writers share 4,096 directions. Only an increase in $d$ enlarges this memory. A wider feed-forward layer leaves its size unchanged.
+
+      Because the final scores are a linear function of the last stream after its norm, you can apply the norm and the output matrix to the stream at any depth and read an early guess. In many models the guess is already right some blocks before the end for easy tokens. The method is a rough instrument: early blocks may use another coding than the last one, and a wrong early guess does not prove that the information is missing.
+  - title: Measure the effect of late blocks
+    text: |
+      If the branches write in mutually orthogonal directions of size 1, perpendicular to the embedding, the stream after $k$ writes has a size of $\sqrt{1 + k}$, with 1 for the embedding. The next write changes the direction by about $1/\sqrt{1+k}$. The first branch turns the stream by 45 degrees. The branch number 96 turns it by about 6 degrees.
+
+      In trained models the writes are not independent, and the size often grows faster than this. Log the ratio of write size to stream size at each block. A ratio of 0.001 is small. Even a small write can affect one important feature.
+
+      Before you prune or change depth, run a low-cost test. Skip one block at a time on a validation set and record the loss. To cut 10 percent of the blocks, test the candidates with the smallest loss increases together. Their effects can interact. Check key tasks again after further training.
+  - title: Keep the identity clean
+    text: |
+      The identity path works only if nothing on it scales or blocks the signal. A factor of 0.9 on the skip path gives $0.9^{100} = 2.7 \times 10^{-5}$ over 100 blocks. A norm or a ReLU on the path after each addition has a related effect: the gradient must pass all of them.
+
+      If a block changes the width, the skip needs a projection. Use as few of these as possible, because each one is a plain layer on the path.
+
+      The post-norm design, $x \leftarrow \text{norm}(x + f(x))$, puts the norm on the path. It keeps the stream at a fixed size, and it can need a longer warmup. Pre-norm keeps the direct gradient path and lets the stream grow. Some recent models normalize the output of a branch before the addition. This limits the size of each write while preserving the identity path. Compare stability at the largest scale you can test.
+worked:
+  problem: |
+    A pre-norm decoder has 48 blocks with two branches each. The embedding has size 1, and every branch writes a vector of size 0.5 perpendicular to the current stream. Find the size of the stream before the last branch, the angle of the last write in degrees, and the size that the last branch must write to turn the stream by 10 degrees.
+  steps:
+    - "There are 96 branches, so 95 writes happen before the last one."
+    - "Perpendicular writes add their squares: $1 + 95 \\cdot 0.25 = 24.75$. The size is 4.97."
+    - "The last write is roughly at a right angle to the stream. The angle is $\\arctan(0.5/4.97) = 5.7$ degrees."
+    - "For 10 degrees the write needs a size of $4.97 \\cdot \\tan 10° = 0.88$."
+    - "Compare with the first branch: $\\arctan(0.5/1) = 26.6$ degrees."
+  answer: The stream has size 4.97 and the last branch turns it by 5.7 degrees, against 26.6 degrees for the first. To turn it by 10 degrees the last branch must write 0.88, which is 1.8 times as large as the others.
+exercise:
+  prompt: |
+    A team adds dropout of 0.1 to the residual stream after each addition in a 60-block model: $x \leftarrow \text{dropout}(x + f(x))$. Training is much worse than with dropout inside the branch. Compute the chance that an entry of the embedding survives to the end, explain the difference, and give the correct placement.
+  hint: Dropout multiplies by 0 or by 1 / 0.9. Follow one entry of the stream through 60 of these.
+  solution: |
+    Each independent dropout mask keeps an entry with probability 0.9. Over 60 blocks an entry of the embedding survives with probability $0.9^{60} = 0.0018$. The survivors are scaled up by $(1/0.9)^{60} = 556$. The average is right and the variance is huge. Almost every direct path from the embedding to the end is cut in each step.
+
+    The gradient has the same problem, because it passes the same masks on the way back. The skip path no longer carries an unchanged gradient.
+
+    The correct placement is inside the branch: $x \leftarrow x + \text{dropout}(f(x))$. An entry of the stream is then never dropped. Several branch contributions can drop out. The direct path still has a multiplier of 1.
+questions:
+  - id: paths-count
+    kind: number
+    prompt: A network has 12 residual blocks with one branch each. Into how many paths does the product of the Jacobians expand?
+    answer: 4096
+    tolerance: 0
+    check: 2 ^ 12
+    difficulty: 1
+    why: At each block a path takes either the identity or the branch, so the number is $2^{12}$. Only one of them passes no branch at all.
+  - id: skip-factor
+    kind: number
+    prompt: A design multiplies the skip path by 0.95 in each of 80 blocks. What fraction of the gradient reaches the start on the direct path?
+    answer: 0.0165
+    tolerance: 0.02
+    check: 0.95 ^ 80
+    difficulty: 2
+    why: The factors multiply along the direct path. A loss of 5 percent for each block sounds small, and over 80 blocks it removes 98 percent.
+  - id: last-write
+    kind: number
+    prompt: "The embedding has length 1. Each of 120 branches adds a unit vector perpendicular to the current stream. What is the final length?"
+    answer: 11
+    tolerance: 0.01
+    check: sqrt(1 + 120)
+    difficulty: 2
+    why: Perpendicular directions add in squares, so the size is $\sqrt{121}$. A size of 121 would need all writes to point in the same direction.
+  - id: deeper-is-worse
+    kind: choice
+    prompt: A 60-layer model can reproduce the 20-layer model by setting the extra layers to the identity. Its training loss stays higher on the same data. What follows?
+    choices:
+      - The 60-layer network overfits
+      - The 60-layer network cannot express the solution of the smaller one
+      - Training missed an attainable loss
+      - The data set is too small for 60 layers
+    answer: 2
+    difficulty: 2
+    why: The deeper network could copy the 20 layers and pass the result on. It can express this and does not reach it. Training loss alone cannot establish overfitting. Check the validation gap.
+  - id: bigger-memory
+    kind: choice
+    prompt: Probes suggest that the residual stream of a model is crowded, and that features interfere. Which change enlarges the shared memory?
+    choices:
+      - "Increase the residual stream width"
+      - "Widen the feed-forward expansion"
+      - "Use more heads at fixed total width"
+      - "Increase the number of blocks"
+    answer: 0
+    difficulty: 2
+    why: The stream has $d$ dimensions, and only the width changes that. A larger feed-forward layer computes more features, but it reads from and writes to the same $d$ directions. More blocks add more writers.
+  - id: dead-block
+    kind: choice
+    prompt: Blocks 30 to 34 of a 40-block model write vectors with 0.2 percent of the size of the stream. Skipping any one of them changes the validation loss by less than 0.001 nats. What do you do before you remove all five?
+    choices:
+      - Remove them, because the five effects add up to less than 0.005 nats
+      - Keep them, because removing any block from a trained model destroys it
+      - Double their weights, so that they contribute more
+      - Test all five together by source and on key tasks
+    answer: 3
+    difficulty: 3
+    why: "Single effects do not add when blocks are removed together, because one block can take over for another. Small writes can also matter for rare inputs, such as code or one language, that the mean loss hides. The joint test costs one evaluation."
+  - id: norm-placement
+    kind: choice
+    prompt: A post-norm model with 64 blocks diverges in the first 1,000 steps at the planned learning rate. The pre-norm version is stable. A deadline is close. Which path do you take?
+    choices:
+      - Keep post-norm and remove the warmup to get through the unstable part faster
+      - Use pre-norm, and track the growth of the stream during the run
+      - Keep post-norm and cut the depth to 16 blocks
+      - Use no norm at all, because residual paths already protect the gradient
+    answer: 1
+    difficulty: 3
+    why: "Pre-norm keeps the direct path free of norms and has already passed the stability test. A shorter warmup raises the rate earlier. The skip path alone cannot prevent growth or cancellation."
+cards:
+  - id: residual-jacobian
+    kind: basic
+    front: "What is the Jacobian of a residual block, and why does it help?"
+    back: "$I + J$. One term of the full product is the identity, so there is a direct contribution even if the branches have small gradients."
+  - id: plain-depth
+    kind: basic
+    front: "More plain layers make the training loss worse. Is it overfitting?"
+    back: "Check validation loss. If the extra layers can implement the identity, training missed an attainable loss."
+  - id: stream-size
+    kind: cloze
+    front: "From a unit embedding, after $k$ perpendicular writes of size 1, the stream has a size of about {{$\\sqrt{1+k}$ in total}}, and the next write turns it by about {{one over that size}}."
+  - id: clean-road
+    kind: basic
+    front: "What must not be on the residual path?"
+    back: "Scale factors below 1, dropout, and as few norms or projections as possible."
+  - id: stream-width
+    kind: basic
+    front: "What sets the capacity of the residual stream?"
+    back: "The model width $d$. The inner size of the feed-forward layer does not change it."
+  - id: residual-growth
+    kind: basic
+    front: "Which problem do residual paths not solve?"
+    back: "Growth. The size can still explode, so you need normalization or small branch scales."
+  - id: block-ablation
+    kind: basic
+    front: "How do you find blocks that do little?"
+    back: "Log the size of each write relative to the stream, and measure the loss when you skip one block. Test joint removal again, because effects do not add."
+interview:
+  - id: explain-depth
+    level: senior
+    prompt: A plain 30-layer model stalls and a residual 100-layer model trains. How would you explain the difference? Which parts of the design are needed, and what happens when you remove one at a time?
+    strong:
+      - Names the residual path, normalization and a scaled initialization, and says which failure each one prevents.
+      - Supports it with a product of factors, for example 0.5 to the power of 100.
+      - Separates vanishing, growth and slow convergence in place of calling all of them unstable.
+      - Notes that a careful initialization alone can work at the start, and training then moves away from it.
+    weak:
+      - Says that residual connections solve vanishing gradients and has no numbers.
+      - Credits only more compute.
+    followUps:
+      - How would you detect in the first 100 steps that the identity path is broken?
+      - What do you lose if you add a norm after each addition?

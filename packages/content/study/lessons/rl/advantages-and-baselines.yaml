@@ -1,0 +1,216 @@
+id: advantages-and-baselines
+track: rl
+title: Baselines, critics and GAE
+minutes: 18
+depth: advanced
+summary: Reduce noise in a policy gradient with a baseline or a critic and choose how GAE balances bias and variance.
+requires: [policy-gradients, temporal-difference-learning]
+outcomes:
+  - Prove that a baseline adds no bias, and say which baselines break the proof.
+  - Compute generalized advantage estimates by hand.
+  - Judge a critic from its explained variance and decide if it is worth its cost.
+sections:
+  - title: When a baseline preserves the mean
+    text: |
+      Subtract any function $b(s)$ of the state from the return. The mean of the gradient stays the same:
+
+      $$\mathbb{E}_a[\nabla \ln \pi(a \mid s)\, b(s)] = b(s) \sum_a \nabla \pi(a \mid s) = b(s)\, \nabla 1 = 0$$
+
+      Hold the baseline fixed when you take the policy gradient. Given the state, it must have the same expected value for every action. A baseline fitted on the sampled answer can fail this test even if its input is only the prompt.
+
+      The value $V(s)$ is a useful starting point. The baseline that minimizes the sum of gradient variances weights returns by the squared length of the log probability gradient. It removes the part of the return that all actions share. The weight becomes $G_t - V(s_t)$, an estimate of the advantage. For example, two equally likely actions pay 49 and 51. For the first logit the gradients are 24.5 and -25.5. With baseline 50 both are -0.5. This exact cancellation depends on the action probabilities.
+  - title: Baselines without a network
+    text: |
+      When you can sample the same state many times, you need no critic. For $K$ independent answers to one prompt, use the mean reward of the other $K - 1$ answers as the baseline of each answer. This is the leave-one-out baseline. It is unbiased, because the other answers do not depend on this one.
+
+      The simpler version uses the mean of all $K$. Then the answer is part of its own baseline. The weight is exactly $(K-1)/K$ times the leave-one-out weight, so only the scale changes: 0.875 at $K = 8$.
+
+      The leave-one-out baseline is a mean over only $K - 1$ samples, so it is noisy. With a 0-or-1 reward at a pass rate of 0.5 and $K = 8$, it has a standard error of about 0.19. The advantage of one answer then has a variance that is $1 + 1/(K-1)$ times the variance with the true mean as baseline: 14 percent more at $K = 8$, and 100 percent more at $K = 2$. This is the variance of the reward difference, not the variance of the full gradient. They still help to find a rare success.
+
+      A running mean per prompt is a third option without a network. It uses the scores from earlier visits, so it works even with one sample per prompt. Scores from older policies can give a poor estimate of the current mean. This can add variance without bias because those scores are independent of the new sample. Keep a separate mean for each prompt. With a global mean the answers to easy prompts get a positive weight on average, and those to hard prompts a negative one.
+  - title: The critic and its one-step estimate
+    text: |
+      In a long task it may be expensive to reset to the middle and sample again. An actor-critic method trains a second model, the critic $V_\phi(s)$, by regression on returns. The policy is the actor.
+
+      With a critic you can stop after one step. The TD error $\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$ is an estimate of the advantage of $a_t$. If $V$ is exact, the estimate has no bias, and its noise comes from a single step. An error in the next value can bias the gradient if it depends on the action. An error in the current state baseline alone does not.
+
+      Check the critic with explained variance: $1 - \mathrm{Var}(G - V)/\mathrm{Var}(G)$. A score of 1 means the residual is constant. A critic that predicts every return plus 10 scores 1, so check mean error too. At 0 the residual has the same variance as the return. Below 0 investigate the critic. The score is undefined for constant returns.
+  - title: GAE, one dial between the two
+    text: |
+      Generalized advantage estimation (GAE) mixes all n-step estimates with weights that fall by $\lambda$:
+
+      $$\hat A_t = \sum_{l \ge 0} (\gamma\lambda)^l\, \delta_{t+l} \qquad \hat A_t = \delta_t + \gamma\lambda\, \hat A_{t+1}$$
+
+      At $\lambda = 0$ you get the TD error: a short target with possible bias from the next value. At $\lambda = 1$ and a true end, intermediate values cancel. This leaves $G_t - V(s_t)$. A fixed state baseline adds no bias to the policy gradient. At a cutoff the last value remains and can introduce bias.
+
+      The range of the sum is about $1/(1 - \gamma\lambda)$ steps. With $\gamma = 0.99$ and $\lambda = 0.95$ that is 17 steps.
+
+      One backward pass computes it. Run the code once per segment. At a terminal state the next value is zero and the sum restarts. At a truncated state the next value is the critic's estimate, and the sum also restarts. The target to train the critic is $\hat A_t + V(s_t)$.
+    code:
+      lang: python
+      text: |
+        def gae(rewards, values, gamma, lam):
+            """`values` has one entry more than `rewards`: the value after the last step."""
+            out, future = [], 0.0
+            for t in reversed(range(len(rewards))):
+                delta = rewards[t] + gamma * values[t + 1] - values[t]
+                future = delta + gamma * lam * future
+                out.append(round(future, 3))
+            return out[::-1]
+
+        rewards, values = [0, 0, 1], [0.5, 0.6, 0.4, 0.0]
+        for lam in (0, 0.5, 1):
+            print(lam, gae(rewards, values, 1.0, lam))
+      output: |
+        0 [0.1, -0.2, 0.6]
+        0.5 [0.15, 0.1, 0.6]
+        1 [0.5, 0.4, 0.6]
+  - title: Set the dial, and count the price
+    text: |
+      Start at $\lambda = 0.95$ for control tasks. Use $\lambda = 1$ when the reward comes once at the end and episodes are short, because the critic has little time to become right. Move $\lambda$ down only when the critic has a high explained variance on held-out episodes. If the score falls, compare predictions with full returns by action. Check several seeds before you attribute the loss to the critic.
+
+      Then ask if you need a critic at all. For a 70B policy a critic of the same size doubles the weights in memory and adds a forward and a backward pass per update. It must learn during the run, and in the first steps it is wrong. A group of $K$ answers per prompt gives a baseline for free if you sample several answers anyway. Compare both methods at equal compute.
+
+      In a long agent episode, a task with 50 turns and one final reward gives the same weight to a good turn 3 and a bad turn 40. A group baseline cannot separate them. A critic at the turn level can, if it learns to predict success from the middle. Test this offline first: train a value model on logged trajectories and measure its explained variance at turn 10. A score of 0.2 means 80 percent of the return variance remains in the residual. Test whether that reduction pays for the extra compute.
+worked:
+  problem: |
+    An episode has rewards (0, 0, 1) and ends there. The critic says 0.5, 0.6 and 0.4 for the three states. With $\gamma = 1$, compute the advantages for $\lambda = 0$, $\lambda = 1$ and $\lambda = 0.5$ at the first step.
+  steps:
+    - "TD errors: $\\delta_0 = 0 + 0.6 - 0.5 = 0.1$, $\\delta_1 = 0 + 0.4 - 0.6 = -0.2$, $\\delta_2 = 1 + 0 - 0.4 = 0.6$."
+    - "$\\lambda = 0$: the advantage at step 0 is $\\delta_0 = 0.1$."
+    - "$\\lambda = 1$: the sum is $0.1 - 0.2 + 0.6 = 0.5$. Check: the return 1 minus the value 0.5 is 0.5."
+    - "$\\lambda = 0.5$: $0.1 + 0.5 \\cdot (-0.2) + 0.25 \\cdot 0.6 = 0.15$."
+  answer: The estimates are 0.1, 0.5 and 0.15. At step 1 the sign flips. The one-step estimate says -0.2 and the full return says +0.4, so the dial decides if that action gains or loses probability.
+exercise:
+  prompt: |
+    A run with PPO on a tool-use task has a critic with explained variance of -0.3 after 500 updates. The policy uses $\lambda = 0.9$ and does not improve. List the checks in order, and say what you run while the critic is broken.
+  hint: A constant would score 0. What makes a model worse than a constant?
+  solution: |
+    First check the targets. Print one episode with rewards, values, end flags and returns. A shifted index or a missing stop between episodes makes targets that no critic can fit. Then compare the scale: a critic with outputs near 0 and returns near 30 needs a normalized target.
+
+    Next look at shared weights. If actor and critic share a trunk, the value loss may lose against the policy loss. Test the critic alone: freeze the policy, fit the critic on 2,000 fixed episodes, and measure on held-out ones. If it works there, check for interference from shared weights and for a policy that changes faster than the critic learns. Then add critic updates or warm it up before the policy moves.
+
+    For complete episodes, test $\lambda = 1$ with a fixed mean from earlier batches. For a truncated segment, the final value still enters the target. Collect full episodes for this test if possible.
+questions:
+  - id: td-advantage
+    kind: number
+    prompt: The reward is 0.5, V(s) is 3, V(s') is 2.8 and the discount is 0.99. What is the one-step advantage estimate?
+    answer: 0.272
+    tolerance: 0.005
+    check: 0.5 + 0.99 * 2.8 - 3
+    difficulty: 2
+    why: The TD error is 0.5 + 2.772 - 3 = 0.272. Without the discount you get 0.3.
+  - id: gae-two-steps
+    kind: number
+    prompt: The TD errors of the last three steps are 0.2, -0.4 and 1.0. With a discount of 1 and lambda 0.9, what is the GAE estimate at the first of them?
+    answer: 0.65
+    tolerance: 0.005
+    check: 0.2 + 0.9 * -0.4 + 0.81 * 1.0
+    difficulty: 2
+    why: The weights are 1, 0.9 and 0.81. At lambda 1 the sum is 0.8, and at lambda 0 it is 0.2.
+  - id: legal-baseline
+    kind: choice
+    prompt: You draw 8 independent answers to one prompt. Value models are frozen before sampling. Which baseline can depend on the sampled action and bias the gradient?
+    choices:
+      - The mean reward of the other 7 answers
+      - The mean reward of this prompt in earlier epochs, under older policies
+      - A value model that reads only the prompt
+      - A value model that reads the prompt and the finished answer
+    answer: 3
+    difficulty: 2
+    why: A baseline that sees the answer can depend on the action, so the proof fails. It can remove the signal itself. The old mean is out of date, which raises the variance and does not add bias.
+  - id: self-in-mean
+    kind: choice
+    prompt: For a fixed K above 1, a trainer subtracts the mean of all K rewards without further scaling, and the answer itself is part of this mean. What is the effect compared with the leave-one-out mean?
+    choices:
+      - The gradient keeps its direction and shrinks by (K-1)/K
+      - The gradient is biased toward answers with a high reward
+      - The gradient is unbiased and its variance is K times larger
+      - The gradient vanishes when K is 2
+    answer: 0
+    difficulty: 2
+    why: $R_i - \bar R = \tfrac{K-1}{K}(R_i - \bar R_{-i})$. A learning rate a little higher makes up for it. At K = 2 the factor is 0.5 and not zero.
+  - id: explained-variance
+    kind: number
+    prompt: The returns in a batch have a variance of 4.0. The errors of the critic (return minus value) have a variance of 1.4. What is the explained variance?
+    answer: 0.65
+    tolerance: 0.005
+    check: 1 - 1.4 / 4.0
+    difficulty: 1
+    why: One minus the ratio of the two variances. The value 0.35 is the unexplained part.
+  - id: lower-lambda
+    kind: choice
+    prompt: You lower lambda from 0.97 to 0.7. The gradient noise falls by half, but the task score drops from 0.62 to 0.48. On held-out paths the critic overvalues one action. What do you test first?
+    choices:
+      - Raise the learning rate to restore gradient noise
+      - Check whether critic errors bias the update
+      - Lower the discount to match the change in lambda
+      - Add noise to the gradients to restore exploration
+    answer: 1
+    difficulty: 3
+    why: A lower lambda trusts the critic more. Check whether the shorter targets favor the overvalued action. A drop in score alone cannot prove bias. Exploration comes from sampling actions, not from noise in the estimate.
+  - id: critic-or-group
+    kind: choice
+    prompt: "A 32B model trains on two tasks. Task 1: one math answer, 8 samples per prompt. Task 2: agent episodes with 60 turns, 2 samples per task, because each costs 10 minutes. Both tasks pay only at the end. Where would you test a turn-level critic first?"
+    choices:
+      - Task 1, to reduce the variance of its eight answers
+      - Both, because both have a terminal reward
+      - Task 2, with its small groups and many turns
+      - Neither, because both allow a group baseline
+    answer: 2
+    difficulty: 3
+    why: At K = 2 the leave-one-out weight has twice the variance of a weight with a known mean, and one final reward gives each turn the same weight. Task 1 already has 8 cheap samples. An unbiased estimate can still be too noisy to use.
+  - id: truncated-gae
+    kind: choice
+    prompt: An episode is cut by a limit of 512 steps in the middle of the task. How do you treat the last step in GAE?
+    choices:
+      - Use zero as the next value and stop the sum
+      - Use the critic value of the next state, and let the sum run into the next episode
+      - Drop the last step from the batch, and use the reward alone at step 511
+      - Use the critic value of the next state, and stop the sum
+    answer: 3
+    difficulty: 2
+    why: The future exists, so the critic must stand in for it. The next row in the buffer belongs to another episode, so the sum restarts there. A zero would teach the critic that long episodes end badly.
+cards:
+  - id: baseline-proof
+    kind: basic
+    front: "Why does a state baseline add no bias?"
+    back: "$\\sum_a \\pi \\nabla \\ln \\pi\\, b(s) = b(s) \\nabla \\sum_a \\pi = b(s) \\nabla 1 = 0$."
+  - id: baseline-rule
+    kind: cloze
+    front: "A baseline may depend on the {{state}} but never on the {{sampled action or what follows it}}."
+  - id: gae-recursion
+    kind: basic
+    front: "Write the backward recursion of GAE."
+    back: "$\\hat A_t = \\delta_t + \\gamma\\lambda \\hat A_{t+1}$, with a restart at each episode end."
+  - id: lambda-ends
+    kind: basic
+    front: "What does GAE give at $\\lambda = 0$ and at $\\lambda = 1$?"
+    back: "At 0 use the TD error. At 1 use the return minus the state baseline. A cutoff still needs the last value."
+  - id: gae-range
+    kind: cloze
+    front: "With $\\gamma = 0.99$ and $\\lambda = 0.95$ GAE looks about {{17}} steps ahead, from {{$1/(1-\\gamma\\lambda)$}}."
+  - id: explained
+    kind: basic
+    front: "Explained variance of a critic: formula, and what 0 means?"
+    back: "$1 - Var(G - V)/Var(G)$. Zero means no better than a constant. Below zero, do not bootstrap from it."
+  - id: loo-variance
+    kind: basic
+    front: "For K independent samples, how does the variance of the leave-one-out weight compare with use of the true mean?"
+    back: "A factor of $1 + 1/(K-1)$: 2 at K = 2, 1.14 at K = 8."
+interview:
+  - id: drop-the-critic
+    level: staff
+    prompt: Your team trains a reasoning model with PPO and a full-size critic. Somebody proposes to remove the critic. How do you decide?
+    strong:
+      - Compares memory, time per update and code risk with and without the critic, in numbers.
+      - Asks how many samples per prompt exist and computes the noise of a group baseline.
+      - Looks at the explained variance of the present critic over training and at different positions of the answer.
+      - Separates one-answer tasks from long agent tasks and allows a different choice for each.
+      - Proposes a run at equal compute, with held-out score as the result.
+    weak:
+      - Follows what is popular at the moment.
+      - Compares runs at equal steps while the cost per step differs.
+    followUps:
+      - The critic reads only the prompt. What is it worth then?
+      - How would you use one model as actor and critic without the two losses in conflict?

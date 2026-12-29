@@ -1,0 +1,300 @@
+id: tools-and-actions
+track: environments
+title: Tools and actions
+minutes: 20
+depth: core
+summary: Turn model text into safe state changes with schemas, a parser, useful errors and writes that can repeat without harm.
+requires: [environment-contract, chat-templates-and-masks]
+outcomes:
+  - Write a tool schema and compute what the tool list costs in each episode.
+  - Decide what an invalid call returns and compute how often an episode survives.
+  - Make a write tool safe against repeats and half-finished changes.
+  - Keep the tool in training equal to the tool in production.
+sections:
+  - title: A tool is a contract with the model
+    text: |
+      A tool has a name, typed fields, a description and a result. The model sees only text, so each word in the schema is part of the prompt. The description must say when to use the tool, the unit of each number and what comes back. "Amount" is a trap. "cents, integer, at most the price of the order" is a contract.
+
+      The list has a price. Assume 120 tokens per tool. Four tools cost 480 tokens and 100 tools cost 12,000. With 512 parallel episodes, 12,000 tokens of tool text are 6.1 million tokens of context, unless all episodes share the prefix in the cache. Large lists also raise wrong choices. Many teams give the model a search tool over the tool list when it grows past a few dozen. There is no agreed number, so measure the wrong-tool rate on your tasks.
+
+      Choose the size of the action with care:
+
+      - One tool per business action (`refund`) gives short episodes, easy checks and a clear log.
+      - Many small tools (`open_page`, `click`) give long episodes and more ways to fail.
+      - One general tool (a shell or SQL) needs few tokens and allows everything, so it needs a sandbox and a grader that expects surprises.
+
+      Use business actions when production has them. Use a shell when the job is a computer job. A mix is common: a shell for the work and one `submit` tool to end the episode.
+  - title: From text to a call
+    text: |
+      The model writes text and a parser makes a call from it. Use the format that the chat template of the model already has. A new format costs training steps before any skill is learned.
+
+      Early in training calls are often invalid. Let the chance of a valid call be 0.90 per turn. If the first invalid call ends the episode, an episode of 10 turns survives with $0.90^{10} = 0.35$. The other 65 percent get reward 0 for a comma, and the signal of the task drowns. So return the error as an observation, let the agent try again, and count the turn. The turn limit is then the price of an invalid call.
+
+      Be strict about meaning and generous about form. Accept extra spaces or a missing newline. Do not guess: if the field `cents` holds the string "48.00", return an error, because 48 and 4800 are both possible readings. A parser that repairs too much teaches a format that the production parser rejects.
+
+      Grammar-constrained decoding removes invalid JSON at the source. It also changes the distribution. Tokens outside the grammar get probability 0 and the remaining probabilities scale up. If the engine reports log probabilities before the mask and the trainer computes them without the mask, the pair agrees, but it describes a policy that did not act. If only one side applies the mask, the importance ratio is wrong from the first update. Use the masked distribution on both sides. Check that the ratio is 1 before the first update with identical weights.
+  - title: Errors that help
+    text: |
+      An error is an observation, and the agent learns from it. A good one names the field, the rule and the next step in under 50 tokens. A traceback of 900 tokens shows file paths and the code of the grader, and costs as much as four good turns.
+
+      The example below returns text on every path. Only a bug in the world may raise an exception, and the service turns that into a world fault. The five calls show a wrong type, an unknown order, a success, a repeat with the same key and a second refund with a new key.
+    code:
+      lang: python
+      text: |
+        import json
+
+        class ToolError(Exception):
+            pass
+
+        def unique_fields(pairs):
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("duplicate field")
+            return fields
+
+        class Tools:
+            def __init__(self, orders):
+                self.orders, self.keys = orders, {}
+                self.table = {
+                    "read_order": (self.read_order, {"order": str}),
+                    "refund": (self.refund, {"order": str, "cents": int, "key": str}),
+                }
+
+            def call(self, text):
+                """Every path returns text. Only a bug in the world may raise."""
+                try:
+                    call = json.loads(text, object_pairs_hook=unique_fields)
+                    if type(call) is not dict or call.keys() != {"name", "arguments"}:
+                        raise ValueError("invalid fields")
+                    name, args = call["name"], call["arguments"]
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    return 'error: write one JSON object with "name" and "arguments"'
+                if type(name) is not str or type(args) is not dict or name not in self.table:
+                    return f"error: no such call. Tools: {', '.join(self.table)}"
+                run, fields = self.table[name]
+                if args.keys() != fields.keys():
+                    return "error: check argument names"
+                for field, kind in fields.items():
+                    if type(args.get(field)) is not kind:
+                        return f"error: {name} needs {field} as {kind.__name__}"
+                try:
+                    return run(**{field: args[field] for field in fields})
+                except ToolError as error:
+                    return f"error: {error}"
+
+            def find(self, order):
+                if order not in self.orders:
+                    raise ToolError(f"no order {order}. Orders look like O12")
+                return self.orders[order]
+
+            def read_order(self, order):
+                return json.dumps(self.find(order))
+
+            def refund(self, order, cents, key):
+                if not key or (key in self.keys and self.keys[key][:2] != (order, cents)):
+                    raise ToolError("use a distinct key for each payment")
+                if key in self.keys:
+                    return self.keys[key][2]
+                row = self.find(order)
+                left = row["cents"] - row["refunded"]
+                if not 0 < cents <= left:
+                    raise ToolError(f"{order} has {left} cents left to refund")
+                row["refunded"] += cents
+                self.keys[key] = (order, cents, f"ok: refunded {cents} on {order}")
+                return self.keys[key][2]
+
+        tools = Tools({"O2": {"cents": 4800, "refunded": 0}})
+        for args in ({"order": "O2", "cents": "4800", "key": "a"}, {"order": "O9", "cents": 4800, "key": "a"},
+                     {"order": "O2", "cents": 4800, "key": "a"}, {"order": "O2", "cents": 4800, "key": "a"},
+                     {"order": "O2", "cents": 4800, "key": "b"}):
+            print(tools.call(json.dumps({"name": "refund", "arguments": args})))
+      output: |
+        error: refund needs cents as int
+        error: no order O9. Orders look like O12
+        ok: refunded 4800 on O2
+        ok: refunded 4800 on O2
+        error: O2 has 0 cents left to refund
+  - title: Writes that survive repeats
+    text: |
+      Reads can repeat without harm. Writes need two properties.
+
+      First, a write happens completely or not at all. Validate everything, then change the state, in one transaction. A refund tool that marks the order and then fails on the payment leaves a state that no task has planned for, and the grader scores the accident.
+
+      Second, a write needs a key. The agent often repeats a call after a slow or unclear answer. The service uses the step number to handle lost replies. A key protects a repeat only if the intent and key stay the same. Scope keys to a session and reject reuse with changed arguments. In the code the second call with key `a` returns the old answer and pays nothing. A new key can still repeat a partial refund while money remains. Check the intended total in the grader.
+
+      A design choice follows. If production has no key, do not add one in training. Then the agent must learn to look before it repeats a refund, and the grader must fail a double payment.
+
+      Label each tool as read or write. The agent loop needs the label to run reads in parallel, to ask a person before a dangerous write, and to replay a session. In the Model Context Protocol these labels are hints: `readOnlyHint`, `destructiveHint` and `idempotentHint`. A tool without hints counts as a destructive write that is not safe to repeat. A hint comes from the server, so never use it as a security control.
+  - title: Tool servers and the gap to production
+    text: |
+      Production tools often live behind a tool server. One option is the Model Context Protocol. Its revision of July 2026 is stateless: there is no session header, so a tool that needs continuity takes a handle as an argument. For training this is good news and a trap. Any worker can serve any call, but the world must put the episode handle in by itself. Let the loop add the handle after parsing. The server must verify ownership on every request.
+
+      A failure of the task goes back as a normal result with an error flag. Protocol errors are for an unknown tool or a broken message. Show the agent the first kind. Turn the second kind into an observation too when the model caused it, and into a world fault when it did not.
+
+      The largest risk is a gap between the two sides. The training tool returns sorted rows in 5 ms and never fails. The real one returns 50 rows in any order, takes 2 s and fails in 1 of 200 calls. A policy that never saw a failure repeats itself or gives up. Generate both servers from one schema file, share the code that renders results, and add faults at the measured rate. With 10 calls per episode, a rate of 0.5 percent touches 4.9 percent of the episodes, about 25 in a step of 512. That is enough to learn from and too little to hide the skill.
+worked:
+  problem: |
+    A policy writes a valid call with a chance of 0.92 per turn. A task needs 7 correct calls. Compare two worlds. World A ends the episode at the first invalid call. World B returns an error, counts the turn and stops after 9 turns. The policy solves every task when its calls are valid, and each turn is independent. Find the pass rate in both worlds.
+  steps:
+    - "World A: all 7 calls must be valid: $0.92^7 = 0.558$."
+    - "World B: the agent has 9 turns and needs 7 valid ones, so at most 2 of the 9 may fail. The number of invalid turns is binomial with $n = 9$ and chance 0.08."
+    - "No invalid turn: $0.92^9 = 0.472$. One: $9 \\cdot 0.08 \\cdot 0.92^8 = 0.370$. Two: $36 \\cdot 0.08^2 \\cdot 0.92^7 = 0.129$."
+    - "The sum, before rounding of the parts, is 0.970."
+  answer: World A passes 55.8 percent and world B 97.0 percent with the same policy. At 7 s per turn, two extra turns raise the maximum by 14 s and give the update a clean view of the task. The agent still pays for an invalid call, because it uses up a turn.
+exercise:
+  prompt: |
+    A help desk agent has the tools `refund`, `partial_refund`, `refund_shipping`, `store_credit` and `cancel_and_refund`. In 14 percent of the failed episodes the agent called the wrong one of the five. The product team can still change the production tools. Give two designs that reduce the error, name what each one costs, and say how you choose.
+  hint: The five tools share most of their fields.
+  solution: |
+    Design 1 is one tool, `pay_customer`, with the fields order, cents, kind (refund, shipping or credit), cancel and key. The agent fills typed fields and no longer chooses among five names. The schema shrinks from about 600 tokens to 160. The cost is a tool with more rules between its fields, for example no `shipping` above the shipping price, so the errors must be precise. It is also harder to give different rights to different kinds.
+
+    Design 2 keeps five tools and writes the difference into each description, with one line on when not to use it. It needs no change in production, costs about 100 tokens more per prompt, and keeps rights simple.
+
+    Choose by measurement. Take 200 tasks that need one of the five, run the current model with both designs, and compare the wrong-tool rate and the pass rate on the same tasks. Prefer design 1 if it wins by more than the error of the paired test, because a smaller choice helps each later task as well. Do not train on a design that production will not ship.
+questions:
+  - id: survive-invalid
+    kind: number
+    prompt: "A policy writes a valid call with a chance of 0.95 independently on each turn. The world ends an episode at the first invalid call. What percentage of episodes with 14 turns gets through without an invalid call?"
+    answer: 48.8
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.95 ^ 14
+    difficulty: 2
+    why: All 14 calls must be valid, so $0.95^{14} = 0.488$. A 5 percent error per call sounds small and removes half of the episodes.
+  - id: string-amount
+    kind: choice
+    prompt: The model sends `"cents":"48.00"` to a tool that needs an integer number of cents. What should the world do?
+    choices:
+      - Convert it to 48, because a string of digits is clear
+      - End the episode with reward 0
+      - Return an error that names the field and the type, and count the turn
+      - Convert it to 4800, because the text looks like a price in dollars and cents
+    answer: 2
+    difficulty: 1
+    why: Both conversions are guesses, and one of them pays the wrong amount. An error keeps the meaning clear and lets the agent repair the call. Ending the episode punishes the form and hides the skill of the task.
+  - id: tool-list-cost
+    kind: number
+    prompt: An agent has 60 tools of 150 tokens each. A training step runs 512 episodes at once, and the engine does not share prefixes. How many million tokens of context do the tool schemas take?
+    answer: 4.61
+    unit: million tokens
+    tolerance: 0.01
+    check: 60 * 150 * 512 / 1e6
+    difficulty: 2
+    why: Each prompt holds 9,000 tokens of schemas, times 512 episodes. With a shared prefix cache the engine stores the 9,000 tokens once.
+  - id: ratio-at-start
+    kind: choice
+    prompt: "The engine and trainer have identical weights. Only after you enable constrained decoding, the importance ratio differs from 1 before the first update. What explains this?"
+    choices:
+      - "Only the engine masks its log probabilities"
+      - "The weights of the engine are one version behind the trainer"
+      - "The grammar makes the episodes shorter, so the batch is smaller"
+      - "The learning rate is too high for structured text"
+    answer: 0
+    difficulty: 3
+    why: At the first update both sides hold the same weights, so the ratio must be 1. The mask scales up the allowed tokens on one side only. A stale engine would also move the ratio, but it would do so without the grammar too.
+  - id: second-refund
+    kind: choice
+    prompt: Production has a refund service without idempotency keys. Agents there sometimes refund twice after a timeout. How do you build the refund tool in the training world?
+    choices:
+      - "Block a second refund on the same order inside the tool"
+      - "Simulate timeouts and penalize duplicate payments"
+      - "Leave timeouts out, because they add noise to the reward"
+      - "Add a key and return the old answer on a repeat, so that training is stable"
+    answer: 1
+    difficulty: 3
+    why: The agent must learn to check the order before it repeats, and it can learn this only when a repeat has its real effect. A key or a block in training hides the skill. If you can change production, add the key there first, then in both places.
+  - id: episode-handle
+    kind: choice
+    prompt: A stateless tool server needs an episode handle with each call. Who writes the handle into the arguments?
+    choices:
+      - The grader, when it reads the log
+      - The model, because it is part of the schema
+      - The tool server, which takes the most recent episode
+      - The agent loop, after it has parsed the call
+    answer: 3
+    difficulty: 2
+    why: "The loop binds the call to the current episode. A model can supply a wrong handle. The server must check access even for handles from the loop."
+  - id: faults-touch
+    kind: number
+    prompt: "You inject a tool failure independently with probability 1 percent per call. An episode makes 12 calls. What percentage of the episodes sees at least one failure?"
+    answer: 11.4
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.99 ^ 12)
+    difficulty: 2
+    why: The chance of no failure is $0.99^{12} = 0.886$. Adding 12 times 1 percent gives 12, which is close here and wrong for larger rates.
+  - id: safe-labels
+    kind: multi
+    prompt: "You verified that a low-risk internal tool reads a fixed snapshot and has no side effects. Your approval rules allow automatic reads. What can the loop do?"
+    choices:
+      - Run several such calls at the same time to save turns
+      - Skip the network rules of the sandbox for this tool
+      - Repeat the call after a timeout without a key
+      - Give the tool access to production secrets
+      - Skip the approval of a person on a low-risk internal server that you own
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: "Verified independent reads can overlap and repeat. Local policy allows them without approval. A server label alone proves none of this. Keep network and secret controls in force."
+cards:
+  - id: valid-chain
+    kind: cloze
+    front: "With a valid-call chance of 0.90 per turn, {{35}} percent of 10-turn episodes have no invalid call."
+  - id: invalid-call
+    kind: basic
+    front: "What does the world return for an invalid call?"
+    back: "An error text as observation. The turn counts and the episode goes on."
+  - id: error-shape
+    kind: basic
+    front: "What belongs in a good tool error?"
+    back: "The field, the rule and the next step, in under 50 tokens. No traceback."
+  - id: two-write-rules
+    kind: basic
+    front: "Which two properties does a write tool need?"
+    back: "It changes everything or nothing. A repeat with the same key returns the old answer."
+  - id: grammar-ratio
+    kind: basic
+    front: "What must agree when you use constrained decoding in reinforcement learning?"
+    back: "Engine and trainer must use the same grammar mask and normalization. Check that the ratio is 1.00 at the first update."
+  - id: unlabeled-tool
+    kind: cloze
+    front: "In the Model Context Protocol a tool without hints counts as {{a destructive write that is not safe to repeat}}."
+  - id: handle-owner
+    kind: basic
+    front: "Who adds the episode handle to a tool call?"
+    back: "The agent loop, after parsing. Never the model."
+  - id: production-gap
+    kind: basic
+    front: "How do you keep the training tool close to production?"
+    back: "One schema file and one renderer for both, plus latency, row order and faults at the measured rates."
+interview:
+  - id: shell-or-tools
+    level: staff
+    prompt: For an agent that repairs data pipelines, do you give it 40 typed tools or a shell and SQL access? Defend the choice for training and for production.
+    strong:
+      - Starts from the actions that production allows and the damage that each can do.
+      - Compares schema tokens, episode length, wrong-tool rate and how hard the grader gets.
+      - Accepts a shell for exploration and keeps typed, keyed tools for dangerous writes.
+      - Says what the sandbox must block once a shell exists.
+      - Proposes a test on 50 tasks with both designs before the platform is built.
+    weak:
+      - Prefers the shell only because the model is strong.
+      - Ignores how the outcome will be graded.
+    followUps:
+      - The model starts to use the shell to edit the test data. What changes in your design?
+      - How do you train for a tool that does not exist yet?
+  - id: parser-policy
+    level: senior
+    prompt: Your parser accepts slightly broken JSON and repairs it. A colleague wants it strict. Who is right?
+    strong:
+      - Separates form from meaning, and refuses to guess values.
+      - Says that training must use the same parser as production.
+      - Quotes the effect of ending an episode at the first error on a 10-turn episode.
+      - Logs the repair rate and expects it to fall during training.
+    weak:
+      - Picks one side without a number.
+      - Repairs types silently.
+    followUps:
+      - Where would constrained decoding help, and what does it break?
+related:
+  levels: [agent-14, agent-17]
+  concepts: [idempotency-key, tool-timeouts, trust-boundaries]

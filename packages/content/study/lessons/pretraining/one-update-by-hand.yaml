@@ -1,0 +1,281 @@
+id: one-update-by-hand
+track: pretraining
+title: Compute one training update by hand
+minutes: 23
+depth: core
+summary: Start with four byte strings and find the first error in a packed row before you change one model weight.
+requires: [gradient-descent-dynamics, packing-and-document-masks, next-token-loss]
+outcomes:
+  - Turn raw records into a training row without a copy in validation.
+  - Check which inputs each prediction can read and which target it must predict.
+  - Compute the gradient and use it to test the data loader.
+sections:
+  - title: Choose the records before you encode them
+    text: |
+      A test run reports a first loss of 1.099 nats and a new weight of -0.30. Check both numbers before you let the run continue. Use this example export in file order. Each row is one document. The file contains no other bytes.
+
+      | Record | Bytes in decimal | Text |
+      |---|---|---|
+      | A | 97 98 | ab |
+      | B | 98 | b |
+      | C | 97 98 | ab |
+      | D | 98 97 | ba |
+
+      Keep the first copy of each byte string. Reserve the last distinct document for validation. Write the IDs of the two training records before you assign token IDs. If you split the raw file in half first, C puts a copy of A in validation. Removing copies inside each half leaves that leak in place.
+
+      Start with 7 bytes. Remove C and keep 5 bytes. Reserve D and send 3 bytes to the encoder. This test uses exact equality. A change in spaces would make a new byte string. For related versions of a document, assign the whole family to one split before you cut it into rows.
+  - title: Fill the row and mark each prediction
+    text: |
+      Map byte 97 to token 0 and byte 98 to token 1. Append token 2 to mark each end. The vocabulary has only these three tokens. The end marker has no source byte. Pack A and B into one row of width 5. Do not add a start token or padding. Number the slots from 0.
+
+      Cover the last column and fill it in. The target at slot $i$ is the input at $i+1$ only if both slots belong to the same document. A dash means that the loss skips this slot.
+
+      | Slot | Document | Input | Target |
+      |---|---|---|---|
+      | 0 | A | 0 | 1 |
+      | 1 | A | 1 | 2 |
+      | 2 | A | 2 | - |
+      | 3 | B | 1 | 2 |
+      | 4 | B | 2 | - |
+
+      There are 3 predictions. Keep both targets with ID 2. A filter that drops all end markers removes the only prediction in B. A shift across the whole row adds a fourth prediction at slot 2. That teaches the model to guess the first byte of an unrelated document.
+  - title: Read the mask in the direction of the query
+    text: |
+      Make one row of bits for each query. Bit $j$ is 1 if the query can read input $j$. Allow the current slot and earlier slots of the same document. Read the bits from left to right in slot order.
+
+      | Query | Allowed keys | Feature $x$ |
+      |---|---|---|
+      | 0 | 10000 | 1 |
+      | 1 | 11000 | 2 |
+      | 2 | 11100 | 2 |
+      | 3 | 00010 | 2 |
+      | 4 | 00011 | 2 |
+
+      Use a small decoder with one feature. Start at 1 and add 1 for each visible token with ID 1. At query 3, the current token is a b. The b in A must contribute nothing. The feature is 2. Predict its value if the loader supplies the ordinary causal row `11110`. It rises to 3.
+
+      The target mask only selects the predictions that enter the loss. To test the read alone, change A's b to an a in the packed inputs. Keep the labels fixed. The feature at slot 3 must stay at 2. With the faulty mask it falls from 3 to 2. A test of the scores alone can miss this error when the weight is zero.
+  - title: Differentiate one score
+    text: |
+      In token order the scores are $[0,wx,0]$. Only $w$ can change. Start at zero. Every score is zero, so each token has probability $1/3$. Each valid prediction costs $-\ln(1/3)$ nats. A broken mask gives the same first loss.
+
+      For a target $y$, the derivative of cross-entropy with respect to score 1 is $p_1-\mathbf{1}[y=1]$. Multiply by $x$ to get the derivative with respect to $w$. Keep the fractions until the last step.
+
+      | Slot | Scores | Target | Contribution to gradient sum |
+      |---|---|---|---|
+      | 0 | 0 0 0 | 1 | -2/3 |
+      | 1 | 0 0 0 | 2 | 2/3 |
+      | 3 | 0 0 0 | 2 | 2/3 |
+
+      Slot 0 asks for a higher score for b. Slots 1 and 3 both ask for a lower one. The first two contributions cancel. The sum is $2/3$. Divide by the 3 valid predictions to get $2/9$. Division by the row width would reduce the step even though no prediction changed.
+  - title: Decide whether to keep the update
+    text: |
+      Use stochastic gradient descent (SGD) with rate 0.9 and no momentum or decay. Subtract the rate times the mean gradient. The result is $0-0.9(2/9)=-0.20$. Reject the reported update. After the byte counts and token lists, compare the traces one query at a time. Each query line gives the mask, the feature and the target. The last line of each run gives the valid count, mean loss and new weight. The second run drops the document test only in the attention mask.
+
+      A weight of -0.30 alone does not prove a mask fault. A different rate can give the same weight. Check the raw IDs, target positions and visible keys before you compare gradients. Here the first wrong mask bit is at query 3, key 0. The first wrong feature is 3 at that query. Its contribution rises to 1. The loss still rounds to 1.099.
+
+      Run the row again after the repair. Keep a b in the first document. If A contains only a tokens and an end marker, the extra reads cannot change this feature. Run B alone too. Its first query must give the same feature as slot 3 in the packed row. Compare the bits as well as the update.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        raw = [b"ab", b"b", b"ab", b"ba"]
+        docs = list(dict.fromkeys(raw))
+        train, valid = docs[:-1], docs[-1]
+        print([sum(map(len, rows)) for rows in (raw, docs, train)], valid)
+        vocab = {97: 0, 98: 1}
+        row = [(d, t) for d, doc in enumerate(train)
+               for t in [vocab[b] for b in doc] + [2]]
+        ids = [t for d, t in row]
+        targets = [ids[i+1] if i+1 < len(row) and row[i+1][0] == d
+                   else None for i, (d, t) in enumerate(row)]
+        print(ids, targets)
+
+        def step(isolate):
+            w = 0
+            loss = grad = count = 0
+            for i, (d, token) in enumerate(row):
+                mask = [j <= i and (not isolate or doc == d)
+                        for j, (doc, t) in enumerate(row)]
+                x = 1 + sum(on and t == 1 for on, t in zip(mask, ids))
+                y = targets[i]
+                print("".join(str(int(on)) for on in mask), x, y)
+                if y is None:
+                    continue
+                scores = [0, w*x, 0]
+                scale = sum(exp(z) for z in scores)
+                loss += log(scale) - scores[y]
+                grad += x * (exp(scores[1])/scale - (y == 1))
+                count += 1
+            w -= 0.9 * grad / count
+            print(count, round(loss/count, 3), round(w, 2))
+
+        step(True)
+        step(False)
+      output: |
+        [7, 5, 3] b'ba'
+        [0, 1, 2, 1, 2] [1, 2, None, 2, None]
+        10000 1 1
+        11000 2 2
+        11100 2 None
+        00010 2 2
+        00011 2 None
+        3 1.099 -0.2
+        10000 1 1
+        11000 2 2
+        11100 2 None
+        11110 3 2
+        11111 3 None
+        3 1.099 -0.3
+worked:
+  problem: |
+    A second file contains b, b, aa and ab in that order. Apply the same split and decoder. Start at zero with rate 0.9. A loader gives targets [2, 0, 0, 2, -]. Find the first wrong target and the correct new weight.
+  steps:
+    - Keep b, aa and ab. Reserve ab. Encode b and aa with an end marker each.
+    - The row is [1, 2, 0, 0, 2]. Slot 1 ends b. Drop its target 0. Keep [2, -, 0, 2, -].
+    - The valid slots are 0, 2 and 3. Their features are 2, 1 and 1. The first b is hidden from aa.
+    - No target is b. Add 2/3, 1/3 and 1/3. Divide by 3 to get 4/9.
+    - Subtract 0.9 times 4/9 from zero.
+  answer: The first error is at slot 1. The correct weight is -0.40.
+exercise:
+  prompt: |
+    Use the second file, the same initial weight and rate, and the corrected masks and labels. Only the divisor can change. The step gives -0.24. Find the divisor and propose a test that keeps all valid predictions fixed.
+  hint: Recover the divisor from the gradient sum and the rate.
+  solution: |
+    The divisor is 0.9 times 4/3 divided by 0.24, or 5. This matches the row width. Append a masked padding slot. If the divisor tracks the width, the result changes to -0.20. The correct result stays at -0.40.
+  code:
+    lang: python
+    text: |
+      docs = list(dict.fromkeys([b"b", b"b", b"aa", b"ab"]))[:-1]
+      pairs = []
+      for doc in docs:
+          ids = [b - 97 for b in doc] + [2]
+          for i, y in enumerate(ids[1:]):
+              pairs.append((1 + ids[:i+1].count(1), y))
+      total = sum(x * (1/3 - (y == 1)) for x, y in pairs)
+      print(pairs, round(0.9*total/0.24))
+      print([round(-0.9*total/n, 2) for n in (len(pairs), 5, 6)])
+    output: |
+      [(2, 2), (1, 0), (1, 2)] 5
+      [-0.4, -0.24, -0.2]
+questions:
+  - id: held-out
+    kind: choice
+    prompt: The file contains aa, ba, ab, ba. Keep the first exact copy and reserve the last distinct string. Which records enter training?
+    choices: ["aa and ab", "aa, ba and ab", "aa and ba", "ba and ab"]
+    answer: 2
+    difficulty: 2
+    why: The final ba is a copy. The last new string is ab. Holding out the final raw record would put ba on both sides.
+  - id: count
+    kind: number
+    figure:
+      kind: blocks
+      max: 12
+      step: 1
+    prompt: "Pack 4, 1 and 3 bytes in 12 slots. Each byte takes one token. Add one end token per document. How many next-token targets stay inside a document?"
+    answer: 8
+    unit: targets
+    tolerance: 0
+    check: (4+1-1)+(1+1-1)+(3+1-1)
+    difficulty: 2
+    why: Each document loses its final prediction and keeps its end target. Shifting all 11 real tokens together would add two false targets.
+  - id: direction
+    kind: number
+    prompt: Scores are [0, wx, 0]. Start at w = 0. Two valid slots have (x, target) equal to (3, 1) and (1, 0). Use mean softmax cross-entropy and plain SGD with rate 0.6. What is the new weight?
+    answer: 0.5
+    tolerance: 0.001
+    check: -0.6*(3*(1/3-1)+1/3)/2
+    difficulty: 2
+    why: The derivatives are -2 and 1/3. Subtract their mean times 0.6. Adding the gradient would lower the score that the first target needs.
+  - id: isolation
+    kind: multi
+    prompt: Documents occupy slots 0 to 3 and 4 to 6. Use isolated causal reads and next-token loss. Which checks must pass?
+    choices:
+      - Query 4 can read key 4.
+      - Query 5 can read key 3.
+      - Slot 3 has no target.
+      - Slot 5 predicts the token at slot 6.
+      - Query 4 can read key 5.
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: The first query of the second document sees itself. Key 3 is outside that document. Key 5 is in the future even though it supplies a target.
+  - id: equal-loss
+    kind: choice
+    prompt: Two loaders give equal zero-weight scores and identical targets. Editing a byte in document A changes a feature in B only in the packed run. Which test best locates the error?
+    choices:
+      - Compare validation loss after the first epoch
+      - Inspect the visible keys of B in both runs
+      - Reduce the learning rate for the packed run
+      - Compare the count of valid end targets
+    answer: 1
+    difficulty: 3
+    why: The feature changed before the optimizer ran. Zero weights hide the change in the scores. Counting end targets cannot test which inputs the decoder read.
+  - id: stages
+    kind: order
+    prompt: Build an isolated row from raw records. The encoder accepts training records only. Order the operations by their inputs.
+    items:
+      - Form unique records from the bytes
+      - Choose the training subset of those records
+      - Encode that subset with document ends
+      - Pack the encoded documents with their IDs
+      - Derive visible keys and shifted labels from the packed row
+      - Compute the mean gradient and apply SGD
+    difficulty: 2
+    why: The split uses distinct records. The masks need the final positions of document ends. A shift without the boundaries creates false targets.
+  - id: denominator
+    kind: choice
+    prompt: You double the width with masked padding. The gradient sum, valid positions and rate match. Plain SGD now moves half as far. Which value should you inspect first?
+    choices:
+      - The byte count before deduplication
+      - The number of tokens in the vocabulary
+      - The first logit at each document end
+      - The divisor used to average the gradients
+    answer: 3
+    difficulty: 3
+    why: A divisor that doubles with width halves the update. A change in scores could change the sum, which already agrees here.
+  - id: probe
+    kind: number
+    prompt: The feature is 1 plus the count of visible b tokens. Pack bb, end, ab, end without a space token. At the b in ab, switch from isolated causal reads to all causal reads. How much does the feature increase?
+    answer: 2
+    tolerance: 0
+    check: (1+3)-(1+1)
+    difficulty: 2
+    why: The current b counts under both masks. Only the two b tokens in the previous document add to the difference.
+cards:
+  - id: split
+    kind: basic
+    front: What unit must stay on one side of a train and validation split?
+    back: The whole group of copies or related versions of a document.
+  - id: mask
+    kind: basic
+    front: Which keys may an isolated causal query read?
+    back: The current and earlier keys in its own document.
+  - id: ends
+    kind: basic
+    front: Which prediction do you remove at a packed document end?
+    back: Remove the prediction from the end token to the next document. Keep the prediction of the end token.
+  - id: slope
+    kind: basic
+    front: One logit is wx. What is its contribution to the softmax cross-entropy derivative for w?
+    back: Subtract the target indicator from the probability of that token. Multiply the result by x.
+  - id: flat
+    kind: basic
+    front: Why can a decoder with all scores zero hide a mask error?
+    back: Each target has the same probability regardless of the visible inputs.
+  - id: pad
+    kind: basic
+    front: What must happen to a token mean when you append fully masked padding?
+    back: It must stay fixed. The sum and valid target count stay fixed.
+interview:
+  - id: accept-loader
+    level: staff
+    prompt: A faster packer matches the first loss and changes the first update. How do you decide whether to enable it?
+    strong:
+      - Compares ordered token IDs and boundary positions on a fixed batch.
+      - Tests reads by changing a previous document and checks labels separately.
+      - Reconciles gradient sums, valid counts and the optimizer input before timing the repair.
+    weak:
+      - Accepts equal initial loss as proof that both loaders are correct.
+    followUps:
+      - Which comparison still works with a zero output weight?
+      - How would you test an extra slot of padding?

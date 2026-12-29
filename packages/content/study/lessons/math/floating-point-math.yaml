@@ -1,0 +1,243 @@
+id: floating-point-math
+track: math
+title: Floating-point math
+minutes: 18
+depth: core
+summary: Know the range and the gap of each float format, predict absorption and overflow, and explain why the same run gives different bits.
+requires: [logs-and-exponents]
+outcomes:
+  - Give the range and the relative gap of fp32, bf16, fp16 and the two fp8 formats.
+  - Predict when an update is absorbed or a sum overflows, and choose where high precision must stay.
+  - Explain the sources of run-to-run differences and what bitwise reproducibility costs.
+sections:
+  - title: Sign, exponent, mantissa
+    text: |
+      A normal binary float stores $(-1)^s \cdot 1.m \cdot 2^{e - \text{bias}}$. The exponent bits set the range and the mantissa bits set the precision. Between two powers of two there are $2^{\text{mantissa bits}}$ equal steps. The relative gap at 1, called machine epsilon, is $2^{-\text{mantissa bits}}$.
+
+      | Format | Exponent | Mantissa | Largest | Epsilon |
+      |---|---|---|---|---|
+      | fp32 | 8 | 23 | $3.4 \times 10^{38}$ | $1.2 \times 10^{-7}$ |
+      | bf16 | 8 | 7 | $3.4 \times 10^{38}$ | $7.8 \times 10^{-3}$ |
+      | fp16 | 5 | 10 | 65,504 | $9.8 \times 10^{-4}$ |
+      | fp8 E4M3 | 4 | 3 | 448 | 0.125 |
+      | fp8 E5M2 | 5 | 2 | 57,344 | 0.25 |
+
+      bf16 keeps the range of fp32 and gives up precision: about 2 to 3 decimal digits. fp16 has 3 digits and a small range. Its smallest normal value is $6.1 \times 10^{-5}$, and smaller values lose bits down to $2^{-24}$, about $6 \times 10^{-8}$. With subnormals and round to nearest, magnitudes below $2^{-25}$ round to zero. That is why fp16 training often needs a loss scale and bf16 training usually does not.
+
+      The fp8 formats are for matrix inputs, with a scale for each tensor or each small block. E4M3 gives up infinities to reach 448 and is the usual choice for weights and activations. E5M2 has more range and is often used for gradients.
+    lab: float-bits
+  - title: Absorption
+    text: |
+      Use round to nearest with ties to even. Let $g$ be the gap from a stored value $x$ to the next value in the direction of the update $\delta$. At a power of two the gap below can be half the gap above. For a finite result,
+
+      $$\operatorname{round}(x+\delta)=x \quad \text{if} \quad |\delta| < g/2$$
+
+      This decides how weights must be stored. In bf16, the gap above 0.5 is $2^{-8} = 0.0039$. An update of $3 \times 10^{-4}$ is below half of either gap, so the weight does not move at all, step after step. The code shows it for fp16 with a weight of 1 and 1,000 updates of $10^{-4}$: the result is still 1.0. In fp32 it reaches 0.9.
+
+      The rule follows: keep a master copy of the weights in fp32 and apply updates there, even if the matrix products run in bf16 or fp8. Some recipes keep bf16 weights and use stochastic rounding or a separate fp32 or bf16 compensation term to recover the lost bits. Those work, and they need care. The fp32 copy costs 4 bytes for each parameter and removes the question.
+
+      Counting has the same limit. An fp16 counter stops at 2,048, because $2048 + 1$ rounds to 2048. A bf16 counter stops at 256.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        for kind in (np.float16, np.float32):
+            w = kind(1.0)
+            for _ in range(1000):
+                w = kind(w - kind(1e-4))
+            print(kind.__name__, float(w))
+
+        count = np.float16(0)
+        for _ in range(5000):
+            count = np.float16(count + np.float16(1))
+        print("fp16 counter after 5000 additions:", float(count))
+      output: |
+        float16 1.0
+        float32 0.8999834060668945
+        fp16 counter after 5000 additions: 2048.0
+  - title: Overflow, underflow and where precision must stay
+    text: |
+      In fp16, $e^x$ overflows near $x = 11.09$, and the square of 256 overflows. A softmax without the subtraction of the maximum, a sum of squares in a norm, or a large attention score can produce infinity. Dividing infinity by infinity gives NaN.
+
+      Gradients have the opposite problem. For example, a gradient of $10^{-8}$ rounds to zero in fp16. A loss scale multiplies the loss by a constant such as $2^{16}$ before the backward pass and divides the gradients after it. Dynamic scaling halves the scale when an overflow appears and skips that step, and doubles it after a run of clean steps.
+
+      As a baseline keep these in fp32 even when the matrix products use lower precision:
+
+      - The master weights and the first moment of Adam.
+      - Sums over many terms: the reduction of gradients, the statistics of norms, the loss.
+      - Softmax and log-softmax, at least their accumulation.
+      - The second moment of Adam, which is a square of small gradients and spans a huge range.
+
+      Check the arithmetic inside the matrix unit. With fp8 inputs, the accumulation precision becomes a real question. Some hardware accumulates fp8 products with fewer bits than full fp32, and long inner dimensions then lose accuracy. One option is to promote partial sums to fp32 at intervals. Check what your kernel does before you trust a loss curve in fp8.
+  - title: The order of a sum changes the answer
+    text: |
+      Float addition is not associative. In fp32, $(10^8 + 1) - 10^8 = 0$ and $(10^8 - 10^8) + 1 = 1$. Adding many small terms to a large running sum loses digits, because each new term is rounded to the gap of the sum. Adding 0.1 to an fp32 sum 100,000 times gives 9,998.6, an error of 0.014 percent. A pairwise sum, which adds neighbors in a tree, has a rounding error bound proportional to $\log n$ times the sum of absolute values, up to a factor set by precision. Check the reduction your library uses.
+
+      Rounding can have a large effect on reproducibility. A GPU reduction can split the work in different ways from run to run. Atomic additions in a backward pass arrive in an order that depends on timing. A different batch size changes how a matrix product is tiled. Each gives a result that differs in the last bits. These differences grow during training. After a few thousand steps, two runs with the same seed have different loss curves. Expect agreement in distribution even when the bits differ.
+
+      For inference the effect is visible to users. With greedy decoding, a difference in the last bit of two nearly equal logits picks another token, and the rest of the text changes. A request can give a different answer depending on what else is in its batch.
+  - title: Deciding how much determinism to buy
+    text: |
+      For a fixed platform, software version and random state, bitwise replay can be possible. You fix the reduction order, use deterministic algorithms in every operation, avoid atomics, and make every kernel independent of the batch size. Each of these costs speed. The cost depends on the stack. For example, a deterministic version of an operation that normally uses atomics can be several times slower in that operation, and batch-invariant kernels for inference may lose some throughput.
+
+      To debug a divergence, you need two runs that agree long enough to locate the first difference. Use deterministic mode only for a short replay of the failing steps. For reinforcement learning, where the trainer recomputes the log-probabilities of tokens that an inference engine sampled, differences between the two engines bias the importance ratios. Measure the gap between the two log-probabilities on the same tokens first. Compare the gap with a reference run. A systematic error of 0.001 nats per token adds 1 nat over 1,000 tokens. For an evaluation that users compare, fix the seed and the batch composition or report a spread over runs.
+
+      Use exact comparisons for bitwise replay. For numerical accuracy, set absolute and relative tolerances from the format, scale and operation count. Use absolute error near zero.
+worked:
+  problem: |
+    A model trains with weights stored only in bf16 and AdamW with a learning rate of $2 \times 10^{-4}$. Round each starting weight to bf16. Apply a net change of exactly $-0.0002$ in higher precision, then round to the nearest bf16. Find, for weights of size 0.01, 0.1 and 1.0, whether an update moves the weight, and the share of the step that is lost.
+  steps:
+    - "bf16 has 7 mantissa bits, so for these normal values, the gap near $x$ is between $2^{-8}|x|$ and $2^{-7}|x|$, and half of it is at least $2^{-9}|x| = 0.00195|x|$."
+    - "At $x = 0.01$: the exponent is $-7$, the gap is $2^{-7} \\cdot 2^{-7} = 6.1 \\times 10^{-5}$, half is $3.05 \\times 10^{-5}$. The update $2 \\times 10^{-4}$ is larger, so it moves, rounded to a multiple of $6.1 \\times 10^{-5}$: 3 steps, or 0.0001831. The update loses 8.45 percent."
+    - "At $x = 0.1$: the exponent is $-4$, the gap is $2^{-11} = 4.9 \\times 10^{-4}$, half is $2.4 \\times 10^{-4}$. The update is smaller, so it is absorbed: 100 percent lost."
+    - "At $x = 1.0$: the gap above 1 is $2^{-7} = 0.0078$ and below 1 it is $2^{-8}$. Half of the smaller gap is 0.00195. The update is absorbed."
+    - "At exactly 0.0625 the gap below is $2^{-12}$ and the gap above is $2^{-11}$. Subtracting 0.0002 moves down one step. Adding the same amount leaves the weight unchanged."
+  answer: The change moves the weight near 0.01. At 0.1 and 1.0 the entire change is lost. Keep an fp32 master copy, which has a relative gap near $10^{-7}$, or use stochastic rounding. The fp32 copy costs 4 bytes for each parameter, 28 GB for a model with 7 billion parameters.
+exercise:
+  prompt: |
+    Two runs of the same config and seed match for 1,200 steps and then their losses differ in the third decimal. By step 20,000 the difference is 0.01 nats and stable. A colleague suspects a data bug. Give your reading, a test that separates the explanations, and when the difference should worry you.
+  hint: What would a data bug do to the curves, and what do tiny rounding differences do in a chaotic system?
+  solution: |
+    A difference in reduction order is one possible cause. Atomic additions can arrive in a different order. Training can amplify the initial rounding error. Compare the gap of 0.01 nats with the measured variation across seeds before you judge it.
+
+    Compare token IDs, targets, positions and masks in both runs. A data error need not cause a sudden jump. Restore the same checkpoint, loader and random state. Replay 50 steps twice with deterministic algorithms. Compare with two ordinary replays. If only the deterministic runs agree, locate the first operation that differs.
+
+    Worry if the gap between runs is larger than the spread between seeds measured on purpose, or if it grows over time, or if one run has spikes that the other lacks. Check whether the first difference comes from data, arithmetic or a race.
+questions:
+  - id: epsilon-bf16
+    kind: number
+    prompt: bf16 has 7 stored mantissa bits. What is the gap between 1 and the next larger bf16 number?
+    answer: 0.0078125
+    tolerance: 0.001
+    check: 2 ^ -7
+    difficulty: 1
+    why: The gap at 1 is $2^{-7}$. fp16 with 10 bits has $2^{-10} = 0.00098$, 8 times finer. bf16 trades this precision for the range of fp32.
+  - id: absorbed-update
+    kind: number
+    prompt: "In fp16 the relative gap is about $2^{-10}$. A weight has the value 4.0. What is half the gap from 4 to the next larger fp16 number?"
+    answer: 0.001953
+    tolerance: 0.01
+    check: 0.5 * 4 * 2 ^ -10
+    difficulty: 2
+    why: "The gap above 4 is $4 \\cdot 2^{-10} = 0.0039$, and half of it is 0.001953125. At this tie, round to even keeps 4. A positive update must exceed the midpoint to move the weight. A weight of 0.25 would accept updates 16 times smaller, because the gap scales with the size of the number."
+  - id: fp16-exp
+    kind: number
+    prompt: The largest fp16 value is 65,504. Near which input does exp overflow in fp16?
+    answer: 11.09
+    tolerance: 0.01
+    check: ln(65504)
+    difficulty: 1
+    why: "$\\ln 65504 = 11.09$. Attention scores can exceed this, which is why softmax subtracts the maximum first. In bf16 the limit is near 88.7, as in fp32."
+  - id: counter-limit
+    kind: number
+    prompt: A counter in fp16 adds 1 at each step, starting at 0. At which value does it stop growing? fp16 has 10 mantissa bits.
+    answer: 2048
+    tolerance: 0
+    check: 2 ^ 11
+    difficulty: 2
+    why: "Between 2,048 and 4,096 the gap is $2^{11} \\cdot 2^{-10} = 2$. Adding 1 is exactly half of the gap, and rounding to even keeps 2,048. Never count steps or tokens in a 16-bit format."
+  - id: what-stays-fp32
+    kind: multi
+    prompt: A training recipe runs the matrix products in bf16. It uses fp32 master weights and moments, and accumulates long sums in fp32. Which operations or tensors use this higher precision?
+    choices:
+      - The master copy of the weights
+      - The second moment of Adam
+      - The reduction of gradients across ranks for a large model
+      - The inputs of the matrix products
+      - The statistics inside RMS norm
+    answers: [0, 1, 2, 4]
+    difficulty: 2
+    why: Weights and moments need small updates to register. Sums over many terms lose digits in bf16. The inputs of the products are the part that runs in bf16 by design, with fp32 accumulation inside the matrix unit.
+  - id: fp8-format
+    kind: choice
+    prompt: A team plans fp8 training. E4M3 fits the forward values. Gradients need more range with one scale per tensor. Which choice preserves the most forward precision?
+    choices:
+      - E5M2 for weights and activations, E4M3 for gradients
+      - E4M3 for weights and activations, E5M2 for gradients
+      - E4M3 for everything, because it is more precise
+      - E5M2 for everything, because gradients and weights need the same range
+    answer: 1
+    difficulty: 2
+    why: E4M3 has one more mantissa bit and is used where precision matters, in weights and activations. Gradients span a wider range, so they get E5M2. Some recipes use E4M3 everywhere with fine-grained scales, so this is the usual choice and no law.
+  - id: greedy-differs
+    kind: choice
+    prompt: The same prompt with greedy decoding gives different answers depending on how many other requests share the batch. The first different token has two scores within one rounding step. What do you check first?
+    choices:
+      - The sampler uses a random seed even at temperature zero
+      - The model weights are reloaded for each batch
+      - Kernels tile by batch size, so near-tie logits flip
+      - The cache for keys and values is shared between requests in a batch
+    answer: 2
+    difficulty: 2
+    why: Matrix products and reductions are tiled by batch shape, so the order of additions changes and so do the last bits. A token pair with almost equal logits can then swap. Batch-invariant kernels fix this at some cost in speed.
+  - id: rl-logprob-gap
+    kind: choice
+    prompt: In RL training, the trainer recomputes log-probabilities of sampled tokens. They differ from those of the inference engine by a mean of 0.08 nats per token. The importance ratios drift and training is unstable. What do you do first?
+    choices:
+      - Turn on full determinism in both engines for the whole run
+      - Ignore it, because 0.08 nats is within rounding noise
+      - Raise the clipping range of the ratios so that fewer tokens are clipped
+      - Compare layer outputs on identical inputs
+    answer: 3
+    difficulty: 3
+    why: "Check weights, token positions, masks, temperature and precision first. A mean gap alone cannot identify rounding error. Layer-by-layer comparison finds it. Full determinism everywhere is costly and does not fix a mismatch in config."
+  - id: bf16-only-weights
+    kind: choice
+    prompt: A run that stores weights only in bf16 shows a loss that stops falling early, while gradient norms look normal. Most weights are near 0.1 and most proposed updates have magnitude 0.0001. A larger learning rate helps for a while. What explains this?
+    choices:
+      - The gradients underflow in bf16
+      - Most updates are below half of the gap and vanish
+      - The bf16 range is too small for the activations
+      - The optimizer moments overflow
+    answer: 1
+    difficulty: 3
+    why: "bf16 has the range of fp32, so underflow and overflow are rare. Its gap at a weight of 0.1 is about $5 \\times 10^{-4}$, so typical updates vanish. A larger rate makes updates cross the threshold, which looks like help. An fp32 master copy is the fix."
+cards:
+  - id: format-bits
+    kind: basic
+    front: "Give exponent and mantissa bits of bf16 and fp16."
+    back: "bf16: 8 and 7. fp16: 5 and 10."
+  - id: epsilons
+    kind: cloze
+    front: "The gap at 1 is about {{1.2e-7}} in fp32, {{7.8e-3}} in bf16 and {{9.8e-4}} in fp16."
+  - id: maxima
+    kind: cloze
+    front: "The largest values are {{65,504}} for fp16, {{448}} for fp8 E4M3 and {{57,344}} for fp8 E5M2."
+  - id: absorption-rule
+    kind: basic
+    front: "When is $x + \\delta$ equal to $x$ in floating point?"
+    back: "With round to nearest, a change below half the gap in its direction rounds away. At a tie, check the rounding rule."
+  - id: master-weights
+    kind: basic
+    front: "Why keep fp32 master weights when products run in bf16?"
+    back: "A change smaller than half the local bf16 gap can still change the fp32 copy."
+  - id: loss-scale
+    kind: basic
+    front: "Why can fp16 training need a loss scale and bf16 usually not?"
+    back: "fp16 has a small range, so small gradients underflow to zero. bf16 has the range of fp32."
+  - id: non-associative
+    kind: basic
+    front: "Why do two runs with the same seed diverge?"
+    back: "Float addition is not associative. Reduction order and atomics change the last bits, and these differences grow during training."
+  - id: test-tolerance
+    kind: basic
+    front: "What tolerance do you use to compare results in tests?"
+    back: Use absolute error near zero and relative error elsewhere. Allow for accumulated rounding. Test exact bits when replay requires them.
+interview:
+  - id: precision-plan
+    level: staff
+    prompt: You move a training recipe from bf16 to fp8 matrix products. What must stay in higher precision, what do you measure before you commit, and what would make you go back?
+    strong:
+      - Lists master weights, optimizer state, reductions, norms, softmax and the loss as high-precision parts.
+      - Explains scaling for each tensor or block and the choice of E4M3 or E5M2.
+      - Checks the accumulation precision of the fp8 kernels with long inner dimensions.
+      - Runs a side-by-side comparison against bf16 for a fixed number of tokens, and watches loss gap, spikes and the size of activations.
+      - Names a threshold, such as a loss gap that grows or more spikes, that stops the switch.
+    weak:
+      - Expects a 2 times speedup with no change in quality and checks only throughput.
+      - Converts everything to fp8, including optimizer state.
+    followUps:
+      - Activations in one layer have outliers 1,000 times the median. What does that do to a tensor-wide scale?
+      - How do you tell an fp8 problem from a normal loss spike?

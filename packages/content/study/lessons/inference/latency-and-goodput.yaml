@@ -1,0 +1,249 @@
+id: latency-and-goodput
+track: inference
+title: Latency and goodput
+minutes: 18
+depth: advanced
+summary: Set latency targets, read percentiles and load curves without traps, and size a service by the requests that meet its targets.
+requires: [continuous-batching, variance-and-intervals]
+outcomes:
+  - Write a service target that a user would recognize and a test can check.
+  - Run an open-loop load test and find the goodput of a server.
+  - Spot four common faults in a latency benchmark.
+sections:
+  - title: Write the target first
+    text: |
+      A latency target has a metric, a limit, a share of requests and a traffic class. For example: for chat with up to 8,000 prompt tokens, 95 percent of requests must meet both limits. TTFT must be below 500 ms and mean TPOT below 30 ms. Separate 95 percent targets can allow only 90 percent to meet both.
+
+      Derive the limits from use. Suppose users read 4 to 7 tokens per second, so a TPOT of 100 ms already keeps up with reading. Faster streams matter when users scan, when code is the output, or when the tokens are hidden reasoning before the answer. An answer after 2,000 hidden tokens starts after 60 s at 30 ms, and after 20 s at 10 ms. For agents only the end counts, so set the target on the time per completed step.
+
+      TPOT per request and the gap per token are two metrics. A request with 300 gaps of 10 ms and one of 2 s has a TPOT of 17 ms and looks fine. If freezes matter, add a target for the p99 gap or for the longest gap per request.
+  - title: Percentiles do not add
+    text: |
+      At least 99 percent of values are at or below p99. Three operations on percentiles are wrong and common.
+
+      - Adding the p99 of queue time to the p99 of prefill time may give the wrong p99 for TTFT. Often different requests have the longest waits and the slowest prefills. Measure the total.
+      - Averaging the p99 values of 50 servers hides a single slow server. Merge the histograms before you take the percentile.
+      - In 200 requests, the p99 rests on 2 values. For a stable p99 you want about 100 values beyond it, so 10,000 requests.
+
+      Suppose an agent makes 30 model calls in sequence. If calls are independent and each meets its limit with 99 percent, all 30 meet it with $0.99^{30} = 74$ percent. One user in four sees at least one slow call. For a product with many calls, set the target of a single call at p99.9, or cut the tail with a second request after a timeout.
+  - title: The load curve
+    text: |
+      Raise the request rate and plot latency. At low load the curve is flat. Near capacity it goes up like a wall.
+
+      The simplest queue shows why. With Poisson arrivals, independent exponential service times of mean $s$ and one server in arrival order at utilization $\rho$, the mean time in the system is $s / (1-\rho)$, and the p99 is 4.6 times that. With $s = 100$ ms:
+
+      | Utilization | Mean | p99 |
+      |---|---|---|
+      | 50 percent | 0.2 s | 0.9 s |
+      | 80 percent | 0.5 s | 2.3 s |
+      | 90 percent | 1.0 s | 4.6 s |
+      | 95 percent | 2.0 s | 9.2 s |
+
+      From 90 to 95 percent you gain 6 percent of throughput and double the wait. A model server differs in detail, because the batch grows and TPOT rises too. The shape stays.
+
+      The variation of service times also matters. If a few prompts have 100,000 tokens, the queue behind them is long even at 60 percent. Separate classes of work before you add servers.
+
+      The curve is for a steady rate. Real traffic has bursts, so also test bursts, for example over 10 seconds.
+    lab: load-latency
+  - title: Goodput is the number to buy by
+    text: |
+      Goodput is the rate of requests that meet all targets. Throughput counts the late ones too.
+
+      A server handles 12 requests per second with 98 percent inside the targets. Goodput is 11.8. At 16 per second, throughput is 16, but only 60 percent are inside, so goodput is 9.6. The higher rate delivers fewer requests on time.
+
+      The capacity of a server is then the highest rate at which the promised share still holds. With a target of 95 percent, that rate may be 13 per second, although the hardware can finish 18. Divide the peak traffic by 13, add spare servers for failures, and you have the fleet.
+
+      Goodput also ranks changes in the right way. A larger batch raises throughput and can lower goodput. Chunked prefill can lower throughput by some percent and raise goodput by a lot. Always state the targets next to the number. Goodput without its targets has no meaning, and two vendors with different targets cannot be compared.
+  - title: A benchmark that does not lie
+    text: |
+      The most common fault is a closed loop. A tool with 32 workers sends a new request only when an old one ends. When the server stalls, the tool stops sending, so the stall touches only 32 requests. Real users keep coming. An open loop sends at the planned times and measures from the planned time.
+
+      The code compares a single closed-loop worker with an open loop. A server needs 10 ms per request and freezes for 10 s in the middle of a 100 s test. The closed loop reports a p99 of 10 ms. The open loop, with 50 requests per second, reports 9.5 s.
+
+      Other faults: prompts with one fixed length, equal prompts that all hit the prefix cache, output cut at 128 tokens, no warm-up, and a test that ends before the queue has settled. Replay the shape of your own traffic: arrival times, lengths, shared prefixes. Report the hit ratio with each result. Run long enough that the queue length at the end is not larger than in the middle. If it still grows, the rate is above capacity, and each percentile depends only on how long you waited.
+    code:
+      lang: python
+      text: |
+        SERVICE, FREEZE = 0.010, (50.0, 60.0)
+
+        def finish(start):
+            if FREEZE[0] <= start < FREEZE[1]:
+                start = FREEZE[1]
+            return start + SERVICE
+
+        def p99(values):
+            return sorted(values)[int(0.99 * len(values))]
+
+        closed, now = [], 0.0
+        while now < 100:
+            end = finish(now)
+            closed.append(end - now)
+            now = end
+
+        open_loop, free = [], 0.0
+        for i in range(5000):            # 50 requests per second
+            due = i / 50
+            free = finish(max(due, free))
+            open_loop.append(free - due)
+
+        print("closed", round(p99(closed), 2))
+        print("open", round(p99(open_loop), 2))
+      output: |
+        closed 0.01
+        open 9.52
+worked:
+  problem: |
+    A load test gives the share of requests inside both targets: 99 percent at 8 requests per second, 97 at 10, 94 at 11, 80 at 13 and 40 at 15. The promise is 95 percent. The peak is 180 requests per second. Allow for one failed server in this fleet. What is the best rate per server, where is goodput highest, and how many servers do you need?
+  steps:
+    - "Goodput at each rate: $7.92$, $9.70$, $10.34$, $10.40$ and $6.00$ per second."
+    - "The highest goodput is at 13 per second, but there 20 percent of the users are outside the targets. The promise fails."
+    - "The last tested rate that passes is 10. By a straight line it is 10.67 per second. Take 10.5 to keep a margin."
+    - "Servers for the peak: $180 / 10.5 = 17.1$, so 18."
+    - "Allow for one failed server. The other 18 can serve 189 requests/s. Retest at 10.5 before using this estimate."
+  answer: Plan for 19 servers. Even at the tested rate of 10, 18 live servers carry 180 requests/s. The point of highest goodput is the wrong plan, because it breaks the promise to one user in five.
+exercise:
+  prompt: |
+    A vendor shows "3,000 tokens per second per GPU at 25 ms TPOT". Your own test of the same engine and GPU gives 900 tokens per second inside your targets. List five questions that can explain the gap. Say which one you check first.
+  hint: Which quantities did the vendor not state?
+  solution: |
+    1. Lengths. Which prompt and output lengths? With 128 prompt tokens and 128 output tokens the cache read is almost zero.
+    2. Which percentile is 25 ms? A mean hides stalls, and TTFT is missing.
+    3. Closed or open loop? A fixed number of workers gives a full batch and no bursts.
+    4. Which hit ratio did the prefix cache have? Equal prompts make prefill free.
+    5. Which token count? Input plus output tokens or only output tokens?
+    6. Which precision, draft model and GPU count?
+
+    Check the lengths and the token count first. The two reported rates differ by a factor of 3.33. Measure how much these choices explain. Then run the vendor's setup yourself. If you reach 3,000 there, the engine is fine and the difference is your traffic. After that, compare vendors only on a replay of your traffic with your targets.
+questions:
+  - id: chain-of-calls
+    kind: number
+    figure:
+      kind: share
+    prompt: Each model call meets its latency limit with a probability of 98 percent, independent of the others. An agent makes 20 calls. With which probability in percent do all calls meet the limit?
+    answer: 66.8
+    unit: percent
+    tolerance: 0.01
+    check: 0.98 ^ 20 * 100
+    difficulty: 1
+    why: $0.98^{20} = 0.668$. One session in three has at least one slow call, although each call looks good.
+  - id: queue-wait
+    kind: number
+    prompt: A single server in arrival order has Poisson arrivals and a mean service time of 200 ms with a random (exponential) spread. Utilization is 75 percent. What is the mean time in the system in ms?
+    answer: 800
+    unit: ms
+    tolerance: 0.01
+    check: 200 / (1 - 0.75)
+    difficulty: 2
+    why: The mean is $s/(1-\rho)$, four times the service time. 600 ms of it is waiting.
+  - id: goodput-value
+    kind: number
+    prompt: At 20 requests per second a server meets both targets for 85 percent of the requests. What is its goodput?
+    answer: 17
+    unit: requests/s
+    tolerance: 0.01
+    check: 20 * 0.85
+    difficulty: 1
+    why: Only requests inside all targets count. If the promise is 95 percent, this rate is still too high for the plan.
+  - id: closed-loop
+    kind: choice
+    prompt: A test with 16 workers, each sending the next request after the last answer, reports a p99 of 0.8 s. In production at the same mean rate the p99 is 6 s. What is the most likely reason?
+    choices:
+      - Production servers have less memory bandwidth than test servers
+      - The workers limit the queue during a stall
+      - 16 workers create more load than real users do
+      - The p99 of a test is always lower, because a test has fewer requests than a day
+    answer: 1
+    difficulty: 2
+    why: A closed loop limits the requests in flight to 16. Real arrivals do not stop during a stall. A small sample makes the p99 uncertain in both directions and does not explain a stable factor of 7.
+  - id: add-percentiles
+    kind: choice
+    prompt: The p99 of the queue time is 400 ms and the p99 of prefill is 300 ms. What do you know about the p99 of their sum?
+    choices:
+      - It is 700 ms
+      - It is 500 ms, the root of the sum of the two squares
+      - It is 400 ms, the larger of the two
+      - It is at least 400 ms, and you must measure it
+    answer: 3
+    difficulty: 2
+    why: The sum is never below the queue time, so its p99 is at least 400 ms. The exact value depends on how the two move together. The two marginal percentiles alone do not establish a sum of 700 ms.
+  - id: buy-by
+    kind: choice
+    figure:
+      kind: curve
+    prompt: "At each load in requests/s, the curve shows the percent on time. Which tested load gives the most completions per second while meeting a 95% promise?"
+    choices:
+      - "12 · 99 %"
+      - "14 · 98 %"
+      - "16 · 96 %"
+      - "18 · 91 %"
+      - "20 · 77 %"
+    answer: 2
+    difficulty: 3
+    why: "At 16 requests/s the service still meets the target. At 18 requests/s it misses 9% of requests. A higher completion rate alone cannot meet the promise."
+  - id: growing-queue
+    kind: choice
+    prompt: In a load test at 30 requests per second the p99 TTFT is 2 s after 2 minutes, 5 s after 5 minutes and 10 s after 10 minutes. After warm-up, the server finishes 29 requests/s and queues the rest. What do you report?
+    choices:
+      - The queue grows, so there is no steady p99
+      - The p99 is 10 s, because the longest test is the best one
+      - The p99 is 5.7 s, the mean of the three values
+      - The server needs a longer warm-up before the test starts
+    answer: 0
+    difficulty: 2
+    why: The queue grows by a fixed amount per minute, so the value only measures the length of the test. Lower the rate until the queue is stable. A warm-up effect would get smaller with time.
+  - id: reasoning-target
+    kind: choice
+    prompt: A model writes 3,000 hidden reasoning tokens at 20 ms each before a visible answer. The team has a TTFT target of 400 ms on the first token of any kind and meets it. Users say it is slow. Which change of the target helps most?
+    choices:
+      - A stricter TTFT of 200 ms
+      - A limit on the time to the first visible token
+      - A limit on the p99 of the gap between tokens
+      - A higher share, from 95 to 99 percent of the requests
+    answer: 1
+    difficulty: 3
+    why: At 20 ms per token the hidden part takes 60 s, so 200 ms at the start is nothing. The new target follows what the user waits for, and TPOT and the number of hidden tokens become the levers. A gap limit protects the smoothness of a stream that nobody sees yet.
+cards:
+  - id: goodput
+    kind: cloze
+    front: "Goodput is {{the rate of requests that meet all latency targets}}."
+  - id: queue-law
+    kind: cloze
+    front: "For a steady M/M/1 queue, the mean time in the system is {{$s / (1 - \\rho)$}}. From 90 to 95 percent use it {{doubles}}."
+  - id: open-loop
+    kind: basic
+    front: "What does an open-loop load test do?"
+    back: "It sends requests at planned times, also when the server is slow, and measures from the planned time."
+  - id: tail-samples
+    kind: cloze
+    front: "For about {{100}} observations above the population p99, plan about {{10,000}} independent requests from a continuous distribution."
+  - id: chain-tail
+    kind: cloze
+    front: "30 independent calls that each meet a limit with 99 percent all meet it with {{74 percent}}."
+  - id: percentile-rules
+    kind: basic
+    front: "Which two operations on percentiles are wrong?"
+    back: "Adding the percentiles of parts, and averaging the percentiles of servers. Measure the total, or merge histograms."
+  - id: above-capacity
+    kind: basic
+    front: "How do you see that a test rate is above capacity?"
+    back: "The queue still grows at the end, so the percentile rises with the length of the test."
+  - id: target-parts
+    kind: basic
+    front: "Which four parts does a latency target have?"
+    back: "A metric, a limit, a share of requests and a traffic class."
+interview:
+  - id: capacity-claim
+    level: staff
+    prompt: How many GPUs do we need for a launch with 500 requests per second at peak? Talk me through the way you find out.
+    strong:
+      - Fixes the targets and the traffic classes first.
+      - Asks for length distributions, bursts and the expected prefix hit ratio.
+      - Runs an open-loop replay and finds the rate at which the promised share still holds.
+      - Adds spare capacity for failure, growth and deployments.
+      - Gives a range and says which assumption moves it most.
+    weak:
+      - Divides by a throughput number from a vendor.
+      - Reports only averages.
+    followUps:
+      - The launch traffic has twice the output length you assumed. What happens first?
+      - Which part of the traffic would you refuse in an overload?

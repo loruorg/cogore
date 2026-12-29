@@ -1,0 +1,208 @@
+id: reasoning-and-test-time-compute
+track: post-training
+title: Reasoning and test-time compute
+minutes: 18
+depth: frontier
+summary: Trade tokens at inference for accuracy with long chains, votes, verifiers and search, and find where the gain ends.
+requires: [verifiable-rewards, sampling-and-constrained-decoding]
+outcomes:
+  - Predict the accuracy of voting and of best-of-n with a verifier from a few measured rates.
+  - Compute the price and the latency of a reasoning budget.
+  - Choose where to spend compute, in training, in a longer chain or in more samples.
+sections:
+  - title: More tokens, more computation
+    text: |
+      Each generated token adds another pass through the layers. Attention work can grow with context length. A chain of 40 written steps lets later steps use intermediate results.
+
+      Reasoning models are trained for this with reinforcement learning on checkable tasks. The length grows during the training without a rule that asks for it, from some hundred to several thousand tokens. The model learns to check, to go back and to try another way, because these habits raise the pass rate.
+
+      Accuracy against the logarithm of the tokens is often close to a line in the middle range, then it bends. A doubling from 1,000 to 2,000 tokens may bring 5 points, and from 16,000 to 32,000 only 1. Measure this curve for each task family. On simple questions a long chain brings nothing and sometimes loses a right first answer.
+  - title: What it costs
+    text: |
+      Output tokens are the expensive ones. At USD 10 per million output tokens a total of 500 output tokens costs USD 0.005, and a total of 20,000 output tokens costs USD 0.20, 40 times as much. At 60 tokens per second it also takes 333 seconds.
+
+      Assume equal output token prices and enough capacity for 60 tokens per second on each parallel chain. Ignore prefill and selection costs. One chain of 32,000 tokens takes nine minutes. Eight chains of 4,000 tokens run at the same time and take 67 seconds. The long chain can build on itself, the parallel ones cannot. The KV cache differs as well: eight chains hold eight sets of keys and values, but share those of the prompt.
+
+      Control the budget in three ways: train the model to follow an effort level, stop the chain at a limit and ask for the answer, or route easy requests to a small budget. A hard stop costs accuracy if the model never trained with it, because it is cut in the middle of a thought.
+  - title: Votes
+    text: |
+      Self-consistency samples $n$ answers and takes the most common one. It needs no verifier, only answers that you can compare.
+
+      It works when the right answer is the most likely single answer, even if its probability is below one half. Say the model is right with 0.40 and spreads the rest over six wrong answers with 0.10 each. With independent draws and uniform tie breaks, the exact win rates are 54.4 percent with 4 samples, 87.7 percent with 16 and 99.93 percent with 64. The code estimates them by simulation.
+
+      Now give the right answer probability 0.30, one wrong answer 0.40 and five more 0.06 each. The right answer wins about 33 percent of votes with 4 samples, 31 percent with 16 and 17 percent with 64. With a unique most likely answer, the vote converges to that answer. This limit can be below the accuracy at a smaller sample count.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def vote(shares, n, trials=20_000):
+            """shares[0] is the right answer."""
+            rng, wins = random.Random(0), 0
+            for _ in range(trials):
+                counts = [0] * len(shares)
+                for pick in rng.choices(range(len(shares)), shares, k=n):
+                    counts[pick] += 1
+                top = max(counts)
+                wins += rng.choice([i for i, c in enumerate(counts) if c == top]) == 0
+            return round(wins / trials, 1)
+
+        print([vote([0.4] + [0.1] * 6, n) for n in (1, 4, 16, 64)])
+        print([vote([0.3, 0.4] + [0.06] * 5, n) for n in (1, 4, 16, 64)])
+      output: |
+        [0.4, 0.5, 0.9, 1.0]
+        [0.3, 0.3, 0.3, 0.2]
+  - title: Verifiers and search
+    text: |
+      With a verifier you need only one right sample, and it can be rare. The chance that $n$ independent samples hold a right one is $1 - (1-p)^n$. At $p = 0.1$ it is 57 percent for 8 samples and 99.9 percent for 64.
+
+      Suppose the verifier accepts right answers with rate $t$ and wrong ones with rate $f$. Pick uniformly from the accepted answers. For a fixed prompt with independent draws, the accuracy tends to the precision, $tp/(tp + f(1-p))$. With $t = 0.9$, $f = 0.02$ and $p = 0.1$ that is 83 percent. With $f = 0.2$ it is 33 percent, reached after about 16 samples. Once accuracy levels off, more samples do not help. Spend the additional budget on the verifier.
+
+      A compiler checks syntax and types, not task correctness. Tests can miss edge cases. A proof checker verifies the formal statement, which may differ from the intended one. Measure false positives on the answers the model actually gives.
+
+      Search spends the samples step by step: score partial solutions, keep the best few, expand them. It pays when a wrong step can be seen early. Step scores are noisy, though, and most systems get more from full samples plus a good final check. Tree search is strong in games and formal proofs, where the state is exact.
+  - title: Spend in training or at the request
+    text: |
+      You pay for extra reasoning on each request, while you pay for additional training once. Say a longer chain costs USD 0.05 more per request and adds 6 points. A training run that adds the same 6 points costs USD 400,000. The break-even is 8 million requests. A service with 1 million requests per day passes it in 8 days, and an internal tool with 2,000 per day needs 11 years.
+
+      You can train the next model on answers found by expensive sampling and checked by a verifier. The model then finds those answers with fewer tokens. This loop moves cost from inference into training, and it needs a verifier with few false positives.
+
+      Measure accuracy at 3 budgets per task family. Compare votes with the fraction of questions that have at least one right sample. A large gap supports a verifier trial. A low rate of correct candidates supports a generation trial. Include the price and latency of both choices.
+worked:
+  problem: |
+    A model solves a task family with $p = 0.15$ per sample. A test suite accepts 95 percent of right and 1 percent of wrong solutions. A sample has 3,000 output tokens at USD 8 per million. You sample until one is accepted. Find the expected number of samples, the price per accepted answer and its accuracy.
+  steps:
+    - "Accept rate per sample: $0.95 \\cdot 0.15 + 0.01 \\cdot 0.85 = 0.1425 + 0.0085 = 0.151$."
+    - "Expected samples: $1/0.151 = 6.6$."
+    - "Price per sample: $3000 \\cdot 8/10^6 = 0.024$ USD. Per accepted answer: USD 0.159."
+    - "Accuracy of an accepted answer: $0.1425/0.151 = 0.944$."
+  answer: About 6.6 samples and USD 0.16 bring an accepted answer that is right in 94 percent of the cases. One sample alone costs USD 0.024 and is right in 15 percent.
+exercise:
+  prompt: |
+    On a benchmark your model scores 52 percent with one sample, 58 with a vote of 8 and 59 with a vote of 64. An oracle that picks a right sample if one exists scores 81 at 64 samples. A colleague wants to buy 256 samples per question. What do you say, and what do you build?
+  hint: Compare the ceiling of the vote with that of the oracle.
+  solution: |
+    The vote gains only one point from 8 to 64. Moving to 256 costs four times as much in output tokens. The data do not establish the gain at 256.
+
+    The oracle shows that a right answer exists for 81 percent of the questions. The gap of 22 points is a problem of choice and not of generation. A verifier can take a part of it.
+
+    Build a check. If the task has tests or a way to compute the answer back, use that first. If not, train a verifier on the model's own samples with known results, and measure its false positive rate on questions where the common answer is wrong, because these are the ones that matter. Try 8 samples and a verifier. Generation uses one eighth of the tokens of 64 equal-length samples. Include verification in the cost. For the remaining 19 percent, test whether better prompts, sampling or training can produce a correct answer.
+questions:
+  - id: any-right
+    kind: number
+    prompt: The model is right with probability 0.08 per independent sample. What is the chance that 32 samples hold at least one right answer?
+    answer: 0.931
+    tolerance: 0.01
+    check: 1 - (1 - 0.08) ^ 32
+    difficulty: 1
+    why: $0.92^{32} = 0.069$ is the chance of none. This is the score of a perfect verifier and the upper limit for any way to choose.
+  - id: verifier-ceiling
+    kind: number
+    prompt: A verifier accepts 80 percent of right answers and 5 percent of wrong ones. The model is right in 20 percent of the samples. With many samples you return a random accepted one. Which accuracy do you reach?
+    answer: 0.8
+    tolerance: 0.005
+    check: 0.8 * 0.2 / (0.8 * 0.2 + 0.05 * 0.8)
+    difficulty: 2
+    why: Accepted and right is 0.16, accepted and wrong is 0.04. More samples only make sure that something is accepted. Lower false acceptance or improve the generator to raise that limit.
+  - id: reasoning-latency
+    kind: number
+    prompt: A request uses 12,000 reasoning tokens and 600 answer tokens at 90 tokens per second. How many seconds pass until the answer is complete, without the prefill?
+    answer: 140
+    unit: seconds
+    tolerance: 0.01
+    check: (12000 + 600) / 90
+    difficulty: 1
+    why: The tokens of one chain come one after the other. The user sees the first answer token after 133 s, which decides if the product can use this budget.
+  - id: vote-fails
+    kind: choice
+    prompt: "Across repeated trials on one topic, five votes score 41 percent against 44 percent for one sample. The same sampler produces complete answers. Which observation would explain the drop?"
+    choices:
+      - "Five votes always give a tie on binary questions"
+      - "The sampler returns identical answers on every draw"
+      - "The most common answer is often wrong"
+      - "Independent answers have equal probability of success"
+    answer: 2
+    difficulty: 2
+    why: "More votes can favor a common wrong answer. Identical outputs would leave the result unchanged. Equal success probabilities alone do not tell you which answer is most common."
+  - id: spend-where
+    kind: choice
+    prompt: "At a fixed limit of 64 samples, a right answer appears on 34 percent of questions. Voting scores 30 percent. The target is 40 percent. You must keep decoding fixed. What should you test?"
+    choices:
+      - Train the skill, since 34 percent is the ceiling
+      - Build a verifier, because the gap to the vote is 4 points
+      - Raise the number of samples to 512
+      - Raise the temperature, so that the samples differ more
+    answer: 0
+    difficulty: 3
+    why: "Even a perfect selector reaches only 34 percent on this sample set. You need better candidates to reach 40 percent. More samples or a new temperature would violate the test constraints."
+  - id: break-even
+    kind: number
+    prompt: A larger budget costs USD 0.03 more per request. A training run for USD 600,000 gives the same accuracy without it. After how many days does training pay back at 400,000 requests per day?
+    answer: 50
+    unit: days
+    tolerance: 0.01
+    check: 600000 / (0.03 * 400000)
+    difficulty: 2
+    why: The budget costs USD 12,000 per day. If a new base model replaces this one in two months, the run hardly pays back, so ask about the lifetime too.
+  - id: parallel-or-long
+    kind: choice
+    prompt: A coding assistant must answer within 60 seconds. You can run four parallel chains at 80 tokens per second each. Prefill and tests take 8 seconds total. A single chain of 4,000 tokens passes 40 percent. What do you try to raise the pass rate?
+    choices:
+      - One chain of 32,000 tokens, because long chains are stronger than samples
+      - Several chains of 4,000 tokens in parallel, chosen by the tests
+      - A vote over 8 programs, by the most common text
+      - A chain of 4,000 tokens, followed by the model's own opinion of it
+    answer: 1
+    difficulty: 3
+    why: 4,000 tokens take 50 s, so only parallel work fits. At the same 40 percent pass probability per independent attempt, 4 chains hold a passing one in 87 percent of the cases, and the tests find it. A chain of 32,000 tokens takes 400 s. Programs with the same behavior differ in text, so a text vote fails.
+  - id: hard-stop
+    kind: choice
+    prompt: To cut cost you stop all chains at 2,000 tokens and force an answer. Accuracy drops by 15 points, although 60 percent of the chains were shorter before. Which experiment can preserve longer chains for hard requests at the same mean token budget?
+    choices:
+      - Raise the limit to 2,500, because the drop comes from rare long chains
+      - Lower the temperature, so that the chains get shorter
+      - Remove the reasoning, since most of it is not needed
+      - Train with stated budgets, and route the hard requests
+    answer: 3
+    difficulty: 3
+    why: The cut chains are the hard ones, stopped in the middle of the work. A model that knows its budget plans for it, and routing keeps the long chains where they pay. A small change of the limit keeps the same fault.
+cards:
+  - id: one-right
+    kind: cloze
+    front: "The chance that n independent samples hold a right one is {{$1-(1-p)^n$}}. It is the ceiling for any verifier."
+  - id: vote-limit
+    kind: basic
+    front: "With a unique favorite, where does a plurality vote converge?"
+    back: "To the most likely answer of the model, right or wrong."
+  - id: verifier-limit
+    kind: basic
+    front: "Accuracy of a random accepted sample on a fixed prompt?"
+    back: "Its precision: $tp/(tp + f(1-p))$. At the plateau improve the verifier."
+  - id: diagnose-budget
+    kind: basic
+    front: "Oracle at 64 samples is high, the vote is low. What do you build?"
+    back: "A verifier. If the oracle is low as well, train the skill."
+  - id: chain-or-parallel
+    kind: basic
+    front: "One long chain or many short ones at equal tokens?"
+    back: "Equal output token cost at a fixed price. Parallel chains are faster but cannot build on each other, and they need a way to choose."
+  - id: self-check
+    kind: basic
+    front: "Why is a model a weak verifier of its own answers?"
+    back: "It shares the blind spots of the generator, so its errors are correlated with the wrong answers."
+interview:
+  - id: effort-product
+    level: staff
+    prompt: Your product team wants a slider for thinking effort. How do you choose the levels, and what do you measure?
+    strong:
+      - Measures accuracy, price and time against the budget per task family, and picks levels at the bends of the curve.
+      - Trains the model to follow the level and does not only cut the chain.
+      - Tests a router against user choice and measures errors on difficult requests.
+      - Compares the running cost with the one-time cost of training.
+      - Watches easy tasks, where more effort can hurt.
+    weak:
+      - Picks token limits by round numbers.
+      - Shows only a mean over a benchmark.
+    followUps:
+      - Half of the traffic gains nothing from high effort. How do you find it at request time?
+      - What would change if you had a perfect verifier?

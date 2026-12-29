@@ -1,0 +1,228 @@
+id: secure-model-weights
+track: safety
+title: Secure model weights
+minutes: 19
+depth: advanced
+summary: Protect a file worth more than its training run with few access paths, egress limits, hardware checks and controls for insiders.
+requires: [multi-tenant-platforms]
+outcomes:
+  - List the places where weights exist and the ways that lead to each.
+  - Compute how long a theft takes at a given egress limit.
+  - Choose controls by the attacker you plan for and by the price for researchers.
+sections:
+  - title: What is at stake
+    text: |
+      Model weights can span many files. One trillion FP8 parameters take 1 TB before scales and metadata. Once a copy leaves the service, the operator cannot enforce its filters or withdraw the copy.
+
+      A stolen file cannot be called back. Limits, filters and monitors of your service do not travel with it, and a new holder can change the model. So prevention counts more than reaction.
+
+      Weights are not the only asset. The training code, the data recipes and the results of experiments can be worth more to a competitor. They are a few GB, and thousands of people touch them each day. Decide which asset you protect against whom, because the controls differ.
+  - title: Attackers and levels
+    text: |
+      Identify the attacker before you choose a control. The first of four levels covers individuals with public tools. The second covers organized crime with a budget of about a million and several months to act. At the third level, a skilled group has inside help. At the fourth, a state has years and extensive resources.
+
+      Hardware keys, timely patches and limited access reduce risk. Test the controls against each threat. Include misuse by authorized staff and failures of the systems that enforce access.
+
+      State the level you reach today and the one you want, with a date. "We are secure" says nothing. "We withstand crime groups now and aim for insiders by summer" can be tested, by a team that is paid to break in.
+  - title: Where the weights are
+    text: |
+      Map where copies of the weights exist. Hourly checkpoints during training can produce hundreds of copies. Include the store for finished models, thousands of inference nodes and evaluation jobs. Check the copies researchers make for tuning and quantization, along with backups and partner clouds.
+
+      Each copy is a way in. The usual weak point is a researcher's copy in a shared folder and not the production fleet.
+
+      Use a retention rule to delete old checkpoints. Keep one store and grant access to job identities only. Researchers start jobs that load weights inside the cluster and return only results. Give evaluation access through an API where this is enough.
+
+      Monitor reads of the weights. They are rare and follow a pattern in which a known type of job loads a known file. Alerts for reads at unusual times or from unusual locations produce few false alarms.
+  - title: Limit the way out
+    text: |
+      The size of the file is a gift to the defender. Outputs of a service are small. 10,000 requests per second with 500 tokens of 4 bytes are 20 MB/s for the whole fleet. A single node has no reason to send more than some MB/s to the outside.
+
+      Set a hard limit on what leaves the zone with the weights. At 1 TB and 1 Gb/s a copy takes 2.2 hours. At 10 Mb/s it takes 9.3 days, and at 1 Mb/s 93 days. An attacker must then stay unseen for months.
+
+      The limit must sit outside the machines that hold the weights, or whoever owns the machine removes it. Count the total over all nodes and paths: 1,000 nodes at 1 Mb/s each are 1 Gb/s together. Logs, metrics, crash dumps and container uploads are paths as well.
+
+      Real needs, such as a move to a new region, pass through one door with two people.
+    code:
+      lang: python
+      text: |
+        def days(size_gb, megabits):
+            return size_gb * 8000 / megabits / 86_400
+
+        for label, size in (("1,000B in fp8", 1000), ("in 4 bits", 500), ("70B in fp8", 70)):
+            print(label, [round(days(size, rate), 2) for rate in (1000, 10, 1)])
+        requests, tokens = 10_000, 500
+        print("normal output:", requests * tokens * 4 / 1e6, "MB/s for the fleet")
+      output: |
+        1,000B in fp8 [0.09, 9.26, 92.59]
+        in 4 bits [0.05, 4.63, 46.3]
+        70B in fp8 [0.01, 0.65, 6.48]
+        normal output: 20.0 MB/s for the fleet
+  - title: Encryption and trusted hardware
+    text: |
+      Encryption on disk and in transit protects against a lost disk and a tapped line. It does not protect while the model runs, since the GPU needs the plain numbers.
+
+      On supported platforms, confidential computing isolates memory and protects transfers between processors. A key service checks fresh hardware evidence against an approved configuration before releasing keys. Verify which components and links the platform protects. Measure overhead under load.
+
+      Know its limits. Bugs in the approved software are inside the wall. Attacks on the hardware with physical access have been shown against several designs. And the key service becomes the target. So approve changes to the image with two people, and rebuild it from source in a second place.
+  - title: People, and the price
+    text: |
+      Insiders have access by their work. Do not count on good judgment of character. Use two-person rules for the few acts that matter: export of weights, a change of the limits, a change of the approved image. Give rights for hours and not for years. Record sessions with access. When somebody leaves, rights end within the hour.
+
+      A thief can also take the abilities without the file, by asking the model millions of questions and training on the answers. Watch for accounts with odd volume and even coverage of subjects. A limit of the output rate and hidden reasoning make this slower and do not stop it.
+
+      Controls that hurt daily work get bypassed. If a researcher waits three days for a tuning job on a protected model, copies will appear. Measure the time from idea to running job, and keep it under, for example, 10 minutes for standard jobs. The safe way must be the fast way.
+
+      Prioritize gaps by exposure. Restrict copies and access first if shared folders expose weights. Measure job delays and test the controls again after each change.
+worked:
+  problem: |
+    A lab serves a model of 600 GB on 800 nodes. Each node may send up to 100 Mb/s to the internet for logs and answers. Normal output is 3 Mb/s per node. An intruder controls one node, and in a second case 50 nodes. How long does a copy take today? Set a new limit so that one node needs at least 60 days, and name what else must hold.
+  steps:
+    - "The file has $600 \\cdot 8000 = 4.8$ million megabits."
+    - "One node at 100 Mb/s: 48,000 s, 13 hours. 50 nodes: 16 minutes."
+    - "For 60 days, $5.18$ million s, one node may send about $4.8 / 5.184 = 0.926$ Mb/s to unknown targets."
+    - "Normal output of 3 Mb/s is above this. So split the paths: answers go only through the gateway, which checks form and size, and all else gets 0.5 Mb/s."
+    - "50 nodes at 0.5 Mb/s are 25 Mb/s, and the copy takes 2.2 days. So a total limit of 0.9 Mb/s for all other traffic is needed as well."
+    - "The answers themselves can carry data. Compare bytes sent with the expected byte count for billed tokens. Investigate a ratio above 1.5. This cannot rule out misuse within the byte budget."
+  answer: Today a copy takes 13 hours, or 16 minutes with 50 nodes. With 0.5 Mb/s per node and 0.9 Mb/s in total outside the gateway a full copy on those paths takes at least 61 days. This bound excludes the approved answer channel. The limit must be enforced by the network and not on the node.
+exercise:
+  prompt: |
+    A partner cloud in another country shall serve your best model for customers there. The partner's staff has physical access and administrator rights. Write the conditions under which you would agree, what stays at risk, and an alternative.
+  hint: Which parts of your control plan depend on people whom you can neither choose nor watch?
+  solution: |
+    Conditions. The nodes run in confidential mode on hardware that signs its state. Our key service, in our own zone, gives the key only for our approved image, for a limited time, and logs each request. The image is built by us and approved by two people. The way out goes through a gateway that we run, with the limits from our own fleet. Our people inspect the site, the racks have seals and cameras. The contract names who is told within how many hours after an incident. Revoking access blocks new loads. It does not stop a running job. Require a tested shutdown path.
+
+    Risks that stay. Attacks on hardware with physical access, for which the partner has all the time in the world. A legal order to the partner. Bugs in our image. Loss of the key service, which would stop the service there, so it needs a second copy.
+
+    Alternative. Serve a smaller model there whose loss we can accept, and send the hard requests to our own region if the law allows. Or host in a building that we control in that country.
+
+    I would offer the smaller model first. For the best model I would ask for the full list, and for a signature by the person who carries the loss, since the remaining risk is a business decision and not a technical one.
+questions:
+  - id: theft-hours
+    kind: number
+    prompt: "Weights of 400 GB leave through a path that is limited to 50 Mb/s. How many hours does the copy take?"
+    answer: 17.8
+    unit: hours
+    tolerance: 0.02
+    check: 400 * 8000 / 50 / 3600
+    difficulty: 2
+    why: 3.2 million megabits at 50 per second are 64,000 s. If you forget the factor 8 between bytes and bits you get 2.2 hours.
+  - id: egress-limit
+    kind: number
+    prompt: "A copy of a 2 TB file must take at least 90 days. What total limit in Mb/s can you set in steps of 0.01 Mb/s? Give the largest safe setting."
+    answer: 2.05
+    unit: Mb/s
+    tolerance: 0
+    check: floor(100 * 2000 * 8000 / (90 * 86400)) / 100
+    difficulty: 2
+    why: 16 million megabits over 7,776,000 seconds give about 2.0576 Mb/s. Round down. At 2.06 the transfer finishes too early. The limit must hold for the sum over all nodes, or an intruder uses many of them at once.
+  - id: first-control
+    kind: choice
+    prompt: "An audit finds 340 copies of recent checkpoints in shared folders that 600 people can read. What do you do first?"
+    choices:
+      - Encrypt the shared folders with a key for each team
+      - Start a project for confidential computing on all GPU nodes
+      - Delete what is not needed, and let jobs and not people read the rest from one store
+      - Send a reminder of the security policy to all 600 people and ask for a cleanup
+    answer: 2
+    difficulty: 1
+    why: Each copy is a way in, and fewer copies help against every attacker. Encryption with keys that 600 people can use changes little. The large project protects the running model and not the folders.
+  - id: disk-encryption
+    kind: choice
+    prompt: "All weights are encrypted on disk and on the network. Against whom does this not help?"
+    choices:
+      - Somebody who takes a disk out of a broken server
+      - Somebody who records the traffic between two data centers
+      - Somebody who finds an old backup tape or a disk that was thrown away
+      - Somebody with administrator rights on a node that serves the model
+    answer: 3
+    difficulty: 2
+    why: The node must decrypt the weights to run, so its administrator can read the memory. This is the gap that confidential computing makes smaller.
+  - id: where-to-limit
+    kind: choice
+    prompt: "Where do you enforce the egress limit of the inference nodes?"
+    choices:
+      - In the network outside the nodes, with a total over all of them
+      - In the firewall of each node, so that the limit scales with the fleet
+      - In the inference server, which knows the size of each answer
+      - In a nightly job that adds up the traffic and reports the largest senders
+    answer: 0
+    difficulty: 2
+    why: Whoever controls a node can change its firewall and server. A nightly report comes after a copy that takes hours. The total is needed since many nodes can share the work.
+  - id: attestation-limit
+    kind: choice
+    prompt: "The key service verifies the approved CPU and GPU configuration. Protected memory is isolated from host administrators. Which risk remains within that boundary?"
+    choices:
+      - A host administrator who reads the normal memory of the machine
+      - A bug in the approved server software that lets a request read memory
+      - A copy of the encrypted file from the object store
+      - A node with a changed operating system that asks the key service for the key
+    answer: 1
+    difficulty: 3
+    why: "Attestation checks the measured configuration. It cannot rule out defects in approved code. An altered image fails verification, and a copied encrypted file alone does not contain the key."
+  - id: slow-safe-path
+    kind: choice
+    prompt: "After new rules a tuning job on the main model needs three approvals and takes four days. Two months later you find 25 unofficial copies. What is the right change?"
+    choices:
+      - Remove the approvals, since they caused the copies
+      - Punish the owners of the copies and keep the process as it is
+      - Give standard jobs an automatic path in minutes, and keep approvals for exports
+      - Add a fourth approval by the security team, so that each copy is known in advance
+    answer: 2
+    difficulty: 3
+    why: A job inside the zone does not take weights out, so it needs a check of its form and no meeting. The export is the act that matters. Punishment without a workable path brings better hidden copies.
+  - id: distill-theft
+    kind: choice
+    prompt: "A customer sends 30 million requests in a month, evenly over all subjects, from 400 accounts, and asks for long step-by-step answers. What is your first reading and act?"
+    choices:
+      - "A good customer, so offer a volume discount for the coming year"
+      - "Review related accounts and check the use against rate limits"
+      - "A denial of service attack, so block the addresses at the edge of the network"
+      - "A theft of the weights, so shut down the inference fleet until it is clear"
+    answer: 1
+    difficulty: 3
+    why: "The pattern can reflect bulk collection or legitimate traffic. Verify it before taking action. Request counts alone do not show a service outage or loss of a weight file."
+cards:
+  - id: size-is-defense
+    kind: basic
+    front: "Why does the size of weights help the defender?"
+    back: "Normal output is small, so a hard limit on the way out turns a copy from hours into months."
+  - id: copy-time
+    kind: basic
+    front: "How long does 1 TB take at 1 Gb/s and at 10 Mb/s?"
+    back: "2.2 hours and 9.3 days."
+  - id: limit-place
+    kind: basic
+    front: "Where must an egress limit be enforced?"
+    back: "Outside the machines with the weights, and as a total over all nodes."
+  - id: order-of-controls
+    kind: basic
+    front: "Which three controls come first for model weights?"
+    back: "Fewer copies, access by job and not by person, and a limit on the way out."
+  - id: confidential-gives
+    kind: basic
+    front: "What does confidential computing add?"
+    back: "Encrypted memory while the model runs, and keys only for an approved image. Bugs in that image stay open."
+  - id: two-person-acts
+    kind: basic
+    front: "Which acts need two people?"
+    back: "Export of weights, a change of the limits, and a change of the approved image."
+  - id: usable-security
+    kind: basic
+    front: "What happens when the safe path is slow?"
+    back: "People make unofficial copies. Keep standard jobs under some minutes."
+interview:
+  - id: protect-weights
+    level: staff
+    prompt: You join as the lead for weight security. The lab has 1,500 staff and four clouds. What do you do in the first 90 days?
+    strong:
+      - Names the attackers and the level that is realistic in 90 days.
+      - Finds all copies and paths before buying anything.
+      - Cuts copies and moves access from people to jobs.
+      - Sets a total limit on the way out and tests it with a paid team.
+      - Measures the cost for researchers and keeps the safe path fast.
+    weak:
+      - Starts with encryption at rest and calls it done.
+      - Plans only for outsiders.
+    followUps:
+      - A senior researcher needs the weights on a laptop for a demo. What do you say?
+      - How would you notice a slow theft over three months?

@@ -1,0 +1,228 @@
+id: data-ablations
+track: data
+title: Test a training data filter
+minutes: 23
+depth: advanced
+summary: Compare a filter with matched controls on small models, estimate the uncertainty and decide which larger experiment fits the budget.
+requires: [variance-and-intervals, quality-filters, data-mixtures]
+outcomes:
+  - Separate the effect of selecting documents from changes in supply and source weights.
+  - Calculate an interval for the gain across matched training runs.
+  - Decide when to repeat a small trial, test a larger model or keep the current filter.
+sections:
+  - title: Define the change and the decision
+    text: |
+      A team proposes to remove pages with repeated lines. The new corpus has fewer tokens, less discussion and more prose per million tokens. A model trained for one pass sees a different mix and fewer updates. A lower loss on the text that survived can mean that the filter removed hard examples. To test the filter, train models that differ in a specified part of the data pipeline. This comparison is a data ablation.
+
+      Define the planned use first. For example, the next run will train on 60 billion tokens. The current filter leaves 90 billion available. The proposed filter leaves 40 billion. An experiment on the full policy must include the extra half pass through the smaller pool. An experiment on which pages are better can hold the pool size fixed. The two decisions need different controls.
+
+      Set a primary measure and a minimum gain before the runs. For example, require the lower bound of a 95 percent interval for the loss reduction to exceed 0.004 nats per token. Keep the validation mix fixed. Lists can contain repeated lines, so reject a drop of more than 1 percentage point in accuracy on list questions. Reserve the final test before fitting the filter or choosing its cutoff. Keep each source family and each group of near duplicates in one split. Apply the same permission and overlap checks to every variant.
+
+      Audit both sides of the cutoff. For example, the filter rejects 8 percent of pages. Reviewers find useful lists in 30 of 100 random rejects and 5 of 100 random retained pages. The estimated share of all pages with useful lists is $0.08(0.30)+0.92(0.05)=0.070$. It rejects about $0.024/0.070$, or 34 percent, of the useful list pages. Dividing 30 by 35 would give 86 percent because the audit sampled rejected pages more often.
+  - title: Replace the removed tokens
+    text: |
+      Start with a small model, for example 160 million parameters and 3 billion training tokens. Draw the candidate pool before the new filter runs. If the rule removes 600 million tokens from a planned stream, replace that volume from a reserve. For a test within sources, match source, language and length band. Keep the order of common records where possible. Record any group that cannot supply enough replacements.
+
+      Consider four runs of 3 billion training tokens each. Suppose the filter leaves 2 billion tokens in the pool and cuts the discussion share from 30 to 15 percent. Choose the training shares separately.
+
+      | Run | Pool | Discussion share in training |
+      |---|---|---:|
+      | A | Current pool of 5 billion | 30% |
+      | B | Random sample of 2 billion with the same source counts as C | 30% |
+      | C | Selected 2 billion | 30% |
+      | D | Selected 2 billion | 15% |
+
+      For B, draw from A without using the new filter scores. Match the available tokens per source in C. B versus A tests the change in supply and repetition. C versus B tests selection at the old training shares. D versus C tests the new shares on the selected pool. D versus A measures the full change.
+
+      In B and C, 15 percent of 2 billion gives 300 million distinct discussion tokens. B and C each draw 900 million of them, or 3 passes. D draws 450 million, or 1.5 passes. To test whether selection helps more at 15 percent, also train B at 15 percent. Repeat with new random pools if the choice of pages in B can change the ranking.
+  - title: Estimate the noise from training
+    text: |
+      Match the initial weights within each pair. Keep the pools fixed across training seeds to isolate training noise. Fix the tokenizer, packing rule, global batch and learning rate schedule. Check both input tokens and scored targets. A filter that favors short pages can add more ignored boundaries per row. Record training time and the cost of preparing each variant. If the filter changes compute per token, report a second comparison at equal cost.
+
+      For each independent seed pair $i$, compute the gain $g_i=L_{\text{control},i}-L_{\text{filter},i}$ on the same validation data. A positive gain favors the filter. With $n$ pairs, let $s_g$ be the sample standard deviation of the gains. The estimated standard error of the mean is $s_g/\sqrt n$. For independent, approximately normal gains, use a t interval with $n-1$ degrees of freedom.
+
+      $$\bar g \pm t_{0.975,n-1}\frac{s_g}{\sqrt n}$$
+
+      Suppose five pairs give gains of 0.002, 0.006, 0.008, 0.010 and 0.014 nats per token. The mean is 0.008. Squared deviations sum to 0.000080. Divide by 4 for the sample variance and by 5 for the estimated variance of the mean. The square root gives a standard error of 0.002. The two-sided 95 percent interval uses a factor of 2.776 for 4 degrees of freedom. Its margin is 2.776 times 0.002 = 0.005552. The lower end is about 0.00245. That exceeds zero but falls below the required 0.004. Keep the current policy. At this noise level, the observed mean must exceed 0.004 + 0.005552 = 0.009552 to qualify.
+
+      Inspect every pair. Five observations give little evidence about the shape of the distribution. A single failed run needs a diagnosis and a consistent rule for reruns. Removing the worst gain after seeing it biases the estimate.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+        from statistics import mean, stdev
+
+        gains = [0.002, 0.006, 0.008, 0.010, 0.014]
+        center = mean(gains)
+        se = stdev(gains) / sqrt(len(gains))
+        margin = 2.776 * se
+        print(f"{center:.5f} {se:.5f}")
+        print(f"{center - margin:.5f} {center + margin:.5f}")
+      output: |
+        0.00800 0.00200
+        0.00245 0.01355
+      caption: The interval describes variation across training seeds on the fixed evaluation set.
+  - title: Find which uncertainty limits the decision
+    text: |
+      One validation set may contain 8,000 questions from 400 manuals. Questions from one manual share terms and examples. To estimate uncertainty from the choice of manuals, draw 400 manual IDs with replacement. Use the same draw for both models. Keep all questions from each selected manual, including repeated selections. Recompute the score difference with the original weighting rule. Repeat, for example, 2,000 times and inspect the middle 95 percent of differences.
+
+      This resampling holds the trained models fixed. If manual choice dominates the uncertainty, collect more independent manuals. If the sign changes across training seeds on a large fixed set, spend the next training budget on more independent pairs. Ten checkpoints from one run share a training history. They cannot replace ten independent runs.
+
+      Searching over cutoffs adds another error. Suppose 12 independent tests each reject a true null hypothesis 5 percent of the time. If all 12 null hypotheses hold, the probability of one or more false alarms is $1-0.95^{12} \approx 0.460$, or 46.0 percent. Cutoffs on one corpus often give correlated results, so this number only illustrates the risk. Select on development data. Confirm the chosen cutoff with fresh seeds and the reserved test. Decide the number of runs before confirmation or use a test designed for repeated looks.
+  - title: Spend the next block of compute
+    text: |
+      Suppose a small run costs 12 GPU hours and an intermediate run costs 90. With 300 GPU hours after scoring, reserve 180 for a matched pair at the larger size. The remaining 120 buy five small pairs. A plan with ten small pairs leaves only 60 hours. It cannot test whether the ranking transfers.
+
+      Match the target share and the expected number of passes at the larger size. Compare scores at fixed token milestones. For example, a filter wins by 0.012 nats per token at 1 billion tokens, by 0.003 at 3 billion and loses by 0.002 at 6 billion. Check when each source started to repeat. A model can learn regular text faster and still finish with worse performance on rare tasks. One pair at the larger size can reveal a reversal worth testing. It gives no estimate of variation across seeds at that size.
+
+      When results disagree, run the small model on the longer schedule. If that run repeats more data, also test a shorter run with the same number of passes. If the remaining budget cannot resolve a decision that would affect the entire run, keep the current policy. Report the interval and the next comparison that could change the decision.
+worked:
+  problem: You have 520 GPU hours. Scoring costs 40 hours once. A small run costs 20 hours. An intermediate run costs 140 hours. Reserve one intermediate pair. For the small pairs that fit, the mean gain is 0.009 nats per token and the sample standard deviation of paired gains is 0.004. Assume independent normal gains. Use a two-sided 95 percent t factor of 2.776 for 4 degrees of freedom. Advance only if the lower bound exceeds 0.003 and the list score falls by at most 1 point. The score fell by 0.4 points. Should you start the intermediate pair?
+  steps:
+    - Reserve 2 times 140 = 280 GPU hours. Subtract scoring and this reserve. The small trials have 520 - 40 - 280 = 200 hours.
+    - A small pair costs 40 hours. The budget buys 5 pairs.
+    - Five pairs give 4 degrees of freedom. Use the factor 2.776.
+    - Divide 0.004 by the square root of 5. The standard error is about 0.001789.
+    - Multiply by 2.776 to get a margin of about 0.004966. The lower end is 0.009 - 0.004966 = 0.004034.
+    - The lower end exceeds 0.003. The list score fell by 0.4 points, within the limit of 1 point.
+  answer: Start the intermediate pair. The five small pairs clear both criteria. The intermediate result will test the change of scale.
+exercise:
+  prompt: On one validation set, a random pool gives losses of 2.420 and 2.400 at discussion shares of 30 and 15 percent. A selected pool gives 2.410 and 2.370 at the same respective shares. All four runs use equal tokens. Find the gain from selection at each share and the interaction. Explain what a comparison of only the first random run and the last selected run would hide.
+  hint: Subtract selected loss from random loss at each fixed share. Then subtract the two gains.
+  solution: |
+    At 30 percent the gain is 2.420 - 2.410 = 0.010 nats per token. At 15 percent it is 2.400 - 2.370 = 0.030. The gain is 0.020 larger at 15 percent. This difference of differences estimates the interaction.
+
+    The diagonal comparison gives 2.420 - 2.370 = 0.050. It combines selection with a change of share. Changing only the share on the random pool already gives 0.020. Repeat the four runs in matched seed groups and estimate the spread of the interaction before attributing the difference to the filter.
+questions:
+  - id: control
+    kind: choice
+    prompt: A filter keeps a quarter of the pool and doubles the code share. Which control best tests selection within sources at fixed repetition and training tokens?
+    choices:
+      - Train once on the full original pool at the original shares
+      - Give the unfiltered run the same number of complete epochs
+      - Match source token counts and draws in a random pool
+      - Replace all rejected text with fresh code from a later crawl
+    answer: 2
+    difficulty: 3
+    why: Matching source supplies and draw quotas keeps exposure counts comparable. Equal epochs across unequal pools give different numbers of updates.
+  - id: error
+    kind: number
+    prompt: Across 9 independent training pairs the sample standard deviation of loss differences is 0.012 nats per token. What is the estimated standard error of the mean gain?
+    answer: 0.004
+    unit: nats per token
+    tolerance: 0.001
+    check: 0.012 / sqrt(9)
+    difficulty: 2
+    why: The 18 runs give 9 differences. The divisor is $\sqrt{9}=3$. Using $\sqrt{18}$ would understate the uncertainty.
+  - id: threshold
+    kind: choice
+    prompt: The rule requires the lower end of the gain interval to exceed 0.006. A trial gives an interval from 0.002 to 0.014. What can you conclude under the rule?
+    choices:
+      - The interval is positive but fails the decision rule
+      - The filter qualifies because the midpoint exceeds 0.006
+      - The filter qualifies because zero lies outside the interval
+      - The result excludes a useful effect because the lower end is small
+    answer: 0
+    difficulty: 3
+    why: The interval includes gains below and above the required value. Excluding zero answers a different question from clearing a practical minimum.
+  - id: budget
+    kind: number
+    prompt: A budget of 760 GPU hours includes 60 for preparation and two larger runs of 170 each. Each small run costs 32 hours. How many complete small control and filter pairs fit after those reservations?
+    answer: 5
+    unit: pairs
+    tolerance: 0
+    check: floor((760 - 60 - 2 * 170) / (2 * 32))
+    difficulty: 2
+    why: Each pair costs 64 hours. Five pairs cost 320 of the remaining 360 hours. The last 40 buy only one extra run.
+  - id: clustering
+    kind: choice
+    prompt: The models are fixed. A test has 30 questions from each of 250 independent sites. Questions on a site share a template. Which resampling plan estimates sensitivity to the sites in the test?
+    choices:
+      - Resample all questions independently for each model
+      - Draw independent sets of 250 sites for the two models
+      - Draw questions in pairs across sites with the same template
+      - Score both models on the same resampled sites
+    answer: 3
+    difficulty: 3
+    why: Whole sites keep dependent questions together. The same draw preserves the comparison on matched items. Independent site draws add variation in relative difficulty.
+  - id: audit
+    kind: number
+    prompt: A rule rejects 10 percent of pages. Separate random samples of 200 pages from each group find valid proofs on 36 rejected pages and 16 retained pages. Estimate the percentage of all valid proof pages that the rule rejects.
+    answer: 20
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (0.1 * 36) / (0.1 * 36 + 0.9 * 16)
+    difficulty: 3
+    why: In 10,000 pages, expect 180 rejected proof pages and 720 retained ones. The lost fraction is 180/900. Using 36/52 ignores the ninefold difference in group size.
+  - id: shrinking
+    kind: number
+    prompt: At a fixed standard deviation and a fixed interval multiplier, 6 independent pairs give a margin of 0.010. How many total pairs give a margin of 0.005?
+    answer: 24
+    unit: pairs
+    tolerance: 0
+    check: 6 * (0.010 / 0.005)^2
+    difficulty: 2
+    why: The margin varies with the inverse square root of the pair count. Doubling the count alone reduces it by a factor of about 1.41.
+  - id: reversal
+    kind: choice
+    prompt: A filter wins at 100 million parameters and 1 billion tokens. It loses at 500 million parameters and 5 billion tokens. Both trials use the same pools. Which comparison tests whether the longer schedule can reverse the result at 100 million parameters?
+    choices:
+      - Repeat both short runs with a different training seed
+      - Train both small variants for 5 billion tokens
+      - Compare both large models at 1 billion and 5 billion tokens
+      - Train only the small filtered model twice for 5 billion tokens
+    answer: 1
+    difficulty: 3
+    why: Extend both small variants to measure the effect of the longer schedule, including any extra passes. Large-model checkpoints cannot tell you whether the small model also changes rank.
+  - id: search
+    kind: number
+    prompt: Eight independent tests each have a 5 percent false positive rate. All null hypotheses are true. What is the probability of at least one false positive? Give a fraction.
+    answer: 0.33658
+    tolerance: 0.001
+    check: 1 - 0.95^8
+    difficulty: 2
+    why: The probability of no false positives is 0.95 raised to 8. Adding eight rates counts outcomes with several false positives more than once.
+cards:
+  - id: sign
+    kind: basic
+    front: Which loss difference makes a positive gain favor the new filter?
+    back: Control loss minus filtered loss on the same evaluation set.
+  - id: control
+    kind: basic
+    front: What does a random subset of the same size help control for in a filter trial?
+    back: Loss of unique data and the resulting repetition at a fixed training budget.
+  - id: uncertainty
+    kind: basic
+    front: How do you estimate the standard error of the mean of $n$ independent paired gains with sample standard deviation $s$?
+    back: $s/\sqrt n$.
+  - id: threshold
+    kind: basic
+    front: What does a positive interval that crosses the minimum useful gain leave unresolved?
+    back: Whether the gain is large enough to justify the change.
+  - id: unit
+    kind: basic
+    front: What do you resample if test items share a source and sources are independent?
+    back: Whole sources. Use the same sampled sources for both models.
+  - id: seeds
+    kind: basic
+    front: Which uncertainty cannot be measured by resampling the test set for a fixed model pair?
+    back: Variation across training runs.
+  - id: interaction
+    kind: basic
+    front: How do you estimate an interaction between filtering and the source mix?
+    back: Compute the gain from filtering at each mix and subtract the two gains.
+interview:
+  - id: decide
+    level: staff
+    prompt: An intermediate run costs as much as three small runs. You have the budget for 12 small runs. A filter drops most short discussion pages. Reserve a test at the larger size. How will you spend the budget and decide whether to keep the filter?
+    strong:
+      - Names the practical minimum gain and a separate test for the affected content.
+      - Distinguishes the full policy comparison from a random control with matched source counts. Says which effect each comparison measures.
+      - Reserves one intermediate pair. Uses the six small runs for two matched groups of three variants, or three pairs if only one comparison matters.
+      - Separates training noise from test variation. Explains why one intermediate pair cannot establish a stable ranking and when to retain the current filter.
+    weak:
+      - Trains each variant for one epoch regardless of pool size.
+      - Picks the best of many cutoffs on the final test.
+    followUps:
+      - Which comparison can you still make if no fresh replacement data exists?
+      - How would you use the remaining budget if different seeds give opposite rankings?

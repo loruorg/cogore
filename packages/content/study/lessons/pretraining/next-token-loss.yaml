@@ -1,0 +1,202 @@
+id: next-token-loss
+track: pretraining
+title: Next-token loss
+minutes: 16
+depth: core
+summary: Compute the loss a language model trains on, average it over the right tokens and read a loss curve in nats.
+requires: [entropy-and-kl, tokens-to-logits, packing-and-document-masks]
+outcomes:
+  - Compute cross-entropy, perplexity and bits per byte from the probabilities of a model.
+  - Average the loss over many accelerators without a hidden bias.
+  - Say what a starting loss, a plateau and a sudden drop tell you about a run.
+sections:
+  - title: One loss for each position
+    text: |
+      A decoder reads tokens $x_1, \dots, x_T$ and gives, at each position $t$, a score for every token of the vocabulary. Softmax turns the scores $z_t$ into probabilities. The loss at that position is minus the log of the probability of the next token in the training text:
+
+      $$\ell_t = -\ln p(x_{t+1} \mid x_{\le t}) = -z_{t,\,x_{t+1}} + \ln \sum_{v} e^{z_{t,v}}$$
+
+      One sequence of $T+1$ tokens gives $T$ predictions in a single forward pass, because the causal mask hides the future from each position. That is why pretraining is cheap per label: a batch of 4,096 sequences of 8,192 tokens holds 33.5 million labels, and nobody wrote them by hand.
+
+      The loss is in nats when the log is natural. A probability of 0.5 costs 0.69 nats, 0.1 costs 2.3, and 0.001 costs 6.9. The price has no upper limit, so a few confident mistakes can carry the mean.
+    lab: next-token-loss
+  - title: How the loss changes with each score
+    text: |
+      For the scores of one position the gradient is short:
+
+      $$\frac{\partial \ell_t}{\partial z_{t,v}} = p_v - \mathbb{1}[v = x_{t+1}]$$
+
+      The true token gets pulled up by $1 - p$. Each other token gets pushed down by its own probability. When the model is sure and right, all entries are near zero and the example teaches nothing. When it is sure and wrong, its gradient is near $-1$, the strongest pull it can get. The gradient on the scores is bounded, and this is one reason the loss is stable.
+
+      Compute the log-softmax in one operation. If you take `log(softmax(z))` in 16-bit floats, a small probability rounds to zero and the loss becomes infinite. Subtract the largest score first, or call a fused cross-entropy that does it for you.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def cross_entropy(scores, target):
+            top = max(scores)
+            total = sum(exp(score - top) for score in scores)
+            return top + log(total) - scores[target]
+
+        print(round(cross_entropy([1.6, 2.1, 1.2, 0.3, -2.0], 1), 3))
+        print(round(cross_entropy([1000.0, 0.0], 1), 1))
+      output: |
+        0.786
+        1000.0
+  - title: Weight each batch by its valid token count
+    text: |
+      The training loss is a mean over valid targets. Padding, and in packed rows the first token of the next document, are not valid targets. Two ranks rarely hold the same number of them.
+
+      Say rank A has 6,000 valid targets with a mean loss of 2.0 and rank B has 2,000 with a mean of 3.0. The mean of the two means is 2.5. The true mean is $(6000 \cdot 2 + 2000 \cdot 3) / 8000 = 2.25$. The gradient has the same error: each token on rank B counts three times as much as a token on rank A.
+
+      Sum the losses, sum the valid counts, reduce both across ranks, then divide once. The same rule holds for gradient accumulation: divide each micro-batch sum by the count of the full step, which you must know before the backward pass, or scale the gradients after it.
+  - title: Perplexity and bits per byte
+    text: |
+      Perplexity is $e^{\ell}$: the number of equally likely tokens that would be as hard to guess. A loss of 2.0 nats is a perplexity of 7.4.
+
+      Neither number compares models with different tokenizers. A tokenizer that packs more bytes into one token has fewer, harder predictions and a higher loss per token for the same text. Convert to bits per byte:
+
+      $$\text{bits per byte} = \frac{\ell}{\ln 2} \cdot \frac{\text{tokens}}{\text{bytes}}$$
+
+      With 4.4 bytes per token, 2.0 nats per token is $2.0 / 0.693 / 4.4 = 0.66$ bits per byte. Use the same validation text for both models, and count the bytes of the raw text, before the tokenizer changes it.
+  - title: Read the curve
+    text: |
+      A fresh model should start near $\ln V$. For a vocabulary of 128,000 that is 11.76 nats. A first loss of 14 or more usually means that the output layer starts with scores that are too large. A first loss of 3 points to targets that leak into the inputs, often through a missing shift, or to an average over the wrong token count.
+
+      The loss falls fast to about 7 nats while the model learns token frequencies, then to about 5 with local word order. After that the curve looks like a line on log axes. Watch for three shapes:
+
+      - A flat line at the frequency level: the model ignores its context. Check the attention mask and the position encoding.
+      - A step down at a data boundary: the mix of sources changed. Easy text such as code with boilerplate has a low loss, so this is not progress.
+      - A training loss that falls while validation stays: repeated data. Look at validation loss for each source before you blame the optimizer.
+
+      At staff level you are expected to log the loss for each source and for each position range from the first day. One mean hides all three.
+worked:
+  problem: |
+    A step runs on two ranks. Rank A holds 3 valid targets with probabilities 0.5, 0.25 and 0.8 for the true token. Rank B holds 1 valid target with probability 0.05. Find the loss of the step in nats, the perplexity, and the error you make when each rank averages first.
+  steps:
+    - "The losses on rank A are $-\\ln 0.5 = 0.693$, $-\\ln 0.25 = 1.386$ and $-\\ln 0.8 = 0.223$. Their sum is 2.303."
+    - "The loss on rank B is $-\\ln 0.05 = 2.996$."
+    - "The sum over both ranks is 5.298 with 4 valid targets, so the loss is 1.325 nats and the perplexity is $e^{1.325} = 3.76$."
+    - "Rank A averages to 0.768 and rank B to 2.996. The mean of the two is 1.882."
+  answer: The loss is 1.325 nats. The mean of means says 1.882, which is 42 percent too high, because one hard token on rank B counts as much as three tokens on rank A.
+exercise:
+  prompt: |
+    Your new run starts with a loss of 11.7, falls to 1.1 within 300 steps and then samples nonsense. The vocabulary has 128,000 tokens. Name the most likely fault, one measurement that proves it, and the fix.
+  hint: What would a model need to see in order to reach 1.1 nats after 300 steps?
+  solution: |
+    The start is right: $\ln 128000 = 11.76$. The drop is far too fast, so the model can read its answer. The usual cause is a missing shift: the target at position $t$ is the input token at position $t$, and copying is easy. A causal mask that is off by one does the same.
+
+    To prove it, take one row and change token $k+1$ in the inputs only. The scores at positions up to $k$ must not change. If they do, the mask leaks. Then print the first ten input and target pairs as text and check that each target is the next input.
+
+    Fix the shift in one place, in the data loader or in the loss, and keep the row test in the test suite.
+questions:
+  - id: uniform-start
+    kind: number
+    prompt: A model with a vocabulary of 50,000 tokens gives every token the same probability. What is its loss in nats?
+    answer: 10.82
+    unit: nats
+    tolerance: 0.01
+    check: ln(50000)
+    difficulty: 1
+    why: "Each token has probability 1/50000, so the loss is $\\ln 50000 = 10.82$. With log base 2 you would get 15.6 bits, which is the same amount in another unit."
+  - id: sure-and-wrong
+    kind: choice
+    prompt: At one position the model gives the true token a probability of 0.001. What is the gradient of the loss for the score of the true token?
+    choices: ["-0.999", "-6.9", "-1000", "0.001"]
+    answer: 0
+    difficulty: 2
+    why: The gradient is $p - 1 = -0.999$. The loss is 6.9 nats, and $-1/p = -1000$ is the gradient for the probability, not for the score.
+  - id: uneven-ranks
+    kind: number
+    prompt: Rank A has 4,000 valid targets with a mean loss of 1.8. Rank B has 1,000 with a mean loss of 2.8. What is the correct loss of the step?
+    answer: 2.0
+    unit: nats
+    tolerance: 0.005
+    check: (4000 * 1.8 + 1000 * 2.8) / 5000
+    difficulty: 2
+    why: Sum the losses (7,200 and 2,800) and divide by 5,000 targets. The mean of the two means is 2.3 and gives each token on rank B four times the weight.
+  - id: bits-per-byte
+    kind: number
+    prompt: A model scores 2.2 nats per token on text with 4 bytes per token. How many bits per byte is that?
+    answer: 0.793
+    unit: bits per byte
+    tolerance: 0.02
+    check: 2.2 / ln(2) / 4
+    difficulty: 2
+    why: Divide by $\ln 2$ for bits per token (3.17), then by 4 bytes per token.
+  - id: compare-tokenizers
+    kind: choice
+    prompt: Model A reports 2.05 nats per token with a 32,000 token vocabulary. Model B reports 2.30 with 200,000. Both used the same validation text. Which model predicts the text better?
+    choices:
+      - Model A, because its loss is lower
+      - Model B, because its vocabulary is larger
+      - You cannot tell before you count the tokens each one used for the text
+      - They are equal after you divide each loss by the log of its vocabulary size
+    answer: 2
+    difficulty: 3
+    why: The total loss of the text is loss per token times the number of tokens. The larger vocabulary uses fewer tokens, so B can win with a higher loss per token. Dividing by the log of the vocabulary has no meaning for real text.
+  - id: first-loss-three
+    kind: choice
+    prompt: A new run with a vocabulary of 128,000 shows a loss of 3.1 on its very first step, before any update. What do you check first?
+    choices:
+      - The learning rate, because a value that is too high makes the loss jump
+      - The target shift and the causal mask, because the input may hold the answer
+      - The weight initialization, because small scores at the output give a small loss
+      - The data mix, because a large share of code makes the first batches easy
+    answer: 1
+    difficulty: 2
+    why: An untrained model cannot beat $\ln 128000 = 11.76$ unless it sees the answer or the loss is averaged over the wrong count. No update has run yet, so the learning rate has no effect.
+  - id: order-of-reduce
+    kind: order
+    prompt: Put the steps of a correct distributed loss with gradient accumulation in order.
+    items:
+      - Count the valid targets of all micro-batches on this rank
+      - Sum the counts over all ranks
+      - Divide each micro-batch loss sum by the global count
+      - Run the backward pass of each micro-batch
+      - Sum the gradients over all ranks
+    difficulty: 3
+    why: The global count must be known before you scale the loss, and each backward pass uses the scaled loss. Then a plain sum over ranks gives the gradient of the true mean.
+cards:
+  - id: gradient-of-scores
+    kind: basic
+    front: "What is the gradient of cross-entropy for the scores of one position?"
+    back: "The probabilities minus the one-hot target: $p_v - 1$ for the true token and $p_v$ for the others."
+  - id: start-loss
+    kind: cloze
+    front: "A fresh model with vocabulary size $V$ should start near a loss of {{$\\ln V$}}, which is about {{11.8}} nats for 128,000 tokens."
+  - id: mean-of-means
+    kind: basic
+    front: "Why is the mean of the rank losses wrong?"
+    back: "Ranks hold different numbers of valid targets. Sum the losses and the counts over all ranks, then divide once."
+  - id: bits-per-byte
+    kind: basic
+    front: "How do you compare the loss of two models with different tokenizers?"
+    back: "Bits per byte on the same raw text: loss / $\\ln 2$ times tokens per byte."
+  - id: perplexity
+    kind: cloze
+    front: "Perplexity is {{$e^{\\text{loss}}$}}. A loss of 2.0 nats is a perplexity of {{7.4}}."
+  - id: too-fast
+    kind: basic
+    front: "The loss falls to 1 nat within a few hundred steps. What happened?"
+    back: "The model can see its targets. Check the shift between inputs and targets and the causal mask."
+interview:
+  - id: explain-the-drop
+    level: staff
+    prompt: At step 40,000 the training loss drops by 0.15 nats within 200 steps and stays there. The team wants to celebrate. What do you do?
+    strong:
+      - Treats it as a data question first. Looks at the loss for each source and at the source counts of those steps.
+      - Checks validation loss on fixed sets for each source. A real gain shows there too.
+      - Names a shard of repeated or templated text, a changed mask or count, and a changed loss scale as the main suspects.
+      - Compares gradient norm and learning rate over the same steps to separate data from optimization.
+      - Says what would make them stop the run and what would let it go on while they look.
+    weak:
+      - Calls it a phase change or grokking with no evidence.
+      - Looks only at the mean training loss.
+    followUps:
+      - Validation loss on code dropped too, but on prose it rose by 0.02. What now?
+      - Which logs do you wish the run had from the start?
+related:
+  levels: [fabric-10]
+  concepts: [model-quality]

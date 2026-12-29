@@ -1,0 +1,230 @@
+id: reranking-and-hybrid-search
+track: agents
+title: Reranking and hybrid search
+minutes: 18
+depth: core
+summary: Combine keyword and vector search, then rerank the results within a fixed time budget with a model that reads both texts.
+requires: [vector-search]
+outcomes:
+  - Compute a BM25 term weight and say what its two constants do.
+  - Fuse two ranked lists by rank and explain why raw scores do not add.
+  - Set the depth of a reranker from recall, time per pair and a latency limit.
+sections:
+  - title: Keyword search is still strong
+    text: |
+      BM25 scores a document by the query words that it holds. Each word $t$ adds:
+
+      $$\text{idf}(t) \cdot \frac{f \,(k_1 + 1)}{f + k_1 \left(1 - b + b \cdot \frac{|d|}{\text{avg}}\right)}$$
+
+      Here $f$ is the count of the word in the document, $|d|$ the length and avg the mean length. The usual constants are $k_1 = 1.2$ and $b = 0.75$.
+
+      The first factor makes rare words count. Use $\ln((N+1)/(df+0.5))$, where $N$ counts documents and $df$ counts documents with the word. In 1 million documents a word that occurs in 100 has an idf of about 9.2, and one that occurs in half of them about 0.7.
+
+      The second factor saturates. At average length and $k_1 = 1.2$ one hit gives 1.0, two give 1.38, ten give 1.96, and the limit is 2.2. Repeating a word gives smaller gains with each hit. The constant $b$ lowers the score of long documents, which hold more words by chance.
+
+      It needs no training, runs in a few milliseconds over millions of documents, and finds exact codes and names. It fails when the user says "car won't start" and the document says "engine ignition fault".
+  - title: Join two lists by rank
+    text: |
+      BM25 gives 23.7 and the cosine gives 0.81. The scales have nothing in common and change with each query, so a weighted sum of raw scores needs care for every collection. Ranks are easier. Reciprocal rank fusion adds, over all lists:
+
+      $$\text{score}(d) = \sum_{\text{lists}} \frac{1}{k + \text{rank}(d)}$$
+
+      The common constant is $k = 60$. A first place gives $1/61 = 0.0164$ and a tenth place $1/70 = 0.0143$, so one first place does not decide alone. A document at rank 10 in both lists scores 0.0286 and beats a document at rank 1 in only one.
+
+      Fusion throws away how sure each list was. When you have a few thousand labels, a small model over the two scores and some fields can do better. Without labels, ranks are the safe start.
+
+      For example, keyword search alone finds the right document in the top 50 for 78 percent of the queries, vectors for 84, and the union for 92. The union can contain up to 100 documents. Compare again at equal depth after fusion. The gain depends on how different the misses are. If the union adds less than 2 points on your data, drop one of the two and save the work.
+    code:
+      lang: python
+      text: |
+        def fuse(*lists, k=60):
+            scores = {}
+            for ranked in lists:
+                for rank, doc in enumerate(ranked, start=1):
+                    scores[doc] = scores.get(doc, 0) + 1 / (k + rank)
+            return [(round(s, 4), d) for d, s in sorted(scores.items(), key=lambda pair: (pair[1], pair[0]), reverse=True)]
+
+        def bm25_tf(count, length_ratio, k1=1.2, b=0.75):
+            return round(count * (k1 + 1) / (count + k1 * (1 - b + b * length_ratio)), 2)
+
+        print(fuse(["a", "b", "c"], ["d", "c", "b"])[:3])
+        print([bm25_tf(n, 1.0) for n in (1, 2, 10)], bm25_tf(1, 4.0))
+      output: |
+        [(0.032, 'c'), (0.032, 'b'), (0.0164, 'd')]
+        [1.0, 1.38, 1.96] 0.45
+  - title: A reranker reads both texts
+    text: |
+      An embedding model reads the query and the document apart, so it must guess what will matter. A cross-encoder reads them together and gives one score. It sees negation, numbers and which product the sentence is about.
+
+      It cannot be computed ahead of time. Ignoring query tokens and attention costs, 100 candidates of 300 tokens are 30,000 tokens per query. A small cross-encoder of 100 million parameters needs about 0.2 GFLOP per token, 6 TFLOP in total. At 200 TFLOP/s of useful speed that is 30 ms on one GPU. A 7B model as a reranker needs 70 times more, about 2 s.
+
+      Use recall at 100 to check whether the first stage kept the right document. For the reranker, measure how often the right document appears in the top 5 or use a metric that rewards higher ranks.
+  - title: Choose the depth from a budget
+    text: |
+      Two curves decide the depth. Recall of the first stage rises with depth and flattens. The time of the reranker rises in a straight line.
+
+      Say the first stage has recall 0.80 at 20, 0.88 at 50, 0.92 at 100 and 0.94 at 200. The reranker puts a found document in the top 5 in 90 percent of the cases at every depth and takes 0.4 ms per pair. Then the final hit rate and the time are:
+
+      | Depth | Hit in top 5 | Time |
+      |---|---|---|
+      | 20 | 0.72 | 8 ms |
+      | 50 | 0.79 | 20 ms |
+      | 100 | 0.83 | 40 ms |
+      | 200 | 0.85 | 80 ms |
+
+      In real systems the 90 percent can fall with depth, because more near misses compete. The hit rate can then go down after some depth. Plot it on your data and stop at the knee.
+
+      The same time can be spent in other ways: a rewrite of the query by a small model for 200 ms, or a second search for 10 ms. Compare them for each millisecond.
+  - title: Failures and trade-offs
+    text: |
+      A reranker with a limit of 512 tokens can cut off the end of long chunks without warning. The score is not calibrated, so a fixed cut at 0.5 means different things for different queries. The reranker was trained on web questions and ranks your log lines badly. Sort candidates by length before batching them. Otherwise, padding to the longest candidate lets one long chunk slow down the whole batch.
+
+      A cut on the score is still useful, for the decision to refuse. Set it on labeled queries that have no answer, and check it after each model change.
+
+      When traffic is high, the reranker can cost more than the vector search. At 600 queries per second and 40 ms of GPU time each, you need 24 GPUs at full use. Distill it into a smaller one, cut the depth from 100 to 50, or skip it for queries where the first result leads by a wide margin. Measure how often the top 5 change. If it is 30 percent, a cheap test that finds the other 70 saves most of the cost.
+worked:
+  problem: |
+    Query: "reset code E-4012". The first three entries of list K (keyword) are: d7, d2, d9. The first three of list V (vectors) are: d2, d5, d7. Fuse only these entries with $k = 60$. Then size a separate run with 100 distinct candidates. For this run the limit for the whole search is 60 ms, the two searches run in parallel and take 12 ms, and the reranker takes 0.6 ms per pair plus 5 ms fixed.
+  steps:
+    - "d2 has rank 2 and rank 1: $1/62 + 1/61 = 0.01613 + 0.01639 = 0.03252$."
+    - "d7 has rank 1 and rank 3: $1/61 + 1/63 = 0.01639 + 0.01587 = 0.03227$."
+    - "d9 has only rank 3: 0.01587. d5 has only rank 2: 0.01613."
+    - "The order is d2, d7, d5, d9."
+    - "Time for the reranker is $60 - 12 - 5 = 43$ ms, so at most $43 / 0.6 = 71$ pairs. Keep some room for the tail and take 50, which needs 35 ms."
+  answer: The scores are 0.0325 for d2 and 0.0323 for d7. Such a small lead is why a reranker should decide. Rerank the top 50 and finish in about 47 ms.
+exercise:
+  prompt: |
+    A shop search joins BM25 and vectors with the sum 0.5 times BM25 plus 0.5 times cosine. The vector part seems to have no effect. Explain why with numbers, propose two fixes, and say how you choose between them.
+  hint: What are the typical ranges of the two scores, and which part of the sum changes most between two documents?
+  solution: |
+    Suppose BM25 values run from about 5 to 30 and the cosine from 0.6 to 0.9. Between two candidates BM25 differs by several points and the cosine by at most 0.3. Half of 0.3 is 0.15, so the cosine only breaks ties.
+
+    Fix one is fusion by rank. It needs no scale and works at once, but it drops the information that one keyword match was far better than the rest. Fix two is to scale each score per query, for example by the minimum and maximum of its top 100, and then learn the weight on labeled queries. It keeps the gaps and is sensitive to one extreme value.
+
+    Choose by a test on 300 labeled queries, split into codes, names and free text. Often codes prefer the keyword side strongly. Then a rule or a small model that looks at the query type beats any single weight. Start with fusion by rank, and compare it with each list alone, and move on only for a gain that the interval supports.
+questions:
+  - id: rrf-both
+    kind: number
+    prompt: "With k = 60, what is the reciprocal rank fusion score of a document at rank 4 in one list and rank 15 in the other?"
+    answer: 0.02896
+    tolerance: 0.01
+    check: 1 / (60 + 4) + 1 / (60 + 15)
+    difficulty: 1
+    why: The parts are 0.01563 and 0.01333. The sum beats any document that stands in only one list, because the best single part is 0.0164.
+  - id: rerank-depth
+    kind: number
+    prompt: "A search may take 100 ms. The first stage needs 15 ms. The reranker needs 10 ms plus 0.5 ms per candidate. How many candidates can it read at most?"
+    answer: 150
+    tolerance: 0.001
+    check: (100 - 15 - 10) / 0.5
+    difficulty: 1
+    why: 75 ms are left for pairs at 0.5 ms each. This is the maximum for the mean time, so a real setting is lower to protect the p99.
+  - id: rerank-gpus
+    kind: number
+    prompt: "Traffic is 400 queries per second. Each query uses 30 ms of GPU time in the reranker. You plan for 60 percent use. How many GPUs do you need?"
+    answer: 20
+    tolerance: 0.001
+    check: 400 * 0.030 / 0.6
+    difficulty: 2
+    why: The work is 12 GPU seconds per second. At 60 percent use you need 20. With 12 GPUs the queue would grow without limit in every peak.
+  - id: score-scales
+    kind: choice
+    prompt: "Why is reciprocal rank fusion a safe start for joining keyword and vector results?"
+    choices:
+      - It learns the best weight of each list
+      - It uses only positions, so the different scales of the scores do not matter
+      - It removes wrong documents from both lists
+      - It keeps the distance between the first and the second result of each list visible
+    answer: 1
+    difficulty: 1
+    why: BM25 depends on the query and corpus. Cosine cannot exceed 1, so raw sums favor one side. The price is that ranks forget how large a lead was.
+  - id: stage-metric
+    kind: choice
+    prompt: "You tune the first stage in front of a reranker that reads 100 candidates. Which number do you watch?"
+    choices:
+      - Recall at 100
+      - Precision at 1
+      - The mean cosine of the top 5
+      - The rank of the right document inside the top 5
+    answer: 0
+    difficulty: 2
+    why: The reranker sets the order, so the first stage only has to include the right document. Precision at 1 rewards an order that is thrown away.
+  - id: deeper-is-worse
+    kind: choice
+    prompt: "You raise the reranking depth from 50 to 300. The same ranker scores every pair independently on the same queries. First-stage recall goes from 0.88 to 0.95, but the hit rate in the top 5 falls from 0.80 to 0.77. What explains it?"
+    choices:
+      - The first stage has a bug at large depths
+      - The reranker was not run on the candidates after 50
+      - Recall and hit rate always move in opposite directions when depth grows
+      - Some of the 250 extra near misses score above the right document
+    answer: 3
+    difficulty: 3
+    why: Each extra candidate is another chance for a false high score. The new candidates add 7 points to first-stage recall, but they can displace enough existing hits to reduce the final score. Use a depth of about 50, or a stronger ranker.
+  - id: truncation-silent
+    kind: choice
+    prompt: "A reranker does well on short chunks. On chunks of 900 tokens it ranks documents low although the answer is in their last paragraph. What do you check first?"
+    choices:
+      - The learning rate used to train the reranker
+      - The k constant of the fusion
+      - The input limit of the reranker
+      - The number of dimensions of the embeddings
+    answer: 2
+    difficulty: 2
+    why: Many rerankers read 512 tokens, query included. The end of a longer chunk never reaches the model. Score overlapping windows and take the best one, or use smaller chunks.
+  - id: save-the-reranker
+    kind: choice
+    prompt: "The reranker uses 24 GPUs. In 70 percent of the queries it does not change the top 5. A pilot shows that a large first-stage lead predicts an unchanged top 5. You must reduce GPU work without lowering quality. Which change do you test first?"
+    choices:
+      - Remove the reranker, because it mostly changes nothing
+      - Cut the depth from 100 to 10 for all queries
+      - Skip it when the first stage has a clear lead
+      - Move the reranker to CPUs
+    answer: 2
+    difficulty: 3
+    why: Check final answers on held-out queries before you switch. An unchanged top 5 leaves little room for benefit on those queries. A rule on the lead can find most of the easy ones, and the test shows what it misses. To remove it loses all of the value, and a depth of 10 cuts recall for the hard queries.
+cards:
+  - id: bm25-constants
+    kind: basic
+    front: "What do $k_1$ and $b$ do in BM25?"
+    back: "$k_1$ (about 1.2) sets how fast repeated words saturate. $b$ (about 0.75) sets how much long documents are lowered."
+  - id: rrf-formula
+    kind: cloze
+    front: "Reciprocal rank fusion adds {{1 / (60 + rank)}} over all lists."
+  - id: raw-score-sum
+    kind: basic
+    front: "Why not add BM25 and cosine directly?"
+    back: "The BM25 scale varies by query and corpus. The cosine moves by a few tenths, so it only breaks ties."
+  - id: cross-encoder
+    kind: basic
+    front: "What does a cross-encoder do that an embedding cannot?"
+    back: "It lets query and document tokens interact before scoring the pair. It cannot be computed ahead."
+  - id: two-stage-metrics
+    kind: basic
+    front: "Which metric fits each search stage?"
+    back: "First stage: recall at the depth that is reranked. Reranker: the right document in the top few."
+  - id: depth-harm
+    kind: basic
+    front: "Why can a deeper rerank lower quality?"
+    back: "Each extra near miss can get a false high score. Stop at the knee of the measured curve."
+  - id: pair-cost
+    kind: basic
+    front: "How many tokens does a reranker read for 100 chunks of 300 tokens?"
+    back: "About 30,000 per query, plus the query repeated 100 times."
+interview:
+  - id: search-budget
+    level: senior
+    prompt: You have 150 ms and one GPU per 50 queries per second for document search. How do you spend it?
+    strong:
+      - Runs keyword and vector search in parallel, because their misses differ, and proves this with the union recall.
+      - Turns the GPU share into 20 ms per query at most and derives a depth from it.
+      - Picks the depth from a measured curve and not from the time limit alone.
+      - Keeps room for the p99 and says what is skipped under overload.
+    weak:
+      - Adds scores of both searches with equal weights.
+      - Uses a large model as reranker with no estimate of time.
+    followUps:
+      - The gain of the vector side on your data is 1 point. Do you keep it?
+      - How do you label the data for this cheaply?
+related:
+  levels: [agent-12]
+  concepts: [two-stage-ranking]

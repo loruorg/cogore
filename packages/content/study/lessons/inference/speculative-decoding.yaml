@@ -1,0 +1,240 @@
+id: speculative-decoding
+track: inference
+title: Speculative decoding
+minutes: 20
+depth: advanced
+summary: Guess several tokens cheaply, verify them in one step and predict the speedup from acceptance, draft cost and load.
+requires: [prefill-and-decode, sampling-and-constrained-decoding]
+outcomes:
+  - Apply the accept rule and show that the output distribution does not change.
+  - Compute expected tokens per step and the best draft length.
+  - Decide when load turns speculation into a loss.
+sections:
+  - title: Fill the idle compute
+    text: |
+      A decode step reads all the weights to make one token per sequence. In an example with 4,000 context tokens and a 70B model on eight H100 SXM GPUs, a step with 32 sequences takes 6.0 ms for memory and needs only 0.7 ms of compute. The step could process 270 tokens in the same time.
+
+      Speculative decoding uses this gap. A cheap draft guesses the next $k$ tokens. The large model, the target, runs on all of them in one step, as it does in a small prefill. It gives its own distribution at each of the $k$ positions and at one more. The server accepts the guesses from left to right and stops at the first one that fails.
+
+      Each target step gives at least one token: if the first guess fails, the target supplies the right one. If all $k$ pass, the last position gives a bonus token. So one step makes between 1 and $k+1$ tokens. The entries of rejected tokens are removed from the cache, which can require a length update and the release of unused pages.
+  - title: Accept so that nothing changes
+    text: |
+      With greedy decoding, accept a guess when it equals the best token of the target. With sampling, let $q$ be the draft distribution and $p$ the target distribution at a position. The draft samples $x$ from $q$. Accept it with probability
+
+      $$\min\!\left(1, \frac{p(x)}{q(x)}\right)$$
+
+      If it fails, sample from the leftover $\max(0, p - q)$, divided by its sum. The token then follows $p$ exactly. A token that the draft likes too much is cut back, and a token that it likes too little comes back through the leftover.
+
+      The mean probability to accept is $\sum_x \min(p(x), q(x))$. It is 1 when the two distributions are equal and 0 when they share no token. Also count draft time, memory and overlap at later positions. At equal cost, prefer a higher accepted length over a better standalone benchmark score.
+
+      Apply all masks and cuts to get the intended target distribution. For $q$, use the actual proposal distribution, which can have different settings. Test the code: greedy output with and without speculation must be equal, apart from near ties, and the token counts of a small vocabulary must match $p$. Some variants accept "good enough" tokens. They are faster and change the model, so they need a quality test like any other change.
+    code:
+      lang: python
+      text: |
+        p = {"a": 0.6, "b": 0.3, "c": 0.1}   # target
+        q = {"a": 0.3, "b": 0.5, "c": 0.2}   # draft
+
+        accepted = {x: q[x] * min(1, p[x] / q[x]) for x in p}
+        rate = sum(accepted.values())
+        left = {x: max(0, p[x] - q[x]) for x in p}
+        mass = sum(left.values())
+        final = {x: accepted[x] + (1 - rate) * left[x] / mass for x in p}
+
+        print("accept", round(rate, 3))
+        print({x: round(value, 3) for x, value in final.items()})
+      output: |
+        accept 0.7
+        {'a': 0.6, 'b': 0.3, 'c': 0.1}
+  - title: Expected speedup
+    text: |
+      Say each guess passes with probability $\alpha$, independent of the others. The expected number of tokens per target step is
+
+      $$E = 1 + \alpha + \dots + \alpha^k = \frac{1 - \alpha^{k+1}}{1 - \alpha}$$
+
+      If one draft token costs $d$ target steps and verification costs $V$ normal steps, the speedup is $E / (V + kd)$. With $\alpha = 0.8$, $d = 0.1$ and $V = 1$:
+
+      | $k$ | $E$ | Cost | Speedup |
+      |---|---|---|---|
+      | 2 | 2.44 | 1.2 | 2.03 |
+      | 4 | 3.36 | 1.4 | 2.40 |
+      | 6 | 3.95 | 1.6 | 2.47 |
+      | 8 | 4.33 | 1.8 | 2.40 |
+
+      The top is flat, so 4 is a good choice: nearly the same speed and less wasted work. With $\alpha = 0.5$ the best is near $k = 2$, with a speedup of 1.46. The value of $E$ has a ceiling of $1/(1-\alpha)$, so a better draft beats a longer one.
+
+      Acceptance varies. It can be high in code, copied text and forced JSON, and low in open prose and at high temperature. It can fall with position in the draft. Log it per position and per product, and set $k$ from the data. An adaptive engine can change $k$ for each sequence.
+    lab: speculation
+  - title: Which draft
+    text: |
+      - A small model of the same family with the same tokenizer. Easy to understand, but it needs its own memory, its own KV cache and its own steps.
+      - Extra heads or a small extra block on the hidden states of the target, trained for this target. Compare its acceptance and step time with a separate draft at the same memory budget. It must be trained again when the target changes much. Models trained with multi-token prediction bring such a block with them.
+      - A lookup in the prompt: find the last few tokens earlier in the context and propose what followed. It has no model cost. It is strong for code edits and summaries with quotes and useless for new text.
+
+      A tree offers several candidates for the same position and verifies all branches in one step, with a mask that lets each token see only its own branch. It raises the chance that one path passes. It also multiplies the tokens to verify, so it fits low load and an unsure draft.
+
+      Quantizing or fine-tuning the target can reduce its overlap with the old draft. Check acceptance before you release each new target.
+  - title: Load decides
+    text: |
+      Verification multiplies the tokens per step by $k+1$. The extra arithmetic can fit inside the old step only while compute is idle. The price is 22 µs of compute per token for the 70B model, and a draft length of 4 means 5 tokens for each sequence.
+
+      | Case | Normal step | Step with 5 tokens | $V$ | $E / V$ at $\alpha = 0.8$ |
+      |---|---|---|---|---|
+      | 32 sequences, 4,000 tokens of context | 6.0 ms, memory | 6.0 ms, memory | 1.0 | 3.4 |
+      | 128 sequences, 4,000 tokens | 12.7 ms, memory | 14.1 ms, compute | 1.1 | 3.0 |
+      | 512 sequences, 500 tokens | 11.3 ms, compute | 57 ms, compute | 5.0 | 0.67 |
+
+      In the last case the server spends 5 units of compute for 3.36 tokens and loses a third of its throughput. The common warning that speculation fails at a large batch is true for short contexts. For long contexts the gain can survive if a kernel shares one KV read across all 5 queries and attention still fits the compute budget. Prefill in the same steps uses up the idle compute sooner.
+
+      So make it depend on load. Fit the step time, estimate the gain for each $k$ including $k = 0$, and choose. A fixed $k$ gives good numbers in a quiet test and slows you down at peak, when it hurts most. Also count the money: at low load you pay for idle GPUs anyway, so a lower TPOT may be worth the draft cost.
+worked:
+  problem: |
+    A target step takes 10 ms at the current load. A draft head costs 0.6 ms per draft token. Verification of 3 draft tokens makes the target step 1.15 times longer. The log shows that the first, second and third guess pass with 0.82, 0.74 and 0.65, each given that the ones before passed. Find the expected tokens per step, the new TPOT and the speedup. Is a third draft token worth it, if two draft tokens make the step 1.10 times longer?
+  steps:
+    - "Chance that at least 1, 2 and 3 guesses pass: $0.82$, $0.82 \\times 0.74 = 0.607$ and $0.607 \\times 0.65 = 0.394$."
+    - "Expected tokens: $1 + 0.82 + 0.607 + 0.394 = 2.821$."
+    - "Time: $10 \\times 1.15 + 3 \\times 0.6 = 13.3$ ms. TPOT is $13.3 / 2.821 = 4.71$ ms, a speedup of 2.12."
+    - "With 2 draft tokens: $1 + 0.82 + 0.607 = 2.427$ tokens in $11.0 + 1.2 = 12.2$ ms, which is 5.03 ms per token."
+    - "The third token brings 0.394 tokens for 1.1 ms, or 2.8 ms per token. This is less than 5.03 ms, so it helps."
+  answer: Three draft tokens give 2.82 tokens per step, a TPOT of 4.7 ms and a speedup of 2.12. The third guess is worth it, because its own price per token is lower than the average so far.
+exercise:
+  prompt: |
+    A team enables speculation with $k = 5$ on a chat service. In the staging test TPOT falls from 12 to 5 ms. In production TPOT at noon rises from 16 to 38 ms, and the number of finished requests per second falls. Each guess has conditional acceptance 0.6 in both places. Draft time is negligible. Contexts are short, about 600 tokens. Explain it with numbers, and propose a rule for the server.
+  hint: How many tokens does the target process for each token that it delivers?
+  solution: |
+    With $\alpha = 0.6$ and $k = 5$, $E = (1 - 0.6^6)/0.4 = 2.38$ tokens per step. The target processes 6 tokens per sequence, so it does $6 / 2.38 = 2.5$ units of compute for each delivered token.
+
+    The staging result is consistent with a small batch and idle compute. A 5 ms TPOT at 2.38 tokens per step implies about 11.9 ms per cycle. That gives a gain near 2.4, as they saw.
+
+    Check whether the noon batch is large. With 600 tokens of context the KV read is small, so compute can limit a large batch. At 38 ms TPOT the cycle takes about 90.6 ms, or 5.66 times the old 16 ms. This is close to the factor of 6 for compute alone. Prefill of new requests also waits longer, so requests stay longer and the batch grows further.
+
+    Rule: fit the step time as the maximum of a memory part and a compute part. For each $k$ from 0 to 5 compute $E(k)$ divided by the step time, and take the best. Use the acceptance of the last minutes per product. Require a margin of 5 percent against $k = 0$ so that the choice does not flip each second. Then replay a load test at 100 percent of the peak and not only in quiet conditions.
+questions:
+  - id: expected-tokens
+    kind: number
+    prompt: Each guess passes with probability 0.7, independent of the others. The draft length is 3. How many tokens does one target step give on average?
+    answer: 2.533
+    unit: tokens
+    tolerance: 0.01
+    check: (1 - 0.7^4) / (1 - 0.7)
+    difficulty: 1
+    why: $1 + 0.7 + 0.49 + 0.343 = 2.533$. The 1 is the token that the target always supplies. Without it you get 1.533.
+  - id: overlap
+    kind: number
+    figure:
+      kind: share
+    prompt: At one position the target gives (0.5, 0.3, 0.2) and the draft gives (0.7, 0.2, 0.1). What is the chance that a sampled draft token is accepted?
+    answer: 0.8
+    tolerance: 0.01
+    check: min(0.5, 0.7) + min(0.3, 0.2) + min(0.2, 0.1)
+    difficulty: 2
+    why: The acceptance is the sum of the smaller probabilities, $0.5 + 0.2 + 0.1 = 0.8$. The chance that two independent samples are equal is 0.43, which is not the rule in use.
+  - id: speedup
+    kind: number
+    prompt: "Conditional acceptance is 0.75 at each position, the draft length is 4, one draft token costs 0.05 target steps and verification costs 1.1 normal steps. What is the speedup?"
+    answer: 2.35
+    unit: times
+    tolerance: 0.015
+    check: ((1 - 0.75^5) / (1 - 0.75)) / (1.1 + 4 * 0.05)
+    difficulty: 2
+    why: $E = 3.05$ tokens and the cost is $1.1 + 0.2 = 1.3$ steps. If you ignore the costs you promise 3.05.
+  - id: leftover
+    kind: choice
+    prompt: A draft token fails the ratio test. The server then samples the replacement from the full target distribution p. Which bias should you test for before release?
+    choices:
+      - Nothing, because the target distribution is always the right one to sample from
+      - The replacement must be the most likely token of the target
+      - Tokens with q above p can get excess probability
+      - The replacement must come from the draft, or the cache does not match
+    answer: 2
+    difficulty: 3
+    why: A token with q above p already gets its full share p through the accept path. Sampling from p again gives it more. Compare token frequencies against p. The normalized leftover max(0, p - q) restores only the missing mass.
+  - id: load-loss
+    kind: choice
+    prompt: A server runs 600 sequences with 400 tokens of context, and its decode step is compute bound. Conditional acceptance is 0.8 and k is 4. Ignore draft cost. What does speculation do to total throughput?
+    choices:
+      - It lowers it to about two thirds, because 5 tokens are processed for 3.4 delivered
+      - It raises it about 3.4 times, because acceptance does not depend on load
+      - It leaves it equal, because the rejected tokens cost nothing to remove in a paged cache
+      - It raises it about 1.2 times, because the weights are read less often
+    answer: 0
+    difficulty: 2
+    why: In a compute-bound step the cost follows the tokens processed. $3.36 / 5 = 0.67$. The factor 3.4 holds only when compute is idle. Dropping rejected entries cannot recover their compute.
+  - id: draft-choice
+    kind: choice
+    prompt: An editor product sends a file of 3,000 tokens and gets the same file back with a few changed lines. Load is moderate. Which draft do you try first?
+    choices:
+      - A small model of the same family, because it understands code
+      - A lookup that proposes the text that followed the same tokens in the prompt
+      - A tree with 4 candidates per position from extra heads, because edits have many forms
+      - No draft, because edits are hard to predict
+    answer: 1
+    difficulty: 2
+    why: Most of the output is a copy of the input, so a lookup guesses long runs at almost no cost. A small model may accept as often, but it needs memory and time for each guess. A tree helps when the next token is uncertain.
+  - id: acceptance-drop
+    kind: choice
+    prompt: After a new fine-tuned target ships, TPOT rises from 6 to 9 ms. Batch, contexts and step time are the same. The draft head was not changed. What do you check first?
+    choices:
+      - The memory bandwidth, because the fine-tuned weights are larger than the old weights
+      - The grammar masks, because they are slower with the new model
+      - The prefix cache, because its blocks belong to the old model
+      - The acceptance per position, because the head was trained for the old target
+    answer: 3
+    difficulty: 2
+    why: The time per step is equal, so fewer tokens come out of each step. A head learned the hidden states and choices of the old target. Fine-tuning keeps the size of the weights, and a cache miss would show in TTFT.
+  - id: choose-k
+    kind: choice
+    prompt: Load tests show the best k is 5 at night and 0 at the daily peak. One configuration must run all day. The peak decides how many GPUs you buy. What do you do if the engine cannot change k at run time?
+    choices:
+      - Set k to 5, because most hours of the day are quiet
+      - Set k to 2 as the mean of the two best values
+      - Set k to 0 to size the pool for the peak
+      - Set k to 5, and buy the extra GPUs for the peak from the savings at night
+    answer: 2
+    difficulty: 3
+    why: At the peak, speculation lowers throughput and adds GPUs that you pay for all day. At night the GPUs are paid already, so speed there saves no money. A value of 2 still loses at the peak. A separate capped pool would need a second configuration.
+cards:
+  - id: accept-rule
+    kind: cloze
+    front: "Accept a draft token $x$ with probability {{$\\min(1, p(x)/q(x))$}}. On a failure, sample from {{$\\max(0, p - q)$}}, normalized."
+  - id: acceptance
+    kind: cloze
+    front: "The mean acceptance at a position is {{$\\sum_x \\min(p(x), q(x))$}}."
+  - id: expected
+    kind: cloze
+    front: "Expected tokens per target step with acceptance $\\alpha$ and draft length $k$: {{$1 + \\alpha + \\dots + \\alpha^k$}}. With $\\alpha = 0.8$ and $k = 4$ this is {{3.36}}."
+  - id: speedup-formula
+    kind: basic
+    front: "What is the speedup of speculation?"
+    back: "$E / (V + kd)$: tokens per step over verification cost plus draft cost, both in normal target steps."
+  - id: ceiling
+    kind: cloze
+    front: "With acceptance 0.8, no draft length gives more than {{5}} tokens per step."
+  - id: loss-condition
+    kind: basic
+    front: "When does speculation lower total throughput?"
+    back: "When the step is compute bound: a large batch with short contexts, or much prefill in the same steps."
+  - id: draft-kinds
+    kind: basic
+    front: "Name three kinds of draft."
+    back: "A small model, extra heads or a block on the hidden states of the target, and a lookup in the prompt."
+  - id: retrain-draft
+    kind: basic
+    front: "What must you check in speculation when the target model changes?"
+    back: "Acceptance per position. A draft trained for the old target can lose overlap."
+interview:
+  - id: turn-it-on
+    level: staff
+    prompt: Your team wants speculative decoding for the main chat model. How do you decide, and how do you roll it out?
+    strong:
+      - Starts with the step time split into memory and compute at real load, at quiet hours and at peak.
+      - Estimates tokens per step from the overlap on real traffic, per product.
+      - Checks exactness with greedy equality and a test of the distribution.
+      - Counts the memory of the draft and its cache against the batch.
+      - Chooses the draft length from load and keeps zero as an option.
+      - Tracks acceptance as a release metric for each new target.
+    weak:
+      - Quotes a speedup from a benchmark at batch 1.
+      - Believes that speculation always trades quality for speed.
+    followUps:
+      - Finance asks if this lowers the GPU bill. What do you answer?
+      - How does a grammar mask interact with the draft?

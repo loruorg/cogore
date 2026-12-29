@@ -1,0 +1,215 @@
+id: training-storage
+track: cluster
+title: Training storage
+minutes: 19
+depth: core
+summary: Follow a token from the object store to the GPU, compute the rate you need and stop small files and start storms from idling a cluster.
+requires: [deterministic-data-loading]
+outcomes:
+  - Compute the read rate and the reads per second that a training job needs.
+  - Choose shard sizes and cache tiers for text and for images or video.
+  - Decide between an object store and a parallel file system with numbers.
+sections:
+  - title: Text needs little bandwidth
+    text: |
+      Start with the consumption of tokens. A training step costs about $6P$ FLOPs per token for a dense model with $P$ parameters. A cluster of $N$ GPUs with an achieved rate $F$ each reads
+
+      $$\text{tokens per second} = \frac{N F}{6P}$$
+
+      Take 16,384 GPUs at an achieved 400 TFLOP/s and a model of 405 billion parameters. That gives 2.7 million tokens per second. For a vocabulary above 65,536 entries, assume 4-byte token IDs, so the whole cluster reads 10.8 MB/s. A laptop disk can do that.
+
+      Image and video data are different. With 4,096 GPUs at 50 images per second each and 150 KB per image, the job reads 31 GB/s. One hour of that is about 111 TB. The first question about storage is therefore which of the two jobs you have. Bandwidth is the limit of the second. For the first, the limits are access pattern, start time and a stall that stops all ranks.
+  - title: The read path
+    text: |
+      A tokenized corpus is a set of shard files. Each shard is one long array of token IDs plus an index of document offsets. A loader takes the global sample number, looks up shard and offset, and reads one window. With 8,192 tokens of 4 bytes, a window is 32 KiB.
+
+      The bytes pass these tiers: object store, shared file system or cache, local NVMe, page cache in host memory, pinned buffer, GPU. A memory map of a shard on NVMe makes the last steps simple, because the kernel keeps hot pages.
+
+      A full random shuffle turns each sample into one random read. For the text job above that is 2.7 million / 8,192 = 330 reads per second over all nodes, which is easy for NVMe. The same pattern against an object store at 30 to 100 ms per read needs many reads in parallel. If the data was shuffled once when the shards were written, a loader can read long runs and keep only a small shuffle buffer. This is cheaper, and it is weaker mixing if one shard holds one source.
+  - title: Small files
+    text: |
+      Storage systems charge for each object, in time and money. One billion documents of 4 KB are only 4 TB. For example, assume these service rates:
+
+      - A listing returns 1,000 names per request. One million requests of 50 ms in a row take 14 hours.
+      - At an assumed rate of 5,500 reads per second per prefix, one pass takes about 51 hours.
+      - Each read moves 4 KB and waits tens of milliseconds, so one stream reaches about 0.1 MB/s.
+
+      Pack them into shards of 100 MB to 1 GB. At 256 MB the corpus is 15,625 objects. The list fits into 16 requests, and one stream spends less time on request setup. Larger shards make recovery and parallel reads coarse. A shard is also the unit that you checksum, delete and count, so keep a manifest with the hash, the token count and the source of each one.
+  - title: Caches and what they must hold
+    text: |
+      | Tier | Example rate | Example capacity |
+      |---|---|---|
+      | Page cache | 100 GB/s per node | 1 TB per node |
+      | Local NVMe | 25 GB/s per node | 30 TB per node |
+      | Parallel file system | 1 TB/s per cluster | 10 PB |
+      | Object store | 100 to 1,000 GB/s per cluster | no practical limit |
+
+      A corpus of 15 trillion tokens is 60 TB. Over 2,048 nodes the share of each node is 29 GB, so it even fits into memory. Local NVMe can hold the full pass of the job. A cache tier earns its price when data is read more than once: by several jobs, by several epochs, or after a restart. For a single pass over text, stream straight from the object store with a local buffer.
+
+      Size the buffer from the stall that you want to survive. A node that consumes 5.3 KB/s of tokens needs 19 MB for an hour without storage. For images, 8 GPUs at 50 images of 150 KB are 60 MB/s, and an hour is 216 GB. Both fit on NVMe. Keep the next hour of samples on each node in the order the loader needs them.
+  - title: Start storms
+    text: |
+      The worst load comes at the start of a job. Each of 16,384 processes imports Python packages. Suppose each process opens 10,000 files. That is 164 million metadata operations against one shared file system. At 200,000 operations per second it takes 14 minutes, and other jobs can stall.
+
+      Put code and packages into the image or into one archive that each node mounts. Read the manifest on rank 0 and broadcast it. Use one of the eight processes on each node for downloads. Add a random delay before retries. Measure the time from launch to the first step at full size. The startup load grows with the job, so a test on 8 nodes misses the peak.
+  - title: Object store or parallel file system
+    text: |
+      A parallel file system gives POSIX files, low latency and shared writes. Shared metadata can limit its rate. For an object store, check parallel request rates and whether an update needs a full object rewrite.
+
+      Take 5 PB. At USD 0.021 per GB and month, an object store costs USD 105,000 per month. A fast file system at USD 0.14 costs USD 700,000 (both are example list prices). A sound default is the object store as the only source of truth, local NVMe as the cache, and a small file system for home directories and code.
+
+      Buy the large file system when many jobs read the same hot data at random, when tools need POSIX, or when the object store is far away. Do not buy it for text pretraining because "training needs fast storage". The numbers above say that it does not.
+worked:
+  problem: |
+    A multimodal job runs on 512 nodes with 8 GPUs. Each GPU consumes 40 images per second at 200 KB. The data set has 2 billion images, stored as single objects, and the job makes 3 passes. The store can supply 50 GB/s. It allows 5,500 reads per second per prefix, and the data sits under 8 prefixes. Each node has 28 TB of NVMe. Find the rate, the bottleneck and a design.
+  steps:
+    - "Images per second: 512 x 8 x 40 = 163,840. The byte rate is 163,840 x 200 KB = 32.8 GB/s."
+    - "The store allows 8 x 5,500 = 44,000 reads per second. That is 27 percent of the need, so the GPUs would wait 73 percent of the time."
+    - "The data set is 2 billion x 200 KB = 400 TB. In shards of 500 MB it has 800,000 objects with 2,500 images each."
+    - "Whole shards need 163,840 / 2,500 = 66 reads per second. The limit is now bandwidth, which is 64 MB/s per node."
+    - "Cache: 400 TB / 512 nodes = 0.78 TB per node. It fits on NVMe, so passes 2 and 3 read nothing from the store if each node keeps its own shards and the assignment stays fixed."
+  answer: The request rate is the bottleneck, not the 32.8 GB/s. Shards of 500 MB lower the requests from 163,840 to 66 per second, and 0.78 TB of local cache removes two of three passes. Each node then sees the same shards in every pass, so change the order inside shards and exchange a part of them between nodes over the local network if more mixing is necessary.
+exercise:
+  prompt: |
+    A text job with 2,048 loaders shows a step of 8 s that jumps to 30 s about once per hour on all ranks. GPU and network tests are clean. The loader streams 32 KiB windows from an object store with a prefetch of 2 batches. Find the likely mechanism, compute the smallest buffer for this stall and for a 60 s outage, and name the metric to alarm on.
+  hint: One of 2,048 loaders is enough to stop the step. What is the slowest read out of many millions?
+  solution: |
+    Each step waits for the slowest loader. Check for a slow read or a retry. Two batches of prefetch cover 16 s. A stall of 38 s then shows as 22 s of extra step time, which fits a step of 30 s.
+
+    To prove it, log the time that each rank waits for data and the depth of its queue. At the jump, one rank shows an empty queue and all others wait in the first collective.
+
+    For 38 s, round 38/8 up to 5 full batches. To hide a stall of 60 s at 8 s per step you need 8 batches. For text this is cheap, so take 10 minutes, which is 75 batches. Read whole ranges of a shard and not single windows, and send a second request when the first has no answer after 2 s.
+
+    The alarm: the smallest queue depth over all ranks, not the mean. The mean of 2,048 queues hides the only one that is empty. The loader state must count the samples that were used, not the samples that were fetched, or a restart skips data.
+questions:
+  - id: token-read-rate
+    kind: number
+    prompt: A cluster of 8,192 GPUs achieves 500 TFLOP/s per GPU on a dense model with 200 billion parameters. Use 6 FLOPs per parameter and token, and 4 bytes per token. What read rate does the job need, in MB/s?
+    answer: 13.65
+    unit: MB/s
+    tolerance: 0.02
+    check: 8192 * 500e12 / (6 * 200e9) * 4 / 1e6
+    difficulty: 2
+    why: "$4.1 \\cdot 10^{18} / 1.2 \\cdot 10^{12} = 3.4$ million tokens per second, times 4 bytes. The number is for the full cluster. A rate of 3.4 MB/s would count only one byte per token."
+  - id: small-object-pass
+    kind: number
+    prompt: You read 300 million small objects at 5,500 requests per second. How many hours does one pass take?
+    answer: 15.15
+    unit: hours
+    tolerance: 0.02
+    check: 300e6 / 5500 / 3600
+    difficulty: 2
+    why: 300 million / 5,500 is 54,545 s. The size of the objects does not appear, because the request limit binds first.
+  - id: buffer-hours
+    kind: number
+    prompt: A node with 8 GPUs consumes 30 images per second per GPU at 250 KB each. How many GB of local buffer let it run for 2 hours without the store?
+    answer: 432
+    unit: GB
+    tolerance: 0.02
+    check: 8 * 30 * 250e3 * 7200 / 1e9
+    difficulty: 2
+    why: The node reads 60 MB/s, and 7,200 s of that is 432 GB. A buffer of 54 GB covers only one GPU.
+  - id: stall-metric
+    kind: choice
+    prompt: One loader of 2,000 stalls now and then and stops the whole step. Which metric shows it best?
+    choices:
+      - The mean read bandwidth of the cluster
+      - The minimum prefetch queue depth over all ranks
+      - The mean data wait time over all ranks and steps
+      - The number of open files per node
+    answer: 1
+    difficulty: 2
+    why: A step waits for the slowest rank, so the extreme value matters. The mean wait changes by 1/2,000 of the stall. The bandwidth of the cluster can even rise after the stall.
+  - id: import-storm
+    kind: choice
+    prompt: A job starts in 1 minute on 16 nodes and in 25 minutes on 2,000 nodes. The Python environment is on a shared file system. The network and the store have free bandwidth. File opens queue at the metadata server. What repairs it?
+    choices:
+      - A faster network between the nodes and the file system
+      - Larger token shards
+      - More data workers per rank
+      - Ship the environment as one archive per node
+    answer: 3
+    difficulty: 2
+    why: Thousands of processes open thousands of small files each, so the metadata server is the limit, not bandwidth. One archive per node cuts the number of shared opens. More data workers can increase it.
+  - id: storage-purchase
+    kind: choice
+    prompt: A team trains text models on 4,096 GPUs with one pass over 40 TB of tokens. It asks for a 10 PB flash file system for USD 1.4 million per month, because "GPUs starve". Data wait is 6 percent of step time. A GPU costs USD 3 per hour for 720 hours per month. What do you do?
+    choices:
+      - Buy it, because 6 percent of 4,096 GPUs is worth more than the file system
+      - Buy half of it and measure again
+      - Look at the loader and the stalls of each rank first
+      - Move the tokens to a second object store
+    answer: 2
+    difficulty: 3
+    why: Measure the token rate. Check tail latency, prefetch depth and CPU work before you assume a bandwidth limit. A flash system may hide it at a high price. Six percent of 4,096 GPUs at USD 3 per hour is about USD 531,000 per month, so the purchase loses even if it works.
+  - id: shard-tradeoffs
+    kind: multi
+    prompt: You raise the shard size from 256 MB to 8 GB. Only the shard order changes between epochs. Which effects are real?
+    choices:
+      - Fewer objects to list and track
+      - A lost or corrupt shard costs more data to fetch again
+      - Global mixing gets weaker if loaders read shards from start to end
+      - The object store charges less per GB of storage
+      - Token IDs need fewer bytes
+    answers: [0, 1, 2]
+    difficulty: 2
+    why: Large shards lower the object count and make each unit coarse. Reading few huge shards in sequence keeps neighbors together, so the shuffle must happen when the shards are written. Storage price per GB does not depend on the object size here.
+  - id: cache-value
+    kind: choice
+    prompt: Each node has an empty 1 TB cache. With equal shard sizes and no sharing, which case saves the most object reads on average?
+    choices:
+      - Twelve epochs over 200 TB of video on 256 nodes with fixed shard assignment
+      - One pass over 60 TB of text on 2,048 nodes
+      - Twelve epochs over 200 TB of video with a new random shard assignment per epoch
+      - One pass over 3 PB of video on 256 nodes
+    answer: 0
+    difficulty: 3
+    why: With fixed assignment, each node keeps its 0.8 TB and 11 of 12 passes are local. With a new assignment, a node finds only 1/256 of its next shards at home. A single pass never reads a byte twice, whatever its size.
+cards:
+  - id: read-rate-formula
+    kind: cloze
+    front: "A dense run reads {{$NF/(6P)$}} tokens per second for $N$ GPUs with achieved rate $F$ and $P$ parameters."
+  - id: text-rate-size
+    kind: basic
+    front: "What is the approximate read rate for 16,000 GPUs at 400 TFLOP/s each, 405 billion dense parameters and 4 bytes per token?"
+    back: "About 10 MB/s for the whole cluster."
+  - id: shard-size
+    kind: cloze
+    front: "Pack samples into shards of {{100 MB to 1 GB}}."
+  - id: request-limit
+    kind: basic
+    front: "Why do small objects starve GPUs when bandwidth is free?"
+    back: "Requests per second and latency per request bind first. Measure requests per second under the planned prefix layout."
+  - id: queue-min
+    kind: basic
+    front: "Which loader metric predicts a stall of the step?"
+    back: "The lowest prefetch queue depth over all ranks."
+  - id: cache-rule
+    kind: basic
+    front: "When does a data cache pay?"
+    back: "When the same bytes are read again on the same node: epochs, several jobs or restarts."
+  - id: start-storm
+    kind: basic
+    front: "Start time explodes with node count and bandwidth is free. Cause?"
+    back: "Metadata load from thousands of processes that import small files from a shared file system."
+  - id: token-width
+    kind: cloze
+    front: "Above {{65,536}} entries, a 16-bit ID is too small. A uint32 ID uses {{4}} bytes."
+interview:
+  - id: storage-for-training
+    level: staff
+    prompt: Design storage for a lab with one text pretraining run on 16,000 GPUs, many multimodal jobs and 300 researchers. Which systems do you buy, and what does each one hold?
+    strong:
+      - Estimates text and image rates separately from sample size and throughput.
+      - Justifies the durable store, cache and code file system from access patterns and reuse.
+      - Plans for start storms, small files and tail latency, not only for bandwidth.
+      - Gives a cost per month and says which measurement would change the decision.
+      - Includes manifests, checksums and deletion of data by source.
+    weak:
+      - Buys the fastest file system for everything.
+      - Speaks only of GB/s.
+    followUps:
+      - The object store is in another region from the new cluster. What changes?
+      - A legal request removes one source from the corpus. How long does it take you?
+related:
+  concepts: [object-storage-for-blobs, storage, caching]

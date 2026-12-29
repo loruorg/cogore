@@ -1,0 +1,214 @@
+id: architecture-ablations
+track: architecture
+title: Design an architecture ablation
+minutes: 23
+depth: advanced
+summary: Choose the first change to test, match training budgets and use paired runs to decide whether a small model result warrants a larger run.
+requires: [count-parameters-and-flops, variance-and-intervals, splits-and-leakage]
+outcomes:
+  - Turn a model limit into a test with one primary measure and a decision rule.
+  - Set token counts and tuning budgets for a comparison at equal training FLOPs.
+  - Use seed differences and a second model size to decide whether to scale a change.
+sections:
+  - title: Choose a change that could meet the memory limit
+    text: |
+      An ablation changes or removes one part of a model to measure its effect. Start from a baseline you can reproduce. Suppose a decoder must serve 16,384 tokens with at most 1 GiB of KV data per request. It has 32 layers and 8 KV heads of width 128 at two bytes per number. The cache takes $32\times16384\times8\times128\times2\times2=2^{31}$ bytes. Four KV heads would fit exactly before overhead.
+
+      Test the number of KV heads first. Keep all other widths, the query count, mask and norms fixed. At model width 4,096, removing four KV heads saves $2\times4096\times4\times128=4{,}194{,}304$ projection weights per layer. Include that saving in the training budget.
+
+      Check the physical allocation before training. On eight devices, each device can store one of the original eight heads. If the new layout copies each of four heads onto two devices, each device still holds 256 MiB. The copies take 2 GiB in total and fail the memory limit.
+
+      Set a rule before you see the scores. For example, require the cache to fit and the upper end of a 95 percent interval for extra loss to stay below 0.008 nats per token. Also require at least 90 percent exact retrieval on a fixed long-input task. Base these limits on the cost of a larger cache and the errors the application can tolerate.
+
+      If repeated updates on one small, clean batch cannot drive the training loss down, check the targets, masks and gradients before testing a new block. An error shared by both runs can favor the design that happens to suffer less from it.
+  - title: Set the token count for each budget
+    text: |
+      To compare how the designs learn from a fixed amount of data, give both the same examples. To compare them at equal training FLOPs, let the cheaper design see more examples. Report both when the change affects the cost per token.
+
+      Suppose A uses 1.5 billion training FLOPs per token and B uses 1.2 billion. Include active matrix weights, attention pairs at the training lengths and any extra prediction heads. With $3.6\times10^{18}$ FLOPs per run, A gets 2.4 billion tokens and B gets 3 billion. With 2.4 billion tokens, B spends only $2.88\times10^{18}$ FLOPs. Its 20 percent saving buys 25 percent more tokens at equal compute.
+
+      Within each pair, use the same shuffled data stream and keep the number of valid tokens per batch fixed. Run each learning rate schedule to its planned end. A checkpoint at 2.4 billion tokens from a 3 billion token run can still be in the middle of decay. For an equal-token comparison, give B a schedule that ends at 2.4 billion too, or specify a common schedule over the shared prefix.
+
+      Record elapsed time on the same hardware separately. If B processes 15 percent fewer tokens per second, its full run at equal FLOPs takes $1.25/0.85=1.47$ times as long. A fixed deadline calls for a separate result at equal time.
+  - title: Keep the mechanism in the small model
+    text: |
+      A proxy is a cheaper model that tests a claim about a larger one. Scale down the dimensions that matter least to that claim. For a test of KV sharing, a target with 32 queries and 8 KV heads has four queries per group. A proxy with 8 queries and 2 KV heads preserves that ratio. Moving to 4 KV heads in the target corresponds to 1 in the proxy. Keep the head width fixed. The proxy now has a single KV head and may use a different kernel. Test speed on the target shapes before using proxy time to set a budget.
+
+      A short sequence can remove the effect under test. A local window of 2,048 covers every legal pair in a 1,024-token document. Comparing it with full attention there gives no evidence about loss from missing distant keys. Include long documents and targets whose evidence lies beyond the window. Check actual visible distances after packing.
+
+      For example, screen candidates at 120 million parameters. Repeat the strongest comparison at 480 million with new seeds. Record the difference at several fractions of the training budget. If an apparent gain of 0.012 nats becomes a loss of 0.004, check optimization, context and shape changes before predicting a result at 4 billion. If the order still reverses, keep the baseline until a larger test resolves the difference.
+  - title: Pair runs and measure uncertainty
+    text: |
+      For each seed pair use the same sample order, evaluation documents and initialization of matching tensors where possible. Give data loading and initialization separate random streams. A larger matrix can consume more random draws and change the next shuffle if they share one stream. Compare sample IDs at the start and after a restart. Use independent seeds across pairs. Repeat one seed with fixed settings to measure variation between runs. Parallel sums can differ in the order of additions.
+
+      Define $\delta_i=L_{B,i}-L_{A,i}$ on the same validation set. Negative differences favor B. For $n$ independent, approximately normal paired differences, use their sample standard deviation $s$ and a two-sided interval
+
+      $$\bar\delta\ \pm\ t_{0.975,n-1}\frac{s}{\sqrt n}.$$
+
+      Suppose five differences in nats per token are $-0.014,-0.010,-0.006,-0.002,0.002$. The mean is $-0.006$. The deviations in thousandths are $-8,-4,0,4,8$. This gives $s=\sqrt{160/4}/1000\approx0.00632$. With four degrees of freedom the multiplier is about 2.776. The interval runs from about $-0.0139$ to $0.0019$. This does not establish an improvement. It does meet the example loss limit of $+0.008$ if the comparison was fixed in advance.
+
+      This interval measures training variation on fixed text. To check sensitivity to evaluation data, resample whole documents in pairs and recompute the token-weighted losses. Ten checkpoints from one run do not give ten independent training seeds. Report failed runs too. A method that diverges twice in five tries has a cost that a mean over three survivors hides.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+        from statistics import mean, stdev
+
+        differences = [-0.014, -0.010, -0.006, -0.002, 0.002]
+        center = mean(differences)
+        half = 2.776 * stdev(differences) / sqrt(len(differences))
+        print(f"{center:.4f} [{center-half:.4f}, {center+half:.4f}]")
+      output: |
+        -0.0060 [-0.0139, 0.0019]
+      caption: The multiplier applies to five independent pairs under the stated assumptions.
+  - title: Decide which result to repeat
+    text: |
+      Hold the training recipe fixed to test a single change under those settings. If you already tuned the learning rate extensively for the baseline, the comparison can favor it. For a second comparison, give each design the same search budget in FLOPs. For example, $6\times10^{17}$ FLOPs buys six trials at $10^{17}$ each or four at $1.5\times10^{17}$ each. Record the settings, selection rule and failed trials.
+
+      Select on validation data. Recheck the chosen pair on new seeds and untouched evaluation data. Suppose 12 changes have no effect. The tests are independent and each has a 5 percent false positive rate. All 12 tests avoid false positives with probability $0.95^{12}$. The chance of one or more false wins is about 46 percent. Tests on shared runs can be correlated. The best score from a search still needs confirmation.
+
+      If the team also wants to change the norm, run the baseline, each change alone and both together. Suppose fewer heads add 0.006 nats under the old norm and reduce loss by 0.003 under the new norm. The effect changes by $-0.009$ nats. Test that difference across paired runs before attributing the combined result to either change alone.
+worked:
+  problem: |
+    A decoder with a proposed block costs 2.4 billion training FLOPs per token. The baseline decoder costs 2 billion. Each run gets $1.2\times10^{19}$ FLOPs. Five paired runs give a mean candidate minus baseline loss of 0.002 nats per token and sample standard deviation 0.00316. Use a 95 percent multiplier of 2.776. The upper end of the interval must be below 0.005 nats per token. Both models fit memory. Decide whether to proceed under the loss rule.
+  steps:
+    - The baseline gets $1.2\times10^{19}/(2\times10^9)=6$ billion tokens.
+    - The candidate gets $1.2\times10^{19}/(2.4\times10^9)=5$ billion tokens.
+    - The standard error of the paired mean is $0.00316/\sqrt5=0.001413$.
+    - Multiply by 2.776 to get a margin of about 0.00392 nats per token.
+    - The interval is approximately $[0.002-0.00392,0.002+0.00392]=[-0.00192,0.00592]$.
+    - The upper end exceeds the allowed 0.005 by about 0.00092 nats per token.
+  answer: Keep the baseline under this rule. The interval includes zero and also includes a loss increase above the limit. A planned larger comparison could resolve the uncertainty.
+exercise:
+  prompt: |
+    A team replaces half the full attention layers with windows of 1,024 tokens including the query. It also doubles the batch size and changes the data mix. Validation loss improves by 0.01 nats on 512-token documents. Design the smallest follow-up that tests the effect of the windows under the new recipe. Include a check for long-range failures.
+  hint: Keep the new batch and data in both runs. Identify the first distance that a window cannot read directly.
+  solution: |
+    Compare two designs under the new recipe. Restore full attention in the control and change only the chosen layers in the other model. On 512 tokens both masks allow every causal pair. Check numerical agreement with the same weights. Short validation inputs cannot test distant reads. Training on longer documents can still change the weights and thus the short-input loss.
+
+    Train a matched pair on the same long documents with the same schedule and token count to isolate the mask change. To compare at equal FLOPs, let the cheaper model train on more tokens. Repeat with new seed pairs. Include distances 1,023 and 1,024, then larger gaps with competing records. Other full layers can still carry a signal. Measure retrieval and short-input loss separately. To explain the original improvement, test the batch and data changes separately too.
+questions:
+  - id: budget
+    kind: number
+    prompt: A candidate needs 1.8 billion training FLOPs per token. How many billion tokens can it process with $7.2\times10^{18}$ FLOPs?
+    answer: 4
+    unit: billion tokens
+    tolerance: 0.001
+    check: 7.2e18/1.8e9/1e9
+    difficulty: 2
+    why: Divide the budget by training FLOPs per token. A forward-only estimate would omit both gradient products and allow too many tokens.
+  - id: cheaper-model
+    kind: number
+    prompt: A change removes 30 percent of work from a branch that used 40 percent of total training FLOPs. All other work stays fixed. At equal FLOPs, by what percentage can the token count increase?
+    answer: 13.6364
+    unit: percent
+    tolerance: 0.002
+    check: 100*(1/(1-0.3*0.4)-1)
+    difficulty: 2
+    why: Each token costs 88 percent as much. The token count increases by $(1/0.88-1)\times100$ percent. A 12 percent saving in cost uses a different denominator.
+  - id: paired-error
+    kind: number
+    prompt: Nine independent paired loss differences have sample standard deviation 0.012 nats per token. What is the standard error of the mean difference in nats per token?
+    answer: 0.004
+    tolerance: 0.001
+    check: 0.012/sqrt(9)
+    difficulty: 2
+    why: Divide by the square root of the pair count. Using 18 treats the two models within each pair as independent differences.
+  - id: limit
+    kind: choice
+    prompt: A fixed comparison gives a 95 percent interval of minus 0.009 to plus 0.003 for candidate minus baseline loss. The agreed upper limit is plus 0.005. What conclusion follows?
+    choices:
+      - The candidate has proved a reduction in loss
+      - Both designs have equal loss because zero lies inside
+      - The candidate fails because the upper end is positive
+      - The candidate meets the limit without proving a gain
+    answer: 3
+    difficulty: 3
+    why: The upper bound is below the allowed increase. The interval contains zero, so it also permits no gain or a small regression.
+  - id: proxy-failure
+    kind: choice
+    prompt: A proxy trained only on 1,024-token sequences shows no difference between a window of 2,048 and full attention. The target must read 16,384 tokens. Which test addresses the missing evidence?
+    choices:
+      - Use more seeds with the original proxy lengths
+      - Use longer documents with evidence beyond the window
+      - Evaluate more short documents with the original mask
+      - Double the proxy width at the same sequence length
+    answer: 1
+    difficulty: 3
+    why: The two masks are identical on the proxy. More seeds cannot reveal a cost from losing distant keys when the window contains every key.
+  - id: common-order
+    kind: choice
+    prompt: You set the same seed in two models. A change in width changes the first batch of training IDs. What should you change to preserve pairing?
+    choices:
+      - Give the data shuffle its own matched random stream
+      - Reuse the same global stream and raise the seed by one
+      - Force the validation set to use the original training order
+      - Average the runs at more checkpoints during warmup
+    answer: 0
+    difficulty: 2
+    why: A different number of initialization draws can advance a shared stream. Changing the common seed leaves that dependency intact.
+  - id: tuning
+    kind: choice
+    prompt: One design wins after 24 learning rate trials. The baseline used a single default. Trial costs differ. Which comparison tests what each design can achieve with the same compute budget for tuning?
+    choices:
+      - Compare the best checkpoint of each existing run
+      - Give each the same trial count even if trial costs differ
+      - Match search FLOPs and confirm the winners on fresh data
+      - Use the winning candidate rate once on both designs
+    answer: 2
+    difficulty: 3
+    why: Equal trial counts spend more on the design with costlier trials. Match total search FLOPs, then check each selected setting on unused data and new seeds. A single shared rate can favor the design that selected it.
+  - id: interaction
+    kind: number
+    prompt: A head change adds 0.007 nats with the old norm. With the new norm it adds 0.001. What is the change in its effect, new minus old, in nats?
+    answer: -0.006
+    tolerance: 0.001
+    check: 0.001-0.007
+    difficulty: 2
+    why: Subtract the two effects. Adding them would not measure how the norm changes the cost of the head choice.
+cards:
+  - id: equal-data
+    kind: basic
+    front: Which comparison measures learning from the same examples?
+    back: Equal valid tokens from the same ordered data stream.
+  - id: equal-cost
+    kind: basic
+    front: How do you set a token limit at a fixed FLOP budget and constant cost per token?
+    back: Divide the budget by training FLOPs per token.
+  - id: preserving-effect
+    kind: basic
+    front: What must a small proxy retain for an ablation to be informative?
+    back: The conditions under which the proposed change affects the computation.
+  - id: pair-unit
+    kind: basic
+    front: What is one independent observation in a paired training-seed comparison?
+    back: The difference in scores between two matched runs for one seed pair.
+  - id: tolerable-loss
+    kind: basic
+    front: For candidate minus baseline loss, which interval end tests the largest allowed increase?
+    back: The upper end.
+  - id: search-budget
+    kind: basic
+    front: Why can equal tuning trial counts give unequal search budgets?
+    back: Training costs can differ per trial.
+  - id: interaction-control
+    kind: basic
+    front: Which runs isolate the interaction between two binary design changes?
+    back: Neither change, each alone and both together.
+interview:
+  - id: fewer-heads
+    level: staff
+    prompt: A smaller model with fewer KV heads wins by 0.004 nats in one run. Its training step is faster. You have one large training slot. What evidence would change your choice?
+    strong:
+      - Checks physical cache use and defines acceptable loss and retrieval limits first.
+      - Separates equal examples, equal training FLOPs and equal elapsed time.
+      - Preserves the head grouping and long-context task in a proxy and tests a second size.
+      - Pairs seeds and interprets the interval against the stated loss limit.
+      - Controls tuning cost and confirms the chosen comparison on untouched examples.
+      - States which model gets the slot if the loss interval crosses the limit or the cache saving disappears.
+    weak:
+      - Scales up the single best seed.
+      - Counts checkpoints of one run as independent trials.
+    followUps:
+      - How would you test an interaction with a new norm?
+      - What would you do if the rank order reversed at the second size?

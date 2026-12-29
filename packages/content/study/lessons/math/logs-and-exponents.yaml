@@ -1,0 +1,240 @@
+id: logs-and-exponents
+track: math
+title: Logs and exponents
+minutes: 15
+depth: foundation
+summary: Move between products and sums, nats and bits, and read growth and power laws from the slope of a line.
+requires: []
+outcomes:
+  - Compute with probabilities in log space without underflow or overflow.
+  - Read a power law from a log-log plot and see when a floor breaks it.
+  - Turn a growth rate into a doubling time, and the reverse.
+sections:
+  - title: Logs turn products into sums
+    text: |
+      For $x>0$, the natural log of $x$ is the exponent that gives $x$ with base $e$. For positive $a$ and $b$, the following rules follow from addition of exponents.
+
+      $$\ln(ab) = \ln a + \ln b \qquad \ln(a^k) = k \ln a \qquad \ln(a/b) = \ln a - \ln b$$
+
+      The sum of the two logs does not give $\ln(a+b)$. That gap is the reason for the log-sum-exp function below.
+
+      Sums are safer than products on a computer. Take a text of 1,000 tokens where the model gives each token a probability of 0.1. The probability of the text is $10^{-1000}$. The smallest positive number in a 64-bit float is about $4.9 \times 10^{-324}$, so the product becomes zero after 324 tokens and all information is lost. The sum of the logs is $1000 \cdot \ln 0.1 \approx -2303$, an ordinary number.
+
+      To avoid underflow, models report log-probabilities. For a long sequence, compute the ratio of two policies as $e^{\ln p - \ln q}$ and never as $p/q$.
+  - title: Nats and bits
+    text: |
+      The natural log gives nats. Log base 2 gives bits. They differ by one constant:
+
+      $$\log_2 x = \frac{\ln x}{\ln 2}, \qquad 1 \text{ bit} = 0.693 \text{ nats}, \qquad 1 \text{ nat} = 1.443 \text{ bits}$$
+
+      Training code uses nats, because the derivative of $\ln x$ is $1/x$ with no extra constant. Compression uses bits. A loss of 2.0 nats per token is 2.89 bits per token. Reporting the bit count as nats overstates the loss by 44 percent.
+
+      Three anchors let you do most log work in your head: $\ln 2 = 0.69$, $\ln 10 = 2.30$ and $2^{10} \approx 10^3$. For example, $\ln 128000 = \ln 128 + \ln 1000 = 7 \cdot 0.693 + 6.908 = 11.76$.
+
+      Near 1 there is a second shortcut: $\ln(1+x) \approx x$ for small $x$. The error is about $x^2/2$. A loss that falls by 0.01 nats therefore raises the geometric mean of the target probabilities by about 1 percent.
+  - title: Log-sum-exp
+    text: |
+      Log-softmax needs the log of a sum of exponentials.
+
+      $$\text{LSE}(z) = \ln \sum_{i=1}^{n} e^{z_i}$$
+
+      Direct evaluation can overflow. In a 32-bit float $e^{z}$ overflows near $z=88.7$. In a 16-bit float with 5 exponent bits it overflows at $z > 11.09$, a score that a real model can reach. Take the largest score $m$ out of the sum first:
+
+      $$\text{LSE}(z) = m + \ln \sum_i e^{z_i - m}$$
+
+      For finite scores, every exponent is zero or negative and one of them is exactly zero. The exact sum is between 1 and $n$. Use FP32 for long sums. This also gives a useful bound: $m \le \text{LSE}(z) \le m + \ln n$. Log-sum-exp is a smooth maximum that is too high by at most $\ln n$.
+
+      The same trick adds probabilities that you hold as logs, for example when you sum over several token paths that give the same answer.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def logsumexp(values):
+            top = max(values)
+            return top + log(sum(exp(v - top) for v in values))
+
+        logs = [-1000.0, -1001.0, -1002.0]
+        print(sum(exp(v) for v in logs))
+        print(round(logsumexp(logs), 4))
+        print(round(logsumexp([2.0] * 8) - 2.0, 4), round(log(8), 4))
+      output: |
+        0.0
+        -999.5924
+        2.0794 2.0794
+  - title: Power laws are lines on log axes
+    text: |
+      A power law is $y = a x^{b}$. Take logs of both sides and it is a line: $\ln y = \ln a + b \ln x$. The slope is the exponent. Two points give it:
+
+      $$b = \frac{\ln(y_2/y_1)}{\ln(x_2/x_1)}$$
+
+      Suppose the loss is 3.0 nats after $10^9$ tokens and 2.4 after $10^{10}$. The slope is $\ln 0.8 / \ln 10 = -0.097$. A pure power law then multiplies the loss by 0.8 for every factor of 10: it predicts 1.92 at $10^{11}$ and 1.54 at $10^{12}$.
+
+      Text has a floor that no model can beat, because the next token is random in part. With a floor $c$ the law is $y = c + a x^{b}$, and only $y - c$ is a line on log axes. If $c = 1.2$, the parts above the floor are 1.8 and 1.2, a factor of 0.667. The predictions become 2.00 and 1.73. Two points fit both laws perfectly, and at $10^{12}$ they differ by 0.2 nats.
+
+      The practical rule: never extrapolate from two points. Use several well-spaced values of $x$, look at the residuals for a bend, fit the floor as a parameter, and report the range of floors that the data allows. If the residuals bend, more runs in the middle help less than one run further out.
+  - title: Exponential growth and doubling time
+    text: |
+      In a power law $x$ is the base. In exponential growth the time is in the exponent: $y = y_0 e^{gt}$. On an axis with linear time and log $y$ it is a line with slope $g$. The doubling time is
+
+      $$T_2 = \frac{\ln 2}{g} = \frac{\ln 2}{\ln(1+r)}$$
+
+      where $r$ is the growth for each period. For small $r$ this is about $70 / (r \text{ in percent})$. Growth of 7 percent a month doubles in 10.2 months. The shortcut fails for large $r$: at 100 percent it says 0.7 periods, and the truth is 1.
+
+      If compute for a class of runs grows by 4 times a year, the doubling time is $12 \cdot \ln 2 / \ln 4 = 6$ months. A cluster that takes 18 months to build would then face a demand that is 8 times that of the day you signed.
+
+      On log-log axes a constant slope means a fixed factor in $x$ gives a fixed factor in $y$. On a plot of log $y$ against time, a constant slope means a fixed time interval gives a fixed factor in $y$. Check the axes before you forecast demand.
+worked:
+  problem: |
+    Three runs of the same model family give these losses: 3.20 nats at $10^{9}$ tokens, 2.60 at $10^{10}$ and 2.225 at $10^{11}$. Decide whether a pure power law fits. If it does not, find the floor and predict the loss at $10^{12}$ tokens.
+  steps:
+    - Test the pure law. The ratios are $2.60/3.20 = 0.8125$ and $2.225/2.60 = 0.856$. A pure power law needs equal ratios for equal steps in $\log x$. They are not equal, and the second is closer to 1, so the curve bends toward a floor.
+    - Take differences to remove the floor. They are $3.20 - 2.60 = 0.60$ and $2.60 - 2.225 = 0.375$.
+    - The part above the floor shrinks by one factor $q$ for each decade, and so do its differences. So $q = 0.375 / 0.60 = 0.625$.
+    - The exponent is $b = \log_{10} 0.625 = -0.204$.
+    - If the first excess is $s$, then $s(1 - q) = 0.60$, so $s = 0.60/0.375 = 1.60$ and the floor is $3.20 - 1.60 = 1.60$ nats.
+    - "Predict: the excess at $10^{12}$ is $1.60 \\cdot 0.625^3 = 0.391$, so the loss is 1.99 nats."
+  answer: The data bends, with a floor of 1.60 nats and an exponent of -0.204. The prediction at $10^{12}$ tokens is 1.99 nats. A pure law through the last two points says 1.90. Three points for three unknowns leave no check, so a fourth run is needed before anybody spends on this number.
+exercise:
+  prompt: |
+    A policy trainer computes the ratio of the new and the old probability of a whole answer as `prod(p_new) / prod(p_old)` in 32-bit floats. It works on answers of 20 tokens and gives NaN on answers of 2,000 tokens. Explain the NaN with a number, give the fix, and say what can still go wrong after the fix.
+  hint: The smallest positive 32-bit float is about 1.4e-45. Compute how many tokens of probability 0.5 fit above it.
+  solution: |
+    With probability 0.5 at every token, the product after $n$ tokens is $2^{-n}$. The smallest positive 32-bit float is $2^{-149}$, so both products are zero after about 150 tokens. Zero divided by zero is NaN.
+
+    The fix: sum the log-probabilities, subtract, and take the exponential once: `exp(sum(logp_new) - sum(logp_old))`.
+
+    The ratio can still overflow or vanish. A mean change of only 0.05 nats for each token over 2,000 tokens is a log ratio of 100, and $e^{100}$ is more than a 32-bit float can hold. The numbers are then correct but useless as a weight. Keep the ratio in log space when possible. Clipping it or using separate token weights changes the estimator. Check the bias before you make that change.
+questions:
+  - id: nats-to-bits
+    kind: number
+    prompt: A model has a loss of 1.8 nats per token. How many bits per token is that?
+    answer: 2.597
+    unit: bits
+    tolerance: 0.01
+    check: 1.8 / ln(2)
+    difficulty: 1
+    why: One bit is 0.693 nats, so divide by 0.693. If you multiply in place of dividing you get 1.25, which is wrong because bits are the smaller unit and you need more of them.
+  - id: sequence-log-probability
+    kind: number
+    prompt: A model gives each of 400 tokens a probability of 0.2. What is the base-10 log of the probability of the whole text?
+    answer: -279.6
+    tolerance: 0.01
+    check: 400 * log10(0.2)
+    difficulty: 1
+    why: The log of a product is the sum of the logs, so it is $400 \cdot \log_{10} 0.2 = 400 \cdot (-0.699)$. The value is still above the 64-bit limit near -324, but 100 more tokens would underflow.
+  - id: add-in-log-space
+    kind: number
+    prompt: Exactly two mutually exclusive token paths give the same answer. Their log-probabilities are -50.0 and -51.0 nats. What is the log-probability of the answer, in nats?
+    answer: -49.687
+    unit: nats
+    tolerance: 0.002
+    check: -50 + ln(1 + exp(-1))
+    difficulty: 2
+    why: The probabilities add, so use log-sum-exp. The result is $-50 + \ln(1 + e^{-1}) = -49.69$. The sum -101 is the log of the product, which would be the chance that both independent events happen.
+  - id: slope-from-two-points
+    kind: number
+    prompt: An error rate falls from 8 percent at 1,000 examples to 2 percent at 64,000 examples. If it follows a pure power law, what is the exponent?
+    answer: -0.3333
+    tolerance: 0.01
+    check: ln(2/8) / ln(64)
+    difficulty: 2
+    why: The exponent is $\ln(0.25)/\ln(64) = -1/3$. Each factor of 8 in data halves the error. Dividing the change in error by the change in examples gives the slope on linear axes, which is not constant for a power law.
+  - id: which-axes
+    kind: choice
+    prompt: You plot training compute of the largest runs against the calendar year. The points form a rising straight line when compute is on a log axis and the year is on a linear axis. What law is it?
+    choices:
+      - A power law, and the slope is its exponent
+      - Exponential growth with a constant doubling time
+      - Linear growth with a constant amount added for each year
+      - A power law with a floor that you must subtract first
+    answer: 1
+    difficulty: 1
+    why: A log axis on only the vertical side gives a line for $y_0 e^{gt}$. A power law needs log axes on both sides. This mistake is common because both plots show a straight line.
+  - id: overflow-in-softmax
+    kind: choice
+    prompt: A softmax in 16-bit floats (largest value 65,504) returns NaN for the scores 12.0, 11.5 and 3.0. What is the smallest correct fix?
+    choices:
+      - Divide all scores by the largest score before the exponential
+      - Clip all scores to 11 before the exponential
+      - Subtract the maximum before exponentiation
+      - Add a small constant to the denominator
+    answer: 2
+    difficulty: 2
+    why: Subtracting a constant from all scores leaves softmax unchanged and makes the largest exponent zero. Dividing by the largest score changes the temperature, so it gives another distribution. Clipping makes 12.0 and 11.5 equal.
+  - id: floor-or-no-floor
+    kind: choice
+    prompt: "Losses at $10^9$, $10^{10}$ and $10^{11}$ tokens are 3.0, 2.4 and 2.0. A colleague fits a pure power law and asks for a budget for $10^{13}$ tokens. What is your best answer?"
+    choices:
+      - Accept it, because three points on two decades are enough for two parameters
+      - Refuse it, because loss never follows a power law in tokens
+      - Accept it, but use the last two points only because they are closest to the target
+      - Ask for a fit with a floor, because the ratio per decade rises from 0.80 to 0.83
+    answer: 3
+    difficulty: 3
+    why: "Equal steps in log tokens must give equal ratios in a pure law. Here they are 0.80 and 0.833. The differences 0.6 and 0.4 shrink by 0.667 for each decade, which gives a floor of 1.2. At $10^{13}$ the floor model says 1.56 and the last-two-points law says 1.39, so the choice of model decides the budget."
+  - id: cluster-lead-time
+    kind: number
+    prompt: Demand for compute grows by 3 times each year. A new cluster takes 15 months to deliver. By what factor has demand grown when it arrives?
+    answer: 3.948
+    unit: times
+    tolerance: 0.02
+    check: 3 ^ (15 / 12)
+    difficulty: 2
+    why: Growth is exponential, so raise the yearly factor to the number of years, $3^{1.25} = 3.95$. Multiplying $3 \cdot 1.25 = 3.75$ scales the yearly factor by time instead of compounding it.
+  - id: ratio-of-policies
+    kind: choice
+    prompt: A trainer uses the probability ratio of whole answers with 4,000 tokens. The sum of log ratios is computed correctly, but most sample weights are either near 0 or huge. What do you conclude?
+    choices:
+      - The log-probabilities must be computed in 64-bit floats
+      - Small log changes accumulate over the whole answer
+      - The softmax lacks the subtraction of the largest score
+      - The learning rate is zero, because a ratio should always be 1
+    answer: 1
+    difficulty: 3
+    why: "A mean log ratio of 0.01 nats for each token gives 40 nats over 4,000 tokens, a weight of $2 \\times 10^{17}$. The arithmetic is right and more precision changes nothing. Test closer policies. Clipping or a change to token weights can bias the estimate."
+cards:
+  - id: bit-nat
+    kind: cloze
+    front: "One bit is {{0.693}} nats. One nat is {{1.443}} bits."
+  - id: lse-trick
+    kind: basic
+    front: "How do you compute $\\ln \\sum e^{z_i}$ with no overflow?"
+    back: "Take out the maximum $m$: $m + \\ln \\sum e^{z_i - m}$."
+  - id: lse-bound
+    kind: basic
+    front: "Between which two values is the log-sum-exp of $n$ scores?"
+    back: "Between $\\max z$ and $\\max z + \\ln n$."
+  - id: power-law-slope
+    kind: basic
+    front: "How do you get the exponent of a power law from two points?"
+    back: "$\\ln(y_2/y_1) / \\ln(x_2/x_1)$. It is the slope on log-log axes."
+  - id: floor-test
+    kind: basic
+    front: "How do you see a floor in power-law data with equal steps in $\\log x$?"
+    back: "The ratios of successive values move toward 1. In a pure power law they are equal."
+  - id: doubling
+    kind: cloze
+    front: "With growth $r$ for each period, the doubling time is {{$\\ln 2 / \\ln(1+r)$}}, about {{70}} divided by the percentage when $r$ is small."
+  - id: small-log
+    kind: basic
+    front: "What is $\\ln(1+x)$ for small $x$, and what is the error?"
+    back: "About $x$. The error is about $x^2/2$."
+  - id: float-exp-limit
+    kind: cloze
+    front: "$e^z$ overflows at $z$ above {{88.7}} in fp32 and above {{11.1}} in fp16."
+interview:
+  - id: extrapolate-loss
+    level: staff
+    prompt: You have five small runs and a plot of loss against tokens on log-log axes. Leadership wants the loss of a run that is 100 times larger. How do you answer, and how sure are you?
+    strong:
+      - Says that a straight line on these axes is a power law and that a floor makes it bend.
+      - Fits the floor as a free parameter and shows the range of predictions that fit the data about equally well.
+      - Names what else must stay fixed or scale with the run, such as data mix, batch size, learning rate and model size.
+      - Asks what decision depends on the number, and proposes a run at 10 times as a gate before the full budget.
+    weak:
+      - Draws a line through the points and gives one number.
+      - Quotes a good fit on the small runs as proof that the extrapolation is good.
+    followUps:
+      - The floor and the exponent trade off against each other in the fit. Which extra run separates them best?
+      - The run at 10 times lands 0.03 nats above the prediction. What do you do?

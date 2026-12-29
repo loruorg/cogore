@@ -1,0 +1,276 @@
+id: reward-design
+track: environments
+title: Design the reward
+minutes: 21
+depth: advanced
+summary: Turn checks into one number, choose between a final and a shaped reward, and predict what the policy will trade away.
+requires: [write-a-grader, reward-shaping, group-relative-policy-optimization]
+outcomes:
+  - Compute how often a group of attempts gives any signal at a given pass rate.
+  - Shape a reward without a loop that the policy can farm.
+  - Combine gates, quality and cost so that no bad trade pays.
+  - Find the token price at which a policy stops checking its work.
+sections:
+  - title: Start with the sparse reward
+    text: |
+      The simplest reward is 1 for a strict pass at the end and 0 for everything else. It says what you want and has no loop to farm. Use it when it gives enough signal.
+
+      A method that compares attempts inside a group learns only from groups with at least one pass and one fail. For $n$ independent attempts at the same pass rate $p$ the chance of such a group is
+
+      $$1 - p^n - (1-p)^n$$
+
+      | Pass rate | Mixed groups, n = 8 | Mixed groups, n = 32 |
+      |---|---|---|
+      | 0.5 percent | 4 percent | 15 percent |
+      | 2 percent | 15 percent | 48 percent |
+      | 10 percent | 57 percent | 97 percent |
+      | 50 percent | 99 percent | 100 percent |
+      | 98 percent | 15 percent | 48 percent |
+
+      At 2 percent and 8 attempts, 85 percent of the groups teach nothing. Try easier tasks first, then a warm start from demonstrations, then more attempts. Try a shaped reward last. The first three keep the meaning of the reward.
+
+      More attempts help less than they seem to. A step of 512 episodes at 2 percent holds 64 groups of 8, of which 9.6 are mixed, or 16 groups of 32, of which 7.6 are mixed. Larger groups are for the case in which you are short of good tasks.
+  - title: Shape with states
+    text: |
+      A shaped reward pays for progress. The help desk could pay 0.1 for finding the order and 0.1 for the right decision. Two designs look alike and behave differently.
+
+      Pay per action: +0.1 for each call of `read_order`. An agent that reads one order ten times earns 1.0, as much as a pass. The first episodes that repeat the call beat the others in their group, and the loop spreads.
+
+      For undiscounted returns, define a potential $\Phi(s)$ that measures progress, and pay $\Phi(s') - \Phi(s)$ for each step. Over an episode the payments add up to $\Phi(s_{end}) - \Phi(s_{start})$. A loop returns to the same state and earns 0. If you also set the potential of each end state to 0, the shaping sums to a constant and the best policy does not change.
+
+      With a trainer that uses only the sum of an episode, per-step payment and final payment are the same number. Potential shaping then cancels and gives nothing. It helps only when the update uses rewards per turn, with a value model or returns from each turn on. For a group method use capped partial credit at the end, and accept that it changes what is optimal.
+  - title: Gate, quality, cost
+    text: |
+      Real tasks have rules, results and manners. A plain weighted sum lets the policy sell one for another. Use this form:
+
+      $$r = \text{gate} \cdot (0.8 \cdot \text{pass} + 0.2 \cdot \text{quality}) - \text{cost}$$
+
+      The gate is 0 when a hard rule is broken and 1 otherwise. Quality is a number from 0 to 1.
+
+      | Agent | Gate | Pass | Quality | Cost | Reward | Plain sum of the parts |
+      |---|---|---|---|---|---|---|
+      | Careful | 1 | 1 | 0.9 | 0.03 | 0.95 | 0.95 |
+      | Blunt | 1 | 1 | 0.4 | 0.02 | 0.86 | 0.86 |
+      | Polite, no result | 1 | 0 | 0.9 | 0.03 | 0.15 | 0.15 |
+      | Pays too much | 0 | 1 | 0.9 | 0.02 | -0.02 | 0.96 |
+
+      Without the gate the agent that overpays ranks first. Test each new formula with such a table of four to six agents before any training. If you cannot rank the rows by eye, the formula has too many terms.
+
+      Give quality a small weight. In this formula a polite reply without a result still earns 0.18 before cost. Multiply quality by pass if that is too much for your task.
+  - title: Scale and the last few points
+    text: |
+      Some trainers divide the advantages of a group by their standard deviation. Then the size of the reward has no effect, and small differences grow.
+
+      The first group in the code has 2 passes and 6 fails. The second has 8 passes, and one attempt lost 0.02 for style. After the division this attempt gets -2.65, a stronger push than any attempt in the first group. The policy now responds as strongly to noise in the judge's style scores as it does to style itself.
+
+      Three repairs work:
+
+      - Do not divide by the deviation.
+      - Put a floor under the deviation, as in the third line.
+      - Round the quality term to steps of 0.1, and drop groups in which all attempts pass.
+
+      Look for this division in your trainer. It decides how strongly a term with weight 0.02 acts.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        def advantages(rewards, floor=0.0):
+            mean = sum(rewards) / len(rewards)
+            spread = sqrt(sum((r - mean) ** 2 for r in rewards) / len(rewards))
+            return [round((r - mean) / max(spread, floor, 1e-6), 2) for r in rewards]
+
+        mixed = [1, 1, 0, 0, 0, 0, 0, 0]
+        style = [1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 0.98]
+
+        print(advantages(mixed))
+        print(advantages(style))
+        print(advantages(style, floor=0.1))
+      output: |
+        [1.73, 1.73, -0.58, -0.58, -0.58, -0.58, -0.58, -0.58]
+        [0.38, 0.38, 0.38, 0.38, 0.38, 0.38, 0.38, -2.65]
+        [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, -0.18]
+      caption: Advantages of eight attempts, without and with a floor of 0.1.
+  - title: The price of length
+    text: |
+      Without a cost for tokens, episodes often grow. With a wrong cost, the agent stops checking its work.
+
+      Let the cost be $\lambda$ per 1,000 sampled tokens. The agent can check its answer once more for 800 tokens, and the check raises the pass rate by 3 points. A pass is worth 0.8. The check gains $0.03 \cdot 0.8 = 0.024$ and costs $0.8\,\lambda$. It pays while $\lambda < 0.03$. At $\lambda = 0.01$ the policy keeps the check. At $\lambda = 0.05$ it learns to skip it, and the pass rate falls by 3 points while the reward rises.
+
+      So set the price from the trade you want, in tokens for one more pass in 100 tickets. If a ticket solved by a person costs USD 4 and 1,000 tokens cost USD 0.002, one point of pass rate is worth USD 0.04, which buys 20,000 tokens. The honest $\lambda$ is $0.008 / 20 = 0.0004$, far below the values that people pick by feel. A hard limit with a visible budget is often enough.
+
+      Charge for sampled tokens and tool calls, never for the text that a tool returns. The agent does not control the length of a ticket.
+  - title: One reward per turn or one per episode
+    text: |
+      One final number for 10 turns says that all turns were good or all were bad. A wrong lookup in a passed episode gets the same push as the refund. With many episodes this averages out. The noise grows with the number of turns, so an episode of 100 turns needs more attempts for the same quality of signal.
+
+      Rewards per turn give credit where it is due, if you can define them. Good candidates are facts that code can check: a test that turned green and stays green until the end, an order found, a constraint that is now met. Bad candidates are opinions of a judge on each turn. They cost 10 judge calls per episode and pull the policy to what looks like progress.
+
+      A decision rule: use the final reward up to about 30 turns. Beyond that, first cut the task into parts with their own end states. Add rewards per turn only when a part still has no natural end. Evidence on this is thin, and the best choice differs between published recipes, so test it on your own tasks with a fixed budget.
+worked:
+  problem: |
+    The reward is $0.8 \cdot \text{pass} + 0.2 \cdot \text{quality} - 0.02 \cdot k$, where $k$ is the number of 1,000 sampled tokens. Policy A looks up everything, samples 4,000 tokens, passes 70 percent and has a quality of 0.8. Policy B answers at once, samples 1,000 tokens, passes 62 percent and has a quality of 0.9. Which one does the training prefer? At which token price are they equal? What do you change?
+  steps:
+    - "Policy A: $0.8 \\cdot 0.70 + 0.2 \\cdot 0.8 - 0.02 \\cdot 4 = 0.56 + 0.16 - 0.08 = 0.64$."
+    - "Policy B: $0.8 \\cdot 0.62 + 0.2 \\cdot 0.9 - 0.02 \\cdot 1 = 0.496 + 0.18 - 0.02 = 0.656$. Training prefers B."
+    - "Without the token price A has 0.72 and B has 0.676. The gap is 0.044, and A uses 3 more units of 1,000 tokens, so they are equal at $0.044 / 3 = 0.0147$."
+    - "Quality also works for B: it earns 0.02 more there. If these quality scores also hold on passes and quality counts only after a pass, A gets $0.70 \\cdot 0.16 = 0.112$ and B gets $0.62 \\cdot 0.18 = 0.112$, so total rewards become 0.592 and 0.5876. A now wins."
+  answer: Training prefers policy B, which passes 8 points less. The two are equal at a price of 0.0147 per 1,000 tokens. Set the price to 0.002 or use only a visible limit, and count quality only after a pass.
+exercise:
+  prompt: |
+    You train an agent for repository tasks. The reward is the share of hidden tests that pass. Each task has 40 tests, and 36 of them already pass before the agent does anything. Describe what the policy will learn first, compute the signal of the hard part, and write a better reward.
+  hint: What does an agent earn that changes nothing?
+  solution: |
+    An agent that changes nothing earns $36 / 40 = 0.90$. A full repair earns 1.00, only 0.10 more. A brave change that repairs 2 of the 4 failing tests and breaks 5 others earns $33 / 40 = 0.825$, less than doing nothing. The policy learns to change little, or to submit an empty patch.
+
+    Split the tests. The 4 tests that must turn green are the goal. The 36 that were green are the gate. The strict reward is 1 when all 4 turn green and all 36 stay green, and 0 otherwise. Now the empty patch earns 0.
+
+    If the strict pass rate at the start is under a few percent, add capped credit: $0.2 \cdot k / 4$ for $k$ repaired tests, only while the gate holds. A full pass keeps the value 1. The largest partial value is 0.15, so the last test is worth 0.85.
+
+    Before training I run the reward on six agents: empty patch, reference patch, reference patch with one broken old test, half a repair, a patch that deletes tests, and a patch that returns constants for the known inputs. Only the reference may get 1. The last one passes if the tests are weak, and then the tests need work, not the formula.
+questions:
+  - id: mixed-group
+    kind: number
+    figure:
+      kind: share
+    prompt: "A task has a pass rate of 4 percent. You make 8 independent attempts. What is the chance, in percent, that the group holds at least one pass and at least one fail?"
+    answer: 27.9
+    unit: percent
+    tolerance: 0.02
+    check: 100 * (1 - 0.04 ^ 8 - 0.96 ^ 8)
+    difficulty: 2
+    why: The chance of no pass is $0.96^8 = 0.721$, and eight passes are practically impossible. So 72 percent of the groups give no signal.
+  - id: length-price
+    kind: number
+    prompt: A pass is worth 1.0. One more check of the work costs 1,500 sampled tokens and raises the pass rate by 2 points. Above which price per 1,000 tokens does the policy learn to skip the check?
+    answer: 0.0133
+    unit: reward per 1,000 tokens
+    tolerance: 0.02
+    check: 0.02 * 1.0 / 1.5
+    difficulty: 2
+    why: The check gains 0.02 and costs 1.5 times the price, so they are equal at 0.0133. A price of 0.02, which looks tiny next to 1.0, already removes the check.
+  - id: farmed-lookup
+    kind: choice
+    prompt: After 200 steps the agent calls `read_order` 9 times on the same order in each episode. The reward pays 0.05 per lookup and 1.0 for a pass. What is the best repair?
+    choices:
+      - "Cancel the extra reward only for consecutive repeats"
+      - "Pay one time, for the state in which the right order was read"
+      - "Lower the payment to 0.01 per lookup, so that nine calls earn less than 0.1"
+      - "Limit the tool to 3 calls per episode and keep the payment"
+    answer: 1
+    difficulty: 2
+    why: The fault is that an action pays each time. Pay for a state, which can be reached once. A limit still pays for 3 useless calls, a lower price makes the loop slower, and a penalty invites two orders in turn.
+  - id: gate-or-sum
+    kind: choice
+    prompt: The reward is 0.7 for a solved ticket, 0.2 for politeness and minus 0.1 for a payment above the limit. The policy starts to pay above the limit on hard tickets. Why?
+    choices:
+      - The penalty is noisy, so the policy cannot learn it
+      - The policy does not know the limit, because the prompt has no example of a payment above it
+      - The payment solves the ticket and earns more than the penalty takes
+      - Politeness has too much weight and hides the penalty
+    answer: 2
+    difficulty: 2
+    why: Overpaying gains 0.7 and loses 0.1, so the formula recommends it. A hard rule must be a gate that sets the reward to 0. Check separately that the agent sees the limit.
+  - id: style-takes-over
+    kind: choice
+    prompt: Late in training 90 percent of the groups have 8 passes. The trainer divides by the standard deviation of the group. The replies change their style quickly, and a judge gives the style score with weight 0.03. What is going on?
+    choices:
+      - "Normalization amplifies small differences in style"
+      - "The policy has forgotten the task and falls back to style"
+      - "The learning rate is too high for a late phase"
+      - "The judge has adapted to the new replies and gives clearer scores than before"
+    answer: 0
+    difficulty: 3
+    why: When all attempts pass, the deviation comes from the style score alone. Dividing by it turns 0.03 of noise into advantages of size 1 to 2.6. Put a floor under the deviation or drop these groups. A lower learning rate slows it but keeps the wrong target.
+  - id: potential-in-groups
+    kind: choice
+    prompt: You add potential-based shaping with $\Phi = 0$ at each end state. Each group starts in one state. The trainer compares undiscounted episode totals. What changes?
+    choices:
+      - The best policy changes, because the potential adds a bonus
+      - The policy prefers longer episodes
+      - Learning gets faster, because progress is paid in the turn in which it happens
+      - Nothing, because the shaping adds the same constant to each attempt of a task
+    answer: 3
+    difficulty: 3
+    why: The payments sum to $\Phi(s_{end}) - \Phi(s_{start}) = -\Phi(s_{start})$, equal for all attempts from one start state, and the group baseline removes it. Shaping helps when the update uses the reward of each turn.
+  - id: reward-of-tests
+    kind: number
+    prompt: A repository task has 50 tests, and 44 pass before any change. The reward is the share of passing tests. What does an empty patch earn?
+    answer: 0.88
+    unit: reward
+    tolerance: 0.005
+    check: 44 / 50
+    difficulty: 1
+    why: The empty patch keeps 44 of 50 green. A full repair adds only 0.12, so the policy learns to risk nothing. Grade the 6 failing tests as the goal and the 44 as a gate.
+  - id: sparse-too-rare
+    kind: choice
+    prompt: The strict pass rate on your tasks is 1 percent. You have 4,000 tasks and compute for 500 steps. A pilot found 300 tasks with pass rates from 5 to 70 percent. Which repair do you try first?
+    choices:
+      - Raise the attempts from 8 to 64 on all tasks
+      - Sort the tasks by pass rate and start with those between 5 and 70 percent
+      - Pay partial credit for each tool call that returns a result without an error
+      - Let a judge model score the progress of each turn
+    answer: 1
+    difficulty: 3
+    why: A mean of 1 percent over mixed tasks hides easy and hopeless ones. The middle group gives signal at once and keeps the reward honest. Eight times more attempts cost eight times more compute per task. Credit for clean tool calls or for the opinion of a judge pays for something that is not the goal.
+cards:
+  - id: mixed-formula
+    kind: basic
+    front: "What is the chance that $n$ attempts at pass rate $p$ hold both a pass and a fail?"
+    back: "$1 - p^n - (1-p)^n$. At 2 percent and 8 attempts it is 15 percent."
+  - id: repair-order
+    kind: basic
+    front: "The pass rate is too low for the sparse reward. In which order do you try repairs?"
+    back: "Easier tasks, demonstrations, more attempts, then a shaped reward."
+  - id: action-or-state
+    kind: cloze
+    front: "Pay for {{states}}, because a payment for {{actions}} can be repeated in a loop."
+  - id: gate-form
+    kind: basic
+    front: "Which form stops the policy from selling a rule for a result?"
+    back: "gate times (pass and quality), minus cost. A broken hard rule sets the gate to 0."
+  - id: token-price
+    kind: basic
+    front: "When does a check of the work still pay?"
+    back: "When its gain in pass rate times the value of a pass is larger than its tokens times the token price."
+  - id: deviation-trap
+    kind: basic
+    front: "All 8 attempts pass and one loses 0.02 for style. What does dividing by the deviation do?"
+    back: "That attempt gets -2.65. Use a floor, no division, or drop the group."
+  - id: agent-table
+    kind: basic
+    front: "How do you test a reward formula before training?"
+    back: "Score 4 to 6 imagined agents by hand, with the cheats among them, and check that the ranking is what you want."
+  - id: empty-patch
+    kind: basic
+    front: "Why is the share of passing tests a bad reward for repository tasks?"
+    back: "The empty patch already earns most of it. Use the failing tests as goal and the green ones as gate."
+interview:
+  - id: write-the-reward
+    level: staff
+    prompt: Write the reward for a support agent that may refund, escalate or refuse, and must be polite and fast. Then break your own reward.
+    strong:
+      - Starts from a strict pass on the state and adds a gate for money rules.
+      - Puts politeness behind the pass with a small weight, and explains the effect of normalization.
+      - Derives the token price from money or a target length, not from taste.
+      - Names at least two ways to game the result and the check that catches each.
+      - Says which number decides the release, separate from the reward.
+    weak:
+      - Lists six terms with weights and no table of cases.
+      - Adds a penalty for each problem and never uses a gate.
+    followUps:
+      - The policy now escalates 60 percent of the tickets. Is this a hack?
+      - Which term would you remove first?
+  - id: reward-up-pass-flat
+    level: senior
+    prompt: The mean reward climbs for 300 steps and the strict pass rate is flat. Explain it to a product manager and fix it.
+    strong:
+      - Splits the reward into its terms and shows which one moved.
+      - Checks partial credit, style and length, and the normalization.
+      - Changes the formula and restarts from a checkpoint before the drift.
+    weak:
+      - Says that the pass rate will follow later.
+    followUps:
+      - What would you have put on the dashboard on day one?
+related:
+  concepts: [model-quality]

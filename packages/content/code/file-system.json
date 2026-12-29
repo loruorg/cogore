@@ -1,0 +1,206 @@
+{
+  "id": "file-system",
+  "title": "In-Memory File System",
+  "difficulty": "medium",
+  "minutes": 60,
+  "concepts": [
+    "data-models",
+    "indexing",
+    "storage",
+    "concurrency",
+    "transactions"
+  ],
+  "relatedLevels": [
+    "store-02",
+    "signal-13",
+    "quorum-17",
+    "store-09"
+  ],
+  "brief": "A research ship keeps sensor runs in a file tree in the memory of its lab computer. Build the tree: paths, folders, files, list, move and delete. Then add quotas and folder sizes, and make it safe for 4 sensors that write at once.",
+  "story": "A research ship spends 6 weeks at sea with no link to shore. Its sensors write runs into a file tree in the memory of the lab computer, and the crew sorts the runs into folders between watches. Last cruise, a folder move during a write lost 2 days of water temperature data. The chief scientist would like that not to happen again.",
+  "requirements": [
+    "Paths are absolute and use '/'. The root is '/'. A name has 1 to 255 characters, has no '/', and is not '.' or '..'.",
+    "Make a folder. With a parents option, also make each missing folder on the path.",
+    "Write a file (create or replace), append to a file, and read a file. Content is bytes.",
+    "List a folder: names in sorted order, with a mark on each folder.",
+    "Delete a file or an empty folder. With a recursive option, delete a folder and all it holds.",
+    "Move or rename a file or a folder to a new path. A folder cannot move into itself or below itself. A move onto an existing path fails.",
+    "Each failure has a kind: not found, already exists, not a folder, is a folder, not empty, or invalid path.",
+    "A failed call changes nothing."
+  ],
+  "outOfScope": [
+    "Saving the tree to disk and crash recovery.",
+    "Users, permissions and links.",
+    "Relative paths and a current folder.",
+    "Partial reads and streams."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Core tree",
+      "ask": "Build the tree with make folder, write, append, read, list, delete and move. Return typed errors.",
+      "checks": [
+        "Files and folders share one node type or interface. A folder finds a child by name in a map, not by a scan of a list.",
+        "A path lookup visits one node for each name in the path. It does not walk the whole tree.",
+        "A write to '/a/b/c.csv' when '/a/b' is a file fails with not a folder.",
+        "A delete of a folder that is not empty, with no recursive option, fails and removes nothing.",
+        "A move of '/runs' to '/runs/old' fails, and the tree is unchanged.",
+        "A move of a folder that holds 1,000 files changes 2 parent maps and 1 parent link. No node stores its full path.",
+        "Errors are a fixed set of kinds that tests match, not message strings.",
+        "Paths are parsed and checked once at the API edge into a path value."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Quotas and sizes",
+      "ask": "Each science team gets a top-level folder with a quota: '/ctd' 2 GB, '/sonar' 40 GB, '/bio' 500 MB. A write, append or move that would pass a quota fails and writes nothing. The bridge display shows the size of every top-level folder once a minute, so a size read must not walk the tree. Also add a search for files by name suffix under a folder.",
+      "checks": [
+        "Each folder knows the total size of its subtree. A write, append, delete or move changes the sizes on the path to the root.",
+        "A folder size read is O(1). A test compares every folder size with a full walk after 1,000 random operations.",
+        "A write that would pass the quota fails with quota exceeded. The file keeps its old content, and no size changes.",
+        "A move from '/ctd' to '/sonar' checks the quota of '/sonar' and moves the size from one folder to the other.",
+        "A search for '.csv' under '/ctd' returns full paths in sorted order.",
+        "The quota rule lives in one place that write, append and move all call."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Four sensors at once",
+      "ask": "Four sensors now write on their own threads, each about 20 appends each second into its own run file. At the same time the crew lists, moves and deletes folders from the lab desk. No append may be lost, a move is all or nothing, and a list never shows a half-moved folder.",
+      "checks": [
+        "A test runs 4 writer threads with 1,000 appends each and 1 thread that moves their parent folders back and forth. Each file then holds all 1,000 appends of its writer, in order.",
+        "A reader that lists during a move finds the node at the old path or at the new path, never at both and never at neither.",
+        "Folder sizes equal a full walk after the thread test.",
+        "Two writers cannot both pass a quota that has room for only one of them.",
+        "If the design uses more than one lock, locks are taken in one fixed order. Two opposite moves, run 1,000 times, never deadlock.",
+        "A comment on each lock says what it guards."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      {
+        "name": "Node",
+        "role": "Name, parent link and size. The base of files and folders. Holds no full path."
+      },
+      {
+        "name": "Folder",
+        "role": "A node with a map from child name to node and the total size of its subtree."
+      },
+      {
+        "name": "File",
+        "role": "A node with bytes."
+      },
+      {
+        "name": "Path",
+        "role": "A checked list of names. Made once at the API edge."
+      },
+      {
+        "name": "FileTree",
+        "role": "The root, the quotas and all public calls. Resolves paths and owns the locks."
+      },
+      {
+        "name": "FsError",
+        "role": "A fixed set of error kinds."
+      }
+    ],
+    "approach": "Files and folders share a base: name, parent link and size. A folder adds a map from child name to node. A file adds its bytes. The tree holds the root folder.\n\n### Nodes do not store full paths\n\nA node knows its name and its parent. A path is the walk from the root. So a move of a folder with 1,000 files changes two maps and one link: remove the name from the old parent, add it to the new parent, and set the parent link.\n\n### Parse paths at the edge\n\nTurn each input string into a `Path` value once: split on '/', reject empty names, '.', '..' and names over 255 characters. Inside the tree, code works on lists of names and never parses strings again.\n\n### Check, then change\n\nEach call finds what it needs and checks every rule first: the parent exists and is a folder, the name is free, the folder is empty, the target is not inside the source. Only then does it change the tree, in one place. A failed call has nothing to undo.\n\nA move needs care. A move of '/a' to '/a/b/c' would cut '/a' off from the root. To check, walk up from the target parent and look for the source node.\n\n### Stage 2: sizes and quotas\n\nEach folder keeps the total size of its subtree. A write that changes a file by d bytes adds d to each folder on the parent chain. A size read is now O(1), and each write pays O(depth). With 5 levels of folders, that is 5 additions.\n\nA quota is a limit on one folder. Before a write, find the nearest quota folder on the parent chain and check that size plus d stays within the limit. A move between two quota folders takes size from one and adds it to the other. Check the target first.\n\nSearch can walk the subtree and sort the result. An index from suffix to nodes makes search fast, but every write, move and delete must update it. Say which you chose and why.\n\n### Stage 3: threads\n\nStart with the numbers. 4 sensors at 20 appends each second is 80 writes each second. An append takes microseconds. One read-write lock over the whole tree is busy far less than 1 percent of the time. List, read and size share the lock. Write, append, move and delete hold it alone. Moves and quota checks are then atomic at no extra cost.\n\nFiner locks, one for each node or for each file body, let appends run in parallel. They also need one fixed lock order, for example from the root down and by name among siblings. Folder sizes then need atomic adds, because every append updates the root. That makes the root one hot counter. Choose finer locks when a test shows that the single lock is the bottleneck, and write down what each lock guards.\n\nRun the thread test many times. A race that shows 1 time in 50 is still a bug.",
+    "patterns": [
+      "Composite node tree",
+      "Value object for paths",
+      "Check, then change",
+      "Subtree sizes kept on parent links",
+      "Read-write lock",
+      "Fixed lock order"
+    ],
+    "pitfalls": [
+      "A full path stored in each node. A folder move must then change every node below it.",
+      "String splits in every method instead of one parsed path type.",
+      "Parent sizes changed before the write succeeds, so a failed write leaves sizes wrong.",
+      "A move between quota folders that changes only one quota.",
+      "A move of a folder into its own child, which cuts it off from the root.",
+      "Parent and child locked in different orders in move and delete.",
+      "A list call that returns the live child map, so a caller can change the tree."
+    ],
+    "tradeoffs": [
+      "Sizes kept on each folder or a walk on each read: kept sizes give O(1) reads and O(depth) work on each write. A walk costs nothing on write and is slow to read.",
+      "One read-write lock or a lock for each node: one lock is easy to prove and fast enough at 80 appends each second. Node locks let writers run in parallel but need a lock order.",
+      "Suffix index or a walk for search: an index makes search fast, but each move and delete must change it.",
+      "File bytes in one growing buffer or in a list of chunks: chunks make appends cheap, and reads must join them."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Nodes, paths, errors and the tree are separate, and no node stores a full path.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "A map from full path string to content, or nodes that store full paths. Errors are strings.",
+        "solid": "A node base with file and folder types, child maps, a parsed path type and typed errors.",
+        "strong": "Also, a folder move touches two maps and one link, and sizes live on folders with parent links."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Every call checks all rules before it changes the tree, and sizes stay exact.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "A failed call leaves part of a change, or a folder can move into its own child.",
+        "solid": "Each error kind has a test, failed calls change nothing, and quota checks work.",
+        "strong": "Also, folder sizes equal a full walk after random operations, and a move between quota folders changes both."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Appends, moves and lists from many threads stay atomic and exact.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "No locks, or locks on some calls but not on size updates.",
+        "solid": "One read-write lock covers all calls, and a thread test proves no lost append.",
+        "strong": "Also, each lock has a stated scope, the notes size the lock with 80 appends each second, and any finer design has a fixed lock order."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "Quotas, search and threads fit in without a rewrite of the core.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Stage 2 adds quota checks in many places by copy.",
+        "solid": "One quota check that every write path calls.",
+        "strong": "Also, stage 3 adds locking in the tree only, with no change to node types."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests cover errors, random operations and threads.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Tests only cover the happy path.",
+        "solid": "Tests for each error kind, quotas and one thread test.",
+        "strong": "Also, a random test compares sizes with a full walk, and the thread test runs many times with moves and appends."
+      }
+    }
+  ],
+  "debrief": [
+    "How many nodes change when you move a folder that holds 1,000 files? Why?",
+    "Trace a write that would pass the '/ctd' quota. What does your code check, in what order, and what changes?",
+    "How do you know that folder sizes stay exact after a failed write?",
+    "What does each lock in your design guard? Can two moves deadlock?",
+    "The bridge display reads 3 folder sizes each minute. What does that cost in your design, and what does each append pay for it?",
+    "Where would you add a search index, and what does a folder move do to it?"
+  ],
+  "hints": [
+    "Decide what a node knows. If it knows its full path, a move gets expensive.",
+    "Parse a path once into a list of names. Check everything a call needs before you change anything, then apply the change in one place.",
+    "Keep a parent link and a subtree size on each folder, and push size changes up the parent chain. For threads, start with one read-write lock over the tree and measure before you split it."
+  ],
+  "selfReview": [
+    "No node holds a full path.",
+    "Every failed call leaves the tree as it was, and a test proves it.",
+    "Folder sizes equal a full walk after random operations.",
+    "Error kinds are an enum or a type, not strings.",
+    "A quota check and its write happen under the same lock.",
+    "Each lock has a comment that says what it guards.",
+    "The thread test with moves and appends passes 100 runs in a row."
+  ]
+}

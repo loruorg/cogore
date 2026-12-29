@@ -1,0 +1,205 @@
+id: long-context-prefix-reuse
+title: Reuse long prompts across document questions
+area: inference
+kind: design
+minutes: 60
+summary: Share long prefixes across authorized requests, price a host cache and route a question when the worker with a local copy is busy.
+prompt: |
+  Engineers ask questions about large design files. The model reads the same file again for each question. People wait several seconds for the first word. You have ten model workers and can rent a shared host cache. Some files change during a session. Two teams can upload identical text under different access rules.
+
+  Design exact prefix reuse. Show what stays in memory, where a question goes and what happens when an editor changes or deletes a file.
+clarify:
+  - ask: What does the model see, in order?
+    answer: A fixed instruction and one file occupy the first 65,536 tokens together. A private question adds up to 1,536 tokens. The answer has at most 512. Use the maximum input for estimates. Assume a 3B model with 16 query heads, full causal attention and room for 131,072 tokens.
+  - ask: What is the peak request mix?
+    answer: At 12 questions per second, 80 percent refer to 24 popular prefixes. Another 15 percent refer to 16 less popular ones. The rest are new. These counts already separate access groups and file versions. Assume no shared blocks between distinct prefixes for sizing.
+  - ask: What does a worker store?
+    answer: Each worker uses one H100 SXM with 48 GiB free for KV after other costs. There are 32 layers and 8 KV heads of width 128 per layer. Each element takes 2 bytes. Our engine shares complete blocks of 16 tokens. It supports at most 32 active queries per worker.
+  - ask: How fast are the paths?
+    answer: Assume 180 ms to first text for a local hit and 2,580 ms from scratch with no queue. On a host hit add 40 ms of setup, then a copy at 20 GiB/s on a shared link. Local work follows the copy. For each group assume a mean of 64 output tokens and 4 seconds of decode after first text. Use these times for planning.
+  - ask: What must the service promise?
+    answer: During normal operation at peak, 90 percent of eligible questions should show text within 900 ms and 99 percent within 3.5 seconds. A refusal counts as a miss. A new version must never use stale state.
+  - ask: Who can share and what must deletion do?
+    answer: Only users in the same authorized group on the same file revision may share. On revocation stop new reads and further output for the affected access. For deletion, remove all cached copies within 10 minutes and record completion.
+  - ask: What does each option cost?
+    answer: Use contract rates of USD 3 per worker-hour and USD 1.20 per hour for a host with 128 GiB of usable KV space and the shared link. Use a 30-day month. The file store is already paid for.
+plan:
+  - phase: Reuse contract
+    minutes: 8
+    aim: Fix the shared input, the rights to it and the targets for fast and slow questions.
+    cue: "What can we share, and who's allowed to reuse it? How fast should the answers be?"
+  - phase: Space
+    minutes: 10
+    aim: Compute block size, full copies and private space under load.
+    cue: "Show me the space you need for shared blocks and private work at peak load."
+  - phase: Lookup and placement
+    minutes: 12
+    aim: Define exact matches and select which prefixes belong on which workers.
+    cue: "How do you know it's an exact match? Which worker gets the prefix?"
+  - phase: Routing
+    minutes: 12
+    aim: Compare queue time, host transfer and recomputation. Check the shared link.
+    cue: "Would you wait in line, copy from the host or run the prompt again? Check the link first."
+  - phase: Invalidation
+    minutes: 10
+    aim: Trace a file edit, an access change and a delete through in-flight work.
+    cue: "I've lost access while a request is running. What happens to that request?"
+  - phase: Test and changes
+    minutes: 8
+    aim: Prove the result matches a cold run and handle changes in locality.
+    cue: "How do you prove the answer matches a cold run? What if traffic shifts?"
+numbers:
+  - label: KV bytes per token
+    value: 131072
+    unit: bytes
+    check: 2 * 32 * 8 * 128 * 2
+  - label: Size of a full block
+    value: 2
+    unit: MiB
+    check: 16 * 2 * 32 * 8 * 128 * 2 / 1024^2
+  - label: Full blocks in one shared prefix
+    value: 4096
+    unit: blocks
+    check: 65536 / 16
+  - label: One prefix across all layers
+    value: 8
+    unit: GiB
+    check: 65536 * 2 * 32 * 8 * 128 * 2 / 1024^3
+  - label: Private space on one worker at the query limit
+    value: 8
+    unit: GiB
+    check: 32 * (1536 + 512) * 131072 / 1024^3
+  - label: Maximum full prefix copies across ten workers after private reservations
+    value: 50
+    unit: copies
+    check: 10 * floor((48 - 32 * (1536 + 512) * 131072 / 1024^3) / 8)
+  - label: Host capacity in full prefixes
+    value: 16
+    unit: copies
+    check: floor(128 / (65536 * 131072 / 1024^3))
+  - label: First text from an idle host path
+    value: 620
+    unit: ms
+    check: 180 + 40 + 1000 * 8 / 20
+  - label: Shared link demand if every less popular question fetches a prefix
+    value: 14.4
+    unit: GiB/s
+    check: 12 * 0.15 * 8
+  - label: Mean active copies for new questions with no sharing
+    value: 3.948
+    unit: copies
+    check: 12 * (1 - 0.8 - 0.15) * (2.58 + 4)
+    note: Assume steady arrivals and a reservation from the start of prefill through the end of decode.
+  - label: Prompt tokens reused if the first two groups always hit
+    value: 92.82
+    unit: percent
+    check: 100 * (0.8 + 0.15) * 65536 / (65536 + 1536)
+  - label: Monthly cost of ten workers and the optional host pool
+    value: 22464
+    unit: USD
+    check: (10 * 3 + 1.2) * 24 * 30
+walkthrough:
+  - title: Start with one question
+    text: |
+      I check the revision and access before lookup. I put the fixed instruction and file before anything that changes on each request. I compare token IDs after encoding the full prompt. The question can change the last token of the file at the boundary.
+
+      With causal attention each position depends on its history. A difference at token 33, counting from 1, leaves two matching blocks of 16. Later blocks have different histories even if their text matches.
+
+      For sizing I assume a fixed separator keeps all 65,536 prefix tokens stable. I reuse only the authorized file prefix. The question and the answer stay private. A hit skips the old prefill. The new question still attends to the file, and each output step still reads the long context. At 12 questions per second and 4 seconds of decode, I expect 48 streams in decode on average. If each decode step reads the full 8 GiB once per query, with 63 steps on average, the fleet reads 12 times 63 times 8, or 6,048 GiB/s, for prefixes alone. I measure actual memory traffic and token gaps per worker.
+  - title: Reserve space before counting hits
+    text: |
+      A key and a value across 32 layers and 8 heads of width 128 cost 131,072 bytes per token. A block takes 2 MiB. The 4,096 full blocks in a file take 8 GiB. The question and answer need at most 2,048 more positions, or 256 MiB per query.
+
+      I reserve 8 GiB on each worker for 32 private tails. The other 40 GiB hold five full prefixes. If 32 queries all read one file on that worker, they need one 8 GiB prefix and up to 8 GiB of tails. If six queries need six distinct files, the sixth cannot reserve a prefix there under this split. A free query slot alone cannot admit it.
+
+      I reserve space for fills and retained copies. Readers hold references to shared blocks. I evict only unreferenced blocks, starting at the end to preserve the longest usable prefix. I publish a full block after the device confirms the write. A writer must copy a shared partial block before appending. On cancellation I wait for device work to finish before freeing pages.
+    lab: kv-pages
+  - title: Test whether the host tier is necessary
+    text: |
+      Ten workers have 50 full slots. All 40 known prefixes can fit once, leaving 10 for new files or extra copies. I start with four known prefixes and one spare slot per worker. I spread the 24 most popular by observed query rate. Four very popular files on the same device can defeat a plan that balances only bytes.
+
+      New files arrive at 12 times 0.05, or 0.6 per second. Each holds a slot for about 2.58 plus 4 seconds. That puts about four new copies in use on average. Ten spare slots cover that mean. At 0.6 new requests per second they cannot support a mean hold time above 10 / 0.6, or 16.67 seconds. I measure concurrent fills and how often the only free slot is on a busy worker. I leave new files out of the retained set unless a later question shows reuse. When demand changes, I compare the prefill time saved per GiB over the last hour. I replace an idle prefix only if the expected gain pays for the new fill.
+
+      Local hits on all 40 cover 95 percent of requests and save $0.95 \times 65536 / 67072$, or 92.82 percent of prompt tokens. This leaves 5 points above the fast target. In every 100 requests, even if all 95 hits meet 3.5 seconds, 4 of the 5 cold requests must also qualify. That is 80 percent of cold requests. With 2,580 ms of work they have only 920 ms for waits. I split cold prefill into chunks so one fill cannot block local hits for 2,580 ms. I measure the extra time that this adds to the cold path.
+
+      The ten workers cost USD 21,600 a month. The host adds USD 864 for a total of USD 22,464. I start without the host pool. If queues at busy files break the 900 ms target, I test extra GPU copies and move displaced files to the host. Its 128 GiB hold 16 prefixes. I pay for it only if the new placement meets both targets. A host hit still needs a temporary GPU slot.
+  - title: Route by time to usable state
+    text: |
+      The directory maps a prefix to worker IDs, block counts and a generation number for each copy. A worker confirms the match and pins its blocks in one operation. For a host read I reserve all destination blocks before I start the transfer. I verify the transferred data against the stored checksum before publishing it. If a hint is stale, I update the plan before counting any saved work. On concurrent misses I give one worker the fill and let peers wait only within their deadlines.
+
+      Suppose the host trial is running. A file that we fetched earlier is still on one GPU and in the host pool. Compare three routes with free space at the destinations.
+
+      | Path | Wait | Work to first text | Total |
+      |---|---|---|---|
+      | Local copy | 610 ms | 180 ms | 790 ms |
+      | Host copy | 60 ms | 40 ms plus 400 ms plus 180 ms | 680 ms |
+      | Cold worker | 0 ms | 2,580 ms | 2,580 ms |
+
+      I choose the host in this example. It has 220 ms left before the fast deadline. An extra 400 ms in the link queue would raise the total to 1,080 ms. Then I choose the local copy. I put link reservations and worker wait into the estimate and measure the error against actual first text.
+
+      Moving all 16 less popular files to the host could cause 1.8 fetches per second. At 8 GiB each the demand is 14.4 GiB/s, 72 percent of the link. Two copies that start together and split the link equally each take 800 ms. With setup and local work both take 1,020 ms. I keep recently fetched blocks on the GPU when space permits and cap the number of transfers. The link must also carry any fills that share it.
+  - title: Make an edit and a deletion safe
+    text: |
+      I start the lookup key with the authorized sharing group, file ID, immutable revision and access generation. I add the model and adapter revisions, tokenizer and template versions, position and mask settings, and KV format and layout. I chain each full block's token IDs to its parent key. The server assigns the sharing group. A worker checks the stored identity and actual token IDs before reuse.
+
+      For an edit I route new questions to the new revision. I accept a full miss on that revision, even for a one-line edit at the end. This makes deletion and accounting per revision clear. I let a reader of the old version finish only while it still has permission. I check the current permission when I pin a copy and before each send. A revocation blocks both actions and cancels the affected work. If the permission service is unavailable, I stop. I cannot recall bytes already sent. A shared copy can remain for other authorized readers.
+
+      For deletion I first mark the revision unavailable in the authority that admits reads. I advance its generation, block old fills from publishing and invalidate directory entries. I track each destination from reservation through cleanup. I stop affected streams and wait for device reads and transfers to finish. I clear GPU and host copies, including any that arrived late, and collect acknowledgments from every holder. A worker that missed the event cannot serve until it checks the current generation.
+
+      A missing route does not prove deletion. I track the oldest pending removal against 10 minutes. I isolate a worker that cannot confirm removal and escalate before the deadline. I report failure if I cannot verify the purge.
+  - title: Prove the benefit on the real mix
+    text: |
+      Before opening traffic I warm the retained set. I also time a full cold start. I charge the work of preloading 40 files to startup. I replay the same trace with a cold cache, with local copies only and with the host option. I record first text for every offered request, token hits, bytes moved and waits for free pages. I separate cold starts, stale hints and waits behind another fill. I check the share within 900 ms and within 3.5 seconds on the same requests.
+
+      I compare next-token scores against a cold run at the same positions with a tested numerical tolerance. I change one token on each side of a block boundary. I run identical text under two access groups and check that neither reuses the other's blocks. Finally I delete a revision during a host transfer and force the old write to arrive last. It must fail publication and leave no copy after cleanup.
+turns:
+  - ask: One prefix now receives 7 of the 12 questions per second. A worker meets the latency target up to 3 such questions per second.
+    answer: |
+      I need at least three serving copies of that prefix. The two extra copies take 16 GiB and leave eight spare slots across the fleet if the other files stay. I place them on different workers and move other busy prefixes away. With three copies the mean rate per copy is 2.33. I test bursts and decode time before I accept that margin. After one failure two could serve only 6 per second. A fourth copy for fault tolerance takes another 8 GiB and leaves seven spare slots before a failure.
+  - ask: The host link falls to 10 GiB/s during a backup.
+    answer: |
+      One idle host hit now costs 800 plus 40 plus 180, or 1,020 ms. It misses 900 ms even without a queue. The 14.4 GiB/s plan also exceeds the link. Even if all popular hits meet 900 ms, I need 1.2 more timely hits per second. That is two thirds of the 1.8 less popular requests per second. I place files by measured demand. The remaining 0.6 fetches per second need 4.8 GiB/s. I leave extra local capacity for queue delays.
+  - ask: An editor changes only token 65,530, counting from 1. Can we reuse the earlier work?
+    answer: |
+      Numerically the first 65,529 tokens match. That gives 4,095 full blocks, or 65,520 reusable tokens, under a policy that permits sharing across revisions. That would leave 16 prefix tokens to recompute, plus the question. The current policy requires all 65,536 prefix tokens again. To change it I need the owner's approval, an identity check for the common prefix and references from each authorized revision. Deleting one revision must retire its access and any unshared blocks. I would compare the cost of that change with the prefill time lost to edits near the end.
+  - ask: A worker fails with four unique retained files. Four questions arrive together, one per file. Can we fetch all four from the host and meet 900 ms?
+    answer: |
+      Four full copies total 32 GiB. At 20 GiB/s the last byte cannot arrive before 1.6 seconds, even if all four exist on the host. The last reply needs at least 1,820 ms to first text with setup and local work. Only 680 ms of each 900 ms budget remains for transfer. The link can move 13.6 GiB in that time, enough for one complete file. I rebuild by pending demand, combine equal fills and route to surviving replicas where possible. I measure the effect on the whole request mix and add a second GPU copy for a file whose loss alone breaks the target.
+rubric:
+  - id: validity
+    criterion: States the conditions for exact and authorized reuse
+    weight: 0.2
+    weak: Keys by file name or equal text anywhere in a prompt.
+    senior: Matches tokens from the start and includes model and file versions.
+    staff: Checks actual token boundaries, parent history, representation and rights, and explains the cost of isolation across revisions.
+  - id: memory
+    criterion: Accounts for shared pages and live private state
+    weight: 0.2
+    weak: Divides total memory by a mean prompt length.
+    senior: Gets 8 GiB per prefix and reserves private space.
+    staff: Shows why a free query slot can still fail admission, sizes transient copies and prevents eviction under an active reader.
+  - id: placement
+    criterion: Selects a tier using the size and popularity of the working set
+    weight: 0.15
+    weak: Adds the host cache without sizing the local pool.
+    senior: Fits 40 known files in 50 slots and prices the host option.
+    staff: Checks how many slots cold requests occupy, measures decode traffic and derives the 80 percent minimum for cold requests within 3.5 seconds.
+  - id: routing
+    criterion: Compares a queued hit with a transfer and a cold fill
+    weight: 0.2
+    weak: Always routes to the longest match.
+    senior: Computes local, host and cold times including queue waits.
+    staff: Changes routes as link waits rise. Quantifies the effect of two simultaneous transfers and prevents duplicate fills when a directory entry is stale.
+  - id: removal
+    criterion: Prevents stale output and verifies deletion
+    weight: 0.25
+    weak: Waits for cache expiry.
+    senior: Changes the key on edit and invalidates entries after deletion.
+    staff: Blocks late publication, stops affected readers, verifies removal across tiers and tests a deletion during transfer.
+pitfalls:
+  - Counting a host copy as a hit before the worker has space and the bytes arrive.
+  - Treating every saved prefill token as a saving in decode bandwidth.
+  - Forgetting the private tails when packing six files into a 48 GiB pool.
+  - Counting a directory invalidation as confirmation that the underlying data is gone.
+  - Balancing the number of files and leaving one worker to decode most of the answers.
+lessons: [kv-cache-memory, paged-and-prefix-caches, kv-cache-offload, request-routing, decode-load-balancing, long-lived-prefix-stores, latency-and-goodput]

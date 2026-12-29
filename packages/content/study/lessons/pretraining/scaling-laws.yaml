@@ -1,0 +1,211 @@
+id: scaling-laws
+track: pretraining
+title: Fit and test a scaling law
+minutes: 22
+depth: advanced
+summary: Fit a power law to validation loss, quantify uncertainty at a larger scale and test whether the forecast can guide a training budget.
+requires: [logs-and-exponents, variance-and-intervals, next-token-loss]
+outcomes:
+  - Separate a fitted loss floor from the part that falls with scale.
+  - Estimate an exponent and predict the gain from more compute.
+  - Design a set of runs that can expose a bad forecast.
+sections:
+  - title: Specify what grows
+    text: |
+      A scaling law predicts a metric for a family of runs. Start with one validation corpus and measure mean next-token loss in nats per valid target. Keep the tokenizer and context policy fixed. If a tokenizer changes, use a common unit such as bits per byte on the same raw text.
+
+      For a dense model, let $N$ count parameters under one stated convention and $D$ count training tokens processed. One empirical model separates two sources of excess loss.
+
+      $$L(N,D)=L_\infty+A N^{-\alpha}+B D^{-\beta}$$
+
+      The coefficients and exponents are positive. At fixed $D$, more parameters reduce the term in $N$. At fixed $N$, more tokens reduce the term in $D$. Suppose the terms are 0.3 and 0.2 nats above a floor of 1.7. The total is 2.2. At fixed $D$, even an unlimited parameter count would only bring this fit down to 1.9.
+
+      The floor is an estimate for this model and evaluation setup. Some uncertainty about the next token remains even with good predictions. A fitted floor can also absorb effects that the equation leaves out. Do not treat it as a measurement of the entropy of language.
+  - title: Interpret the slope
+    text: |
+      For a sequence of compute budgets $C$, take the best validated allocation of parameters and tokens at each budget. Fit a curve to those results. Measure $C$ in multiples of a reference budget $C_0$.
+
+      $$L(C)=L_\infty+K(C/C_0)^{-\gamma}$$
+
+      Write $E=L-L_\infty$ for excess loss. Taking logs gives $\ln E=\ln K-\gamma\ln(C/C_0)$. The slope on these axes is $-\gamma$. Doubling compute multiplies the excess by $2^{-\gamma}$. At $\gamma=0.1$, that leaves about 93.3 percent. A gap of 0.6 nats falls by about 0.040 nats. A gap of 0.15 falls by about 0.010.
+
+      A power law cuts the gap by the same fraction from 1 to 2 compute units as from 2 to 4. An exponential decay cuts it by the same fraction from 1 to 2 as from 2 to 3. With a known floor, use a third point to test which pattern fits. One pair gives a ratio that either model can fit.
+
+      You can invert the relation. To halve the gap at this exponent, multiply compute by $2^{1/0.1}=1024$. Extrapolating that far makes the budget estimate sensitive to small errors in the exponent. At 0.125 the same calculation gives 256.
+
+      A curve for a single model as it consumes tokens answers a different question. At fixed model size the parameter term remains. Optimizing the allocation at each budget can change the compute slope.
+
+      A fit to total loss can also give a much smaller exponent. For example, if a gap of 0.6 halves above a floor of 1.8, total loss falls from 2.4 to 2.1. That is a drop of only 12.5 percent. Check which quantity a reported exponent describes.
+  - title: Make the exponents identifiable
+    text: |
+      Suppose every pilot uses 20 tokens per parameter. Then $D=20N$. Interchanging the roles of the two exponents and changing the coefficients can give the same observations along this line. The fit cannot tell which exponent belongs to data. It can still predict another run on the line.
+
+      Vary the ratio. For example, train models of 0.25, 0.5 and 1 billion parameters on 5, 10 and 20 billion tokens each. Three of these 9 combinations have $ND=5\times10^{18}$. Compare those three at similar dense training compute. Use a row or column of the full grid to vary one quantity at a time.
+
+      Use comparable end schedules. Step 10,000 of a run due to end at 40,000 can still have a high learning rate. A run due to end at 10,000 may have finished decay. Treating both as finished runs can bias the data exponent. Use matched decay branches or train separate runs.
+
+      Repeat some settings with independent seeds. Reserve a larger setting before fitting. Selecting the lowest of many noisy pilots at one budget and running only one trial at another gives the first budget an advantage.
+  - title: Fit in the units of the error
+    text: |
+      For a known floor, set $x=\ln(C/C_0)$ and $y=\ln(L-L_\infty)$. Estimate the slope by dividing $\sum(x-\bar x)(y-\bar y)$ by $\sum(x-\bar x)^2$. The intercept is $\bar y+\gamma\bar x$. Exponentiate the predicted log gap and add the floor back. With zero-mean Gaussian errors in log space this gives an estimate of the median loss. To estimate the mean loss, multiply the predicted gap by $\exp(\sigma^2/2)$ before adding the floor, where $\sigma^2$ is the variance of the log errors.
+
+      A log fit gives similar weight to equal fractional errors in the gap. A miss of 0.02 nats on a gap of 0.1 counts more than the same miss on 0.8. If errors have roughly constant size in nats, try nonlinear least squares on the original losses. With an unknown floor, fit it jointly or scan a range of floors and refit. Any floor at or above an observed loss makes that point unusable in a log fit. Compare the forecasts on the same held-out losses in nats. Changing the floor changes the log scale of the residuals.
+
+      The lab assumes a floor of 1.6 nats and a noise standard deviation of 0.04 in the log gap. Add runs at widely separated budgets. Compare the prediction at 1,024 times the initial compute with the fit from the two smallest runs. The band covers uncertainty in the fitted mean log gap under the given floor and noise model. It excludes new run noise.
+    lab: scaling-fit
+  - title: Check the forecast before spending
+    text: |
+      Let $n$ count the independent runs in a straight-line fit. Assume the log errors have constant variance $\sigma^2$ and zero mean. For a fixed floor and at least two distinct budgets, the variance of the fitted mean log gap at $x_*$ is
+
+      $$\sigma^2\left(\frac{1}{n}+\frac{(x_*-\bar x)^2}{\sum_i(x_i-\bar x)^2}\right)$$
+
+      For one new run, add another $\sigma^2$ for its noise. With a fitted mean standard error of 0.03 and run noise of 0.04, the prediction standard error is $\sqrt{0.03^2+0.04^2}=0.05$. Under a Gaussian model with known noise, a 95 percent interval extends about 0.098 on either side in log units. For a fitted gap of 0.6 above a floor of 1.8, the endpoints are $1.8+0.6e^{\pm0.098}$. The interval runs from 2.344 to 2.462 nats.
+
+      If you estimate the noise from those same runs, a slope and intercept use two degrees of freedom. With 6 independent runs and a fixed floor, use a $t$ interval with 4 degrees of freedom. Two runs alone leave no estimate of the noise.
+
+      For shared training histories, resample whole runs or branches with a common parent as a group. Refit the floor as well as the slopes. Plot observed minus predicted loss against compute. Three successive positive errors of 0.01, 0.03 and 0.07 nats suggest a trend worth testing at the next size.
+
+      Repeated data, a new architecture or a change in context length can break the fit. Check the reserved run and each critical domain. A smaller average error can hide worse code loss. If a decision depends on 0.01 nats and credible fits disagree by 0.05, run another intermediate trial before choosing the larger run.
+worked:
+  problem: |
+    A pilot at compute $C_0$ gives loss 2.8 nats. At $16C_0$ the loss is 2.4. Assume a floor of 2.0. Fit a power law in compute. Forecast at $64C_0$ and calculate the residual if the observed loss is 2.34.
+  steps:
+    - Subtract the floor to get excess losses 0.8 and 0.4. Thus $K=0.8$.
+    - The ratio $0.4/0.8=0.5$ equals $16^{-\gamma}$.
+    - Take logs. The exponent is $-\ln(0.5)/\ln(16)=0.25$.
+    - At 64 times the original budget, the gap is $0.8/64^{0.25}=0.28284$.
+    - Add the floor to get 2.28284 nats. Subtract this forecast from 2.34 to get 0.05716 nats.
+  answer: The exponent is 0.25. The forecast is 2.283 nats. The positive residual of 0.057 nats means the forecast was too optimistic.
+exercise:
+  prompt: |
+    Refit the two pilot losses of 2.8 and 2.4 at relative budgets 1 and 16 with a floor of 1.6. Compare the forecast at 256 with the forecast from a floor of 2.0. Explain why a perfect fit to two runs gives little assurance.
+  hint: Each step from 1 to 16 and from 16 to 256 multiplies compute by the same factor.
+  solution: |
+    With floor 1.6 the gaps are 1.2 and 0.8. The ratio per factor of 16 is $2/3$. The exponent is $\ln(1.5)/\ln(16)=0.1462$. At 256 the gap is $0.8(2/3)=0.5333$ and the loss is 2.1333.
+
+    With floor 2.0 the gap halves again from 0.4 to 0.2. The forecast is 2.2. The difference of about 0.067 nats comes from the assumed floor alone. Both lines pass through both points. Add a third scale to test curvature and independent repeats to estimate noise.
+questions:
+  - id: fit-exponent
+    kind: number
+    prompt: At relative compute 1 and 8 the losses are 2.6 and 2.2 nats. The floor is 1.8. What positive exponent fits a power law for excess loss?
+    answer: 0.333333
+    tolerance: 0.002
+    check: ln((2.6-1.8)/(2.2-1.8))/ln(8)
+    difficulty: 2
+    why: The gap halves in three doublings. A ratio of the raw losses leaves the constant floor in the calculation.
+  - id: data-term
+    kind: number
+    prompt: The fitted floor is 1.5 nats. The parameter term is 0.4 and the data term is 0.3. If training tokens grow by a factor of 16 at fixed model size and the data exponent is 0.25, what loss does the fit predict?
+    answer: 2.05
+    unit: nats
+    tolerance: 0.001
+    check: 1.5+0.4+0.3/16^0.25
+    difficulty: 2
+    why: Only the data term halves. Halving both terms would imply a model size change as well.
+  - id: budget
+    kind: number
+    prompt: An excess loss follows a power law with exponent 0.2. By what factor must compute grow to cut the excess to one third of its value?
+    answer: 243
+    tolerance: 0.001
+    check: 3^(1/0.2)
+    difficulty: 2
+    why: The required factor raised to 0.2 must give 3. Multiplying the budget by 3 would leave roughly 80 percent of the gap.
+  - id: prediction
+    kind: number
+    prompt: The fitted mean log gap has standard error 0.08. A new run adds independent noise with standard deviation 0.06 in the same units. What is the prediction standard error?
+    answer: 0.1
+    tolerance: 0.001
+    check: sqrt(0.08^2+0.06^2)
+    difficulty: 2
+    why: Independent variances add. Adding standard deviations would give 0.14 and overstate the error.
+  - id: design
+    kind: choice
+    prompt: All pilots used 30 tokens per parameter. You need to predict whether a smaller model trained longer will win at the same compute. Which new data help most?
+    choices:
+      - More seeds at the original ratio only
+      - Several allocations at a common compute budget
+      - More validation tokens for the largest original run
+      - A longer sweep along the same ratio with smaller models
+    answer: 1
+    difficulty: 3
+    why: The new allocations separate size from data. Repeating the original ratio reduces noise along a line but leaves the allocation question open.
+  - id: log-fit
+    kind: choice
+    figure:
+      kind: curve
+    prompt: "A fit assumes a loss floor of 2.05 nats. At which pilot does the log of the excess loss first become undefined?"
+    choices:
+      - "1 · 2.20"
+      - "2 · 2.11"
+      - "3 · 2.06"
+      - "4 · 2.03"
+      - "5 · 2.01"
+    answer: 3
+    difficulty: 3
+    why: "At pilot 4 the excess is 2.03 minus 2.05, or −0.02. Its real logarithm does not exist. Recheck the floor instead of dropping the point."
+  - id: repeats
+    kind: choice
+    prompt: You have 60 checkpoints from 3 training runs. How should a bootstrap preserve the dependence of their errors?
+    choices:
+      - Draw runs with replacement and keep their checkpoints
+      - Resample 60 checkpoints independently at each draw
+      - Treat every validation token as a new training run
+      - Sort checkpoints by loss and resample the middle half
+    answer: 0
+    difficulty: 3
+    why: Checkpoints share weights and data history. Independent checkpoint draws overstate the number of independent observations. Three runs still give weak uncertainty estimates.
+  - id: residual
+    kind: choice
+    prompt: The largest held-out budget scores 0.09 nats above the forecast. The interval for a new run extends only 0.03 above it. Which response tests the forecast?
+    choices:
+      - Include that run in the fit and report the smaller training residual
+      - Replace the prediction interval with the narrower band for the mean
+      - Check the run settings and test another held-out scale
+      - Keep the exponents fixed and remove the largest residual
+    answer: 2
+    difficulty: 3
+    why: An unexpected miss can come from a changed setup or a failing law. Refitting on that observation removes its status as an independent check.
+cards:
+  - id: gap
+    kind: basic
+    front: What goes on the log loss axis for a power law with a fixed floor?
+    back: The positive difference between observed loss and floor.
+  - id: slope
+    kind: basic
+    front: What is the log-log slope of $E=K C^{-\gamma}$?
+    back: $-\gamma$.
+  - id: doubling
+    kind: basic
+    front: What fraction of excess loss remains after doubling compute at exponent $\gamma$?
+    back: $2^{-\gamma}$.
+  - id: allocation
+    kind: basic
+    front: Why vary tokens per parameter in a scaling study?
+    back: To separate the contributions of model size and data.
+  - id: error
+    kind: basic
+    front: What extra variance enters a prediction interval for a new run?
+    back: The noise variance of that run.
+  - id: residual
+    kind: basic
+    front: What does a positive observed-minus-predicted loss mean?
+    back: The forecast was too low.
+  - id: held-out
+    kind: basic
+    front: How do you test extrapolation across compute budgets?
+    back: Reserve a larger budget outside the fit and compare its result with the forecast.
+interview:
+  - id: forecast
+    level: staff
+    prompt: A team fits six small runs with almost zero residual and asks for 100 times the largest budget. What evidence would you need?
+    strong:
+      - Checks the allocation ratios, validation units and schedule at each measurement.
+      - Compares plausible floors and the resulting spread at the requested scale.
+      - Records a prediction interval for an intermediate scale before running it. Investigates a miss before approving the full budget.
+      - Separates uncertainty in the fitted mean from noise in a new run and checks required domains.
+    weak:
+      - Treats a close fit on the training points as a test of extrapolation.
+      - Assumes one compute exponent applies across a change in model family.
+    followUps:
+      - What happens if the largest runs repeat half their tokens?
+      - Which extra run would best separate two competing fits?

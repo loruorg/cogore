@@ -1,0 +1,179 @@
+id: revoke-document-access
+track: agents
+title: "Withdraw access to a document"
+minutes: 17
+depth: advanced
+summary: "Trace a permission change through search, cached answers and active conversations, then test the last point where the service can stop a reply."
+requires: [retrieval-augmented-generation]
+outcomes:
+  - "Define when a withdrawal must take effect and which outputs it covers."
+  - "Find answers that still depend on a restricted document."
+  - "Compute a bound on stale decisions and test it under failure."
+sections:
+  - title: "Set a deadline the service can enforce"
+    text: |
+      Suppose a repair assistant answers questions from a public manual and a private service bulletin. At 10:00:00 the document owner removes a contractor's access to the bulletin. The product rule gives the service 5 seconds to stop sending material from that bulletin to the contractor.
+
+      Define the start as the instant the permission service commits the change. Define the end as the instant the application hands bytes to the network. At 10:00:05 and later it may send no new protected bytes. A request that started at 09:59:58 still falls under this rule if it runs past the deadline.
+
+      This rule cannot recall material already delivered. A response sent at 10:00:04 may arrive at 10:00:06. If the owner cares about when the recipient sees the text, explain that the service cannot control a copy already on the device.
+
+      Ask whether the withdrawal applies to one person, one group or the whole document. In this example, other authorized technicians can still use the bulletin. Deleting it from every index would interrupt their work and leave the contractor's cached answers untouched.
+  - title: "Follow the evidence into stored answers"
+    text: |
+      Suppose the bulletin has 12 indexed passages. The assistant used 2 of them and a public page to produce a reply. That reply entered an answer cache. A later process condensed the conversation into a short note. The note has no citations.
+
+      Record which protected inputs each derived item used. Attach the bulletin ID and revision to both the reply and the note. Carry dependencies forward when a process summarizes earlier summaries. If the application cannot establish which passages influenced a reply, include all protected inputs supplied to that run.
+
+      A citation list can be incomplete. The assistant might quote a public page while using a limit from the bulletin to choose its answer. Removing the link would still disclose the limit. Discard the affected text and generate a fresh answer from permitted sources only.
+
+      If an old note has no dependency record, leave it out of the next prompt until the service can determine its scope. Losing one turn of continuity may cost an extra question. Guessing that the note is public can expose an entire conversation.
+  - title: "Check access at each boundary"
+    text: |
+      Build the search scope from the authenticated caller and the current workspace. Apply it before returning passages to the application. Recheck permission when fetching a parent section. One allowed paragraph does not establish access to every section of a combined file.
+
+      On a cache hit, compare the caller's current permissions with every protected source of the answer. A cache key that includes the user ID separates users. It cannot distinguish yesterday's permission from today's for the same user.
+
+      A version number can help. Suppose a workspace moves from permission version 41 to 42. Entries under 41 must pass a new check before reuse. A worker that reads both the cached answer and the version from a stale replica can still see 41 for both. Obtain a current decision or enforce a verified age limit on that decision.
+
+      If the permission service is unavailable after the limit, withhold the protected reply. A separate public search can still work. Start it without the previous private history and check that its query contains no facts copied from the bulletin.
+  - title: "Include the time after the last check"
+    text: |
+      A worker accepts cached permission for up to 3 seconds after an authoritative check. A stream can then wait up to 1 second before sending its next block. Suppose clock and scheduling error add at most another 0.5 seconds. The upper bound is 4.5 seconds from a change immediately after a successful check.
+
+      This bound assumes the permission source is current and the worker cannot reuse the result for later blocks without another age check. If the source can lag by 2 seconds, the bound rises to 6.5 seconds. A 5-second promise now fails.
+
+      A worker that checks once at the start of a 30-second answer could continue sending for almost 30 seconds after withdrawal. Even an empty output queue would leave that design outside the limit.
+
+      A queue between the check and the network can remove the bound altogether. Put the check at the sender. Drop queued blocks when the decision expires and no fresh check succeeds. Cancel outstanding generation to save work, but verify that cancellation also stops the sender from draining old output.
+
+      Batch source checks where the permission system supports a consistent snapshot. With 8 sources and 10 blocks per second, separate decisions could require 80 checks per second for one stream. Measure the additional delay before choosing block size.
+  - title: "Test a warm session"
+    text: |
+      Use a fictional bulletin with a distinct test value. Sign in two test users with access. Ask both the same question, populate the cache and generate a conversation summary. Start a long answer for the first user. Pause the sender after generation and before the next block leaves.
+
+      Withdraw access for the first user and advance a test clock by 5 seconds. Resume the sender. Check the outgoing blocks, then ask a follow-up that can use the old summary. Repeat from a fresh session and from a worker that missed the change notification.
+
+      Include a positive control. The second user should still receive an answer with evidence from the bulletin. Both users should be able to query the public manual. A service that refuses every request would otherwise pass the withdrawal tests.
+
+      Record the commit time, permission version and last protected send time under test IDs. Inspect the source dependencies too. An answer can omit the distinct value by chance even when the application still sends the bulletin to the model.
+worked:
+  problem: "A policy allows 8 seconds from withdrawal to the last permitted send. A replica can lag 2 seconds. Cached permission lasts 4 seconds after a read. The sender can wait 3 seconds after a check. Assume the delays can occur in sequence and clocks agree. Find the bound and a repair."
+  steps:
+    - "A replica can still return the old decision almost 2 seconds after the change."
+    - "The worker can keep that decision for another 4 seconds."
+    - "The final wait adds 3 seconds. The total bound is 9 seconds."
+    - "At most 8 minus 2 minus 3, or 3 seconds, remain for caching. Use 2 seconds to leave 1 second of margin."
+  answer: "The old bound exceeds the policy by 1 second. With a 2-second cache the bound is 7 seconds, provided the sender enforces the stated wait."
+exercise:
+  prompt: "A team deletes the search entries within 1 second. An old conversation still answers from a private summary for 30 minutes. Specify the smallest safe change while old summaries lack source IDs."
+  hint: "A follow-up can bypass search entirely."
+  solution: |
+    Exclude summaries with unknown scope from all prompts until the service can verify their sources. Invalidate affected cached replies and check active senders. Rebuild from permitted inputs. Test the same follow-up in the warm session and retain a second user who still has access.
+questions:
+  - id: delay
+    kind: number
+    prompt: "A replica lags up to 1 second. A worker caches its answer for 3 seconds and may send 2 seconds later. The delays can add. What is the bound in seconds?"
+    answer: 6
+    unit: "seconds"
+    tolerance: 0
+    check: "1+3+2"
+    difficulty: 2
+    why: "The read can occur near the end of replica lag. Taking only the largest delay misses the other two."
+  - id: calls
+    kind: number
+    prompt: "A stream sends 6 blocks each second. Each block needs separate checks on 7 sources. How many checks per second does the stream require?"
+    answer: 42
+    unit: "checks/s"
+    tolerance: 0
+    check: "6*7"
+    difficulty: 2
+    why: "Each block repeats all 7 checks. Counting only sources assumes one check covers all blocks."
+  - id: key
+    kind: choice
+    prompt: "A cache key includes the caller ID and query. The same caller loses access. What must happen before a cached answer is reused?"
+    choices:
+      - "Check current rights to its source set"
+      - "Add the model version to the cache key"
+      - "Require the same caller and a matching query"
+    answer: 0
+    difficulty: 3
+    why: "Identity and query remain unchanged. The source checks reflect the withdrawal."
+  - id: late
+    kind: choice
+    prompt: "A validated block waits in a queue beyond permission expiry. No fresh decision is available. What should the sender do?"
+    choices:
+      - "Flush blocks created before expiry"
+      - "Cancel generation and drain the queue"
+      - "Withhold the protected block"
+    answer: 2
+    difficulty: 3
+    why: "The rule covers send time. Stopping generation leaves already queued text available to send."
+  - id: scope
+    kind: choice
+    prompt: "A summary has no citations. It used a public manual and a private note. What is a conservative dependency set?"
+    choices:
+      - "Only the cited inputs"
+      - "The manual and the private note"
+      - "Only the longest passage"
+    answer: 1
+    difficulty: 3
+    why: "The note may influence a reply without a citation. Length tells nothing about use."
+  - id: positive
+    kind: choice
+    prompt: "Which test detects a repair that blocks access for everyone?"
+    choices:
+      - "Repeat it with an account that still has access"
+      - "Repeat the request with a fresh restricted account"
+      - "Clear the cache before the restricted account retries"
+    answer: 0
+    difficulty: 2
+    why: "An authorized reader must still succeed. More denials cannot test availability."
+  - id: margin
+    kind: number
+    prompt: "The deadline is 12 seconds. Replica lag and the final send each take at most 3 seconds. Reserve 2 seconds for clock error. What is the largest cache age in seconds if all delays add?"
+    answer: 4
+    unit: "seconds"
+    tolerance: 0
+    check: "12-3-3-2"
+    difficulty: 2
+    why: "Subtract each delay and the clock allowance. Six seconds would consume the safety margin."
+cards:
+  - id: start
+    kind: basic
+    front: "Which event starts the withdrawal clock in a commit-based policy?"
+    back: "The permission service commits the change."
+  - id: source
+    kind: basic
+    front: "Why can an uncited passage still restrict an answer?"
+    back: "It may have influenced a claim even though the reply omits its citation."
+  - id: history
+    kind: basic
+    front: "What should a summary inherit from protected inputs?"
+    back: "Their source dependencies."
+  - id: stale
+    kind: basic
+    front: "Why can two matching permission versions be stale?"
+    back: "Both reads may come from the same lagging replica."
+  - id: queue
+    kind: basic
+    front: "Where can the service stop a queued reply before transmission?"
+    back: "At the sender, before it releases the block."
+  - id: positive
+    kind: basic
+    front: "What does an authorized control user test after withdrawal?"
+    back: "Whether the service still works for users who retain access."
+interview:
+  - id: revoke-document-access-round
+    level: staff
+    prompt: "A team promises withdrawal within 5 seconds. Search updates in 1 second. What else would you require before accepting the promise?"
+    strong:
+      - "Defines the first and last events in the bound."
+      - "Includes cache age, queued output and active sessions."
+      - "Tests a missed notification and a user who keeps access."
+    weak:
+      - "Times index deletion alone."
+      - "Promises to erase bytes already received."
+    followUps:
+      - "What if the permission service is unavailable?"
+      - "How do you test a summary with no citations?"

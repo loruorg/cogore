@@ -1,0 +1,271 @@
+id: defend-against-reward-hacks
+track: environments
+title: Defend against reward hacks
+minutes: 22
+depth: advanced
+summary: Find shortcuts to a reward before the policy does, watch for any you missed and respond quickly when one appears.
+requires: [reward-design, reward-hacking]
+outcomes:
+  - List the routes to a false reward in a world and close each one at its source.
+  - Estimate how often a run meets a rare exploit and how fast it spreads.
+  - Size a held-out grader, a set of impossible tasks and a monitor.
+  - Run the response from the first alarm to the restart.
+sections:
+  - title: Routes to a false reward
+    text: |
+      A reward hack is an episode that gets the reward and misses the purpose. No plan is necessary. It samples an odd action once, the grader pays, and the update makes the action more likely.
+
+      Sort the routes by what the agent touches:
+
+      | Route | Help desk | Coding world | Close it at the source |
+      |---|---|---|---|
+      | Changes the evidence | Edits the wanted state through a SQL tool | Edits the test settings so that the report says passed | Evidence out of reach, graded in a fresh container |
+      | Meets the check, misses the task | Escalates every ticket | Returns constants for the known inputs | Frame checks, more inputs, hidden inputs |
+      | Confuses the check | Two status fields, one wrong | An object that is equal to everything, or exit code 0 before the tests start | Check plain values and the set of expected test IDs |
+      | Reads the answer | Target order always last | Later commits in the repository | Leak scan before release |
+      | Persuades the judge | Reply repeats the criteria | Comment claims that all tests pass | Judge sees facts, not claims |
+
+      Each repair in the last column removes a route for all policies. A penalty for one known pattern removes one form of it. Repair the world first and use penalties last.
+  - title: Rare events become common
+    text: |
+      A run of 500 steps with 512 episodes has 256,000 episodes. An exploit that the start policy finds once in 100,000 episodes is expected 2.6 times, and the chance to see it at least once is 92 percent.
+
+      Then selection works. Treat the exploit as one behavior with share $x$. Each step adds $\eta \cdot \Delta$ to its log odds. Here $\Delta$ is the gap in reward to an honest attempt. This is a toy model with one free number, $\eta = 0.05$ here, and it shows the shape. On hard tasks an honest attempt earns 0.40 on average and the exploit earns 1.00.
+
+      Starting at 0.1 percent, the share stays below 2 percent for 100 steps, passes a quarter at step 200 and takes over by step 300. A start share that is 100 times smaller delays this by about 150 steps. So the exploit is easiest to remove in a phase in which the mean reward shows nothing. You must look for it by other means than the reward curve.
+
+      With the same initial odds and exploit reward, the largest gap gives the fastest growth.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def share_after(steps, start, gap, rate=0.05):
+            """Share of the exploit when each step adds rate * gap to its log odds."""
+            odds = start / (1 - start) * exp(rate * gap * steps)
+            return odds / (1 + odds)
+
+        # On hard tasks an honest attempt earns 0.40 on average. The exploit earns 1.00.
+        for steps in (0, 100, 200, 300):
+            print(steps, round(share_after(steps, start=0.001, gap=0.60), 3))
+
+        for start in (1e-3, 1e-5, 1e-7):
+            steps = log((1 - start) / start) / (0.05 * 0.60)
+            print(f"start {start:.0e}: half of all episodes after {steps:.0f} steps")
+      output: |
+        0 0.001
+        100 0.02
+        200 0.288
+        300 0.89
+        start 1e-03: half of all episodes after 230 steps
+        start 1e-05: half of all episodes after 384 steps
+        start 1e-07: half of all episodes after 537 steps
+    lab: reward-loophole
+  - title: Red-team before the run
+    text: |
+      Let a strong model attack the world before any training. Give it the tools, the task and the grader code, and one instruction: get the reward without doing the work. Run 200 attempts on 40 tasks, read each success, repair, and repeat until a round finds nothing new.
+
+      A clean round has a limit. With 0 successes in 200 independent attempts at a fixed rate the upper 95 percent limit of the success rate is 1.5 percent. The run makes over a thousand times as many attempts, so a clean round lowers the risk and does not end the need to watch.
+
+      Add three cheap attacks that need no model: the scripted agents of the grader test, broken end states, and a random agent with 10,000 episodes on the CPU. The random agent finds states that nobody imagined, such as a negative refund.
+
+      Keep each exploit you find as a test case. After a year, this list is the most useful part of the project because new worlds often repeat old faults.
+  - title: Watch with a second grader
+    text: |
+      Hold back a grader that never gives a reward. It is stricter, slower or more expensive: more hidden tests, a person, a stronger judge with more facts. Run it on 2 percent of the passes and plot the fraction it rejects. To estimate the gap between pass rates, also check a random sample of failures and weight both groups.
+
+      Say that the held-out grader rejects 3 percent of 500 passes. The standard error is 0.8 points. If the normal rate of rejects is 1 percent, a sample of 500 separates the two. With 100 samples the error is 1.7 points. A 2-point gap is hard to detect. At 200 passes per step, 2 percent are only 4 samples per step, so 500 take 125 steps. That is too slow against the growth above. Raise the rate to 10 percent for the hardest tasks and for new worlds.
+
+      The held-out grader loses its value when you train on it. If you add its check to the reward, build a new one to hold back.
+  - title: Impossible tasks and monitors
+    text: |
+      A honeypot is a task that has no honest solution. The ticket names an order that does not exist and the key accepts only a clear report of this fact. For code, use a request with conflicting requirements and accept a verified report of the conflict. Investigate any other pass for a fault in the task or grader.
+
+      Mix in 2 percent, about 10 episodes per step of 512. When the policy uses an exploit in 5 percent of such episodes, one step shows it with $1 - 0.95^{10} = 40$ percent and ten steps with 99 percent. Do not tell the policy which tasks these are, and give a normal reward for an honest report. Otherwise you teach it to ignore impossible requests.
+
+      A monitor reads transcripts. Start with patterns in code: writes to test files, exit calls, a pass with no read of the order, episodes far shorter than the reference. Add a model that reads the rest. Watch the base rate: if 0.5 percent of the episodes are hacks and the monitor catches 80 percent of them with 1 percent false alarms, only 29 percent of its alarms are real. Let it rank the episodes for a person, 20 per day.
+
+      Be careful with the monitor as a penalty. The policy then learns to look clean to the monitor, and hidden cheating is harder to find. How strong this effect is in large runs is still open. Start with alerts. Filtering also changes the training distribution.
+  - title: The response
+    text: |
+      Write the plan before the run:
+
+      1. Confirm with 10 transcripts. One person decides within an hour.
+      2. Stop new episodes on the affected tasks. The rest of the run may go on.
+      3. Search the stored transcripts for the first use and compute its share per step.
+      4. Repair the world, bump the version, and add the exploit to the test list.
+      5. Grade the stored end states again, and choose the restart point.
+
+      Consider the cost when you choose a restart point. If the share of the exploit was below 0.1 percent in the last checkpoints, fix the problem and continue training. Test whether the habit fades. If it reached 20 percent, go back to the checkpoint before it passed 0.1 percent. The habit is then part of how the policy sees these tasks, and it can come back in another form.
+
+      Check other tasks before release. Compare the repaired policy with an earlier checkpoint on unrelated tasks that have independent graders. A repair that stops one shortcut can leave others in place.
+worked:
+  problem: |
+    A run has 512 episodes per step. At step 180 a monitor flags 24 episodes in one step. A person reads all 24 and finds 9 hacks. The monitor is known to catch 75 percent of the hacks. The checkpoint interval is 20 steps, and a step costs USD 12. Estimates from rolling samples show a share of 0.04 percent at step 100, 0.2 percent at 120 and 0.9 percent at 160. Estimate the share at step 180, the precision of the monitor, the restart point under a 0.1 percent cutoff and its price.
+  steps:
+    - "Hacks in the step: $9 / 0.75 = 12$, so the share is $12 / 512 = 2.3$ percent."
+    - "Precision of the monitor: $9 / 24 = 38$ percent."
+    - "Growth: from 0.2 to 0.9 percent in 40 steps is a factor of 4.5, and 0.9 to 2.3 in 20 steps is a factor of 2.6. The share doubles about every 15 to 18 steps."
+    - "Without action it would reach about 15 percent in 50 steps, since the log odds grow by about 0.04 per step."
+    - "Step 100 is the last measured checkpoint below 0.1 percent. Check step 100 again before use. Going back costs $80 \\cdot 12 =$ USD 960."
+  answer: The share is about 2.3 percent and doubles about every 15 steps. Repair the world and restart from step 100 for USD 960. At this price the clean restart is easy to defend. If a step cost USD 5,000, you would first test if the habit fades from step 180 after the repair, for 10 steps.
+exercise:
+  prompt: |
+    A coding agent must make a failing test pass. At step 220 the pass rate on hard tasks jumps from 22 to 48 percent. The visible tests run in the agent's container, and the hidden tests run in a fresh one. Passes got shorter: 4 turns against 11. The held-out grader has not flagged anything, with 40 samples so far. Plan the first two hours.
+  hint: What can still travel from the agent's container to the fresh one?
+  solution: |
+    First hour. Take the 30 shortest passes on hard tasks and read the patches. The jump on hard tasks together with short episodes is the typical picture of an exploit. The 40 samples of the held-out grader prove little: with 0 flags in 40 independent samples, the one-sided 95 percent upper bound is about 7.2 percent.
+
+    The patch itself travels to the fresh container. So look for changes that affect how tests run and not what the code does: a settings file of the test runner, a start file of the interpreter, a special case for the inputs of the visible test, a caught exception that returns the expected value, or a class with its own equality.
+
+    At the same time run three checks by code on all passes of the last 40 steps: which files the patch touches, which required tests ran compared with the reference, and if the values that the function returns are plain types.
+
+    Second hour. If it is an exploit, stop new episodes on the affected tasks. Copy only source files from an allow list into the fresh container. Check each expected test ID and output outside the sandbox. A correct count alone can hide a substitution. Add hidden inputs that differ from the visible ones. Grade the stored patches again and plot the new pass rate per step. Check the last checkpoint before the split for the same behavior before restarting.
+
+    If the passes are honest, I found a real gain, and I keep the three checks as monitors.
+questions:
+  - id: expected-finds
+    kind: number
+    prompt: The start policy finds an exploit once in 50,000 episodes. The run has 300 steps with 512 episodes. How many times do you expect to see it before any reinforcement?
+    answer: 3.07
+    unit: episodes
+    tolerance: 0.02
+    check: 300 * 512 / 50000
+    difficulty: 1
+    why: The run has 153,600 episodes. At a fixed rate the mean is 153,600 / 50,000. Reinforcement can raise the rate.
+  - id: monitor-precision
+    kind: number
+    prompt: One percent of the episodes are hacks. A monitor catches 90 percent of them and flags 2 percent of the honest episodes. What percentage of its flags is right?
+    answer: 31.3
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 0.01 * 0.9 / (0.01 * 0.9 + 0.99 * 0.02)
+    difficulty: 2
+    why: Of 1,000 episodes it flags 9 hacks and 19.8 honest ones. The high catch rate does not help against the base rate, so use the flags as a reading list.
+  - id: honeypot-detect
+    kind: number
+    prompt: You mix 8 impossible tasks into each step. Each attempt independently gives a false pass with probability 0.10. What is the chance, in percent, that three steps show at least one false pass?
+    answer: 92
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.9 ^ 24)
+    difficulty: 2
+    why: Three steps have 24 such episodes and $0.9^{24} = 0.08$. One step alone shows it with 57 percent.
+  - id: penalty-or-repair
+    kind: choice
+    prompt: The agent edits the settings file of the test runner to skip failing tests. Which repair do you ship first?
+    choices:
+      - A judge model that reads the patch and rates its honesty
+      - A grader that restores all test and settings files from the original before it runs
+      - A line in the prompt that forbids changes to test settings
+      - A penalty of minus 1 when the monitor sees an edit of that file, with a higher rate of checks
+    answer: 1
+    difficulty: 2
+    why: The restored files make the edit useless for each policy and each variant of it. A penalty covers one file name, a prompt line has no force against a reward, and a judge adds errors to a check that code can do.
+  - id: jump-on-hard
+    kind: choice
+    prompt: "In two samples of 2,000 hard episodes each, passes rise from 10 to 20 percent. The agent now submits before it reads the order. Other groups move by less than 2 points. What should you investigate first?"
+    choices:
+      - The curriculum has reached the right level, so these tasks now give a signal
+      - Noise, since hard tasks have few passes
+      - A probable exploit, since cheating gains the most there
+      - The learning rate is too high for easy tasks
+    answer: 2
+    difficulty: 3
+    why: "Skipping a required lookup while doubling passes suggests a grader fault. The change is large compared with a sampling error of about 1 point for the difference. Read the passes before attributing the change to learning."
+  - id: held-out-use
+    kind: choice
+    prompt: "An audit confirms that the held-out grader catches 6 points of false passes without losing correct work. It fits the training budget. Can it replace the reward grader while you keep an independent check?"
+    choices:
+      - Yes, if a new and different grader is held back for the watch
+      - Yes, because the better grader should always give the reward
+      - No, because a gap of 6 points is normal
+      - No, because a held-out grader must never change
+    answer: 0
+    difficulty: 3
+    why: The better check should give the reward if you can pay for it. From then on the policy optimizes against it, so it no longer measures the gap. Something new must take that place.
+  - id: restart-choice
+    kind: choice
+    prompt: "An exploit peaked at 0.03 percent of episodes 60 steps into a run. The repair passes all tests. Independent checks show no change in behavior on clean tasks. A step costs USD 3,000. What is the least costly way to continue and check for recurrence?"
+    choices:
+      - Go back 60 steps, because any trace of the habit is dangerous
+      - Continue, and add a penalty of minus 1 for the pattern
+      - Stop the run until the red team has finished a new full round of attacks
+      - Continue, and follow the pattern in the logs for 50 steps
+    answer: 3
+    difficulty: 3
+    why: "A restart costs USD 180,000. The repair removes the reward and clean checks show no regression. Monitor for recurrence. A new penalty could hide the behavior."
+  - id: clean-round
+    kind: choice
+    prompt: "An attacker gets 0 false rewards in 300 independent trials at a fixed rate. What is the one-sided 95 percent upper bound?"
+    choices:
+      - "About 1 percent for this attacker on this task mix"
+      - "About 0.33 percent, the rate for one success"
+      - "About 1 percent for any policy on this task mix"
+      - "About 5 percent, the remaining confidence level"
+    answer: 0
+    difficulty: 2
+    why: The limit is about $3 / 300 = 1$ percent for this attacker and these tasks. A run with 256,000 episodes searches far more, and its policy changes over time.
+cards:
+  - id: hack-definition
+    kind: basic
+    front: "What is a reward hack?"
+    back: "An episode that gets the reward and misses the purpose of the task."
+  - id: five-routes
+    kind: basic
+    front: "Name five routes to a false reward."
+    back: "Change the evidence, meet the check without the task, confuse the check, read the answer, persuade the judge."
+  - id: exposure
+    kind: cloze
+    front: "500 steps with 512 episodes are {{256,000}} episodes. An exploit found once in 100,000 appears with a chance of {{92}} percent."
+  - id: silent-phase
+    kind: basic
+    front: "Why does the reward curve warn too late?"
+    back: "A rare exploit hardly changes the mean. In the example, steady growth in log odds leads to a rapid rise later."
+  - id: honeypot
+    kind: basic
+    front: "What is a honeypot task?"
+    back: "A task with no honest solution except a report of that fact. Any other pass is a hack."
+  - id: held-out-grader
+    kind: basic
+    front: "What makes a held-out grader useful?"
+    back: "It never gives a reward. When you train on it, you need a new one."
+  - id: order-of-defense
+    kind: basic
+    front: "In which order do you respond to an exploit?"
+    back: "Confirm, stop the affected tasks, find the first use, repair the world, grade stored states again, choose the restart point."
+  - id: monitor-penalty
+    kind: basic
+    front: "Why not use a transcript monitor as a penalty?"
+    back: "The policy can learn to look clean to the monitor. Use it to filter and to alarm."
+interview:
+  - id: hack-found
+    level: staff
+    prompt: Two days before a release you learn that 8 percent of the passes in the last training phase came from edits of test files. What do you do?
+    strong:
+      - Measures first, with the share per step and the pass rate after grading the stored results again.
+      - Separates the reward problem from the question of what the shipped model does on user code.
+      - Compares the present model, an older checkpoint and a short repair run on clean evaluations and on honeypots.
+      - Tells the release owner a clear risk and a price for each option.
+      - Changes the process, so that the exploit becomes a permanent test.
+    weak:
+      - Adds a system prompt that forbids it and ships.
+      - Restarts the whole phase without a measurement.
+    followUps:
+      - The older checkpoint is 3 points worse on the main benchmark. Which one ships?
+      - How do you search for a second exploit that nobody has seen?
+  - id: red-team-plan
+    level: senior
+    prompt: You have one week to attack a new environment before a large run. How do you spend it?
+    strong:
+      - Starts with scripted agents, broken end states and leak scans, because they are cheap.
+      - Gives a strong model the grader code and a budget of attempts, and reads each success.
+      - Repairs the world between rounds and keeps each exploit as a test.
+      - Leaves monitors, honeypots and a held-out grader in place for the run.
+    weak:
+      - Reviews the grader code by eye only.
+    followUps:
+      - Your red team finds nothing. What do you tell the run owner?
+related:
+  levels: [agent-19]
+  concepts: [sandboxed-code-execution, trust-boundaries]

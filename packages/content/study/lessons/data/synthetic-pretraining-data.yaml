@@ -1,0 +1,219 @@
+id: synthetic-pretraining-data
+track: data
+title: Synthetic data for pretraining
+minutes: 20
+depth: advanced
+summary: Generate explanations from checked sources, measure the resulting mix and test whether repeated generation loses rare cases.
+requires: [benchmark-decontamination, quality-filters]
+outcomes:
+  - Trace a generated document to its sources and verify the claims that it adds.
+  - Calculate the ratio of synthetic to original tokens after filtering and sampling.
+  - Design a comparison that detects a loss of rare cases over successive generations.
+sections:
+  - title: Choose what the model will write
+    text: |
+      Suppose an approved source says a queue holds 64 entries and rejects the next request when full. A teacher model can rephrase the rule in plain prose. It can also write a chapter that defines capacity, works through a burst of requests and explains the boundary case. Both outputs give a student model text for next-token prediction. The second adds claims that the source may never have made.
+
+      For a rewrite, supply the passage and ask the teacher to preserve its conditions. Compare the two versions. A change from "reject the next request" to "discard the oldest entry" keeps the capacity and changes the policy. A check for numbers alone will miss the error.
+
+      For a longer teaching document, start with an outline and a list of facts you can verify. Generate a definition, a worked example and a case where the rule fails. Check that later sections use the same assumptions. For example, if the queue starts empty and no request leaves, 70 arrivals give 64 admissions and 6 rejections. If the only departure occurs after arrival 20, the queue has 19 entries then. It can admit 45 more, so 65 requests enter and 5 fail.
+
+      Tokenize the saved text with the student tokenizer to get prediction targets. The text alone gives no probabilities for alternative tokens.
+  - title: Record the origin of every version
+    text: |
+      Separate original text, known model output and text of uncertain origin. A crawl can already contain generated pages. Check large sources and capture dates before calling a control set human-written. Report unknowns separately. Suppose a teacher wrote 30 percent of the tokens and people wrote 55 percent. The remaining 15 percent have unknown origin. The synthetic share lies between 30 and 45 percent.
+
+      Check that the project permits the source and the teacher output for training. Give each original a stable ID. Record all parent IDs for a synthesis from several sources. Store the teacher revision, prompt version, generation settings and round with the output ID. Record the verifier version and decision. Keep the accepted content itself when permitted. A seed alone may fail to reproduce the same output after a model update.
+
+      For example, 600 source passages each produce 3 rewrites. You have 1,800 new rows and at most 600 distinct source passages behind them. If one passage later fails a source check, follow the parent links to all three rewrites and any later documents that use them.
+
+      Split source families before generation. Exclude test items from prompts and examples. Scan accepted outputs for benchmark matches as well. A teacher can repeat a test solution from its own training. Record gaps in what you know about that training even if the output passes a string check.
+  - title: Check diversity after verification
+    text: |
+      A generator can change names and numbers while repeating one method. For example, 20 capacities, 10 burst sizes and 5 initial loads give up to 1,000 combinations. They can all test one rule. Count the cases that exercise an empty queue, a partially filled queue, an exact fit and an overflow. Track starting load and outcome separately. An empty queue can also receive an exact fit. Reject impossible initial loads above capacity.
+
+      Set targets by case, topic and source before generation. Vary the explanation style within each group. Limit the number of rewrites per parent. A higher sampling temperature flattens the distribution before any cutoff. It can change the wording without changing the cases. Compare, for example, temperatures of 0.6 and 1.0 on the same prompts. Count distinct valid cases per million generated tokens. Use text and embedding matches to find repeated explanations, then inspect pairs that differ in a condition. Removing every similar pair can remove the only example of an exact fit.
+
+      Recompute the arithmetic independently and compare factual claims with the source. Ask reviewers to inspect a sample of accepted and rejected outputs. Several answers from one teacher can agree on the same mistake. If you repair an early step, recompute every result that uses it.
+
+      Suppose 90 of 100 common cases pass and only 10 of 50 rare cases pass. The rare share falls from one third to one tenth. Inspect failed cases before increasing generation volume. The verifier itself may reject a valid alternate method.
+  - title: Measure the mix at the training step
+    text: |
+      Let $S$ and $R$ count generated and original tokens that the trainer consumes. With those two sources, the synthetic fraction is $S/(S+R)$. For $R>0$, the ratio to original text is $S/R$. A fraction of 20 percent means one generated token per four original tokens. Count mixed records by field. For a 40-token generated question paired with 160 tokens from a human, only 40 of the 200 tokens are synthetic. A model label used only to select the passage adds no training tokens.
+
+      For example, a run starts with pools of 8 billion generated and 12 billion original tokens. Checks keep half of the generated text and three quarters of the original text. One pass through both pools gives a synthetic fraction of $4/(4+9) \approx 0.308$, or 30.8 percent. A second pass through the generated pool alone raises the cumulative fraction to $8/(8+9) \approx 0.471$, or 47.1 percent. Report the size of each pool and the number of tokens read from it.
+
+      Choose a share by experiment. For a budget of 10 billion tokens, compare 0, 10 and 30 percent generated text. The last run replaces 3 billion original tokens. Keep the topic distribution and training schedule fixed. Include a run that repeats the original sources used for generation. That comparison tests whether a rewrite adds more than another reading. Charge the cost of teacher calls and rejected outputs when you compare total cost.
+  - title: Detect loss of rare cases across rounds
+    text: |
+      In recursive training, a student becomes the teacher for the next round. If generated text replaces the old pool, a pattern absent from one sample has no direct example in the next training set. A verifier that prefers common answers can reduce its share further. A progressive loss of the original distribution under repeated training on model output is one form of model collapse.
+
+      Take a rare event with probability $p$ per independent draw. Its expected count in $n$ draws is $np$. The probability of no example is
+
+      $$P(0)=(1-p)^n$$
+
+      At $p=0.0004$ and $n=2500$, the expected count is 1 and the chance of none is 36.8 percent. Rewrites from the same parent can be correlated. This calculation estimates sampling risk, but on its own it cannot predict how a trained model will behave.
+
+      Compare full replacement with a run that keeps an original pool and adds checked generations. Hold the training tokens per round fixed. Track rare case counts before and after filtering and test each model on the same independent real cases. Lower variety in one batch alone cannot establish collapse. Repeat each run. Compare with a third run that draws fresh samples from the original teacher each round. This helps separate a weak generator from a loss that grows as students replace teachers. Test on new problem families as well as new values in familiar templates. A successful mix for one teacher gives no universal safe fraction.
+    code:
+      lang: python
+      text: |
+        p = 0.0004
+        for count in (1250, 2500, 7500):
+            print(count, f"{count*p:.1f}", f"{(1-p)**count:.2%}")
+      output: |
+        1250 0.5 60.65%
+        2500 1.0 36.78%
+        7500 3.0 4.98%
+      caption: Each row gives the draw count, expected rare count and chance of missing the case entirely.
+worked:
+  problem: A run needs 6 billion training tokens with a synthetic fraction of 25 percent. Verification keeps 60 percent of generated tokens. Duplicate removal then keeps 80 percent of the survivors. You will use each accepted token once. Generation costs USD 3 per million raw output tokens. The teacher and student use the same tokenizer. Find the original supply, raw generation volume and generation cost.
+  steps:
+    - The run needs 6 billion times 0.25 = 1.5 billion accepted synthetic tokens.
+    - It needs 6 - 1.5 = 4.5 billion original tokens. The synthetic to original ratio is 1 to 3.
+    - Of each raw million generated tokens, 600,000 pass verification. Of these, 480,000 survive duplicate removal.
+    - Divide 1.5 billion by 0.48 to get 3.125 billion raw tokens, or 3,125 million.
+    - Multiply 3,125 by USD 3 to get USD 9,375.
+  answer: Plan for 4.5 billion original tokens and 3.125 billion raw generated tokens. Generation alone costs USD 9,375 if the measured retention rates hold.
+exercise:
+  prompt: A new verifier raises overall acceptance from 55 to 75 percent. Rare cases form 10 percent of raw examples in both runs. Among accepted examples their share falls from 12 to 4 percent. For 20,000 raw examples per run, compute the two rare acceptance rates. Decide what to inspect before using the new verifier.
+  hint: Find the count of accepted rare cases in each run. Divide by the number of raw rare cases.
+  solution: |
+    Each run starts with 2,000 rare cases. The old verifier accepts 11,000 examples and 1,320 rare ones. Rare acceptance is 66 percent. The new verifier accepts 15,000 examples and 600 rare ones. Rare acceptance is 30 percent.
+
+    Score the same candidates with both versions. Find the rare examples where the decisions differ. Check them against independent answers. Check whether the new rule removed errors or valid alternatives. Give both students the same training token budget. Compare them on the same rare cases from an independent source.
+questions:
+  - id: after-filter
+    kind: number
+    prompt: A pool has 5 billion synthetic and 10 billion original tokens. Filters keep 40 percent of synthetic and 80 percent of original tokens. What percent of the retained tokens are synthetic?
+    answer: 20
+    unit: percent
+    tolerance: 0
+    check: 100 * (5 * 0.4) / (5 * 0.4 + 10 * 0.8)
+    difficulty: 2
+    why: The two pools retain 2 and 8 billion tokens. Dividing 2 by 8 gives the ratio to original text. The total contains 10 billion tokens.
+  - id: rare
+    kind: number
+    prompt: A rare pattern has probability 0.002 on each of 500 independent draws. What is the probability of no occurrence? Give a fraction.
+    answer: 0.3675
+    tolerance: 0.002
+    check: (1 - 0.002)^500
+    difficulty: 2
+    why: All 500 draws must miss. The expected count of 1 leaves a substantial chance of zero.
+  - id: provenance
+    kind: choice
+    prompt: You find a test item among source documents after two rounds of rewriting. Which record lets you locate its derivatives even if all words changed?
+    choices:
+      - A list of unique document hashes in each round
+      - An index of the closest source by word overlap
+      - A record of the random seed for each teacher batch
+      - A chain of output IDs and all their parent IDs
+    answer: 3
+    difficulty: 2
+    why: Parent links trace each generation to its inputs. A rewritten copy can have a new hash and no shared phrases.
+  - id: repetition-control
+    kind: choice
+    prompt: A rewrite experiment improves a model on the topics chosen for generation. Which control tests whether the gain came from extra exposure to those topics?
+    choices:
+      - Train for fewer steps with only the rewritten passages
+      - Repeat the seed texts for the same number of topic tokens
+      - Add a larger set of topics and use the original teacher
+      - Compare the mean length of each rewrite with its source
+    answer: 1
+    difficulty: 3
+    why: Repeating the source holds topic exposure fixed while changing the wording. Fewer steps change training cost too.
+  - id: collapse
+    kind: choice
+    prompt: A student scores better on teacher-written tests each round and worse on rare human examples. Which comparison most directly tests the effect of recursive replacement?
+    choices:
+      - Keep original data in one branch and match the token budget per round
+      - Generate a larger validation set from the latest teacher after each round
+      - Compare all students on a fixed sample from the first teacher
+      - Raise sampling temperature while changing the verifier and source mix
+    answer: 0
+    difficulty: 3
+    why: Keeping some original text changes the replacement policy. Hold other settings fixed. A fixed teacher test changes only the measurement and can still favor the first teacher.
+  - id: mixed-records
+    kind: number
+    prompt: Each record has a 50-token model question and a 150-token human answer. You also train on 100 tokens of generated commentary for half the records. Include all tokens once with no markers. What percent of training tokens come from a model?
+    answer: 40
+    unit: percent
+    tolerance: 0
+    check: 100 * (2 * 50 + 100) / (2 * (50 + 150) + 100)
+    difficulty: 2
+    why: Every two records contribute 200 generated tokens and 300 human tokens. Counting whole records as synthetic would put the human answers in the wrong group.
+  - id: accepted-cost
+    kind: number
+    prompt: You pay USD 2 per million raw generated tokens. Checks keep 25 percent of the tokens. How much does generation cost per million retained tokens?
+    answer: 8
+    unit: USD
+    tolerance: 0
+    check: 2 / 0.25
+    difficulty: 2
+    why: You pay for four million raw tokens to keep one million. Multiplying by the acceptance rate leaves out the discarded work.
+  - id: signal
+    kind: choice
+    prompt: You stored only the teacher's final text. Which target can you construct directly for a student language model?
+    choices:
+      - The probability of every token at each teacher step
+      - The teacher's loss on a different valid continuation
+      - The next token of the stored text after tokenization
+      - The complete ranking of alternatives at the first step
+    answer: 2
+    difficulty: 1
+    why: The sequence supplies observed targets. Many different teacher distributions can produce the same text.
+  - id: independent
+    kind: choice
+    prompt: Five teacher samples agree on the output of a calculation. A reviewer suspects a shared mistake in a boundary case. What is the strongest check?
+    choices:
+      - Increase the number of votes from the same teacher
+      - Recompute the case from an independent specification
+      - Retain the answer with the highest teacher probability
+      - Ask the teacher to rewrite its answer in another style
+    answer: 1
+    difficulty: 3
+    why: An independent calculation tests the disputed condition directly. Further samples can repeat a systematic error.
+cards:
+  - id: rewrite
+    kind: basic
+    front: What must a faithful rephrasing preserve besides the numbers?
+    back: The original claims and their conditions, including negation and the direction of each relation.
+  - id: origin
+    kind: basic
+    front: Which ID can group all rewrites of one source for a split?
+    back: The original source ID. Follow parent links back through all rounds.
+  - id: mix
+    kind: basic
+    front: What fraction of a two-source run is synthetic if $S$ and $R$ are consumed synthetic and real tokens?
+    back: $S/(S+R)$.
+  - id: cost
+    kind: basic
+    front: How do you estimate raw output needed for a target number of accepted tokens?
+    back: Divide the target by the fraction of raw tokens that survive all checks.
+  - id: risk
+    kind: basic
+    front: What is the chance of missing a pattern with probability $p$ in $n$ independent draws?
+    back: $(1-p)^n$.
+  - id: recursive
+    kind: basic
+    front: Why can full replacement in recursive training lose rare cases?
+    back: A finite sample can omit them. The next model then has no direct training examples of those cases.
+  - id: teacher
+    kind: basic
+    front: Why keep an independent real test when you use generated training text?
+    back: A test from the same generator can reward the same mistakes and phrasing.
+interview:
+  - id: ratio
+    level: staff
+    prompt: A generator can produce ten rewrites per source. A team proposes to replace half the training tokens with them. How would you decide how many to use?
+    strong:
+      - Counts distinct parents, covered cases and accepted tokens by source. Compares one and ten rewrites per parent at a fixed synthetic share.
+      - Compares several shares with the original text alone and with repeated source passages at the same token budget. Counts mixed records by field.
+      - Compares rare cases and factual accuracy on independent tasks with no shared parents.
+      - Prices generation and verification, including rejected tokens, and checks the effect of later rounds.
+    weak:
+      - Treats ten rewrites as ten independent facts.
+      - Picks a fixed fraction from a different stage of training.
+    followUps:
+      - What changes if you cannot tell how much web text already came from a model?
+      - How would you find a verifier that rejects correct rare answers?

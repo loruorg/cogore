@@ -1,0 +1,200 @@
+name: Release image
+# Builds one release image (docs/release.md): the site and its release check in one job, the
+# programs and the share card font proof in another, then the image with SBOM and provenance,
+# pushed to GHCR. deploy.yml calls it for each push to main, release.yml for a tag.
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: staging or prod
+        type: string
+        required: true
+      allow_partial_content:
+        description: Accept the partial development content pack
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: Image repository, for example ghcr.io/owner/cogore
+        value: ${{ jobs.image.outputs.image }}
+      digest:
+        description: Image digest, 64 hex characters without sha256
+        value: ${{ jobs.image.outputs.digest }}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '4'
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Target
+        run: |
+          case "$TARGET" in
+            staging|prod) ;;
+            *) echo "::error::Unknown target $TARGET"; exit 1 ;;
+          esac
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.11.2
+      - id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: pnpm-${{ runner.os }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/tools
+          key: wasm-tools-${{ runner.os }}-${{ hashFiles('packages/sim/toolchain.json', 'Cargo.lock') }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run setup
+      - name: Release build of the site
+        env:
+          # Public build settings are repository variables. An empty one means its default.
+          PUBLIC_ACCOUNTS: ${{ vars.PUBLIC_ACCOUNTS }}
+          PUBLIC_CHALLENGES: ${{ vars.PUBLIC_CHALLENGES }}
+          PUBLIC_TURNSTILE_SITE_KEY: ${{ vars.PUBLIC_TURNSTILE_SITE_KEY }}
+          PUBLIC_SOURCE_URL: ${{ vars.PUBLIC_SOURCE_URL }}
+          COGORE_GIT_SHA: ${{ github.sha }}
+          # An optimized content tool: the same packs, about 20 minutes faster.
+          COGORE_CONTENT_RELEASE: '1'
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: pnpm build:release --target "$TARGET"
+      - name: Release check
+        env:
+          COGORE_RELEASE_ALLOW_PARTIAL: ${{ (inputs.target == 'staging' || inputs.allow_partial_content) && '1' || '0' }}
+        run: node tools/release-check.mjs --dist ".local/release-build/$TARGET/dist"
+      - name: Pack the site files
+        run: tar -C ".local/release-build/$TARGET/dist" --zstd -cf site.tar.zst .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: site-${{ inputs.target }}
+          path: site.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: API and worker programs
+        run: |
+          docker buildx build --file infra/compose/Dockerfile --target programs \
+            --build-arg CARGO_BUILD_JOBS=4 --output type=tar,dest=programs.tar .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: programs-${{ inputs.target }}
+          path: programs.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+      - name: Share card font proof in the runtime base image
+        if: inputs.target == 'prod'
+        run: node crates/render/tests/container.mjs
+
+  image:
+    needs: [site, programs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: '*-${{ inputs.target }}'
+          merge-multiple: true
+          path: ${{ runner.temp }}/parts
+      - name: Unpack the site files and the programs
+        run: |
+          mkdir "$RUNNER_TEMP/site" "$RUNNER_TEMP/programs"
+          tar -C "$RUNNER_TEMP/site" --zstd -xf "$RUNNER_TEMP/parts/site.tar.zst"
+          tar -C "$RUNNER_TEMP/programs" -xf "$RUNNER_TEMP/parts/programs.tar"
+      - id: names
+        name: Image name
+        run: |
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/$owner/cogore" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - id: push
+        name: Build and push the image with SBOM and provenance
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          DESCRIPTION: 'Cogore (https://cogore.com), an open-source study system for AI engineering and system design: API, worker, site and content.'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="v$version-${GITHUB_SHA:0:12}"
+          [ "$TARGET" = prod ] || tag="$tag-$TARGET"
+          docker buildx create --name cogore-release --driver docker-container --use
+          docker buildx build \
+            --file infra/compose/Dockerfile --target release \
+            --build-context site="$RUNNER_TEMP/site" \
+            --build-context programs="$RUNNER_TEMP/programs" \
+            --build-arg COGORE_REVISION="$GITHUB_SHA" \
+            --build-arg COGORE_VERSION="$version" \
+            --build-arg COGORE_SOURCE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.description=$DESCRIPTION" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.url=https://cogore.com" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --provenance=mode=max --sbom=true \
+            --tag "$IMAGE:$tag" \
+            --metadata-file "$RUNNER_TEMP/image.json" \
+            --push .
+          digest="$(node -p "require(process.env.RUNNER_TEMP + '/image.json')['containerimage.digest']")"
+          digest="${digest#sha256:}"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::No image digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release image ($TARGET)"
+            echo ""
+            echo "- tag: \`$IMAGE:$tag\`"
+            echo "- COGORE_IMAGE_REPOSITORY=\`$IMAGE\`"
+            echo "- COGORE_IMAGE_SHA256=\`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: The image holds this release
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker run --rm -i -e EXPECTED="$GITHUB_SHA" --entrypoint sh "$IMAGE@sha256:$DIGEST" -s <<'CHECK'
+          set -e
+          test "$COGORE_REVISION" = "$EXPECTED"
+          grep -q "\"revision\": \"$EXPECTED\"" /app/web/release.json
+          test -r /app/web/packs/manifest.json
+          test -r /app/glossary.json
+          test -d /app/content-source/packages/content
+          test "$(id -u)" = 10001
+          CHECK

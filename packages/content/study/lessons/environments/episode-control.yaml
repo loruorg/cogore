@@ -1,0 +1,305 @@
+id: episode-control
+track: environments
+title: Who drives the episode
+minutes: 19
+depth: core
+summary: Control the loop, use data to set turn, token and time limits and account for each way an episode can end when you update the policy.
+requires: [tools-and-actions, returns-and-values]
+outcomes:
+  - Place the loop in the trainer, in the environment or in an outside agent, and name the price.
+  - Set limits from the lengths of successful episodes.
+  - Give the right return to an episode that a limit cut.
+  - Run tool calls in parallel without a change in the result.
+sections:
+  - title: Three places for the loop
+    text: |
+      Somebody must call the model, parse the text, run the tool and decide when to stop. Three designs exist.
+
+      | Loop lives in | Good for | Price |
+      |---|---|---|
+      | The rollout worker of the trainer | Exact tokens, simple batching | Each new agent design needs code in the trainer |
+      | The environment | A world with its own turn order, such as a game | The environment must call the model endpoint |
+      | An outside agent program | Training the same program that ships | The trainer sees only requests to its endpoint and must rebuild the episode |
+
+      The third design lets the team reuse a product agent. The trainer gives the program a model endpoint. The endpoint records prompt tokens, sampled tokens and log probabilities for each request and tags them with an episode ID. The program may compact its history, start helpers or retry a request. Each of these breaks the simple picture of one growing sequence, so you must decide which requests count as part of the episode.
+
+      Start with the loop in the rollout worker. Move to the outside program when the difference between the two loops costs more than a few points of pass rate.
+  - title: Set the limits from data
+    text: |
+      An episode needs a limit on turns, on sampled tokens and on time. Some teams add a limit on cost.
+
+      Run the current model on 200 tasks with very high limits. Collect the length of the successful episodes. Take the 95th percentile and multiply it by about 1.5, because a policy in training often finds longer ways before it finds short ones. If 95 percent of the passes end within 12 turns, set 18.
+
+      A limit that is too low hides the skill. A limit that is too high burns the budget on lost cases. Say that 30 percent of the episodes are stuck and run to the limit. With a mean of 10 turns for the others, a limit of 18 gives $0.7 \cdot 10 + 0.3 \cdot 18 = 12.4$ turns per episode. A limit of 50 gives 22 turns, and 68 percent of all turns belong to stuck episodes.
+
+      Tell the agent its limits and what is left, in one short line per turn. An agent that knows that 2 turns remain can submit the best answer it has. The production agent needs the same line, or the habit does not transfer.
+
+      The time limit is different. It protects the system from hung tools and must be far above the normal case, for example 10 minutes for an episode of 70 s. Log it separately from a deadline that is part of the task.
+  - title: Ended or cut
+    text: |
+      Each episode ends for one reason: submitted, turn limit, token limit, time limit or fault. The update needs the reason, because they mean different things.
+
+      Bootstrap only for an external cutoff with a valid next state. For this cutoff, the target for the last step is $r_T + \gamma V(s_{T+1})$, since the world would have gone on. A terminal step has target $r_T$ alone. This includes a deadline built into the task. If you treat a cut as an end, you tell the value model that states late in the episode are worthless, and the policy hurries.
+
+      Many language-model trainers have no value model. They compare the final rewards inside a group of attempts. Then use this rule:
+
+      - The task defines the limit (turns, tokens): the limit is part of the task. An unfinished episode is a failure with reward 0.
+      - An external failure prevents scoring (host timeout, fault): drop the episode, or run it again.
+
+      Watch the share of each reason. When more than about 10 percent of the episodes hit the turn limit, many zeros in your groups mean "too slow" and not "wrong". The policy then learns to rush. Raise the limit or give easier tasks.
+    code:
+      lang: python
+      text: |
+        def run_episode(policy, world, max_turns, max_tokens):
+            """Drive one episode. Always say why it ended."""
+            history, used = [world.reset()], 0
+            for turn in range(1, max_turns + 1):
+                calls, tokens = policy(history)
+                if type(tokens) is not int or tokens < 0:
+                    raise ValueError("invalid token count")
+                used += tokens
+                if used > max_tokens:
+                    return {"end": "token_limit", "turns": turn, "reward": 0.0}
+                calls = [tuple(c) if isinstance(c, (list, tuple)) and c else ("invalid",) for c in calls]
+                if ("submit",) in calls:
+                    calls = calls[:calls.index(("submit",)) + 1]
+                reads = [i for i, c in enumerate(calls) if c[0] == "read_order"]
+                writes = [i for i in range(len(calls)) if i not in reads]
+                results = ["error: closed"] * len(calls)
+                for i in reads + writes:
+                    if world.closed:
+                        break
+                    results[i] = world.call(*calls[i])
+                history.extend(results)
+                if world.closed:
+                    return {"end": "submitted", "turns": turn, "reward": world.grade()}
+            return {"end": "turn_limit", "turns": max_turns, "reward": 0.0}
+
+        class World:
+            def reset(self):
+                self.closed, self.paid = False, 0
+                return "Ticket T1: the lamp in order O2 came broken."
+
+            def call(self, tool, *args):
+                if tool == "refund" and len(args) == 1:
+                    amount = args[0]
+                    if type(amount) is not int or not 0 < amount <= 4800 - self.paid:
+                        return "error: invalid cents"
+                    self.paid += amount
+                elif tool == "submit" and not args:
+                    self.closed = True
+                elif tool != "read_order" or args not in (("O1",), ("O2",)):
+                    return "error: invalid call"
+                return f"{tool}: ok"
+
+            def grade(self):
+                return float(self.paid == 4800)
+
+        def good(history):
+            if len(history) == 1:
+                return [("read_order", "O1"), ("read_order", "O2")], 200
+            return [("refund", 4800), ("submit",)], 150
+
+        def stuck(history):
+            return [("read_order", "O1")], 200
+
+        print(run_episode(good, World(), max_turns=8, max_tokens=4000))
+        print(run_episode(stuck, World(), max_turns=8, max_tokens=4000))
+        print(run_episode(stuck, World(), max_turns=50, max_tokens=4000))
+      output: |
+        {'end': 'submitted', 'turns': 2, 'reward': 1.0}
+        {'end': 'turn_limit', 'turns': 8, 'reward': 0.0}
+        {'end': 'token_limit', 'turns': 21, 'reward': 0.0}
+      caption: The same stuck policy stops at the turn limit or at the token limit.
+  - title: Parallel tool calls
+    text: |
+      Models can write several calls in one turn. Four lookups in four turns cost $4 \cdot 7 = 28$ s and four rounds of the context. In one turn they cost about one longer sampling phase of 10 s and one wait of 0.75 s. The episode gets shorter and the reward is spread over fewer turns.
+
+      Parallel calls need three rules:
+
+      - Reads may run at the same time. Writes run one after the other, in the order of the text.
+      - The results go back in the order of the calls, not in the order of arrival. If the order depends on the network, the same actions give different contexts and a replay fails.
+      - Each result carries the ID of its call, and one failed call does not cancel the others.
+
+      The wait is the slowest of the calls. If each call independently takes more than 5 s with a chance of 2 percent, a turn with 8 calls is that slow with $1 - 0.98^8 = 15$ percent. Give each call its own timeout and return `error: timeout` for that call alone.
+
+      A read and a write in the same turn are ambiguous: did the agent want the balance before or after the refund? The code above ignores calls after submission. It runs the remaining reads before writes. The trusted sampler supplies token counts. Any fixed rule is fine if the tool description states it.
+  - title: Stop on purpose
+    text: |
+      An episode can end when the model writes a message without a tool call, or when it calls `submit`. The message rule is natural for chat. It also ends an episode by accident when the model thinks aloud or asks the customer a question. An explicit `submit` with typed fields removes the accident and gives the grader a clean answer. It adds one turn.
+
+      The policy can submit early if it learns that a quick guess pays 40 percent. Compare the pass rate of episodes with and without the key lookup, per task. The policy can also check its work until it reaches the limit without submitting. Include a token cost in the reward or show how many turns remain.
+
+      Decide what one unfinished but correct state is worth. The refund is paid, the ticket is still open, and the turn limit arrives. In production a person must now clean up, so the usual answer is 0. If submission is a pure formality of the training loop, grade the state at the limit and give the reward. The wrong answer here costs a few points of pass rate at the start and changes what the policy learns to do last.
+worked:
+  problem: |
+    You measure 1,000 episodes with a limit of 40 turns. 500 pass, with a mean of 11 turns and a 95th percentile of 16. 300 submit a wrong answer after 12 turns on average. 200 are stuck and use all 40 turns. Choose a new limit, and compute the turns per episode, the passes you lose and the saving. Assume all wrong submissions take at most 24 turns. Of the passes, 2 percent need more than 24 turns. Keep each sequence fixed until the cutoff.
+  steps:
+    - "Limit: $1.5 \\cdot 16 = 24$ turns."
+    - "Turns per episode before: $0.5 \\cdot 11 + 0.3 \\cdot 12 + 0.2 \\cdot 40 = 17.1$."
+    - "Turns after: the stuck episodes now use 24. $5.5 + 3.6 + 0.2 \\cdot 24 = 13.9$. The few long passes that get cut change this by less than 0.2."
+    - "Passes lost: 2 percent of 500 is 10, so the pass rate falls from 50 to 49 percent."
+    - "Saving: $3.2 / 17.1 = 19$ percent of all turns."
+  answer: The limit of 24 turns saves 19 percent of the turns for 1 point of measured pass rate. The saved turns buy 23 percent more episodes for the same budget. Before you take it, read the 10 long passes. If they are the hard tasks you train for, use 32.
+exercise:
+  prompt: |
+    After 150 steps the pass rate is up from 35 to 47 percent. In the same time the share of episodes that end at the token limit fell from 22 to 3 percent, and the mean number of lookups fell from 5 to 2. All other episodes end by submission. The product team reports more wrong refunds than before. Explain what happened and give two changes.
+  hint: Split the pass rate by end reason, before and after.
+  solution: |
+    Compute the pass rate among episodes that ended by submission. Before: 35 of 78, which is 45 percent. After: 47 of 97, which is 48 percent. More submissions account for much of the gain. The drop in lookups suggests a shortcut. Compare matched tickets before assigning a cause. The policy learned to be quick, and a quick wrong refund counts the same as a slow one in this reward.
+
+    First change: raise the token limit until less than 5 percent of the start policy's episodes hit it, and show the remaining budget to the agent. Fewer zeros then come from the cutoff.
+
+    Second change: make a wrong write worse than an unfinished episode, for example minus 0.5 for a refund to the wrong order and 0 for no answer. With +1 for a correct refund, a guess pays only when the agent is right more often than one time in three.
+
+    Report the pass rate per end reason from now on. One mean hid this for 150 steps.
+questions:
+  - id: turns-with-stuck
+    kind: number
+    figure:
+      kind: share
+    prompt: In a run 75 percent of the episodes finish after 8 turns on average. The other 25 percent are stuck and run to the limit of 30 turns. What percentage of all turns belongs to stuck episodes?
+    answer: 55.6
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.25 * 30 / (0.75 * 8 + 0.25 * 30)
+    difficulty: 2
+    why: Stuck episodes use 7.5 of 13.5 turns per episode. A quarter of the episodes takes more than half of the budget, so the limit is a cost decision.
+  - id: known-limit
+    kind: choice
+    prompt: The trainer has no value model and compares final rewards in a group. An episode misses the task deadline for submission, and the agent saw the number of turns left in each turn. What does the update get?
+    choices:
+      - A bootstrap from the value of the last state
+      - Reward 0, because finishing within the limit is part of the task
+      - The mean reward of the group, so that the episode is neutral
+      - Nothing, because an episode that a limit cut must always be dropped
+    answer: 1
+    difficulty: 2
+    why: The agent could have acted on the limit, so missing it is a failure. Dropping it would remove the pressure to finish and would hide slow episodes. The bootstrap needs a value model.
+  - id: hung-tool
+    kind: choice
+    prompt: A database host hangs and 6 percent of the episodes run into the hidden limit of 10 minutes. What do you do with these episodes?
+    choices:
+      - Drop or rerun them, and count them as world faults
+      - Give reward 0, because the agent did not finish
+      - Give them the reward of the nearest finished episode
+      - Grade the state as it is at the limit
+    answer: 0
+    difficulty: 1
+    why: The agent did nothing wrong and could not see the limit. A zero would teach it to avoid the tools that use this host. Grading the state measures how far the host let it get.
+  - id: slow-fan-out
+    kind: number
+    prompt: One tool call takes more than 5 s with a chance of 3 percent. A turn makes 6 independent calls and waits for all of them. What is the chance that the turn waits more than 5 s, in percent?
+    answer: 16.7
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.97 ^ 6)
+    difficulty: 2
+    why: All 6 calls must be fast, which happens with $0.97^6 = 0.833$. The tail of one call becomes a common case of the turn.
+  - id: results-order
+    kind: choice
+    prompt: A turn has 5 parallel reads. The loop appends each result when it arrives. What is the first problem you will see?
+    choices:
+      - The token count of the turn grows with the number of reads
+      - The slowest call no longer decides the length of the turn
+      - Replays of the same actions give another context and fail
+      - The model gets the results of writes before those of reads
+    answer: 2
+    difficulty: 2
+    why: Arrival order depends on the network, so the same actions give different token sequences. That breaks replays, golden traces and cache reuse. Order the results by the position of the call.
+  - id: speed-not-skill
+    kind: choice
+    prompt: Every episode ends by submission or at the turn limit. The pass rate rises from 40 to 52 percent. Episodes that hit the turn limit fall from 25 to 5 percent. What did the policy gain on the episodes that it submits?
+    choices:
+      - You cannot say anything without the group size
+      - About 12 points, the same as the total
+      - It got worse, from 65 to 57 percent
+      - Almost nothing, since the rate goes from 53 to 55 percent
+    answer: 3
+    difficulty: 3
+    why: Divide the passes by the submitted share, $40 / 75 = 53$ percent and $52 / 95 = 55$ percent. The gain is speed. This can be what you want, but the hard part of the task has hardly moved.
+  - id: outside-program
+    kind: choice
+    prompt: Your product agent compacts its history after 20 turns and starts helper agents. Your training loop does neither, and the trained model loses 9 points in the product. What is the best next step?
+    choices:
+      - Let the product agent drive the episodes against a recording endpoint
+      - Remove compaction and helpers from the product
+      - Add transcripts of the product agent to the prompt of the training loop
+      - Train longer in the simple loop, so that the skill becomes robust
+    answer: 0
+    difficulty: 3
+    why: Test the loop first. Record both runs on matched tasks and compare the histories before training again. The price is real work on mapping requests to episodes. More steps in the simple loop fit the wrong contexts, and removing features gives up what the product needs.
+  - id: limits-and-reason
+    kind: multi
+    prompt: Which end reasons should give no reward at all, so that the episode leaves the update?
+    choices:
+      - The agent submitted a wrong answer
+      - The sandbox host died
+      - The hidden wall-clock limit fired during a hung call
+      - The agent used all the turns that it knew about
+      - The grader crashed
+    answers: [1, 2, 4]
+    difficulty: 1
+    why: These three say nothing about the policy. A wrong answer and a known limit are results of its choices, and they earn 0.
+cards:
+  - id: limit-rule
+    kind: cloze
+    front: "Set the turn limit to about {{1.5}} times the {{95th percentile}} of the lengths of successful episodes."
+  - id: cut-with-value
+    kind: basic
+    front: "With a value model, what is the return of the last step of a cut episode?"
+    back: "$r_T + \\gamma V(s_{T+1})$. An ended episode has only $r_T$."
+  - id: cut-without-value
+    kind: basic
+    front: "Without a value model, which cut episodes get 0 and which leave the update?"
+    back: "An unmet task deadline gives 0. Drop or rerun an episode lost to a system fault."
+  - id: parallel-rule
+    kind: basic
+    front: "Reads and writes in one turn: what are the rules?"
+    back: "Reads at the same time, writes in order, results in the order of the calls, one timeout per call."
+  - id: submit-split
+    kind: basic
+    front: "The pass rate rose and fewer episodes hit the limit. What do you compute?"
+    back: "Passes divided by submitted episodes, before and after. It separates speed from skill."
+  - id: stuck-share
+    kind: basic
+    front: "Why does a limit of 50 turns cost so much when 30 percent of the episodes are stuck?"
+    back: "Stuck episodes always use the full limit. With 10 turns for the others they take 68 percent of all turns."
+  - id: recording-endpoint
+    kind: basic
+    front: "An outside agent program drives the episode. What must the model endpoint record?"
+    back: "Prompt tokens, sampled tokens, log probabilities, the weight version and the episode ID of each request."
+  - id: explicit-submit
+    kind: basic
+    front: "Why use an explicit submit tool?"
+    back: "It prevents an accidental end by a plain message and gives the grader typed fields."
+interview:
+  - id: set-the-limits
+    level: senior
+    prompt: You start training on a new agent task. How do you choose the turn, token and time limits, and when do you change them?
+    strong:
+      - Measures successful lengths with loose limits first and uses a high percentile with a margin.
+      - Shows the agent the limits that count, and keeps the time limit far out as a safety net.
+      - Watches the share of each end reason and the pass rate per reason during the run.
+      - Treats a change of a limit as a new version of the task.
+    weak:
+      - Picks round numbers.
+      - Gives reward 0 to every episode that did not finish, for any reason.
+    followUps:
+      - The share at the turn limit grows from 5 to 20 percent during training. What are the possible reasons?
+  - id: harness-ownership
+    level: staff
+    prompt: Product wants the training loop to be the shipped agent program. The research team wants its own simple loop. You decide. How?
+    strong:
+      - Measures the gap between the two loops with one checkpoint on the same tasks before arguing.
+      - Lists what the outside program breaks, such as compaction, helpers, retries and token capture.
+      - Offers a path with the simple loop for early research and the shipped program for the final run.
+      - Names an owner for the recorded endpoint and a test that both loops give the same tokens on a fixed case.
+    weak:
+      - Decides by which team is larger.
+      - Assumes that skills transfer between loops with no test.
+    followUps:
+      - The shipped program changes every week. How do you keep the run stable?
+related:
+  levels: [agent-15]
+  concepts: [parallel-fan-out, tool-timeouts, deadlines]

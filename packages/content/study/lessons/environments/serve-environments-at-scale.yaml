@@ -1,0 +1,280 @@
+id: serve-environments-at-scale
+track: environments
+title: Environments at scale
+minutes: 22
+depth: advanced
+summary: Size the pool of live episodes so that GPUs do not wait, and keep sessions, timeouts and queues under control when parts are slow.
+requires: [sandboxes, rl-training-systems]
+outcomes:
+  - Compute live sessions from the episode rate and the episode length.
+  - Compare the price of idle GPUs with the price of more environment slots.
+  - Set timeouts, leases and retries that do not fight each other.
+  - Choose a queue length from the staleness that the trainer accepts.
+sections:
+  - title: Count live episodes
+    text: |
+      The number of episodes alive at one time is the start rate times the length:
+
+      $$L = \lambda \cdot W$$
+
+      A trainer that wants 512 episodes every 120 s needs $\lambda = 4.27$ episodes per second. With $W = 70$ s this gives 299 live episodes on average. Use this steady-state average as a lower bound. It also applies to bursts but cannot tell you how much capacity you need at the peak.
+
+      A synchronous step does not work like that. All 512 start together, and the update waits for the last one. In the simulation below the length varies: 6 to 14 turns, and tool calls with a long tail. With 512 slots the step waits 107 s for the last episode, although the mean is 70 s. The slots are busy for 65 percent of the time. With 256 slots the step takes 201 s and the slots are 70 percent busy.
+
+      Two numbers describe the pool: how long the trainer waits, and how busy the slots are. You cannot have both good. Which one to give up is a question of price.
+    code:
+      lang: python
+      text: |
+        import heapq, random
+
+        def step_time(episodes, slots, seed=1):
+            """Seconds until the last episode of a synchronous step ends."""
+            rng = random.Random(seed)
+            free = [0.0] * slots
+            ends, work = [], 0.0
+            for _ in range(episodes):
+                turns = rng.randint(6, 14)
+                tool = sum(min(rng.lognormvariate(-0.8, 1.0), 30) for _ in range(turns))
+                start = heapq.heappop(free)
+                work += 6.25 * turns + tool
+                ends.append(start + 6.25 * turns + tool)
+                heapq.heappush(free, ends[-1])
+            ends.sort()
+            busy = work / (slots * ends[-1])
+            return ends[int(0.95 * episodes)], ends[-1], busy
+
+        for slots in (128, 256, 512):
+            most, last, busy = step_time(512, slots)
+            print(f"{slots} slots: 95% done at {most:.0f} s, all at {last:.0f} s, slots busy {busy:.0%}")
+      output: |
+        128 slots: 95% done at 301 s, all at 341 s, slots busy 82%
+        256 slots: 95% done at 177 s, all at 201 s, slots busy 70%
+        512 slots: 95% done at 97 s, all at 107 s, slots busy 65%
+      caption: One step of 512 episodes with a tool tail of up to 30 s per call.
+    lab: rollout-fleet
+  - title: Environments are cheap, waiting is not
+    text: |
+      Put prices on both sides. Take 64 GPUs at USD 3.50 per hour, for example. They cost USD 224 per hour, or 6.2 cents per second. Assume USD 0.08 per slot-hour for 1 virtual CPU and 2 GB. Here all slots are billed until the last episode finishes.
+
+      Compare 256 and 512 slots in the example above:
+
+      - 256 slots for 201 s cost USD 1.14 per step.
+      - 512 slots for 107 s cost USD 1.22 per step.
+      - The step is 94 s shorter, which is worth USD 5.85 of GPU time.
+
+      Twice the slots cost almost the same, because each is used for half the time. So give the pool enough slots for all episodes of a step, unless something else is the limit. The next limit is often the rollout engine: 512 streams at 40 tokens/s are 20,480 tokens/s, and if the GPUs cannot produce this, more slots only make each stream slower.
+
+      The picture changes for heavy worlds. A desktop with 4 CPUs and 8 GB costs four times as much and stays up for 10 minutes. Compute the two sides again before you copy the rule.
+  - title: Sessions, leases, timeouts
+    text: |
+      An episode has state, so its calls must reach the same place. Bind the location and tenant to an authenticated session handle, so that any front server can route the call without a shared table. When a host dies, its sessions are lost. Start these episodes again from the beginning. Moving a live session is seldom worth its complexity for an episode of 70 s.
+
+      Clients die too. Give each session a lease of, for example, 15 minutes that every call renews. A sweeper closes sessions with an expired lease. Without it a crash of the trainer leaves 512 sandboxes behind, and three crashes fill the pool.
+
+      Timeouts must grow from the inside to the outside:
+
+      | Level | Limit | At the limit |
+      |---|---|---|
+      | Tool inside the world | 30 s | Error text for the agent |
+      | Step call of the client | 45 s | Send the same step number again |
+      | Episode | 600 s | Fault, drop or rerun |
+      | Lease | 900 s | Close the session |
+
+      If the client gives up after 20 s while the tool may take 30, the client repeats work that is still running. The load rises when the system is slow, and this makes it slower.
+
+      Count the failures of long chains. With 10 independent calls per episode and a failure rate of 0.1 percent per call, 1 percent of the episodes break. That is 5 per step of 512.
+  - title: Scale on the right signal
+    text: |
+      A sandbox waits for the model most of the time, so CPU use is low even when the pool is full. An autoscaler that watches CPU removes hosts at the worst moment. Scale on live sessions and on the time that an episode waits for a slot.
+
+      New hosts take time: 2 minutes for a machine and 1 more for images. A synchronous trainer asks for everything in one second. No autoscaler follows this. Tell the pool before you need it: the trainer knows the size of the next step while the present one is still in its update, and the pool can start sandboxes on existing hosts during these 30 to 60 s. Request new hosts at least 3 minutes ahead.
+
+      Remove hosts slowly, for example after 15 minutes with a low load, and only when they have no live session. Spot machines are a good fit, since a lost episode costs 70 s. At a loss rate of 5 percent of hosts per hour, an episode of 70 s dies with a chance of about 0.1 percent.
+  - title: Let the pressure reach the trainer
+    text: |
+      When environments run slowly, check how long GPUs wait, how old the data is and where work queues up.
+
+      In a synchronous design you can see the cost of waiting at once because the GPUs sit idle. An asynchronous trainer keeps working by taking finished episodes from a queue. The queue determines the age of the data. With batches of 512, 512 live episodes and 256 in the queue, an episode is about 1.5 updates old when it is used. With an unlimited queue and a slow trainer the age grows without end, and the ratio between old and new policy leaves the range in which the update is valid.
+
+      Bound the queue and stop new starts when it is full. This moves the pressure back to the start of the line, where it costs nothing. Choose the bound from the staleness that you accept: at steady throughput the mean age in updates is about (mean live + mean queued) divided by batch size. A slow episode can exceed this. Record the policy version and check age at use.
+
+      The opposite case is an empty queue with idle GPUs. Then rank the reasons by seconds per step: waiting for a slot, start of the sandbox, generation, tools, grader. Work on the largest one first.
+  - title: The slowest episodes
+    text: |
+      The last 5 percent of the episodes hold the step from 97 to 107 s here. With a tool tail of minutes they can double it. Three methods help, and each has a price.
+
+      Start 5 percent more episodes than you need and take the first 512. The dropped ones are the slow ones, so long episodes appear less often in training, and the policy drifts to short work. If you do this, compare the mean length of the used and the dropped episodes in each step.
+
+      Cut the tail at its source. A limit of 30 s per tool call instead of 300 changes the worst case more than any scheduling. Ask which tool makes the tail.
+
+      With asynchronous training, slow episodes join a later batch, so their data is older. An age cutoff can still exclude long episodes.
+worked:
+  problem: |
+    A trainer uses 1,024 episodes per update. The update takes 40 s and can overlap with generation. Episodes take 150 s on average. The target is one update every 100 s. Environments cost USD 0.10 per hour and the 128 GPUs USD 3.50 each. Find the live episodes, the cost per hour of environments and GPUs, and the slots that you would buy if 20 percent more slots prevent a loss of 6 percent of the GPU time.
+  steps:
+    - "Rate: $1{,}024 / 100 = 10.24$ episodes per second."
+    - "Live episodes: $10.24 \\cdot 150 = 1{,}536$."
+    - "Environments: $1{,}536 \\cdot 0.10 =$ USD 154 per hour. GPUs: $128 \\cdot 3.50 =$ USD 448 per hour."
+    - "20 percent more slots: 308 slots rounded up for USD 31 per hour."
+    - "Saved GPU time: $0.06 \\cdot 448 =$ USD 27 per hour."
+    - "Age of the data: at 1,536 live episodes and an empty queue, an episode sees about $1{,}536 / 1{,}024 = 1.5$ updates before it is used."
+  answer: The pool needs 1,536 slots for USD 154 per hour. Twenty percent more cost USD 31 and save USD 27, so this is close to even. Keep 1,536 until a smaller trial shows a net saving. Check the slowest tool calls first. The rule that slots are free holds when an environment costs far less than its share of the GPUs, and here it costs a third of it.
+exercise:
+  prompt: |
+    A run with 512 episodes per step is synchronous. The step takes 260 s: 15 s waiting for slots, 35 s sandbox start, 120 s until 95 percent of the episodes are done, 60 s until the last one, and 30 s for the update. The GPUs of the rollout engine and the trainer are the same 64 machines. You may change two things this month. Which two, and what step time do you expect?
+  hint: Some parts can happen while another part runs.
+  solution: |
+    The list, by size: generation to 95 percent 120 s, tail 60 s, start 35 s, update 30 s, slots 15 s.
+
+    First change: snapshots per task and an early start. The pool learns the tasks of the next step when the present update begins and restores the sandboxes during its 30 s. This removes most of the 35 s of start and the 15 s of waiting for slots, if the pool has at least 512 free slots. Expected gain: 45 s. The work is about two weeks for a team that has snapshots already.
+
+    Second change: the tail. I look at the calls in the slowest 5 percent of the episodes. If one tool causes most of it, a limit of 30 s for this tool with an error text for the agent takes perhaps 40 of the 60 s. This costs a day. I check the pass rate of the reference solutions under the new limit first.
+
+    Expected step: $260 - 45 - 40 = 175$ s, 33 percent less.
+
+    I would not start the asynchronous design this month. It would hide the tail and the start together, and it needs corrections for older data and new alarms. It becomes the right step when the mean episode grows beyond a few minutes.
+questions:
+  - id: live-episodes
+    kind: number
+    prompt: A trainer uses 768 episodes every 90 s. An episode takes 210 s on average. How many episodes must be alive on average?
+    answer: 1792
+    unit: episodes
+    tolerance: 0.01
+    check: 768 / 90 * 210
+    difficulty: 1
+    why: The rate is 8.53 episodes per second, times 210 s. With only 768 slots the trainer would get a batch every 210 s.
+  - id: break-per-episode
+    kind: number
+    prompt: "An episode makes 25 calls and each fails independently with a chance of 0.2 percent. No retry exists. How many episodes of a step with 512 are lost on average?"
+    answer: 25
+    unit: episodes
+    tolerance: 0.02
+    check: 512 * (1 - 0.998 ^ 25)
+    difficulty: 2
+    why: An episode survives with $0.998^{25} = 0.951$, so 4.9 percent are lost. The loss grows with the number of calls, so long episodes disappear more often.
+  - id: gpu-second
+    kind: number
+    prompt: A rollout and training group has 128 GPUs at USD 3.00 per hour each. A slow tool adds 25 s to each step, and the GPUs idle in this time. What does this cost over 1,000 steps, in USD?
+    answer: 2667
+    unit: USD
+    tolerance: 0.01
+    check: 128 * 3.00 / 3600 * 25 * 1000
+    difficulty: 2
+    why: The group costs 10.7 cents per second, times 25,000 s. This is the budget against which you compare the work on the tool.
+  - id: autoscale-signal
+    kind: choice
+    prompt: The autoscaler of the sandbox pool uses mean CPU and keeps removing hosts, while episodes wait for slots. What do you change?
+    choices:
+      - Scale on live sessions and on the wait for a slot
+      - Lower the CPU target from 60 to 20 percent
+      - Give each sandbox half a CPU, so that the use looks higher
+      - Fix the pool size and turn scaling off
+    answer: 0
+    difficulty: 2
+    why: Sandboxes wait for the model most of the time, so CPU says little about how full the pool is. A lower target works until the mix of worlds changes. A fixed pool works too and pays for idle hosts at night.
+  - id: client-timeout
+    kind: choice
+    prompt: A tool may run for 60 s. The client of the trainer gives up after 30 s and sends the step again. During a slow hour the load on the world doubles. What is the right repair?
+    choices:
+      - "Add hosts, because the load doubled"
+      - "Use a longer client limit and deduplicate retries by step ID"
+      - "Lower the tool limit to 10 s for all tools"
+      - "Remove the retry, and give reward 0 when a step takes more than 30 s"
+    answer: 1
+    difficulty: 2
+    why: The outer limit is shorter than the inner one, so work that still runs starts again. More hosts feed the loop. Reward 0 punishes the policy for a slow hour, and 10 s would break tools that need more.
+  - id: more-slots
+    kind: choice
+    prompt: "A step takes 200 s with 256 slots. Doubling the slots halves the token rate per stream. Network and grader times stay below 2 s. GPU compute stays at capacity. Which limit should you test first?"
+    choices:
+      - The graders, because they run only after the episodes have ended
+      - The lease time of the sessions
+      - The rollout engine, which is already at its token rate
+      - The network between trainer and environments
+    answer: 2
+    difficulty: 3
+    why: "The total token rate stayed flat when the stream count doubled. A network or grading delay of 2 s cannot explain a 200 s step."
+  - id: oversample-bias
+    kind: choice
+    prompt: To avoid the tail, a team starts 600 episodes per step and trains on the first 512 that finish. After 200 steps the agent checks its work less. What happened?
+    choices:
+      - The rollout engine cannot serve 600 streams at once, so it cut the answers short
+      - The 88 dropped episodes count as reward 0
+      - The larger batch lowered the noise and the policy became too sure
+      - Episodes with more checks are slower and get dropped before the update
+    answer: 3
+    difficulty: 3
+    why: The update rarely sees a careful success. The selection by speed is a hidden reward for short work. No zero is given, but a success that never enters the batch cannot teach. Use an asynchronous batch, or cut the tail at the slow tool.
+  - id: queue-bound
+    kind: choice
+    prompt: "At steady throughput a trainer uses 512 episodes per update. On average 1,024 are live. What is the largest mean queue size for a mean age of 3 updates?"
+    choices:
+      - "2,560 episodes"
+      - "256 episodes"
+      - "512 episodes"
+      - "1,536 episodes"
+    answer: 2
+    difficulty: 2
+    why: "The total mean number in the system can be 3 times 512. Subtract 1,024 live episodes to get 512. A queue of 256 fits but leaves unused capacity. Check individual ages separately."
+cards:
+  - id: littles-law
+    kind: cloze
+    front: "Live episodes = {{start rate times mean episode length}}. 512 episodes every 120 s at 70 s each need {{299}}."
+  - id: slots-price
+    kind: basic
+    front: "Why do twice the slots cost almost the same per step?"
+    back: "Each slot is used for about half the time. The GPU time saved is the real gain."
+  - id: timeout-order
+    kind: basic
+    front: "In which order do timeouts grow?"
+    back: "Tool, step call of the client, episode, lease. An outer limit is always longer than the inner one."
+  - id: scale-signal
+    kind: basic
+    front: "Which signals scale a sandbox pool?"
+    back: "Live sessions and the wait for a slot. CPU is low even when the pool is full."
+  - id: age-of-data
+    kind: basic
+    front: "At steady throughput, what is the mean age of data in updates?"
+    back: "About (live + queued episodes) divided by the batch."
+  - id: lease
+    kind: basic
+    front: "What frees the sandboxes of a dead trainer?"
+    back: "A lease that each call renews, and a sweeper that closes expired sessions."
+  - id: first-finishers
+    kind: basic
+    front: "What is wrong with training on the first 512 of 600 episodes?"
+    back: "Slow episodes are dropped, so the policy learns to do less work."
+  - id: wait-ranking
+    kind: basic
+    front: "GPUs idle while environments run. What do you measure first?"
+    back: "Seconds per step for: slot wait, sandbox start, generation, tools, grader. Work on the largest."
+interview:
+  - id: idle-gpus
+    level: staff
+    prompt: Your reinforcement run uses 512 GPUs and they are busy 45 percent of the time. You own the environment side. What do you do in the first week?
+    strong:
+      - Puts a price on each idle percent and splits the step time by cause.
+      - Looks at the tail and the start of sandboxes before a redesign.
+      - Compares the cost of more slots with the GPU time saved.
+      - Names the bias of dropping slow episodes and the age of data in an asynchronous design.
+      - Sets a target and a date, with the trainer team as partner.
+    weak:
+      - Buys more environment hosts first.
+      - Moves to asynchronous training without a word on staleness.
+    followUps:
+      - The tail comes from one tool that belongs to another team. How do you proceed?
+      - What would you accept as the final number, and why not 100 percent?
+  - id: pool-crash
+    level: senior
+    prompt: The trainer crashed at night and restarted three times. In the morning no episode can start. Explain and prevent it.
+    strong:
+      - Suspects sessions of dead clients that hold all slots.
+      - Adds leases, a sweeper and a limit of sessions per run.
+      - Adds an alarm on sessions with no call in the last minutes.
+    weak:
+      - Restarts the pool and stops there.
+    followUps:
+      - Two runs share the pool. How do you stop one from taking it all?
+related:
+  levels: [queue-11, agent-18, fabric-07]
+  concepts: [backpressure, bounded-queue, utilization-and-wait, autoscaling-boot-lag]

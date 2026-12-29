@@ -1,0 +1,260 @@
+id: detector-evaluation
+track: vision
+title: Evaluate a detector
+minutes: 20
+depth: core
+summary: Match boxes to labels, build average precision by hand, and find the regressions that a better mean number hides.
+requires: [boxes-and-suppression, metrics-and-calibration, variance-and-intervals]
+outcomes:
+  - Match predictions to labels and compute average precision from a ranked list.
+  - Explain what mean AP over IoU 0.5 to 0.95 rewards and what it cannot show.
+  - Write a release metric in alarms per camera and day, with an honest interval.
+sections:
+  - title: Match before you count
+    text: |
+      Repeat the match for each intersection over union (IoU) threshold. Use these rules for a test at all object sizes.
+
+      1. For each image and class, sort predictions by decreasing score. Keep input order for equal scores.
+      2. Select the unused regular label with the highest IoU at or above the threshold, for example 0.5. Use fixed label order for ties. Count a hit and mark that label as used.
+      3. If no regular label fits, try an ignored box at the same threshold. Use each ignored box once. For an ignored crowd region, divide intersection by prediction area and allow repeat matches. Exclude these predictions from the score.
+      4. Count other predictions as false positives. Each unused regular label is a false negative. Exclude ignored labels from recall.
+
+      A duplicate on one worker is a false positive unless another free label or an ignore rule applies. Empty images can add false positives. There is no fixed set of negative boxes. Count false alarms per image or per hour.
+
+      For example, take one regular label and one separate ignored crowd region. At a threshold of 0.5, the first box with IoU 0.7 is a hit. A duplicate outside the crowd is a false positive. Exclude a third box if it lies entirely in the ignored crowd region. Precision is 1/2 and recall is 1.
+
+      Review, for example, the 100 highest scoring false positives. A missing worker label turns a correct prediction into an apparent error.
+  - title: From a ranked list to AP
+    text: |
+      Pool the remaining predictions for one class across images. Sort by decreasing score with a fixed image order for ties. Precision is hits divided by predictions so far. Recall is hits divided by regular labels. Skip a class with no regular labels in the test set. With labels and no predictions, AP is zero. At a score cutoff include all ties together. A prefix that splits equal scores cannot be selected by one cutoff.
+
+      Use all-points interpolation for average precision (AP). At each increase in recall, use the best precision at that recall or higher. Multiply by the increase and sum the areas. Take 4 labels and the hits 1, 0, 1, 1. Precision is 1, 0.5, 0.67, 0.75 at recall 0.25, 0.25, 0.5, 0.75. The area is $0.25 \cdot 1 + 0.25 \cdot 0.75 + 0.25 \cdot 0.75 = 0.625$. The label that nobody found adds zero for the last quarter.
+
+      Another rule averages interpolated precision at 101 recall values from 0 to 1 in steps of 0.01. Some tests keep only the top 100 boxes per image and class. Record the interpolation, cap, tie rule and ignore policy. The code and lab use all points. The score slider changes the operating point. AP still uses the full list.
+    code:
+      lang: python
+      text: |
+        def average_precision(hits, truths):
+            """Use ranked hits after matching. Omit ignored predictions."""
+            if not truths:
+                return None
+            points, right = [], 0
+            for rank, hit in enumerate(hits, 1):
+                right += hit
+                points.append((hit, right / rank))
+            area, best = 0.0, 0.0
+            for hit, precision in reversed(points):
+                best = max(best, precision)
+                if hit:
+                    area += best / truths
+            return area
+
+        def recall_at(hits, truths, precision):
+            """Each rank here has a distinct score. Combine ties for a score cutoff."""
+            if not truths:
+                return None
+            right, best = 0, 0.0
+            for rank, hit in enumerate(hits, 1):
+                right += hit
+                if right / rank >= precision:
+                    best = right / truths
+            return best
+
+        old = [1] * 60 + [0, 1, 1, 0, 1, 0, 0, 1, 0, 0]
+        new = [1] * 20 + [0, 0] + [1] * 58 + [0, 0, 1, 1, 0, 1]
+        for name, hits in (("old", old), ("new", new)):
+            print(name, "AP", round(average_precision(hits, 100), 3),
+                  "recall at 0.95:", recall_at(hits, 100, 0.95),
+                  "at 0.98:", recall_at(hits, 100, 0.98))
+      output: |
+        old AP 0.639 recall at 0.95: 0.63 at 0.98: 0.62
+        new AP 0.794 recall at 0.95: 0.8 at 0.98: 0.2
+      caption: AP rises by 15.5 percentage points. At precision of at least 0.98, the best recall falls from 0.62 to 0.20.
+    lab: average-precision
+  - title: The mean over IoU 0.5 to 0.95
+    text: |
+      One IoU threshold hides how exact the boxes are. Compute AP at ten thresholds, 0.50, 0.55 and so on to 0.95. Average the results for each class, then average across classes. The usual names for this metric are mAP and AP. Always write the thresholds next to it.
+
+      Two equal boxes of width $w$ reach an IoU of 0.95 only when they are shifted by at most $w \cdot 0.05/1.95$, or 2.6 percent of the width. For a worker of 80 pixels, that allows a shift of 2 pixels, and for a helmet of 40 pixels, only 1 pixel. Compare two independent sets of labels. If their edges differ by more than this, label variation can lower AP at strict thresholds.
+
+      For example, AP of 0.80 at 0.5 and 0.35 at 0.75 suggests loose boxes or inconsistent labels. Check the errors near the lane boundary. Even a small shift can put a worker on the wrong side.
+  - title: What the number hides
+    text: |
+      - Classes count equally. With five classes, one of them with 12 labels, a jump of that class from 0.10 to 0.50 adds 8 points to the mean. Check the uncertainty of that class.
+      - No threshold is chosen. AP integrates over the full list, and production runs at one point.
+      - With a fixed list, halving scores preserves the order and AP. The number above a fixed alarm threshold can change.
+      - Cameras are mixed. Eleven good docks hide the one with the sun in the lens.
+      - The mean can hide small objects. For example, split by original box area at 1,024 and 9,216 square pixels. Use narrower bins for helmets only 15 pixels wide.
+
+      Review errors by type. Check class, position, duplicates, background and missing labels. Correct one type at a time and recompute AP. For example, compare a gain of 0.3 points from removing duplicates with 14 points from correcting labels. Verify the labels before you select a model.
+  - title: Turn the metric into the decision
+    text: |
+      A camera at 15 frames per second makes 1,296,000 frames per day. One frame with a false box in every 10,000 gives about 130 frames with false boxes per camera per day. These can form one burst or many separate alarms.
+
+      Count events, the unit that the guard sees. An event starts when the rule fires and ends after a quiet time, for example 5 seconds. Report false events per camera and day, and recall per real event. An event of 40 frames counts as found when one alarm comes in time. So a per-frame recall of 0.7 can be enough, unless the misses come together. For example, a hidden worker stays hidden for the full event.
+
+      For example, require at most 2 false alarms per camera per day. Require event recall of at least 0.95 overall and 0.85 at each dock with enough events to test. Define how early an alarm must arrive. Report docks with too few events separately.
+  - title: Put an interval on it
+    text: |
+      For a mean of frame scores, assume independent clips of $m$ frames with equal variance and common within-clip correlation $\rho$. Relative to independent frames, the variance of the mean grows by this factor.
+
+      $$1 + (m - 1)\rho$$
+
+      A test set with 10 clips of 100 frames and $\rho = 0.3$ has a factor of 30.7. For the mean, the 1,000 frames count like about 33 independent frames. This formula does not give an AP interval.
+
+      For AP, resample independent clips with replacement, retain every frame and give each copy its own ID. Compute AP again. For a 95 percent bootstrap interval, take the 2.5 and 97.5 percentiles of, for example, 1,000 repeats. Use the same draws for both models and compute the difference on each draw. For new docks, resample independent docks. With only 12 docks, check how much each dock changes the result.
+
+      Add independent clips from other days, weather and docks. Adjacent frames can repeat the same error.
+worked:
+  problem: |
+    A test set has 5 workers. A detector gives 6 boxes. In score order, at an IoU threshold of 0.5 they are hit, hit, miss, hit, miss, hit. At 0.75 the second box is too loose and becomes a miss, and the others do not change. Use all-points interpolation. Compute AP at both thresholds and say what the gap means.
+  steps:
+    - "At 0.5 the precision after each box is 1, 1, 0.667, 0.75, 0.6, 0.667. The recall is 0.2, 0.4, 0.4, 0.6, 0.6, 0.8."
+    - "Raise each precision to the best one at the same or a later rank. The four recall steps use 1, 1, 0.75 and 0.667."
+    - "AP at 0.5 is $0.2 (1 + 1 + 0.75 + 0.667) = 0.683$."
+    - "At 0.75 the hits are 1, 0, 0, 1, 0, 1. The precision is 1, 0.5, 0.333, 0.5, 0.4, 0.5 and the recall ends at 0.6."
+    - "The three recall steps use 1, 0.5 and 0.5, so AP at 0.75 is $0.2 (1 + 0.5 + 0.5) = 0.4$."
+  answer: AP falls from 0.683 to 0.40, although only one box of six changed. The box had the second-highest score, so its error lowers precision for each later recall step. On 5 labels a single box moves AP by 28 points, so no decision can rest on this set.
+exercise:
+  prompt: |
+    A new detector raises mean AP (0.5 to 0.95) from 0.48 to 0.51 on 2,000 frames from 20 clips. In the pilot at docks 3 and 7, the guards get three times as many false alarms as before. The threshold is the same number as before. List the possible causes in the order in which you test them, with one test for each.
+  hint: What did mean AP never look at?
+  solution: |
+    Check logs on the same clips. Compare exposure time, event grouping and missing frames. Plot precision and recall against score. Set thresholds on separate validation clips at the required event recall.
+
+    Check whether the top of the ranked list got worse while the rest got better. Compare the false positives with the highest scores of both models, and the recall at the precision you need.
+
+    Check whether the pilot docks differ from the test set. Compute the metric per camera. If docks 3 and 7 are not in the 20 clips, label clips from them.
+
+    Check whether the gain came from a rare class or sampling noise. Use a paired bootstrap over the 20 clips and list AP per class.
+
+    Test the frozen thresholds on held-out clips. Report false events per camera per day, event recall and the worst camera.
+questions:
+  - id: ap-by-hand
+    kind: number
+    prompt: "A class has 5 labels. The ranked predictions are hit, miss, hit, hit. Compute AP as the area under the curve, with each precision raised to the best precision at the same or a higher recall."
+    answer: 0.5
+    tolerance: 0.002
+    check: 0.2 * 1 + 0.2 * 0.75 + 0.2 * 0.75
+    difficulty: 2
+    why: Precision is 1, 0.5, 0.667, 0.75. The second and third hits both use 0.75. Two labels are never found and add zero. Without the raise you get 0.483.
+  - id: false-per-day
+    kind: number
+    prompt: A camera runs at 10 frames per second for 24 hours. The detector puts a false worker in 1 of 20,000 frames. What is the expected number of such frames per day?
+    answer: 43.2
+    unit: frames
+    tolerance: 0.005
+    check: 10 * 86400 / 20000
+    difficulty: 2
+    why: There are 864,000 frames per day. Divide by 20,000 for 43.2 frames on average. A burst can produce many false frames and only one alarm.
+  - id: effective-frames
+    kind: number
+    prompt: For a mean of frame scores, take 40 independent clips of 50 frames each. Scores have equal variance and pairwise correlation 0.2 within a clip. What is the equivalent number of independent frames?
+    answer: 185
+    unit: frames
+    tolerance: 0.03
+    check: 40 * 50 / (1 + 49 * 0.2)
+    difficulty: 2
+    why: The factor is 1 + 49 x 0.2 = 10.8, and 2,000 / 10.8 = 185. Treating all 2,000 as independent understates the standard error by a factor of about 3.3.
+  - id: second-box
+    kind: choice
+    prompt: "There is one regular worker label. Two boxes outside the ignored region match it at IoU 0.81 (score 0.7) and 0.62 (score 0.9). A third box lies entirely in an ignored crowd, away from the worker. Match by descending score at 0.5 and ignore crowd matches. Which result is correct?"
+    choices:
+      - "Score 0.7 gets the hit, one false positive, one ignored"
+      - "Score 0.9 gets the hit, two false positives, none ignored"
+      - "Score 0.9 gets the hit, no false positives, two ignored"
+      - "Score 0.9 gets the hit, one false positive, one ignored"
+    answer: 3
+    difficulty: 2
+    why: "The first qualifying box takes the label. The better fit arrives later and counts as a duplicate. The crowd rule excludes only the third box."
+  - id: halved-scores
+    kind: choice
+    prompt: "The highest score is 0.94. Alarms require a score of at least 0.5. A change halves all scores without filtering or rounding the AP input. What changes?"
+    choices:
+      - "AP stays the same and no box triggers an alarm"
+      - "AP falls by half and the same alarms continue"
+      - "AP and the alarms stay the same at this threshold"
+      - "AP rises as fewer boxes pass the alarm threshold"
+    answer: 0
+    difficulty: 2
+    why: "AP depends on rank. The highest score becomes 0.47, below 0.5. A fixed threshold uses the value even when the order stays the same."
+  - id: ap-up-alarms-up
+    kind: choice
+    prompt: "Model B leads by 4 AP points at IoU 0.5. Each box triggers an alarm. Two tested settings give 60 true and 1 false alarm for A, 75 true and 2 false for B. Both models see the same 100 true events. Each true alarm matches a different event. B can also give 35 true and 0 false alarms. No other settings are available. Maximize recall at measured precision of at least 0.98. What do you choose?"
+    choices:
+      - "Use B at 75 hits because it has the highest recall"
+      - "Use B at 35 hits because it avoids all false alarms"
+      - "Use A at 60 hits for the best feasible recall"
+      - "Use B at 75 hits because it has the best overall AP"
+    answer: 2
+    difficulty: 3
+    why: "A gives 60/61 = 0.984 precision and 0.60 recall. At 75 hits B gives 75/77 = 0.974 precision, below the limit. Its 35-hit setting is valid but loses recall. Overall AP does not settle this choice."
+  - id: buy-labels
+    kind: choice
+    prompt: "Estimate mean error across 12 equally busy docks. You have 30 clips from 6 docks. Adjacent frames have almost identical errors. Only 3,000 more labels fit the budget. Which sample covers the target and reduces repetition?"
+    choices:
+      - 100 more frames from each clip that is already in the set
+      - 10 frames per new clip from 300 random clips across all docks
+      - 3,000 frames in a row from the dock with the most errors
+      - 3,000 frames on which the current model is the least sure
+    answer: 1
+    difficulty: 3
+    why: "Spread independent clips over all docks and shifts. More frames from the same clips repeat errors and leave half the docks out. Choosing only uncertain frames also changes the mix."
+  - id: strict-iou
+    kind: choice
+    prompt: "AP is 0.86 at IoU 0.5 and 0.41 at 0.75. The only release target is the worker count inside a 6 x 4 meter zone. Before you fund new labels, which test tells you whether this gap matters?"
+    choices:
+      - Train with a stronger box loss until AP at 0.75 passes 0.7
+      - Label all training frames again with a tighter box guide
+      - Raise the matching threshold of the release test to 0.75
+      - "Measure actual count errors near and far from the boundary"
+    answer: 3
+    difficulty: 3
+    why: "Loose boxes can move a worker across the boundary. They can also affect suppression. Measure the count against labels. A higher match threshold changes AP without testing the count."
+cards:
+  - id: greedy-match
+    kind: basic
+    front: "In what order does the evaluation match boxes to labels?"
+    back: "Highest score first. Match the best free regular label at or above the limit. Check ignored regions before counting an unmatched box as a false positive."
+  - id: ap-definition
+    kind: basic
+    front: "How do you compute all-points AP?"
+    back: "The area under the precision-recall curve of one class, with each precision raised to the best one at the same or a higher recall."
+  - id: map-range
+    kind: cloze
+    front: "The usual headline AP is the mean over {{10}} IoU thresholds from {{0.50 to 0.95}} and over classes."
+  - id: strict-shift
+    kind: cloze
+    front: "An IoU of 0.95 allows a sideways shift of only {{2.6 percent}} of the width, about {{1 pixel}} for a 40 pixel object."
+  - id: scale-blind
+    kind: basic
+    front: "Which change can affect alarms while leaving AP the same?"
+    back: "A new score scale. AP uses only the order. A fixed threshold uses the value."
+  - id: frames-per-day
+    kind: cloze
+    front: "A camera at 15 frames per second makes about {{1.3 million}} frames per day."
+  - id: design-factor
+    kind: cloze
+    front: "For independent clips of $m$ frames with equal variance and common correlation $\\rho$, the variance of the mean grows by {{$1 + (m-1)\\rho$}}."
+  - id: bootstrap-unit
+    kind: basic
+    front: "What do you resample to get an interval for a video metric?"
+    back: "Resample the independent units. Use whole clips for independent recordings or whole docks to assess new sites."
+interview:
+  - id: map-regression
+    level: staff
+    prompt: The research team reports a gain of 3 points of mean AP and wants to ship. Operations says the last upgrade with a gain in AP made the product worse. How do you settle this?
+    strong:
+      - Asks what action follows a detection and writes the metric in that unit, such as false events per camera and day at a fixed recall per event.
+      - Compares both models at the operating point, with thresholds set on separate validation data, per camera and per class.
+      - Explains why AP can rise while the operating point gets worse, with a confident false positive as the example.
+      - Estimates uncertainty for the paired difference using independent clips or docks. Flags sites with too little evidence.
+      - Keeps AP for training decisions and sets a separate release gate with a limit for the worst camera.
+    weak:
+      - Trusts AP because it is the standard number.
+      - Uses the same numeric score threshold as the only comparison despite a change in score scale.
+    followUps:
+      - You have labels for 6 of the 12 docks. What can you claim about the others?
+      - Which part of this test would you run on each night's traffic without labels?
+related:
+  concepts: [model-quality, offline-evaluation]

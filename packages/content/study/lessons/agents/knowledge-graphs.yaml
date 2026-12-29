@@ -1,0 +1,229 @@
+id: knowledge-graphs
+track: agents
+title: Knowledge graphs
+minutes: 18
+depth: core
+summary: Store entities and typed relations with rules, query them over several hops, and know when text search is the better choice.
+requires: [retrieval-augmented-generation]
+outcomes:
+  - Model a small domain as entities, relations and constraints.
+  - Predict how extraction errors grow over several hops.
+  - Decide between a graph, a relational table and text search for a given set of questions.
+sections:
+  - title: Entities, relations, rules
+    text: |
+      A knowledge graph stores facts as triples: subject, relation, object. "Pump P-7, is part of, line 3." "Line 3, is located in, plant Turin." Each entity has one ID, a type and a few properties. Each relation has a type and often a source and a time.
+
+      The rules make it more than a pile of links. A schema says which types a relation may join: `is_part_of` goes from a part to a machine, and never to a person. It says how many: a serial number belongs to exactly one part. Check these rules on each write. An extraction error that breaks a rule is caught for free.
+
+      You do not need a special database. For 10 million triples, start with indexes on subject and relation, and on object and relation. Test latency on real paths and high-degree nodes. A graph engine pays off when queries have many hops of unknown length, or when you match patterns.
+  - title: Questions that text search cannot answer
+    text: |
+      Text search returns passages that look like the question. Three kinds of questions need more.
+
+      Joins over documents: "Which customers use a part from the supplier that failed the audit". The supplier is in one report, the parts in a list, the customers in contracts. No single passage looks like the question.
+
+      Complete lists and counts: "How many machines need this seal". A search returns the 20 nearest passages. If there are 340 machines, the answer is wrong, and nothing shows it.
+
+      Rules and absence: "Which machines have no valid inspection". The answer is in what is not written.
+
+      A graph answers these questions for recorded facts. A missing edge proves absence only if the records are complete for the period and scope. It is weak where text is strong: reasons, tone, how something is done, and all that nobody turned into a triple.
+    code:
+      lang: python
+      text: |
+        triples = {
+            ("Acme", "supplies", "seal-9"), ("seal-9", "part_of", "pump-7"),
+            ("seal-9", "part_of", "pump-8"), ("pump-7", "used_by", "Nord"),
+            ("pump-8", "used_by", "Sud"), ("pump-6", "used_by", "Ost"),
+            ("pump-7", "passed", "check-2026"),
+        }
+
+        def follow(start, *path):
+            nodes = {start}
+            for relation in path:
+                nodes = {o for s, r, o in triples if r == relation and s in nodes}
+            return sorted(nodes)
+
+        print(follow("Acme", "supplies", "part_of", "used_by"))
+        pumps = {s for s, r, o in triples if r == "used_by"}
+        checked = {s for s, r, o in triples if (r, o) == ("passed", "check-2026")}
+        print(sorted(pumps - checked))
+      output: |
+        ['Nord', 'Sud']
+        ['pump-6', 'pump-8']
+  - title: Build it from text
+    text: |
+      Find the entities and link them to IDs before you extract relations. The hard part is deciding whether names such as "Acme", "ACME GmbH" and "Acme Germany" identify one company or three. A false merge can create paths between unrelated suppliers. A missed merge can hide facts under another ID. Match on hard keys first, such as a tax number, then on names plus address, and leave doubtful pairs to a person.
+
+      Extraction with a language model costs tokens for all documents. For 1 million pages of 600 tokens, with a prompt of 900 tokens and 400 output tokens per page, it is 1.5 billion input and 400 million output tokens. At USD 0.30 and 1.20 per million this is USD 450 plus 480. At that price, errors are the main concern.
+
+      Store the source sentence with each triple. Without it you cannot check, correct or delete anything.
+  - title: Errors grow with each hop
+    text: |
+      Say each triple is right with probability 0.92, and each true triple was found with probability 0.85. Assume independent errors and one required path. A returned path of three hops is right with $0.92^3 = 0.78$ and is complete with $0.85^3 = 0.61$. About 22 percent of returned paths contain errors and 39 percent of required paths are missing. These rates use different denominators.
+
+      This decides the design more than any choice of database. To reach 0.95 over three hops, each relation needs a precision of 0.983. So use facts from structured systems first: the parts list, the order system, the contract table. Audit the IDs and update times in these systems too. Extract from text only the relations that exist nowhere else, and check them against the rules.
+
+      Measure on a sample. Take 200 triples per relation type and compare them with their source sentence. With 200 samples and a precision of 0.92 the 95 percent interval is about 0.88 to 0.96. Types below your target stay out of the graph, or they carry a mark that the answer must show.
+  - title: Let a model use the graph
+    text: |
+      To answer a question in natural language, the model can write a query in the graph language or call small tools such as `get_neighbors(id, relation)`. Free queries can do more and fail more: a wrong relation name gives an empty result, which looks like "none exist". Tools are safer for known questions. In both cases give the model the schema, with one example for each relation. For 20 types and 40 relations it is about 1,500 tokens.
+
+      Combine the graph with text. Use search to find the entity that the user means, follow the graph to the related entities, then fetch the passages of those entities for the explanation. The graph gives the complete list, and the text gives the reason.
+
+      Another use builds a graph from all documents, groups it into communities and writes a summary for each. This helps with broad questions such as "what are the main complaints of this year". It costs several model calls per passage and must be updated when documents change. A plain sample of 200 documents, summarized in one long context, is the baseline to beat.
+  - title: Decide if you need one
+    text: |
+      Write down 50 real questions and sort them. If more than about a fifth need joins, counts or absence, structured data pays. Then ask if a few tables are enough. A known question with two joins is plain SQL. A graph earns its place when relations are many, change often, or when paths have no fixed length, such as "all parts that contain this material at any depth".
+
+      The upkeep is the true cost. A graph that nobody owns is out of date in a quarter. Each source needs a sync, each type an owner, and each merge a way back. Plan for example one engineer for each 5 to 10 live sources.
+
+      Start with one relation. If users ask "which machines use this part", load that one relation from the parts system, answer the question right in two weeks, and grow from there. A project that first models the whole company usually ends with a schema and no users.
+worked:
+  problem: |
+    A maintenance assistant gets 1,000 questions per day. 600 ask how to do something, 250 ask for lists or counts, and 150 need two joins. Text search answers 82, 20 and 15 percent of them right. A graph serves lists with one lookup and joins with two. On each lookup the entire required set is present with probability 0.97 and has no extra entries with probability 0.97. Assume independent events and a 0.92 chance of a correct query. Count any error as a failure. What is the gain, and what must be true for it?
+  steps:
+    - "Today: $600 \\cdot 0.82 + 250 \\cdot 0.20 + 150 \\cdot 0.15 = 492 + 50 + 22.5 = 564.5$ right answers per day."
+    - "With the graph a one-hop answer is right with about $0.97 \\cdot 0.97 = 0.94$, under the independence assumption."
+    - "Two hops give $0.97^4 = 0.8853$."
+    - "The model must also write the right query. Multiply by 0.92. The rates are $0.9409 \\cdot 0.92 = 0.8656$ and $0.8853 \\cdot 0.92 = 0.8145$."
+    - "New: $492 + 250 \\cdot 0.8656 + 150 \\cdot 0.8145 \\approx 830.6$."
+  answer: The estimate rises from 56.45 to 83.06 percent, a gain of 26.61 points. Measure complete results. If recall is 0.97 per edge, all 20 independent required edges appear only about 54 percent of the time.
+exercise:
+  prompt: |
+    A hospital wants an assistant that warns when a new drug conflicts with the drugs a patient takes. One proposal is text search over drug leaflets, another is a graph extracted from the leaflets by a model. Which design do you recommend, what goes into the graph, and which number decides if it may go live?
+  hint: Which error is worse here, a false warning or a missing one? Which data already exists in structured form?
+  solution: |
+    Neither one as proposed. The question is a rule over pairs: does a known conflict exist between drug A and any drug of the patient. That is an exact lookup, and a missing warning is the worst error. Text search can return the wrong leaflet with no sign of it. An extracted graph has unknown gaps.
+
+    Use a licensed, maintained database of conflicts as the source of the relation. The graph holds drug, active substance, class and conflict with a severity. The patient's list comes from the hospital system with coded IDs. A path goes from brand to substance to conflict, and the check is plain code. The model only finds the drug that the user means, asks when it is not sure, and explains the warning with the text of the source.
+
+    The number that decides is the share of known severe conflicts that are caught in a test built by pharmacists, for example 1,000 independent pairs with known severe conflicts. One miss in 1,000 already gives a miss rate of 0.1 percent. The upper end of a two-sided exact 95 percent interval is about 0.56 percent. The hospital must set the limit. Track false warnings too, because frequent false warnings can reduce attention to real ones.
+questions:
+  - id: hop-precision
+    kind: number
+    prompt: "Each extracted relation is independently right with probability 0.95. An answer needs a path of four relations that must all be right. How likely is the path right?"
+    answer: 0.815
+    tolerance: 0.01
+    check: 0.95 ^ 4
+    difficulty: 1
+    why: "$0.95^4 = 0.815$. Nearly one path in five is wrong, although each relation looks good."
+  - id: needed-precision
+    kind: number
+    prompt: "Paths of three independent relations of equal precision must be right in 97 percent of the cases. Which precision does each relation need?"
+    answer: 0.99
+    tolerance: 0.002
+    check: 0.97 ^ (1 / 3)
+    difficulty: 2
+    why: The third root of 0.97 is 0.9899. Extraction from free text seldom reaches 99 percent, so take such relations from a source system.
+  - id: count-question
+    kind: choice
+    prompt: "Users ask how many contracts mention a penalty clause. All contracts are indexed. The model counts 18 matches in the top 20 passages. The true number is 412. What is the root cause?"
+    choices:
+      - The embedding model does not know the word penalty as it is used in contracts
+      - The search returns a fixed number of passages, and the model counts those
+      - The model cannot count to 412
+      - The index lacks most contracts
+    answer: 1
+    difficulty: 2
+    why: A top 20 list can never show 412 items. Mark the clause once per contract as a field, then count with a query. A better embedding changes which 20 are returned.
+  - id: false-merge
+    kind: choice
+    prompt: "Two suppliers with the name Delta were merged into one entity. What is the effect, compared with a missed merge?"
+    choices:
+      - Both errors only lose some facts, and the next search brings them back
+      - A false merge affects only the name that is shown
+      - A false merge creates wrong paths, and a missed merge hides true ones
+      - A false merge is repaired by the next extraction
+    answer: 2
+    difficulty: 2
+    why: All parts of one Delta now lead to the customers of the other. Wrong facts look as sure as right ones. Keep the source records, so that a merge can be taken back.
+  - id: sql-enough
+    kind: choice
+    prompt: "The assistant must answer which orders are late and by which carrier. Both facts are in one database with stable tables. What do you use?"
+    choices:
+      - SQL behind a tool with a few parameters
+      - A knowledge graph that is synced from the database
+      - Text search over exported order documents
+      - A graph extracted from the emails of the carriers
+    answer: 0
+    difficulty: 1
+    why: A known question with one join on clean data needs no second store. A synced graph would add delay and one more thing that breaks.
+  - id: empty-is-not-none
+    kind: choice
+    prompt: "A model writes graph queries. For 7 percent of the questions it answers that no such item exists. The required facts are in the graph. Logs show unknown relation names. What do you fix first?"
+    choices:
+      - Use a larger model for all questions
+      - Let the model answer from text when the graph is empty
+      - Raise the coverage of the extraction
+      - Reject unknown relations before execution
+    answer: 3
+    difficulty: 3
+    why: A wrong relation or ID gives an empty set, which reads like a true "none". A check tells the two apart at once. More coverage helps only the cases in which the fact is really absent, and you cannot see those before this check.
+  - id: start-of-project
+    kind: choice
+    prompt: "You lead a graph project for a machine maker with 14 source systems. What is the best first milestone?"
+    choices:
+      - One relation from one system that answers a frequent question, live with users
+      - A schema for all 14 systems, agreed by all departments
+      - An extraction of all PDF files with a language model
+      - A choice of graph database, after a load test of three products with 1 billion triples
+    answer: 0
+    difficulty: 3
+    why: It proves use and shows the real problems with IDs and updates in weeks. A full schema takes months and is wrong in places that only use can show. The database matters little at the first million triples.
+  - id: graph-worth
+    kind: multi
+    prompt: "Which questions favor structured relations over text search? Select all that apply."
+    choices:
+      - All parts below assembly X, at any depth
+      - Why was the design of the valve changed in 2024
+      - Machines with no inspection in the last 12 months
+      - Customers that are reached by a supplier's failure over three relations
+      - How do I replace the filter safely
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: These need a path, an absence and a join. The reason for a change and a procedure are in prose, where text search is strong.
+cards:
+  - id: triple
+    kind: basic
+    front: "What is a triple, and which two extras should each one carry?"
+    back: "Subject, relation, object. Add the source and the time."
+  - id: hop-error
+    kind: cloze
+    front: "With independent errors and a precision of 0.92 per relation, a path of three hops is right {{78}} percent of the time."
+  - id: three-graph-questions
+    kind: basic
+    front: "Which three kinds of questions break text search?"
+    back: "Joins over documents, complete lists or counts, and absence."
+  - id: merge-errors
+    kind: basic
+    front: "False merge or missed merge of entities: which is worse?"
+    back: "Often the false merge. It creates wrong paths that look certain. Keep it reversible."
+  - id: structured-first
+    kind: basic
+    front: "Where should the facts of a graph come from first?"
+    back: "From source systems with IDs. Extract from text only what exists nowhere else."
+  - id: graph-or-table
+    kind: basic
+    front: "When does a graph engine beat a relational table?"
+    back: "Paths of unknown length, pattern matching, and many relation types that change."
+  - id: empty-result
+    kind: basic
+    front: "An agent's graph query returns nothing. What must it check?"
+    back: "If the names and IDs exist in the schema. An empty result can be a wrong query."
+interview:
+  - id: graph-or-not
+    level: staff
+    prompt: A vice president wants a knowledge graph of the whole company for our assistant. How do you respond?
+    strong:
+      - Asks for the questions that the assistant fails today and sorts 50 real ones.
+      - Shows which need relations and which only need better search or one SQL tool.
+      - Proposes one relation with an owner and a live use within weeks.
+      - Explains the growth of errors over hops and the cost of upkeep.
+      - Offers a clear point at which to go on or stop.
+    weak:
+      - Starts with the choice of a graph database.
+      - Promises that a model will build the graph from all documents.
+    followUps:
+      - The first relation is a success. What is the second, and why?
+      - Two systems disagree about the same fact. What does the graph store?

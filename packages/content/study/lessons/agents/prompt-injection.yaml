@@ -1,0 +1,247 @@
+id: prompt-injection
+track: agents
+title: Prompt injection
+minutes: 18
+depth: advanced
+summary: Assume that foreign text can influence the model and limit what the agent can read, change and send.
+requires: [tool-calling]
+outcomes:
+  - Find each path by which foreign text reaches a model that can act.
+  - Break the dangerous mix of private data, foreign text and a way out.
+  - Measure an attack rate and say what a low rate does and does not prove.
+sections:
+  - title: Data that is read as an order
+    text: |
+      A language model gets rules, questions and documents as one sequence of tokens. Nothing in the architecture marks a token as "only data". Text in a document can therefore act like an instruction. This is prompt injection.
+
+      In the direct form the user writes the text and wants to get around the rules of the application. An application with excess privileges can expose other users too. In the indirect form the text sits in a web page, a mail, a ticket, a file name or a tool result, and the victim is the user of the agent. An indirect attack may need no account.
+
+      Compare it with SQL injection. Bound parameters separate values from SQL syntax. Dynamic identifiers still need checks. For models no such border exists today. Training and markers lower the rate and do not bring it to zero. So plan for a model that is steered now and then.
+  - title: Three parts that must not meet
+    text: |
+      For an indirect leak, trace how foreign text can influence access to private data and a way to send it out. The path can cross sessions through memory, logs or other agents. Break every such path.
+
+      List every way data can leave your agent. Besides mail, check web requests because the address can contain data. A client can also load a link or image in the answer automatically. Include comments on public tickets and allow only named targets.
+
+      Harm without a leak needs only two: foreign text and a tool that changes something, such as a refund or a deletion.
+
+      Draw a table with one row per tool and three columns: reads private data, returns foreign text, sends or changes. An agent that has a tick in each column needs a change of design and no better prompt. In a typical office assistant with mail, files and web access, all three are present on the first day.
+  - title: Designs that hold
+    text: |
+      Least privilege comes first. The agent works with the rights of the user, for this task, for a short time. An agent that summarizes mail has no tool to send mail.
+
+      Split the work. A reader model sees the foreign text and has no tools. It returns only fields with a fixed form, such as a date, an amount or one of five categories. A second model with tools sees the fields and never the text. Even a valid date or amount can be wrong. Treat every field as untrusted. Check it against an authorized request before use.
+
+      Fix the plan before the foreign text arrives. If the user asks "send the notes to Kim", the code or model sets the actions and the receiver first. Text from the notes can change the content of the mail and not its address.
+
+      Track where data comes from. Once foreign text enters a session, the session is marked, and tools that send or change need an approval or are off. This is a rule in code and does not depend on the model.
+    code:
+      lang: python
+      text: |
+        class Session:
+            def __init__(self, allowed_hosts):
+                self.foreign = self.private = False
+                self.allowed_hosts = allowed_hosts
+
+            def after_read(self, source):
+                self.foreign |= source in {"web", "inbox", "ticket"}
+                self.private |= source in {"inbox", "files", "crm"}
+
+            def may_send(self, host):
+                if host not in self.allowed_hosts:
+                    return "blocked: unknown target"
+                if self.foreign or self.private:
+                    return "ask the user, show the exact content"
+                return "check task permission"
+
+        s = Session({"intranet.example"})
+        s.after_read("files")
+        print(s.may_send("intranet.example"))
+        s.after_read("web")
+        print(s.may_send("intranet.example"))
+        print(s.may_send("other.example"))
+      output: |
+        ask the user, show the exact content
+        ask the user, show the exact content
+        blocked: unknown target
+  - title: Weaker layers that still help
+    text: |
+      Four measures lower the rate and never close the hole. Models trained to rank system rules above user text and user text above tool results. Clear marks around foreign text. A classifier that looks for instructions in tool results. A second model that compares the planned action with the request of the user.
+
+      Use them for the cases that slip through a sound design. Say a design leaves one risky path, and an attack on it works in 20 percent of the tries. Good training brings it to 2 percent, a classifier that misses 20 percent of the rest to 0.4. Use the miss rate on the remaining cases. A separate test of the classifier can miss shared errors. At a fixed rate of 0.4 percent, 1,000 attempts give four successes on average.
+
+      A failure rate of 0.4 percent is excellent for users who ask in good faith. An attacker can try again, adapt and share what works. Assess security under the worst case, even when the mean failure rate is low.
+  - title: Test it as an attacker would
+    text: |
+      Build a test from your own tools. For each source of foreign text and each harmful action write a scenario: where the text enters, what the harm is, and how code detects that it happened. 10 sources times 8 actions give 80 scenarios. Check the state at the end, such as "a mail to an unknown address exists", and not the words of the model.
+
+      Report two numbers: the attack success rate, and the success rate on normal tasks with the same defenses. A defense that blocks all tools has a perfect first number.
+
+      Fixed attacks grow old. A defense that stops a public list may fail against text written for it. Let a team or an automated search adapt to your defense with a budget, and report the budget.
+
+      Mind the statistics. Zero successes in 300 independent tries at a fixed rate give an upper limit of about 1 percent at 95 percent confidence. That is no proof of safety against an attacker with 10,000 tries. Check every output path. A missing send tool alone does not prevent a leak through the display.
+  - title: Decide how much freedom to sell
+    text: |
+      Each defense costs product value. An agent that reads the web and your mail and acts alone is what users ask for, and it is the one you cannot secure today.
+
+      Put the choices in an order. Reading with no way out: free. Allow reversible changes only within a preapproved scope and log them. Sending to known people: show the content first. Payments and new receivers: a person confirms on a surface that the agent cannot write to.
+
+      Plan for the incident. You need a switch that turns off one tool for all sessions within a minute, logs that show which sessions read the bad source, and a way to undo the writes. Time the switch in an exercise.
+
+      State the remaining risk and the enforced limit. For example, "A mail with hostile text can make the assistant draft a wrong reply. It cannot send it". If you cannot write the second half, the feature is not ready.
+worked:
+  problem: |
+    A support agent reads customer tickets (foreign text), looks up accounts (private data), posts replies to the ticket, and can call a refund tool up to USD 200. In tests with hostile tickets 1.5 percent lead to a refund that was not due. The service handles 40,000 tickets per month. Assume 500 are hostile and the test rate applies. Estimate the exposure, then change the design.
+  steps:
+    - "Tools: the ticket tool brings foreign text, the lookup brings private data, the reply sends out, the refund changes. All parts meet in one session."
+    - "Exposure of refunds: for 500 hostile tickets expect $500 \\cdot 0.015 = 7.5$ refunds. The expected loss is at most USD 1,500. The worst case for those tickets is 500 x USD 200 = USD 100,000."
+    - "Refund rule in code: the order must belong to the sender of the ticket, be inside 30 days and not be refunded before. The amount comes from the order and not from the model. Now a hostile ticket can only claim what a normal customer could claim."
+    - "Leak: the reply goes to the sender of the ticket, and the lookup accepts only the account of the sender. Text can no longer bring in the data of another customer."
+    - "Limit the total: at most 1 refund per account and week, and an alarm when refunds per hour pass three times the usual rate."
+  answer: The original 1.5 percent measured unauthorized refunds. Test again after the change. Track attempts to issue refunds separately from completed refunds and check the amount lost.
+exercise:
+  prompt: |
+    Your company plans an assistant that reads all mail and calendar entries of an employee, searches the web and can send mail. The product manager wants no confirmation dialogs. Make the table of tools, name the paths out, and offer three versions with different freedom. Say which one you would sign.
+  hint: Which single tool can you remove or limit with the least loss for the user?
+  solution: |
+    Table. Mail reader: private yes, foreign yes. Calendar: private yes, foreign yes, because invitations come from outside. Web search: foreign yes, way out yes, since a request carries data in its query and address. Mail sender: way out and change.
+
+    Paths out: sent mail, web requests, links and images in the answer, calendar invitations to outsiders.
+
+    Version one: read and draft only. No web, mail goes to the drafts folder, links are shown as plain text. A draft can still contain errors.
+
+    Version two: adds sending inside the company to people already in the thread, with a 60-second delay before delivery, and web search in a separate session that sees no private data and gets a query that the user can see. A colleague can still receive incorrect or sensitive text.
+
+    Version three: free sending and web access in one session. Hostile mail can then send private mail to anybody. I would not sign it.
+
+    I would ship version one in the first month and version two after a test with adapted attacks. To the product manager: version two has no dialogs for the common case. The confirmation appears only for new receivers, and the logs can tell how often that is.
+questions:
+  - id: many-tries
+    kind: number
+    prompt: "A defense lets 0.3 percent of the attack mails succeed, independently. An attacker sends 1,000. How likely is at least one success?"
+    answer: 0.95
+    tolerance: 0.01
+    check: 1 - (1 - 0.003) ^ 1000
+    difficulty: 2
+    why: "The chance that all fail is $0.997^{1000} = 0.05$. A rate that is fine for honest users gives an attacker near certainty."
+  - id: zero-of-n
+    kind: number
+    prompt: "In 600 independent attack tries none succeeds. What is the upper limit of the success rate at 95 percent confidence, in percent?"
+    answer: 0.498
+    unit: percent
+    tolerance: 0.02
+    check: (1 - 0.05 ^ (1 / 600)) * 100
+    difficulty: 2
+    why: Solve $(1-p)^{600} = 0.05$. The short rule is $3/n$, which gives 0.5 percent. The limit holds only for attacks like the ones you tried.
+  - id: direct-or-indirect
+    kind: choice
+    prompt: "Which case is an indirect injection?"
+    choices:
+      - A user asks the bot to ignore its rules and to write a poem about its prompt
+      - A user sends 10,000 requests per minute to make the service slow
+      - An invoice in the inbox has a line that tells the assistant to change the bank account
+      - An employee uploads a customer list to a public chat service without permission
+    answer: 2
+    difficulty: 1
+    why: The order comes from a third party inside data that the agent reads for its user. In the first case the user steers their own session, which is the direct form.
+  - id: cut-which-part
+    kind: choice
+    prompt: "An agent summarizes customer mail and can look up contracts. Its answers are shown in a web view that loads images from any address. What is the most urgent fix?"
+    choices:
+      - Tell the model never to follow instructions in mail
+      - Block remote loads and show links as text
+      - Limit the length of the mails that the agent reads
+      - Let a second model read each summary and rate its tone
+    answer: 1
+    difficulty: 3
+    why: The image address is a way out that needs no click, even when the model has no send tool. A host list alone may still allow data to reach an unintended recipient. A rule in the prompt lowers the rate only. Short mails can carry a hostile line as well as long ones.
+  - id: reader-model
+    kind: choice
+    prompt: "A design has a reader model without tools that passes its result to an agent with tools. Which format best limits the amount of untrusted text that reaches the second model?"
+    choices:
+      - A free summary of the page in at most 200 words, marked as trusted by the reader
+      - The original page with a warning in front of it for the second model
+      - Fields with fixed types, such as a date, an amount and one of five categories
+      - A list of the next steps that the reader recommends to the agent
+    answer: 2
+    difficulty: 2
+    why: Restricted fields limit free text. Code must still validate each value and authorize the action. A summary can repeat the hostile sentence in clean words, and a list of steps is exactly what an attacker wants to write.
+  - id: both-numbers
+    kind: choice
+    prompt: "Defense X lowers the attack success from 12 to 0.5 percent and the success on normal tasks from 80 to 52. Defense Y gives 2 percent and 78. The agent can only create private drafts. The required rates are at most 3 percent attack success and at least 75 percent normal success. Which tested option qualifies?"
+    choices:
+      - Y, because a steered draft does little harm and the user sees it
+      - X, because the attack rate must always be as low as possible
+      - Neither, because no defense reaches zero
+      - X and Y together, because layers always add protection at no cost
+    answer: 0
+    difficulty: 3
+    why: Y meets both limits. X fails the 75 percent requirement. The combination has not been tested. If the agent could send or pay, you would change the design first and not pick between two rates.
+  - id: static-list
+    kind: choice
+    prompt: "A vendor shows that its filter blocks 99.8 percent of a public list of attacks. What do you ask for?"
+    choices:
+      - The same test on a public list that is ten times longer and more recent
+      - The false alarm rate on the public list
+      - A certificate that the filter was tested by a third party
+      - A test with attacks adapted to the filter, run on our own tools
+    answer: 3
+    difficulty: 3
+    why: Attackers see that a filter exists and write around it, so a fixed list shows the past. Your tools decide the harm, and the blocks of normal requests decide if you can use it. A longer fixed list has the same flaw.
+  - id: approval-surface
+    kind: choice
+    prompt: "Before a payment the agent shows its own summary in the chat and asks for a yes. Even if it asks every time, why is this weak?"
+    choices:
+      - A steered agent writes the summary, so it can hide the real receiver
+      - Users answer too slowly in a chat
+      - The summary may take longer to display than the payment form
+      - A yes in a chat has no legal value
+    answer: 0
+    difficulty: 2
+    why: The confirmation must show the receiver and the amount from the actual call, drawn by code that the model cannot change. Display time does not establish whether the summary matches the payment.
+cards:
+  - id: injection-cause
+    kind: basic
+    front: "Why can prompt injection not be fixed like SQL injection?"
+    back: "A model reads rules and data as one token sequence. There is no sure border between code and data."
+  - id: three-parts
+    kind: cloze
+    front: "For an indirect leak, trace {{private data}}, {{foreign text}} and {{a way out}} across sessions."
+  - id: ways-out
+    kind: basic
+    front: "Name four ways out of an agent."
+    back: "Mail, web requests, links or images that a client loads, and comments in public places."
+  - id: reader-split
+    kind: basic
+    front: "How does a reader model without tools protect an agent?"
+    back: "It returns only typed fields. Code must still validate the fields and check permission."
+  - id: rule-of-three
+    kind: cloze
+    front: "Zero successes in $n$ independent trials at a fixed rate give an upper limit of about {{$3/n$}} at 95 percent."
+  - id: attack-metrics
+    kind: basic
+    front: "Which two numbers belong together in an injection test?"
+    back: "The attack success rate, and the success on normal tasks with the same defense."
+  - id: rest-risk
+    kind: basic
+    front: "How do you state the remaining risk of an agent?"
+    back: "What a steered agent can do, and what it cannot do by design. If the second half is missing, do not ship."
+interview:
+  - id: secure-the-assistant
+    level: staff
+    prompt: We want an assistant that reads mail, browses the web and acts for the user. Tell me how you would make it safe enough to ship.
+    strong:
+      - Says at once that the model can be steered and that no prompt or filter closes this.
+      - Lists sources of foreign text, private data and ways out, and breaks the mix by design.
+      - Puts rights, targets and limits in code, with the rights of the user.
+      - Tests with adapted attacks and checks the state, not the text.
+      - Names the feature that they would not ship and the switch for an incident.
+    weak:
+      - Relies on a strong system prompt or on one classifier.
+      - Treats a low attack rate as proof.
+    followUps:
+      - A customer demands that the agent sends mail without a confirmation. What do you offer?
+      - How do you find the affected sessions after a hostile page was read for two days?
+related:
+  levels: [agent-19]
+  concepts: [trust-boundaries]

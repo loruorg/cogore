@@ -1,0 +1,227 @@
+id: low-rank-and-svd
+track: math
+title: Low rank and SVD
+minutes: 18
+depth: core
+summary: Break a matrix into rotations and scales, keep the best low-rank part, and read conditioning from its singular values.
+requires: [matrices-as-maps]
+outcomes:
+  - Compute the error of the best rank-k approximation from the singular values.
+  - Estimate the top singular value with power iteration and know how fast it converges.
+  - Use the condition number to predict lost precision and slow optimization.
+sections:
+  - title: Change axes, scale and change axes again
+    text: |
+      Any real matrix $A$ of shape $m \times n$ can be written as
+
+      $$A = U \Sigma V^\top = \sum_{i=1}^{r} \sigma_i\, u_i v_i^\top$$
+
+      Use $r = \min(m,n)$. Here $V$ and $U$ have orthonormal columns, and $\Sigma$ is diagonal with $\sigma_1 \ge \sigma_2 \ge \dots \ge 0$. Read it as a map: $V^\top$ turns the input to new axes, $\Sigma$ stretches each axis by $\sigma_i$, and $U$ turns the result into the output space. The number of nonzero $\sigma_i$ is the rank.
+
+      The largest stretch of any unit vector is $\sigma_1$, the spectral norm. The Frobenius norm, the root of the sum of all squared entries, is $\sqrt{\sum \sigma_i^2}$.
+
+      A square matrix can have negative or complex eigenvalues. For a symmetric matrix with eigenvalues $\lambda_i$ the singular values are $|\lambda_i|$. For any $A$, the eigenvalues of $A^\top A$ are $\sigma_i^2$ with extra zeros if $n>m$. The matrix $\begin{pmatrix} 3 & 0 \\ 4 & 5 \end{pmatrix}$ has eigenvalues 3 and 5 and singular values 6.71 and 2.24: the eigenvalues alone need not determine the largest stretch of a matrix that is not symmetric.
+  - title: The best low-rank approximation
+    text: |
+      Keep the first $k$ terms of the sum: $A_k = \sum_{i \le k} \sigma_i u_i v_i^\top$. No matrix of rank $k$ is closer to $A$, in both norms. The errors are given by the values you dropped:
+
+      $$\lVert A - A_k \rVert_F = \sqrt{\sum_{i > k} \sigma_i^2}, \qquad \lVert A - A_k \rVert_2 = \sigma_{k+1}$$
+
+      So the singular values tell you, before you compute anything else, what a rank-$k$ version can keep. The share of the squared Frobenius norm in the first $k$ values is the share of "energy" kept.
+
+      For a $4096 \times 4096$ matrix, store two factors with $k(4096 + 4096)$ numbers. At $k = 256$ that is 2.1 million, or 12.5 percent of 16.8 million. A full matrix can have a flat spectrum while its update uses few directions. Check the spectra separately. Low-rank adapters restrict the update, so they need no such restriction on the base matrix.
+
+      The best approximation minimizes error in the weights. To assess its effect, measure the output error on real inputs. If inputs use some directions more, a cut that weights directions by the input second moment can do better than plain SVD for the same rank.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        u, _ = np.linalg.qr(rng.standard_normal((300, 300)))
+        v, _ = np.linalg.qr(rng.standard_normal((200, 200)))
+        s = 1.0 / np.arange(1, 201) ** 0.5          # a slowly falling spectrum
+        a = (u[:, :200] * s) @ v.T
+        U, S, Vt = np.linalg.svd(a, full_matrices=False)
+        for k in (10, 50, 100):
+            ak = (U[:, :k] * S[:k]) @ Vt[:k]
+            error = np.linalg.norm(a - ak)
+            kept = (S[:k] ** 2).sum() / (S ** 2).sum()
+            print(k, f"error {error:.3f} formula {np.sqrt((S[k:] ** 2).sum()):.3f} kept {kept:.2f}")
+      output: |
+        10 error 1.717 formula 1.717 kept 0.50
+        50 error 1.174 formula 1.174 kept 0.77
+        100 error 0.831 formula 0.831 kept 0.88
+  - title: Power iteration
+    text: |
+      A full SVD of an $n \times n$ matrix costs about $n^3$ operations, and you often need only the top direction. Power iteration repeats
+
+      $$v \leftarrow \frac{A^\top A v}{\lVert A^\top A v \rVert}$$
+
+      Each step multiplies the part along the top direction by $\sigma_1^2$ and the next one by $\sigma_2^2$. Start with a nonzero component in the unique top direction. The ratio of the second component to the first shrinks by the factor $(\sigma_2/\sigma_1)^2$ on each step. With $\sigma_2/\sigma_1 = 0.9$, about 22 steps give a factor of $10^{-2}$. With 0.99 you need 230 steps. Close values make the method slow. The norm estimate can be accurate even when the direction is uncertain.
+
+      The method needs only products with $A$ and $A^\top$, so it works for matrices that you never store, such as a Hessian, through Hessian-vector products. Spectral normalization of a layer runs one step of it on each training step and reuses the vector from the last step, This can work when the weights change slowly. Check the estimate after a large change.
+
+      For the top $k$ directions, use a block version: multiply a random matrix of $k + 10$ columns, orthonormalize, repeat a few times. Randomized SVD of this kind costs about $mnk$ for each pass in place of $mn \min(m,n)$.
+  - title: The condition number
+    text: |
+      For a square matrix with full rank, $\kappa = \sigma_{\max}/\sigma_{\min}$. It measures how unequal the stretches are, and it shows up in two places.
+
+      Precision: solving $Ax = b$ can lose about $\log_{10}\kappa$ decimal digits. In 32-bit floats you have about 7. With $\kappa = 10^6$ as few as 1 can be left. With $\kappa = 10^8$ the answer can be pure noise. Normal equations $A^\top A x = A^\top b$ square the condition number, so a least-squares fit through them can lose about twice as many digits as one through a QR factorization.
+
+      Optimization: for a positive definite quadratic with Hessian $H$ and step size $1/\lambda_{\max}$, plain gradient descent needs about $\kappa(H)$ steps to make progress in the flattest direction. A ratio of 1,000 between the curvatures means 1,000 steps for what would take one step with equal curvatures.
+
+      What to measure first: the top and bottom singular values, or their estimates. A small $\sigma_{\min}$ in a covariance can indicate a nearly dependent combination or poor scaling. Removing them or adding a small multiple of the identity, $A + \lambda I$, raises $\sigma_{\min}$ and costs a small bias. With $\lambda = 10^{-3}\sigma_{\max}$ the condition number is at most about 1,000.
+  - title: Where you meet it
+    text: |
+      PCA is the SVD of the centered data matrix with $n$ observations as rows. The right singular vectors are the directions, and $\sigma_i^2/(n-1)$ is the variance along each.
+
+      Embedding compression keeps the top directions of a corpus. The share of energy kept is a first guide, and recall on labeled queries is the test.
+
+      Model analysis looks at the spectrum of weight matrices or of their updates. A spectrum where few values dominate is called low effective rank. One common measure is $(\sum \sigma_i)^2/\sum \sigma_i^2$, which is $k$ when $k$ values are equal and the rest are zero. Use it to compare matrices of the same shape, not as an absolute number.
+
+      For an update $G=U\Sigma V^\top$, keep only the columns for nonzero singular values. The product $UV^\top$ then sets those singular values to 1 and leaves zero directions at zero. Some optimizers approximate this map with a few matrix polynomial steps. Small singular values can remain small, so the result need not have condition number 1.
+worked:
+  problem: |
+    A $2048 \times 2048$ matrix has singular values $\sigma_i = 10/i$ for $i = 1$ to 2048. Find the share of the squared Frobenius norm kept at rank 64 and at rank 256, the spectral error at rank 64, the storage at rank 64 compared with the full matrix, and the power iteration steps to reduce the ratio of the second component to a nonzero first component by 100 times.
+  steps:
+    - "The squared values are $100/i^2$. The infinite sum is $100 \\cdot \\pi^2/6 = 164.49$. The sum to 2,048 is 164.445 to three decimal places."
+    - "Sum $100/i^2$ from 65 through 2,048. The tail is 1.502, so the kept share is $1 - 1.502/164.445 = 0.991$."
+    - "After 256 the tail is 0.341, so the kept share is 0.998."
+    - "The spectral error at rank 64 is $\\sigma_{65} = 10/65 = 0.154$, against $\\sigma_1 = 10$."
+    - "Storage at rank 64 is $64 \\cdot 4096 = 262{,}144$ numbers, against 4.19 million. That is 6.25 percent."
+    - "Power iteration: $\\sigma_2/\\sigma_1 = 0.5$, so each step multiplies the error by 0.25. Four steps give $0.25^4 = 0.004$, which is better than 0.01."
+  answer: Rank 64 keeps 99.1 percent of the energy with 6.25 percent of the storage. This spectrum falls fast, like $1/i$. A spectrum like $1/\sqrt i$ keeps only about 58 percent at rank 64, so always compute the spectrum before you promise a compression.
+exercise:
+  prompt: |
+    A linear regression on 40 features gives coefficients that change sign when you remove 1 percent of the rows, and the fit is done with the normal equations in 32-bit floats. The singular values of the centered feature matrix go from 3,000 down to 0.02. Explain the instability with numbers and give two fixes with their costs.
+  hint: Compute the condition number of the features and then of the matrix that the normal equations invert.
+  solution: |
+    The condition number of the features is $3000/0.02 = 1.5 \times 10^5$. The normal equations invert $X^\top X$, whose condition number is the square, $2.25 \times 10^{10}$. In 32-bit floats with about 7 digits, rounding can remove all useful digits in the weakest directions. Even with exact arithmetic, a direction with $\sigma = 0.02$ can indicate a nearly dependent combination of features, so tiny changes of the data move the coefficients a lot.
+
+    First fix: solve with a QR factorization or an SVD in 64-bit floats. The condition number stays $1.5 \times 10^5$, and you keep about 10 of 16 digits. The cost is a more compute and memory. The coefficients along the weak direction remain unstable, because the data cannot determine them.
+
+    Second fix: ridge regression, adding $\lambda I$ to $X^\top X$. Form and solve this system in higher precision, or use QR on an augmented system. For example, with $\lambda$ near $1$ to $10$ in these units, directions with $\sigma^2$ much below $\lambda$ are pulled to zero. This reduces sensitivity at the cost of bias. Choose $\lambda$ on held-out data.
+
+    A third option is to drop or merge the features that repeat each other. Find them from the right singular vector of the smallest value: its large entries name them.
+questions:
+  - id: frobenius-error
+    kind: number
+    prompt: A matrix has singular values 10, 6, 3, 2 and 1. What is the Frobenius error of the best rank-2 approximation?
+    answer: 3.742
+    tolerance: 0.01
+    check: sqrt(3^2 + 2^2 + 1^2)
+    difficulty: 1
+    why: The error is the root of the sum of the squared dropped values. The spectral error would be 3, the largest dropped value.
+  - id: energy-kept
+    kind: number
+    prompt: With singular values 10, 6, 3, 2 and 1, what share of the squared Frobenius norm does rank 2 keep?
+    answer: 0.9067
+    tolerance: 0.01
+    check: (100 + 36) / (100 + 36 + 9 + 4 + 1)
+    difficulty: 2
+    why: The squares are 100, 36, 9, 4 and 1, with a sum of 150. The first two hold 136. The share of the values themselves, 16 of 22, is 0.73 and is not what the approximation error measures.
+  - id: eigen-vs-singular
+    kind: choice
+    prompt: "A matrix is $\\begin{pmatrix} 1 & 100 \\\\ 0 & 1 \\end{pmatrix}$. Both eigenvalues are 1. What is true about its largest stretch?"
+    choices:
+      - It is 1, because both eigenvalues are 1
+      - About 100 from the second column
+      - It is 2, because that is the sum of the eigenvalues
+      - It is unknown until you have the eigenvectors
+    answer: 1
+    difficulty: 2
+    why: "The vector $(0, 1)$ maps to $(100, 1)$, so the stretch is at least 100. The largest singular value is 100.01. Eigenvalue magnitudes give the stretch along eigenvectors, and this matrix has only one independent eigenvector."
+  - id: power-steps
+    kind: number
+    prompt: "The top two singular values are 5.0 and 4.5. Power iteration on $A^\\top A$ shrinks the ratio of the second component to the first by $(\\sigma_2/\\sigma_1)^2$ for each step. How many whole steps reduce this ratio by at least 1,000 times?"
+    answer: 33
+    unit: steps
+    tolerance: 0
+    check: ceil(ln(1000) / (2 * ln(5 / 4.5)))
+    difficulty: 2
+    why: "Each step multiplies the error by $0.81$. Solve $0.81^t = 0.001$ and round 32.78 up to 33. Using $\\sigma_2/\\sigma_1 = 0.9$ without the square gives 66 steps, which is the rate for iteration with $A$ alone on a symmetric matrix."
+  - id: lost-digits
+    kind: number
+    prompt: You solve a system through the normal equations. The data matrix has a condition number of 30,000. About how many decimal digits can the solve lose?
+    answer: 8.95
+    unit: digits
+    tolerance: 0.02
+    check: log10(30000^2)
+    difficulty: 2
+    why: "The normal equations square the condition number to $9 \\times 10^8$. That is more than the 7 digits of a 32-bit float, so the result can be noise. With QR you lose about 4.5 digits."
+  - id: low-rank-model
+    kind: choice
+    prompt: To halve the parameters, a team replaces every $4096 \times 4096$ matrix of a trained model with its best rank-1024 approximation. The quality drop is large. The kept energy is 80 percent on average. What is the best next step?
+    choices:
+      - Use rank 512, because a lower rank regularizes
+      - Compute the approximation in 64-bit floats, because rounding caused the drop
+      - Weight the cut by input statistics, then fine-tune
+      - Replace the SVD with a random projection to the same rank
+    answer: 2
+    difficulty: 3
+    why: "Losing 20 percent of the energy on average is a large change. A cut that weights directions by how inputs use them can keep more of the output, and a short fine-tune lets the layers adapt. Extra precision cannot restore omitted directions. A random projection cannot improve the best Frobenius error."
+  - id: ridge-effect
+    kind: choice
+    prompt: "In a ridge fit a covariance matrix has eigenvalues from 50 down to $10^{-6}$. You add $\\lambda I$ with $\\lambda = 0.05$ before inverting it. What happens?"
+    choices:
+      - All directions shrink by the same factor
+      - Weak directions shrink most. The ratio is near 1,000
+      - The inverse becomes exact and has no bias
+      - Only the largest direction changes in a visible way
+    answer: 1
+    difficulty: 2
+    why: "The eigenvalues become $50.05$ down to about $0.05$, so the ratio is about 1,000. In a ridge fit a direction with eigenvalue $\\mu$ keeps the share $\\mu/(\\mu + \\lambda)$. Large directions keep almost everything, and tiny ones almost nothing. That is the bias you pay."
+  - id: adapter-rank
+    kind: choice
+    prompt: The difference between a fine-tuned and a base matrix has singular values that fall to 2 percent of the largest by index 16. The full matrix has a flat spectrum. You need a spectral error below 3 percent of the spectral norm of the update. What does this mean for adapters?
+    choices:
+      - Rank 16 bounds the spectral error by 2 percent of the update norm
+      - The base matrix must be replaced by a rank-16 version before tuning
+      - Adapters must have the full rank, because the base spectrum is flat
+      - The change is noise, because a real change would use all directions
+    answer: 0
+    difficulty: 3
+    why: "The spectral error is the 17th singular value, at most 2 percent of the largest. This meets the target even with a flat base spectrum. Many small singular values could still hold substantial total energy. Measure task quality separately."
+cards:
+  - id: svd-form
+    kind: basic
+    front: "Write the SVD and say what each part does."
+    back: "$A = U\\Sigma V^\\top$: rotate with $V^\\top$, stretch with $\\Sigma$, rotate with $U$."
+  - id: eckart-young
+    kind: cloze
+    front: "The best rank-$k$ approximation has Frobenius error {{the root of the sum of the squared dropped values}} and spectral error {{the largest dropped value}}."
+  - id: norms-from-svd
+    kind: basic
+    front: "Give the spectral and the Frobenius norm from the singular values."
+    back: "Spectral: $\\sigma_1$. Frobenius: $\\sqrt{\\sum \\sigma_i^2}$."
+  - id: power-rate
+    kind: cloze
+    front: "Power iteration on $A^\\top A$ shrinks the second-to-first component ratio by {{$(\\sigma_2/\\sigma_1)^2$}} on each step."
+  - id: condition-digits
+    kind: basic
+    front: "How many digits can a solve with condition number $\\kappa$ lose?"
+    back: "About $\\log_{10}\\kappa$. The normal equations square $\\kappa$."
+  - id: ridge-shrink
+    kind: basic
+    front: "What does ridge do to a direction with eigenvalue $\\mu$?"
+    back: "It keeps the share $\\mu/(\\mu + \\lambda)$ of it."
+  - id: low-rank-storage
+    kind: cloze
+    front: "A rank-$k$ factor of an $m \\times n$ matrix stores {{$k(m + n)$}} numbers."
+interview:
+  - id: compress-a-layer
+    level: senior
+    prompt: You must shrink a large linear layer by 4 times for inference on a device. Would you use a low-rank factorization? How do you decide and what else do you compare it with?
+    strong:
+      - Computes the spectrum first and states the kept energy at the target rank.
+      - Says that the error that matters is in the outputs on real inputs, and uses input statistics or calibration data.
+      - Compares with quantization to 4 bits and with pruning at the same memory and speed, because those often keep more quality.
+      - Checks the speed on the device, because two thin products can be slower than one full product.
+    weak:
+      - Picks a rank from the parameter budget without looking at the spectrum.
+      - Judges by the error of the weights only.
+    followUps:
+      - The spectrum is flat. What now?
+      - How would you combine a low-rank part with quantization?

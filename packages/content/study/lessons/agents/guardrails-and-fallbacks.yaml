@@ -1,0 +1,231 @@
+id: guardrails-and-fallbacks
+track: agents
+title: Guardrails and fallbacks
+minutes: 18
+depth: core
+summary: Place checks before, during and after a model call, set their thresholds from costs, and keep serving when a part fails.
+requires: [tool-calling, metrics-and-calibration]
+outcomes:
+  - Compute how many alarms are real from the base rate and the error rates of a check.
+  - Choose the place and the action for a check, from block to log.
+  - Design a fallback that was tested before the outage.
+sections:
+  - title: Checks have a place and an action
+    text: |
+      A guardrail checks input, actions or output outside the main model. It can reject a request you will not serve, block a tool call or stop text before it reaches a user or system.
+
+      Each check needs an action: block, repair, ask a person, or only log. Measure both blocked requests and errors that pass.
+
+      Start with the checks that are plain code. A valid schema, an amount within limits, a customer ID that belongs to the session, a link that points to your own domain. They cost microseconds, give the same answer each time and can be tested. Use a classifier or a second model only where meaning matters, such as medical advice or an insult. A small classifier takes 10 to 50 ms, a model as judge 300 to 1,000 ms.
+
+      Order them by price: code first, classifier next, model last and only for the cases that the classifier finds unclear.
+  - title: The base rate decides
+    text: |
+      A check catches 95 percent of bad requests and raises a false alarm on 2 percent of good ones. Suppose 1 of 1,000 requests is bad. In 1 million requests there are 1,000 bad ones, and 950 are caught. Of the 999,000 good ones 19,980 are blocked. Only 4.5 percent of the alarms are real.
+
+      Blocking every alert would reject 21 good requests for each bad one. Send the alerts to a second, slower check that only has to read 2 percent of the traffic. If it flags 5 percent of the good cases and catches 90 percent of the bad cases among those alarms, 855 bad ones remain caught, 999 good ones are blocked, and the precision is 46 percent.
+
+      Measure the combined false alarm rate. Six independent output checks with a false alarm rate of 1 percent each block 5.9 percent of all good answers together. Each team adds one, and nobody sees the sum. Give one person the total rate as a number to own.
+    code:
+      lang: python
+      text: |
+        def stage(bad, good, caught, false_alarm):
+            return bad * caught, good * false_alarm
+
+        bad, good = 1_000, 999_000
+        first = stage(bad, good, 0.95, 0.02)
+        second = stage(*first, 0.90, 0.05)
+        for name, (hit, wrong) in (("first", first), ("both", second)):
+            print(name, round(hit), round(wrong), f"{hit / (hit + wrong):.1%}")
+        print(f"six checks at 1%: {1 - 0.99 ** 6:.1%}")
+      output: |
+        first 950 19980 4.5%
+        both 855 999 46.1%
+        six checks at 1%: 5.9%
+  - title: Set the threshold from costs
+    text: |
+      A classifier gives a score, and you choose the line. Block when the expected harm of letting it pass is larger than the harm of a wrong block:
+
+      $$p \cdot C_{miss} > (1 - p) \cdot C_{block} \quad\Rightarrow\quad p > \frac{C_{block}}{C_{block} + C_{miss}}$$
+
+      If a wrong block costs USD 1 in lost good will and a miss USD 50, the line is at $1/51 = 0.02$. For a miss of USD 3 it is 0.25. The formula needs calibrated scores. A raw score of 0.9 from a network is not a probability of 0.9, so calibrate it on data with your own base rate.
+
+      Some harms have no price that you may set, for example content that is illegal. There the law or a policy sets the line, and you report the cost of wrong blocks and do not trade it.
+
+      Watch the threshold after each change of the classifier. A new version with the same line can double the block rate overnight.
+  - title: Streaming and time
+    text: |
+      A check on the full output fights with streaming. If you wait for the last token, a user who saw the first word after 0.5 s now waits 8 s.
+
+      Check in windows. Hold back the last 50 tokens, check each new piece with its context, and release it when it passes. At 80 tokens per second this adds at least 0.625 s before the first release, plus check time. Stop on a failed check. You cannot undo a disclosure. If a rule needs the whole answer or a partial release could cause serious harm, check the full text before display.
+
+      When the model may receive the input, you can run input checks during generation. Hold all output until the check passes. If the check fails, cancel the call. You lose some prefill, and good users lose no time. Do not do this when the model can act: a tool call must wait for its check.
+  - title: Fallbacks
+    text: |
+      Parts fail. A provider with 99.5 percent availability is down 3.6 hours per month. Two independent ones at 99.5 are down together for 0.0025 percent, about one minute per month. Real ones are less independent, because they share clouds, and a wave of users moves from one to the other in the same minute.
+
+      A fallback model is another product. It reads your prompt in another way, calls tools in another form and has other limits. Run your evaluation on it each week, send it 1 percent of live traffic all the time, and keep its rate limit high enough for your peak. An untested fallback may fail under load.
+
+      Decide what each part does when it is down. A check on payments fails closed: no check, no payment. A tone check fails open. The answer may also get smaller: search results with no summary, a form in place of the chat, or "we will write to you within an hour".
+
+      Use a circuit breaker. After, for example, 50 percent failures in 20 s, stop calling for 30 s, then test with a few calls. If every request first waits 30 s for a dead provider, the fallback does not help.
+  - title: People and records
+    text: |
+      A person is the most expensive check. Plan for the capacity. If 2 percent of 50,000 actions per day need approval at 45 s each, it is 12.5 hours of work per day. The queue also needs a time limit and a default when nobody answers. For a refund the default is wait, for a cancelled meeting it may be yes.
+
+      Measure the people as you measure a classifier. Put known bad cases into the queue. If they approve 30 percent of them, the approval is a ritual.
+
+      Keep an audit record for each decision: input, model and prompt version, checks with scores, action, person, time. Write it where the agent cannot change it. It answers the two questions after an incident: how many others were hit, and since when.
+
+      To assess the cost of each check, list what it caught in 90 days and what it blocked by mistake. For an optional style check with 0 catches and 4,000 wrong blocks, consider log mode. A check that guards a rare disaster stays, with a test that proves each week that it still works.
+worked:
+  problem: |
+    A bank bot sends 200,000 answers per day. About 1 in 500 contains a wrong estimate of service fees. Classifier: catches 92 percent, false alarm rate 1.5 percent. Option one blocks all alarms. Option two sends alarms to a model that catches 95 percent of the bad ones and passes 90 percent of the good ones, at USD 0.004 per check. A wrong block costs USD 0.40, a miss USD 60. Compare the daily costs.
+  steps:
+    - "Bad answers: 400 per day. Good ones: 199,600."
+    - "Classifier: catches 368, misses 32. False alarms: $199600 \\cdot 0.015 = 2994$."
+    - "Option one: $2994 \\cdot 0.40 = 1198$ plus $32 \\cdot 60 = 1920$. Together USD 3,118 per day."
+    - "Option two reads $368 + 2994 = 3362$ alarms for USD 13. It catches $368 \\cdot 0.95 = 349.6$, so misses are 50.4, and blocks 299.4 good ones on average."
+    - "Its cost is $13 + 299 \\cdot 0.40 + 50.4 \\cdot 60 = 13 + 120 + 3024 = 3157$."
+  answer: Option one costs about USD 40 less per day with these assumptions. Check the uncertainty in the error rates before deciding. Test a lower first threshold with the second model. Misses cost more than false blocks in both options.
+exercise:
+  prompt: |
+    Your assistant depends on one model provider, a search service, a payment service and a safety classifier. For each one write what the assistant does when it is down for 20 minutes, how it notices, and how you test it. Then pick the one to build first.
+  hint: For each part ask what the user can still do without it, and what must never happen without it.
+  solution: |
+    Model provider: after 5 failures in 10 s the breaker opens, and traffic goes to a second model with its own tested prompt. If both fail, show a form and a phone number. Notice it by error rate and time to first token. Test with 1 percent of live traffic each day and a planned switch each month.
+
+    Search: watch error rates and timeouts. Answer only what needs no document, say that sources are not available, and offer a callback. Never let the model answer from memory as if it had searched. Test by blocking the service in a staging copy and running the 100 refusal questions.
+
+    Payment: stop payments, keep the request in a durable queue with its key, and tell the user the state. On a timeout, check the transaction status before retrying with the same key. Test a lost reply after a successful payment and verify that only one payment exists.
+
+    Safety classifier: alert on timeouts. Simulate an outage and verify which actions stop. Text answers on harmless subjects go on with the code checks and a log for a later review. Payments and advice stop.
+
+    Build the model fallback first if the provider is the least available part and all else depends on it. If the audit shows that a dead classifier lets payments pass today, fix this first, because its harm is larger even if it is rarer.
+questions:
+  - id: alarm-precision
+    kind: number
+    prompt: "1 of 200 requests is bad. A check catches 90 percent of the bad ones and flags 3 percent of the good ones. What share of the flagged requests is bad?"
+    answer: 0.131
+    tolerance: 0.02
+    check: 0.005 * 0.9 / (0.005 * 0.9 + 0.995 * 0.03)
+    difficulty: 2
+    why: Per 1,000 requests there are 4.5 true alarms and 29.85 false ones. The catch rate of 90 percent says nothing about how many alarms are real.
+  - id: sum-of-checks
+    kind: number
+    prompt: "A reply goes through 8 independent checks, each with a false alarm rate of 0.8 percent. What share of the good replies is blocked by at least one?"
+    answer: 0.0622
+    tolerance: 0.02
+    check: 1 - 0.992 ^ 8
+    difficulty: 1
+    why: "All 8 must pass, $0.992^8 = 0.938$. One good reply in 16 is lost, although each check looks harmless."
+  - id: cost-threshold
+    kind: number
+    prompt: "A wrong block costs USD 2 and a missed bad case USD 38. Above which calibrated probability of being bad should you block?"
+    answer: 0.05
+    tolerance: 0.01
+    check: 2 / (2 + 38)
+    difficulty: 2
+    why: Block when $38p > 2(1 - p)$, so $p > 2/40$. A line at 0.5 would treat both errors as equal.
+  - id: fallback-unused
+    kind: choice
+    prompt: "A team configured a second model provider a year ago and never used it. Which risk should the team test before it relies on the backup?"
+    choices:
+      - It works, because both providers offer the same kind of interface
+      - It works, but the answers are slower for the first minutes
+      - It fails, because two providers are always down at the same time
+      - Tool calls, limits or quality may differ
+    answer: 3
+    difficulty: 1
+    why: Prompts, tool formats, model versions and rate limits have changed in a year. A small constant share of live traffic keeps the path alive and shows its quality.
+  - id: stream-check
+    kind: choice
+    prompt: "A local style rule needs at most 40 tokens of context. A full output check raises the time to the first visible word from 0.6 to 9 s. What is the best design?"
+    choices:
+      - Remove the check, because users leave after 5 s
+      - Check a sliding window and hold back only the last tokens
+      - Show the text at once and check it in a nightly job
+      - Use a faster model and keep the check on the full text at the end
+    answer: 1
+    difficulty: 2
+    why: A buffer covering the rule can check each span before release. Test boundary cases. A rule that needs the full answer would require a different design. A nightly check only counts the harm. A faster model still makes the user wait for the last token.
+  - id: check-is-down
+    kind: choice
+    prompt: "The service that checks refund limits does not answer. What should the refund tool do?"
+    choices:
+      - Refuse the refund, store the request, and tell the user that it is delayed
+      - Pay the refund and check the limit later in a batch job
+      - Let the model decide if the amount seems right for this customer
+      - Try again without a limit on the number of tries until the check answers
+    answer: 0
+    difficulty: 1
+    why: A check on money fails closed, and a stored request can go on later. To pay first gives an attacker a reason to cause the outage. Endless tries hold the session and add load to the sick service.
+  - id: ritual-approval
+    kind: choice
+    prompt: "Reviewers approve 99.5 percent of the agent's actions, in 4 s on average. You insert 100 known bad actions and 41 are approved. What do you change?"
+    choices:
+      - Tell the reviewers to be more careful and measure again in a quarter
+      - Add a second reviewer for each action, so that two people must agree on every one
+      - Send only the risky few percent to people, with the reason and the evidence shown
+      - Remove the review, because a check with 41 percent misses has no value
+    answer: 2
+    difficulty: 3
+    why: Attention fails when nearly every case is fine. Fewer and richer cases raise it, and rules in code handle the rest. A second reviewer sees the same flood and trusts the first one. With no review the 59 caught cases pass as well.
+  - id: which-check-goes
+    kind: choice
+    prompt: "In 90 days check A caught 3 cases of leaked account data and wrongly blocked 900 answers. Check B caught no case and wrongly blocked 6,000 answers about politics. Leak prevention is mandatory. B is an optional tone rule. Traffic is 5 million answers. What do you do?"
+    choices:
+      - Remove both, because the catches are too few to justify any block
+      - Keep both, because a check that catches nothing may catch something next quarter
+      - Remove A and keep B, because B protects the reputation of the company
+      - Keep A in block mode, move B to log mode, and test both with known cases
+    answer: 3
+    difficulty: 3
+    why: Three leaks are severe, and 900 wrong blocks are 0.02 percent. B has a cost and no proof of use, and log mode keeps the data to change this view. The known cases show if B is blind or if the harm is only rare.
+cards:
+  - id: guard-places
+    kind: basic
+    front: "At which three places can a guardrail stand?"
+    back: "On the input, on an action before a tool runs, and on the output."
+  - id: base-rate-effect
+    kind: basic
+    front: "Why are most alarms of a good check false?"
+    back: "Bad cases are rare. At 1 in 1,000, a 2 percent false alarm rate swamps a 95 percent catch rate."
+  - id: block-line
+    kind: cloze
+    front: "Block when $p$ is above {{cost of a wrong block}} divided by {{the sum of both costs}}."
+  - id: checks-multiply
+    kind: basic
+    front: "Six independent checks with 1 percent false alarms each. How many good answers are lost?"
+    back: "5.9 percent. One person must own the total."
+  - id: fail-closed-rule
+    kind: basic
+    front: "Which checks fail closed and which fail open?"
+    back: "Closed: money, deletion, rights. Open with a log: tone and style."
+  - id: living-fallback
+    kind: basic
+    front: "How do you keep a fallback model ready?"
+    back: "About 1 percent of live traffic, a weekly evaluation, and a rate limit for the full peak."
+  - id: test-the-humans
+    kind: basic
+    front: "How do you test human approval?"
+    back: "Put known bad cases into the queue and measure how many are approved."
+interview:
+  - id: blocked-too-much
+    level: staff
+    prompt: Support says that our assistant refuses too much. Legal says that it lets too much through. Both are right. What do you do?
+    strong:
+      - Measures both rates on labeled traffic, by check and by subject.
+      - Measures how many good requests any check blocks. Avoids counting one request twice and assigns an owner.
+      - Gets costs or fixed limits for each kind of harm from legal and from the business.
+      - Moves unclear cases to a second stage and sets thresholds on calibrated scores.
+      - Reports both numbers together every week.
+    weak:
+      - Moves one global threshold a little.
+      - Adds a check for each complaint.
+    followUps:
+      - Legal will not name a cost. How do you set the line?
+      - A new classifier has a better AUC and a higher block rate. Do you ship it?
+related:
+  levels: [agent-08, agent-20]
+  concepts: [graceful-degradation, circuit-breaker]

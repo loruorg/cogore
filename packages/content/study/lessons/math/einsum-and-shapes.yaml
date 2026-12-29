@@ -1,0 +1,249 @@
+id: einsum-and-shapes
+track: math
+title: Einsum and shapes
+minutes: 18
+depth: foundation
+summary: Name each tensor axis, read an einsum and estimate its cost, then use strides to locate values in memory.
+requires: [matrices-as-maps]
+outcomes:
+  - Write attention and other batched products as einsum, and evaluate a small one by hand.
+  - Count the FLOPs and the largest intermediate tensor of each contraction order.
+  - Predict whether an axis change is free, needs a copy or silently mixes data.
+sections:
+  - title: Give every axis a name
+    text: |
+      A tensor in a language model has axes with a meaning: batch $b$, heads $h$, position $t$ or $s$, width $d$. An einsum string lists the axes of each input and of the output. Two rules define the result:
+
+      1. A letter that is in the inputs but not in the output is summed.
+      2. A letter that is in the output is kept, and each of its values is computed separately.
+
+      | String | Meaning |
+      |---|---|
+      | `i,i->` | dot product |
+      | `ij,j->i` | matrix times vector |
+      | `ik,kj->ij` | matrix product |
+      | `bik,bkj->bij` | one product for each batch entry |
+      | `ij->ji` | transpose |
+      | `i,j->ij` | outer product |
+
+      By hand: `ik,kj->ij` with $A = \begin{pmatrix}1&2\end{pmatrix}$ and $B = \begin{pmatrix}3\\4\end{pmatrix}$ sums over $k$: $1 \cdot 3 + 2 \cdot 4 = 11$. The string `ik,kj->` with no output letters sums over everything.
+
+      To read `transpose(1, 2)` you must remember the axis order. The string `bhqd,bhkd->bhqk` names each axis and catches incompatible sizes on a shared letter. A size of 1 can still broadcast.
+  - title: The price is the product of all letters
+    text: |
+      For two inputs, the cost is easy to read. Multiply the sizes of all distinct letters. Each combination needs one multiplication and, if something is summed, one addition:
+
+      $$\text{FLOPs} \approx 2 \prod_{\text{letters}} \text{size}$$
+
+      Attention scores are `bhqd,bhkd->bhqk`. With $b = 1$, $h = 32$, $q = k = 8192$ and $d = 128$ the cost is $2 \cdot 32 \cdot 8192^2 \cdot 128 = 5.5 \times 10^{11}$ FLOPs. The output has $32 \cdot 8192^2 = 2.1 \times 10^9$ entries, which is 4.3 GB in a 16-bit format, for one layer and one sequence.
+
+      Use all the letters in the string to count FLOPs and the output letters to calculate memory use. Here memory limits the computation, so attention kernels compute and use one small tile of scores at a time without storing the full table.
+  - title: The order of contractions decides the cost
+    text: |
+      With three or more inputs, you can contract two at a time. In exact arithmetic the result is the same for every order, but the cost is not. For a chain with shapes $10 \times 1000$, $1000 \times 10$ and $10 \times 1000$:
+
+      - Left pair first: $2 \cdot 10 \cdot 1000 \cdot 10$ and then $2 \cdot 10 \cdot 10 \cdot 1000$. Total 400,000 FLOPs, and the intermediate has 100 entries.
+      - Right pair first: $2 \cdot 1000 \cdot 10 \cdot 1000$ and then $2 \cdot 10 \cdot 1000 \cdot 1000$. Total 40 million FLOPs, and the intermediate has 1 million entries.
+
+      Try to remove a large axis early. Compare the total FLOPs and the sizes of all intermediate results. A large shared axis alone does not determine the best order.
+
+      The same idea gives linear attention. $(QK^\top)V$ costs in proportion to $T^2 d$, and $Q(K^\top V)$ in proportion to $T d^2$. For $T = 100{,}000$ and $d = 128$ the second is 781 times cheaper. But softmax sits between the two products, and it blocks the change of order. You can only regroup if you replace softmax by a function that factors, and that changes what the model can do. The saving in FLOPs is certain. The loss in quality must be measured.
+
+      `numpy.einsum` does not optimize the order by default for three or more inputs. It loops over all letters at once. Pass `optimize=True`, or write the pairs yourself. PyTorch uses an order optimizer if the package for it is installed, and otherwise goes left to right.
+  - title: Strides place the tensor in memory
+    text: |
+      Memory is one line of bytes. A stride tells how many bytes to jump for one step along an axis. A row-major array of 32-bit floats with shape $(2, 3, 4)$ has strides $(48, 16, 4)$ bytes: the last axis is contiguous.
+
+      For a NumPy array, transpose permutes shapes and strides without copying elements. The cost comes later, when a kernel reads an array against its layout. Suppose a CPU cache line has 64 bytes, so 16 of these floats. If you walk along an axis with a large stride, each line that you load gives 1 useful value out of 16. For large arrays that makes a simple loop several times slower.
+
+      You can copy the data once to a better layout or read it repeatedly in its current layout. Even one pass can pay for a copy if the stride is large. Compare the copy time with the total read time saved.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        x = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        t = x.transpose(0, 2, 1)
+        print(x.strides, t.strides, np.shares_memory(x, t))
+
+        q = np.arange(12).reshape(3, 4)       # 3 tokens, width 4
+        good = q.reshape(3, 2, 2).transpose(1, 0, 2)
+        bad = q.reshape(2, 3, 2)              # same shape, wrong data
+        print(good[0].tolist())
+        print(bad[0].tolist())
+      output: |
+        (48, 16, 4) (48, 4, 16) True
+        [[0, 1], [4, 5], [8, 9]]
+        [[0, 1], [2, 3], [4, 5]]
+  - title: Reshape and transpose are different
+    text: |
+      A transpose moves axes and keeps each value with its indices. A reshape uses the requested index order and cuts it into new axes. Both can give the shape you want, and only one gives the data you want.
+
+      The classic case is the split into heads. A row of width $d$ must become $h$ pieces of width $d/h$. The right way is reshape to $(b, t, h, d/h)$ and then swap $t$ and $h$. A direct reshape to $(b, h, t, d/h)$ has the same final shape and mixes tokens, as the output above shows: head 0 should see the first half of tokens 0, 1 and 2, and it gets both halves of token 0 and one half of token 1.
+
+      The model can still train. Data from later tokens can reach earlier positions, and then the causal mask no longer protects you.
+
+      Test it with data, never with shapes. Fill the input with its token index, run the split, and assert that row $t$ of every head holds only the value $t$.
+
+      In PyTorch, `view` refuses a tensor whose strides do not fit, and `reshape` copies in silence. Use `view` where a copy would be a surprise. An error there is a cheap warning.
+worked:
+  problem: |
+    You need `bqd,bkd,bkv->bqv` with $b = 4$, $q = 2000$, $k = 2000$, $d = 64$ and $v = 64$. There is no softmax. Price the direct loop over all letters, and both useful pair orders. Give the largest intermediate for each in megabytes at 4 bytes for each entry.
+  steps:
+    - "All letters at once: $4 \\cdot 2000 \\cdot 2000 \\cdot 64 \\cdot 64 = 6.55 \\times 10^{10}$ combinations. With two multiplications and one addition each, that is $1.97 \\times 10^{11}$ FLOPs."
+    - "Order one, `bqd,bkd->bqk` first: $2 \\cdot 4 \\cdot 2000 \\cdot 2000 \\cdot 64 = 2.05 \\times 10^{9}$. Then `bqk,bkv->bqv` costs the same. The total is $4.10 \\times 10^{9}$ FLOPs."
+    - "Its intermediate has $4 \\cdot 2000 \\cdot 2000 = 1.6 \\times 10^7$ entries, which is 64 MB."
+    - "Order two, `bkd,bkv->bdv` first: $2 \\cdot 4 \\cdot 2000 \\cdot 64 \\cdot 64 = 6.55 \\times 10^{7}$. Then `bqd,bdv->bqv` costs the same. The total is $1.31 \\times 10^{8}$ FLOPs."
+    - "Its intermediate has $4 \\cdot 64 \\cdot 64 = 16{,}384$ entries, which is 0.066 MB."
+  answer: Order two costs 0.13 GFLOPs, order one costs 4.1 and the direct loop costs 197. A direct loop needs no intermediate tensor beyond its output. The best order is 31 times cheaper than the usual attention order and needs 1,000 times less memory for its intermediate. With a softmax on the $q$ by $k$ table, only order one is allowed.
+exercise:
+  prompt: |
+    Write grouped attention as einsum strings. Queries have 8 heads, and each key and value head serves a group of 2 query heads. Shapes are $q$ with (b, 4, 2, t, d), and $k$ and $v$ with (b, 4, s, d). Write the string for the scores and for the output, without copying $k$ or $v$. Then give a test that finds a wrong axis order.
+  hint: The group axis g appears in all three tensors. The axis r inside a group appears only in the queries.
+  solution: |
+    Scores: `bgrtd,bgsd->bgrts`. Output: `bgrts,bgsd->bgrtd`, with normalized attention weights as the first tensor and values as the second.
+
+    The letter $r$ is only in the queries, so the same keys serve both heads of a group with no copy in memory. Code that repeats $k$ to 8 heads gives the same numbers and stores twice the keys for the time of the product.
+
+    The test: use sizes that are all different, for example b = 2, g = 4, r = 2 changed to 3, t = 5, s = 7, d = 11, so that a swapped axis is an error. Then compare the result with a plain loop over all letters on random data. The loop is slow and hard to get wrong. The code below checks the scores in FP64 with an absolute tolerance of 1e-9.
+  code:
+    lang: python
+    needs: [numpy]
+    text: |
+      import numpy as np
+
+      rng = np.random.default_rng(0)
+      b, g, r, t, s, d = 2, 4, 3, 5, 7, 11
+      q = rng.standard_normal((b, g, r, t, d))
+      k = rng.standard_normal((b, g, s, d))
+      fast = np.einsum("bgrtd,bgsd->bgrts", q, k)
+      slow = np.zeros((b, g, r, t, s))
+      for index in np.ndindex(b, g, r, t, s):
+          B, G, R, T, S = index
+          slow[index] = q[B, G, R, T] @ k[B, G, S]
+      print(fast.shape, np.abs(fast - slow).max() < 1e-9)
+    output: |
+      (2, 4, 3, 5, 7) True
+questions:
+  - id: read-the-string
+    kind: choice
+    prompt: What does the einsum `bij,bkj->bik` compute for each batch entry?
+    choices: ["$AB$", "$A^\\top B$", "$AB^\\top$", "The element-wise product of $A$ and $B$"]
+    answer: 2
+    difficulty: 1
+    why: "The letter $j$ is the second axis of both inputs and is summed. That is the dot product of row $i$ of $A$ with row $k$ of $B$, so $AB^\\top$. For $AB$ the shared letter must be the first axis of $B$."
+  - id: price-of-scores
+    kind: number
+    prompt: "How many FLOPs does `bhqd,bhkd->bhqk` cost with $b = 2$, $h = 16$, $q = 4096$, $k = 4096$ and $d = 64$? Answer in GFLOPs, with 2 FLOPs for each combination."
+    answer: 68.7
+    unit: GFLOPs
+    tolerance: 0.02
+    check: 2 * 2 * 16 * 4096 * 4096 * 64 / 1e9
+    difficulty: 2
+    why: Multiply all five letter sizes and double the result. If you multiply only the output letters you get the number of entries, 0.54 billion, which is the memory price.
+  - id: memory-of-scores
+    kind: number
+    prompt: "One layer stores the full score table `bhqk` with $b = 1$, $h = 64$, $q = k = 16384$ at 2 bytes for each entry. How many GB is that (1 GB is $10^9$ bytes)?"
+    answer: 34.36
+    unit: GB
+    tolerance: 0.02
+    check: 64 * 16384^2 * 2 / 1e9
+    difficulty: 2
+    why: "The table has $64 \\cdot 16384^2 = 1.7 \\times 10^{10}$ entries. The size grows with the square of the length, so a tiled kernel can avoid a large allocation."
+  - id: best-order
+    kind: number
+    prompt: "A chain has shapes $8 \\times 5000$, $5000 \\times 8$ and $8 \\times 5000$. How many times more FLOPs does the right pair first need than the left pair first?"
+    answer: 625
+    unit: times
+    tolerance: 0.01
+    check: (5000*8*5000 + 8*5000*5000) / (8*5000*8 + 8*8*5000)
+    difficulty: 2
+    why: "Left first costs $2(8 \\cdot 5000 \\cdot 8) \\cdot 2$ and right first costs $2(5000 \\cdot 8 \\cdot 5000) \\cdot 2$. The ratio is $5000/8 = 625$. The left pair sums away the large axis at once."
+  - id: regroup-attention
+    kind: choice
+    prompt: "Why can standard attention not use the cheap order $Q(K^\\top V)$?"
+    choices:
+      - "Because $K^\\top V$ has the wrong shape for a product with $Q$"
+      - Because the causal mask needs more memory than the scores
+      - Because matrix products are not associative in floating point
+      - Because softmax acts between the two matrix products
+    answer: 3
+    difficulty: 2
+    why: "The softmax weights depend on all valid scores in each row, so the two products cannot be regrouped. The shapes would fit. Rounding is a separate issue. The identity fails even in exact arithmetic."
+  - id: free-or-copy
+    kind: multi
+    prompt: Which NumPy operations can return a view of a C-contiguous array of shape (B, T, D), with each size above 1? Use C order for reshape and flattening.
+    choices:
+      - Swap the last two axes
+      - Take every second row
+      - Swap the last two axes, then reshape to one axis in the new order
+      - Reshape from (B, T, D) to (B * T, D)
+      - Pick rows with a list of row numbers in random order
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: A transpose and a regular step only change strides, and merging neighboring axes of a contiguous array keeps the order. Flattening after the swap needs a new order in memory. A random list of rows has no constant stride, so it copies.
+  - id: head-split-bug
+    kind: choice
+    prompt: "A model trains to a loss 0.15 nats worse than the reference. The head split is `x.reshape(b, h, t, d // h)` on an input of shape (b, t, d). All shapes downstream are right. Which test proves the fault fastest?"
+    choices:
+      - Check token indices within each head
+      - Compare the parameter count with the reference
+      - Train again with a lower learning rate and compare the curves
+      - Assert that the output shape is (b, h, t, d // h)
+    answer: 0
+    difficulty: 3
+    why: "The direct reshape cuts memory in the wrong places and mixes tokens. Only a test on values can see it. The shape assertion passes, and the parameter count is equal, which is why the bug lives so long."
+  - id: copy-once
+    kind: choice
+    prompt: A transposed view of a 2 GB array is read by five operations, each in the slow direction. A copy to a contiguous layout takes 0.4 s. Each slow pass takes 0.9 s and each fast pass takes 0.2 s. There are 2 GB of free memory. What do you do?
+    choices:
+      - Keep the view, because a transpose is free
+      - Copy once, because it saves 3.1 s in total
+      - Copy before each of the five operations to keep the code simple
+      - Keep the view and use a larger data type to fill the cache lines
+    answer: 1
+    difficulty: 3
+    why: "Five slow passes take 4.5 s. One copy and five fast passes take 1.4 s, so you save 3.1 s for 2 GB of memory. Copying before each operation takes 3.0 s. The transpose itself is free, but the reads after it are not."
+cards:
+  - id: summed-letters
+    kind: basic
+    front: "Which letters of an einsum are summed?"
+    back: "The letters that are in the inputs and not in the output."
+  - id: einsum-flops
+    kind: cloze
+    front: "A two-input contraction with a sum costs about 2 times {{the product of the sizes of all distinct letters}} in FLOPs. Its output element count is {{the product of the output letters}}."
+  - id: attention-string
+    kind: basic
+    front: "Write the einsum of attention scores with heads."
+    back: "`bhqd,bhkd->bhqk`"
+  - id: order-rule
+    kind: basic
+    front: "Which pair do you contract first in a chain?"
+    back: Compare full paths for FLOPs and intermediate size. Try removing a large axis first.
+  - id: linear-attention-price
+    kind: basic
+    front: "What does the order $Q(K^\\top V)$ cost, and what blocks it?"
+    back: "It is proportional to $T d^2$ in place of $T^2 d$. The softmax on the scores blocks it."
+  - id: stride-shape
+    kind: cloze
+    front: "A row-major fp32 array of shape (2, 3, 4) has strides {{(48, 16, 4)}} bytes."
+  - id: split-heads
+    kind: basic
+    front: "How do you split (b, t, d) into heads correctly?"
+    back: "Reshape to (b, t, h, d/h), then swap t and h. A direct reshape to (b, h, t, d/h) mixes tokens."
+interview:
+  - id: implement-with-names
+    level: senior
+    prompt: Write multi-head attention with einsum on a whiteboard, then tell me the FLOPs and the largest tensor for one unmasked sequence of 8,192 tokens, 32 heads and a head size of 128.
+    strong:
+      - Names each axis and uses different letters for query and key positions.
+      - Gives $5.5 \times 10^{11}$ FLOPs for the scores, and about the same for the product with the values.
+      - Finds the score table, 2.1 billion entries for each sequence, and says that a real kernel tiles it.
+      - Proposes a test with unequal sizes and a comparison with a slow loop.
+    weak:
+      - Uses the same letter for query and key positions, which computes only the diagonal.
+      - Counts FLOPs but does not notice the memory of the scores.
+    followUps:
+      - What changes when keys are shared by groups of heads?
+      - Where would you accept a copy to fix the memory layout?

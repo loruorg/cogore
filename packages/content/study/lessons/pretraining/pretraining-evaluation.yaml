@@ -1,0 +1,216 @@
+id: pretraining-evaluation
+track: pretraining
+title: Evaluate pretraining checkpoints
+minutes: 21
+depth: advanced
+summary: Compare checkpoints on fixed sources and few-shot tasks, estimate uncertainty from paired answers and set an evaluation schedule the workers can sustain.
+requires: [next-token-loss, variance-and-intervals, splits-and-leakage]
+outcomes:
+  - Separate a change in source weights from a change in prediction quality.
+  - Score base model continuations and measure the effect of tuning.
+  - Compute a paired accuracy interval and budget the time for evaluation.
+sections:
+  - title: Keep the validation population fixed
+    text: |
+      Suppose a checkpoint scores 1.8 nats per target on code and 2.8 on prose. A later checkpoint scores 1.9 and 2.9. Both losses rose. Code supplied 20 percent of scored targets in the first report and 80 percent in the second. Their pooled losses are 2.6 and 2.1. A dashboard that plots these two numbers shows an apparent gain of 0.5 nats.
+
+      Keep a manifest of held-out document IDs, source labels and the version of each transform. Record the sum of negative log probabilities and the count of valid targets for each source. A fixed comparison uses source weights $w_s$ that sum to 1.
+
+      $$L_{\rm fixed}=\sum_s w_s\frac{\text{loss sum}_s}{\text{target count}_s}$$
+
+      At the original weights the new value is $0.2(1.9)+0.8(2.9)=2.7$. If a source has no targets, mark the report incomplete. Dropping that source and scaling the others to sum to 1 changes the question.
+
+      Record the checkpoint ID and training token count. Disable dropout. Set a finite limit on validation and verify the target count. A loader that repeats the data can silently score the first documents twice. Keep the tokenizer, context length, document boundaries and target masks fixed. If you change the context policy, score both checkpoints under both policies on the same target positions. A new window can give some targets thousands of extra tokens of evidence.
+  - title: Score a continuation with examples in the prompt
+    text: |
+      A base model can assign a higher probability to the correct answer and still generate another question. For a recognition probe, give it a fixed prefix with 3 solved examples and one unsolved item. Keep examples disjoint from the scored items. Use the same order and separators at each checkpoint. The three examples cost input tokens. They cause no weight updates.
+
+      Tokenize each complete prompt with its candidate answer. A tokenizer can merge the final space of the prompt with the first word. In that case, move the space into each answer. Check that the remaining prompt IDs form an identical prefix for all candidates. Sum the conditional log probabilities of the answer tokens only.
+
+      For example, two tokens with probabilities 0.6 and 0.5 give a joint probability of 0.30. A competing single token at 0.35 wins. The geometric mean for the first answer is $\sqrt{0.30}=0.548$. Ranking by mean log probability gives the same order as the geometric mean. Both favor the first answer. Choose the rule before the run. For a letter choice, check that all letters take one token in context and rotate the answer positions in a second probe.
+
+      Report zero-shot and few-shot accuracy separately. Keep a second fixed set of demonstrations. A gain that disappears when you change examples is weak evidence for a broad improvement.
+  - title: Measure uncertainty on the same items
+    text: |
+      For each item set $d_i$ to 1 if only the new checkpoint passes, -1 if only the old one passes and 0 otherwise. With $a$ gains, $b$ losses and $n$ independent items, the accuracy difference is $\bar d=(a-b)/n$. The sum of squared differences is $a+b$. Estimate the standard error of the mean with
+
+      $$SE=\sqrt{\frac{a+b-n\bar d^2}{n(n-1)}}$$
+
+      Suppose 36 answers improve and 24 regress among 600 items. The gain is 2 percentage points with a standard error of about 1.29 points. A normal approximation gives a 95 percent interval from about -0.53 to 4.53 points. This result is compatible with a small loss. For few disagreements, test equal success rates with an exact paired test. For independent items from the same population, each disagreement then has an equal chance to favor either model. For 5 independent disagreements, the chance that all 5 favor the same side is $2(0.5)^5=0.0625$. More agreements do not reduce this probability.
+
+      If 600 items come from 60 passages, answers can share a cause. Resample passages with all their questions together. For fixed source weights, resample whole documents within each source and recompute its loss per target in every draw. Keep the checkpoint pair together. This measures item uncertainty for the given runs. To measure training variation, repeat training with independent seeds.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        for wins, losses in [(36, 24), (96, 84)]:
+            n = 600
+            gap = (wins - losses) / n
+            se = sqrt((wins + losses - n * gap**2) / (n * (n - 1)))
+            print(f"{100*gap:.2f} points, SE {100*se:.2f}")
+      output: |
+        2.00 points, SE 1.29
+        2.00 points, SE 2.24
+  - title: Separate the base model from the tuned model
+    text: |
+      For two base checkpoints A and B, keep their continuation scores. If the decision concerns a tuned assistant, tune each copy on the same examples with the same update budget. Use the same chat template, decoding settings and number of attempts for both copies. Three examples in one prompt still give one trial if the model generates only one reply. Report format errors separately and count invalid replies as failures when the task requires a valid reply.
+
+      Suppose A and B score 62 and 65 percent on completion choice. After tuning they produce 71 and 70 correct replies in 100 generation trials. B has 12 invalid replies and A has 3. Among valid replies B scores $70/88=79.5$ percent and A scores $71/97=73.2$ percent. Excluding invalid replies reverses the ranking.
+
+      Check the parser against saved outputs before changing training. If its version changed, score the old and new outputs with both versions. Keep one final test separate. Selecting the best of 40 checkpoints on a probe makes that probe part of the selection process.
+  - title: Set the interval from the cost of a late result
+    text: |
+      Suppose a run saves every 12 minutes. One evaluation worker needs 3 minutes per save for source losses and 24 more minutes for a task suite. Running both every time creates 27 minutes of work per 12 minutes. Running the suite every fourth save uses $4(3)+24=36$ of each 48 minutes. Reserve time for loading the weights and retrying failures if the timings exclude them.
+
+      Average capacity alone cannot guarantee a rapid alarm. A 24 minute task can block the next two loss checks. Give the fast check a separate worker or split the long task into pieces and give loss checks priority. Track the age of the latest scored checkpoint in training tokens. At 500,000 tokens per second a 30 minute delay hides 900 million tokens of training.
+
+      Before launch, set a response for each test. For example, verify a sudden source regression on a second sample immediately. Reserve expensive generation for scheduled comparisons and for the candidates that could replace the current best checkpoint.
+worked:
+  problem: |
+    A run produces 6 saves per hour. A group of 4 GPUs takes 4 minutes per save for source losses. A full probe adds 25 minutes on the same group. Limit scheduled work to 80 percent of the group's time. Find the smallest integer interval in saves for the full probe and the busy GPU hours per 7 hours of arrivals. Ignore startup and queue delays.
+  steps:
+    - Capacity under the limit is $60(0.8)=48$ group minutes per hour.
+    - Source checks consume $6(4)=24$ minutes per hour. This leaves 24 minutes.
+    - With a full probe every $k$ saves, the average extra demand is $6(25)/k$ minutes per hour.
+    - Require $150/k\le24$. Thus $k\ge6.25$. Round up to 7.
+    - In 7 hours, 42 saves need 42 source checks and 6 full probes. Their work is $42(4)+6(25)=318$ group minutes.
+    - Multiply by 4 GPUs and divide by 60 to get 21.2 busy GPU hours.
+  answer: Run the full probe every seventh save. The work takes 21.2 GPU hours. A group reserved for all 7 hours costs 28 GPU hours.
+exercise:
+  prompt: |
+    Two checkpoints have equal accuracy on a fixed test. Only the new one passes 18 items and only the old one passes 18. There are 400 independent items. Estimate the standard error in percentage points. Decide whether this establishes that the new checkpoint loses less than 1 point.
+  hint: Equal mean accuracy can hide different answers. Count the nonzero paired differences.
+  solution: |
+    The gap is zero. The standard error is $100\sqrt{36/(400\cdot399)}=1.50$ points. A two-sided 95 percent normal interval reaches about 2.94 points below zero. Even a one-sided 95 percent lower bound is about -2.47 points.
+
+    The result cannot exclude a loss of 1 point. Test more independent items with a preset margin. Repeating deterministic scoring on the same answers gives no new pairs.
+questions:
+  - id: fixed
+    kind: number
+    prompt: Source A scores 1.6 nats and B scores 2.4. A supplies 80 percent of scored targets. The comparison assigns A a fixed weight of 0.25 and B the remainder. What loss enters the comparison?
+    answer: 2.2
+    unit: nats
+    tolerance: 0.001
+    check: 0.25*1.6+0.75*2.4
+    difficulty: 2
+    why: The fixed weights give 2.2. The observed mix would give 1.76 and would change the comparison.
+  - id: paired
+    kind: number
+    prompt: Of 800 items, 47 change from wrong to right and 31 from right to wrong. What is the accuracy gain in percentage points?
+    answer: 2
+    unit: percentage points
+    tolerance: 0
+    check: 100*(47-31)/800
+    difficulty: 2
+    why: The net gain is 16 of 800. Dividing by 78 would measure the balance among disagreements only.
+  - id: load
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Checkpoints arrive every 15 min. Each takes 2 min to score. Every third one takes 21 extra min. What percent of one worker does this use on average?"
+    answer: 60
+    unit: percent
+    tolerance: 0
+    check: 100*(3*2+21)/(3*15)
+    difficulty: 2
+    why: Three saves require 27 minutes in 45. Counting the full probe alone drops the three short checks.
+  - id: label
+    kind: choice
+    prompt: After a shared prompt, A has two tokens with conditional probabilities 0.5 and 0.64. B has one token at 0.36. The two answers start with different tokens. The probe sums log probabilities. Which answer wins and why?
+    choices:
+      - B because its joint probability is 0.36 against 0.32
+      - B because its negative log probability exceeds that of A
+      - A because its first token is more likely than B
+      - A because its geometric mean exceeds the probability of B
+    answer: 0
+    difficulty: 2
+    why: Adding logs ranks by joint probability. A gets $0.5(0.64)=0.32$. Its geometric mean is about 0.566. That score would give A the win under a different rule that divides the log sum by length.
+  - id: split
+    kind: choice
+    prompt: A new checkpoint scores 3 points higher on a revised probe. The old checkpoint ran only on the previous version. Both versions remain available. Which test separates a checkpoint effect from a revision effect?
+    choices:
+      - Add more random seeds to the new checkpoint on the new probe
+      - Compare the two validation loss curves
+      - Score each checkpoint on both versions of the probe
+      - Rerun the old checkpoint with a larger generation budget
+    answer: 2
+    difficulty: 3
+    why: Each version then gives a matched comparison. Repeating the new score alone leaves checkpoint and version changes coupled.
+  - id: cluster
+    kind: choice
+    prompt: A probe has 30 translations of each of 100 independent questions. You want uncertainty over new questions for a fixed language set. What should one bootstrap draw resample?
+    choices:
+      - Individual translated answers independently per checkpoint
+      - Answer tokens within each translated response
+      - Languages with all questions in each language
+      - Questions with all translations and both checkpoints
+    answer: 3
+    difficulty: 3
+    why: The question is the independent unit. Drawing languages changes the population and leaves the original questions fixed.
+  - id: format
+    kind: choice
+    prompt: A tuned model improves accuracy among parsed replies. Its invalid rate triples. The task requires a valid correct reply. Which metric decides the comparison?
+    choices:
+      - Correct replies divided by parsed replies
+      - Correct valid replies divided by all trials
+      - Parsed replies divided by all generated responses
+      - Continuation likelihood of the correct label alone
+    answer: 1
+    difficulty: 3
+    why: An invalid reply fails the task. Removing invalid replies can reward a system that fails on difficult cases.
+  - id: lag
+    kind: number
+    prompt: Training accepts 320,000 tokens per second. The newest evaluated checkpoint is 25 minutes old. How many million tokens have no newer score?
+    answer: 480
+    unit: million tokens
+    tolerance: 0
+    check: 320000*25*60/1e6
+    difficulty: 2
+    why: Multiply by 1,500 elapsed seconds. The time since the latest evaluation finished can be shorter than the age of its weights.
+cards:
+  - id: mixture
+    kind: basic
+    front: What must stay fixed when you compare a weighted validation loss across sources?
+    back: The source weights and the scoring policy on the same held-out data.
+  - id: few
+    kind: basic
+    front: What counts as one shot in a few-shot prompt?
+    back: One solved example in the input.
+  - id: label-sum
+    kind: basic
+    front: How do you score the joint probability of a completion in log space?
+    back: Sum its conditional token log probabilities after the shared prefix.
+  - id: paired-gap
+    kind: basic
+    front: What gives the paired accuracy gain on $n$ items?
+    back: The number of gains minus the number of losses, divided by $n$.
+  - id: cluster
+    kind: basic
+    front: Which unit do you resample when many questions share one source passage?
+    back: The passage with all its paired answers.
+  - id: invalid
+    kind: basic
+    front: How do invalid replies enter a success rate that requires a valid reply?
+    back: Count them as failed trials.
+  - id: freshness
+    kind: basic
+    front: Which timestamp sets the age of the latest evaluation relative to training?
+    back: The time of the scored checkpoint.
+interview:
+  - id: late-score
+    level: staff
+    prompt: A new mixture lowers pooled validation loss. A delayed report shows a 2 point drop on a few-shot probe. You have 45 minutes before the next training decision. What do you check?
+    strong:
+      - Matches the report to a checkpoint and training token count.
+      - Recomputes fixed-weight source losses and checks missing targets.
+      - Compares paired responses under a fixed template and estimates uncertainty at the correct unit.
+      - Distinguishes a base completion test from a tuned reply test and sets a decision threshold.
+      - Chooses a check that fits the 45 minutes and states when to keep the old mixture if the result is late or inconclusive.
+    weak:
+      - Stops on a point estimate without checking which weights produced it.
+      - Changes the prompt for the new model alone.
+    followUps:
+      - How do you keep a long evaluation from blocking urgent checks?
+      - Which data stay unused until checkpoint selection ends?

@@ -1,0 +1,262 @@
+id: sandboxes
+track: environments
+title: Sandboxes
+minutes: 23
+depth: advanced
+summary: Choose how to isolate untrusted code, limit its resources and access and start hundreds of copies fast enough for training.
+requires: [what-an-environment-is, containers-and-host-tuning]
+outcomes:
+  - Match a world to a process, a container, a user-space kernel, a microVM or a full machine.
+  - Set limits for CPU, memory, processes, disk, time and network, and classify what happens at each limit.
+  - Compute how many sandboxes a host holds and how large a warm pool must be.
+  - Use snapshots and forks without copies that share secrets, random numbers or time.
+sections:
+  - title: Five kinds of wall
+    text: |
+      A sandbox has to stop three things: code that breaks out to the host, code that reaches the network, and code that eats the machine. A policy in training runs strange commands thousands of times per hour. It has no bad intent and still finds what a careful attacker would find.
+
+      | Wall | Shared with the host | Start to first command | Extra memory |
+      |---|---|---|---|
+      | Process of another user | Kernel, files | 10 ms | none |
+      | Container | Kernel | 0.2 to 1 s | a few MB |
+      | Container with a user-space kernel (gVisor) | Restricted host interface | near a container | tens of MB |
+      | MicroVM (Firecracker) | Hypervisor and host services | 0.5 to 1 s, or 25 to 250 ms from a snapshot | guest kernel, cache and monitor |
+      | Full virtual machine | Hypervisor and host services | 10 to 60 s | 1 GB or more |
+
+      These are example budgets. Measure cold start and restore to the first successful command. Firecracker reports a boot time below 125 ms for a minimal guest. This excludes application setup and does not predict restore time.
+
+      The help desk can use a separate process if it runs only trusted tools. For untrusted shell commands, isolate the host kernel. A plain container still shares it.
+
+      Check the device, driver and runtime before choosing a sandbox. For example, gVisor supports selected NVIDIA configurations.
+  - title: Limits and what they mean
+    text: |
+      Set a limit for each resource, or one episode takes the host down with 200 others.
+
+      The command below allows no network, a read-only image, a work folder of 512 MiB in memory, one CPU, 2 GiB and 256 tasks. The work folder counts toward the 2 GiB, because its files live in memory. Without `--pids-limit` one fork bomb fills the process table. Setting `--memory-swap` equal to `--memory` turns swap off, so that a leak ends in a clear kill and not in minutes of slow disk work.
+
+      Classify each limit once:
+
+      - The agent's command used too much memory or time: an observation, "killed: reached the 2 GiB limit". The episode goes on.
+      - The whole sandbox died because of the agent's code: reward 0, if the reference solution runs well under the same limit.
+      - The host ran out of memory because you placed too many sandboxes: a world fault, no reward.
+
+      The counter `oom_kill` in `memory.events` counts victims in the group, even for a host failure. Use the kernel log to identify the limit that triggered the kill, then check parent groups and host pressure. Exclude unresolved cases from training.
+
+      Give the reference solution a margin. If it needs 1.4 GB at the peak, 2 GB is a fair limit. A limit at 1.5 GB makes tasks flaky.
+    code:
+      lang: bash
+      text: |
+        docker run --rm --runtime=runsc \
+          --network=none --read-only \
+          --tmpfs /work:rw,size=512m,mode=1777 --workdir /work \
+          --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges \
+          --cpus=1 --memory=2g --memory-swap=2g --pids-limit=256 \
+          "$IMAGE_DIGEST" timeout 600 /world/agent-shell
+      caption: runsc is the gVisor runtime. The image is named by its digest.
+  - title: The network is closed
+    text: |
+      Start with no network. Then open what the task needs, through a proxy that you control.
+
+      Three reasons make this strict. The answer is often online: the repair of a public repository is one search away, and the policy finds it. The sandbox can harm others, for example with 10,000 requests to a small site. And the sandbox can carry data out.
+
+      Close these paths by name:
+
+      - The metadata address 169.254.169.254, which hands out cloud credentials on many hosts.
+      - DNS. A lookup of `secret.example.com` carries data even when all web traffic is blocked. Resolve names only in the proxy.
+      - Other sandboxes and the host, by a separate network per episode.
+      - Package registries. Serve a mirror with a fixed date, so that tasks also stay reproducible.
+
+      Put no credentials into the sandbox. If a tool needs a key, the tool runs outside, and the sandbox sends it a request. The proxy log is also training data for you: a rise in blocked requests to a code host tells you what the policy has learned to look for.
+  - title: How many fit on a host
+    text: |
+      Take a host with 128 virtual CPUs and 512 GB. Keep 32 GB for the system. Each sandbox may use 2 GB and has 0.1 GB of overhead. Memory allows $480 / 2.1 = 228$ sandboxes.
+
+      CPU allows far more. In the profile of this track the sandbox works 11 percent of the time, so 228 sandboxes with one CPU use 25 on average. Tests in a coding world use far more, and they come together at the end of a step. Plan CPU for the peak and memory for the sum.
+
+      You can fit more sandboxes if you size the pool by actual memory use instead of memory limits. If the mean use including overhead is 0.8 GB, 228 sandboxes use about 182 GB. The mean alone suggests 600 slots. At 400 slots the mean use is 320 GB. The risk is a peak in which many grow at once. One example is a factor of 1.5, with a rule that stops new starts at 85 percent of real memory.
+
+      MicroVMs share less. Each guest has its own kernel and its own page cache, so the same 300 MB of libraries sits in memory once per guest. A read-only image that all guests map from the host helps.
+  - title: Warm pools, snapshots, forks
+    text: |
+      A synchronous step asks for 512 sandboxes in the same second. Cold, each needs an image of 4 GB from the registry (3.2 s at 10 Gbit/s), a start of 1 s and a setup of 40 s for the task. That is about 44 s if each transfer gets the full link. At 10 Gbit/s total, 512 downloads take at least 1,638 s. Cache the image.
+
+      A warm pool keeps started sandboxes ready. Its size follows from arrivals during the refill time. At 7 episodes per second with a 5 s start, 35 sandboxes are starting on average. Keep 35 ready to cover the first 5 s from rest. For a burst of 512 you need 512, or a staggered start.
+
+      Save guest memory and device state with a matching disk copy. For example, budget 250 ms for a warm restore. Measure cold page reads separately. The 40 s of setup happen once per task and not once per attempt. With 8 attempts per task this saves $7 \cdot 40 = 280$ s of sandbox time per group.
+
+      A fork starts several copies from the middle of an episode. The copies share memory pages until one writes. If each of 8 copies of a 2 GB guest changes 80 MB, they need $2 + 8 \cdot 0.08 = 2.64$ GB and not 16. Forks let you try 8 continuations from the same hard state.
+
+      Every copy also wakes up with the same random state, the same clock and the same open connections. Two copies can create equal "unique" IDs or equal keys. After each restore, set the clock, seed the simulation from the episode seed, make new keys and open connections again. Never derive secrets from a replay seed. Obtain fresh entropy and verify that each application refreshes its random state.
+  - title: Assume that one breaks out
+    text: |
+      No wall is perfect, so limit what a break-out is worth.
+
+      Run untrusted sandboxes on hosts that do nothing else. These hosts hold no keys for the weights, the registry or the trainer. They accept work from a queue and send results back, and they cannot open a connection to the training network. Rebuild each host from its image once a day. Send the logs out as they are written, so that code on the host cannot change them later.
+
+      The staff-level question is what you pay for which level. As an example, suppose tests with many small files take 30 percent longer under gVisor. Tests were 20 percent of the episode. Then the episode is 6 percent longer. That is a fair price for a much smaller shared surface. If the same world needs a system call that gVisor lacks, test a microVM with a compatible guest kernel. A plain container is right only when nothing in it comes from a model or a stranger.
+worked:
+  problem: |
+    A coding world runs 512 episodes at once. Each sandbox has a limit of 4 GB, uses 1.5 GB on average, and needs 1 CPU for 35 percent of the time. Hosts have 96 virtual CPUs and 384 GB, with 24 GB kept for the system. Overhead is 0.1 GB per sandbox. Find the hosts needed when you plan by limits, and when you plan by real use with a rule of 85 percent. Then check the CPU.
+  steps:
+    - "By limits: $360 / 4.1 = 87$ sandboxes per host, so $512 / 87 = 5.9$, which is 6 hosts."
+    - "By real use: 85 percent of 360 GB is 306 GB. With 1.6 GB each this gives 191 sandboxes, so 3 hosts by memory."
+    - "CPU at 6 hosts: 86 sandboxes with 35 percent each use 30 of 96 CPUs. At 3 hosts: 171 sandboxes use 60 CPUs on average, 62 percent."
+    - "Peak: if all 171 run their tests in the same minute, they want 171 CPUs and get 96, so tests take 1.8 times as long. A test limit of 60 s would then cut runs that normally take 40 s."
+  answer: Planning by limits needs 6 hosts, planning by real use 3. Three hosts may work if the test timeout counts CPU time and not wall time, or if episodes do not test at the same moment. Test four hosts if memory peaks fit, with 128 sandboxes each and a peak of 1.3 times the CPUs.
+exercise:
+  prompt: |
+    Your coding world runs in plain containers with network access through a proxy that allows a package registry. In one week you see three things: 0.4 percent of the passes download a package whose newest version contains the repair of the task, one episode opened 30,000 processes, and 2 percent of the episodes end with "killed" and reward 0, mostly on hosts with more than 250 sandboxes. Give the change for each, in order of priority.
+  hint: One of the three puts a false reward into training, and one puts a false zero.
+  solution: |
+    First, the package. It is a leak that pays the full reward, so the policy will use it more each day. Serve the registry from a mirror that knows only versions older than the date of the task. Then search the stored episodes for downloads of the project's own package, grade them as fails, and look at the share per step to choose a restart point.
+
+    Second, the "killed" episodes. They come with crowded hosts, so many are faults of the platform with a reward of 0. Read the memory counters: a kill inside the sandbox's own limit belongs to the agent, a kill by the host is a world fault. Until this is separated, drop all killed episodes on hosts above 200 sandboxes. Then set the placement rule to 85 percent of real memory.
+
+    Third, the processes. One case did no harm this time. A process limit of 256 per sandbox takes one line and goes out with the next release today.
+
+    A larger change follows. A plain container that runs code from a model shares the host kernel. I plan a move to gVisor or microVMs, run both on 200 reference solutions, and compare time and failures before I choose.
+questions:
+  - id: fit-by-memory
+    kind: number
+    prompt: A host has 256 GB, of which 16 GB are kept for the system. Each sandbox has a limit of 3 GB and an overhead of 0.2 GB. How many sandboxes fit when you plan by limits?
+    answer: 75
+    unit: sandboxes
+    tolerance: 0.005
+    check: floor((256 - 16) / (3 + 0.2))
+    difficulty: 1
+    why: $240 / 3.2 = 75$. Planning by the mean use would allow more and needs a rule for the case in which many grow at once.
+  - id: warm-pool
+    kind: number
+    prompt: "At a steady 12 starts per second, each sandbox needs 8 s to become ready. How many sandboxes are starting on average?"
+    answer: 96
+    unit: sandboxes
+    tolerance: 0.01
+    check: 12 * 8
+    difficulty: 1
+    why: "In 8 seconds, 96 starts overlap. This gives the number in preparation. The reserve of ready sandboxes depends on bursts."
+  - id: fork-memory
+    kind: number
+    prompt: You fork a guest with 4 GB of memory into 16 copies that share unchanged pages. Each copy changes 150 MB of private pages. Ignore metadata and use 1 GB = 1,000 MB. How many GB do the base and the copies need?
+    answer: 6.4
+    unit: GB
+    tolerance: 0.01
+    check: 4 + 16 * 0.15
+    difficulty: 2
+    why: The base is stored once and each copy adds what it changes, $4 + 2.4$. Full copies would need 64 GB. A copy that runs for long changes more pages, so the saving shrinks with time.
+  - id: which-wall
+    kind: choice
+    prompt: "Untrusted builds need a call that the user-space kernel lacks. Both VM kernels support it. Starts must take under 1 s. A full VM boots in 15 s and a microVM restores in 200 ms. Which option avoids direct host system calls and meets the time limit?"
+    choices:
+      - "A full virtual machine that boots for each episode"
+      - "A microVM restored from a clean snapshot"
+      - "A plain container with all capabilities dropped"
+      - "A process under a separate user with a read-only disk"
+    answer: 1
+    difficulty: 2
+    why: "The microVM meets the limit with a compatible guest kernel. A full VM isolates the build but misses the deadline. A plain container still shares the host kernel."
+  - id: killed-class
+    kind: choice
+    prompt: An episode ends because the host ran out of memory. The agent used 900 MB of its 2 GB. How does the trainer treat the episode?
+    choices:
+      - Reward by the state at the time of the kill, with the usual checks
+      - Reward 0, because the command of the agent was running
+      - An error text for the agent, and the episode goes on with the same state
+      - No reward. The episode is a world fault and the task runs again elsewhere
+    answer: 3
+    difficulty: 2
+    why: The agent was within its limit, so the platform caused the end. A zero would punish tasks that happen to run on crowded hosts. The state is gone or half written, so grading it measures the accident.
+  - id: restored-twins
+    kind: choice
+    prompt: "Eight restored copies generate the same sequence of file names in a shared store. Which change addresses the cause?"
+    choices:
+      - A larger range for the random part of the name
+      - A lock on the shared store
+      - New seeds for the generators after each restore
+      - More entropy in the image before the snapshot was taken
+    answer: 2
+    difficulty: 2
+    why: All copies continue from the same generator state, so they draw the same numbers. More entropy before the snapshot is copied as well, and a longer name is still the same name. A lock hides the collision and loses one file.
+  - id: allow-registry
+    kind: choice
+    prompt: Repository tasks need packages during the episode. Security accepts either full access to the public registry or a mirror. Why is the mirror also better for training?
+    choices:
+      - It fixes the versions by date, so no later repair is there
+      - It hides from the agent which packages exist and which ones are new
+      - It is faster, so the GPUs wait less
+      - It lets the agent publish its own packages
+    answer: 0
+    difficulty: 3
+    why: The public registry holds later versions that contain the solution, and it changes every day, so episodes do not replay. Speed is a benefit, but a cache would give it as well without removing the leak.
+  - id: gvisor-price
+    kind: choice
+    prompt: A user-space kernel makes your test runs 40 percent slower. Tests take 15 percent of an episode, and the GPUs wait for the slowest episodes. What do you do?
+    choices:
+      - Accept about 6 percent more time, after a look at the slowest episodes
+      - Move to full virtual machines, which run tests at native speed
+      - Return to plain containers, because 40 percent is too much
+      - Accept it, and cut the tests to half, which wins the lost time back for the GPUs
+    answer: 0
+    difficulty: 3
+    why: $0.15 \cdot 0.40 = 6$ percent on the mean episode. The slowest episodes may run far more tests and set the length of the step, so measure them. Fewer tests weaken the grader, and full machines pay in start time and memory.
+cards:
+  - id: five-walls
+    kind: basic
+    front: "Name five ways to isolate a task."
+    back: "Process of another user, container, container with a user-space kernel, microVM, full virtual machine."
+  - id: container-risk
+    kind: basic
+    front: "Why is a plain container a weak wall for code from a model?"
+    back: "It shares the host kernel. A flaw in the kernel or runtime can expose the host."
+  - id: six-limits
+    kind: basic
+    front: "Which limits does each sandbox need?"
+    back: "CPU, memory with swap off, processes, disk, time, network."
+  - id: closed-paths
+    kind: basic
+    front: "Which network paths must be closed by name?"
+    back: "The metadata address 169.254.169.254, DNS, the host, other sandboxes, and live package registries."
+  - id: after-restore
+    kind: basic
+    front: "What do you do after restoring a snapshot?"
+    back: "Set the clock, reseed generators, make new keys and IDs, open connections again."
+  - id: pool-size
+    kind: cloze
+    front: "At steady load, about {{arrival rate times start time}} sandboxes are starting. Keep a reserve for bursts."
+  - id: two-kills
+    kind: basic
+    front: "How do you tell an agent's memory kill from a host's?"
+    back: "Check the kernel log and parent limits. The victim counter alone cannot identify which limit caused the kill."
+  - id: host-rules
+    kind: basic
+    front: "How do you limit the damage of a break-out?"
+    back: "Hosts with no other work, no keys, no route to the training network, logs sent out at once, and a rebuild each day."
+interview:
+  - id: sandbox-platform
+    level: staff
+    prompt: Design the sandbox platform for coding agents at 5,000 parallel episodes. Start with the decision that is hardest to change later.
+    strong:
+      - Names the isolation level and the network model as the hard decisions, with the threats behind them.
+      - Sizes hosts from memory, with real use, limits and a placement rule.
+      - Uses snapshots per task and handles clock, random state and keys after a restore.
+      - Separates faults from failures all the way to the reward.
+      - Keeps sandbox hosts apart from weights and trainer, and rebuilds them.
+    weak:
+      - Starts with an orchestrator product and node counts.
+      - Allows general internet access for convenience.
+    followUps:
+      - One world needs a GPU inside the sandbox. What changes?
+      - A new kernel flaw is published today. What do you do in the first hour?
+  - id: slow-start
+    level: senior
+    prompt: Episodes wait 50 seconds before the first turn. Find out why and fix it.
+    strong:
+      - Splits the wait into queue, image pull, start and task setup, and measures each.
+      - Caches images on the hosts and takes a snapshot after the setup.
+      - Computes the pool from arrival rate and start time, with the burst of a synchronous step in mind.
+    weak:
+      - Adds hosts before the split is known.
+    followUps:
+      - Restores are fast in tests and slow in production. Why?
+related:
+  levels: [agent-18]
+  concepts: [sandboxed-code-execution, tenant-isolation, trust-boundaries]
