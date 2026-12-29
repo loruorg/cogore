@@ -1,0 +1,253 @@
+id: low-precision-formats
+track: hardware
+title: Low-precision formats
+minutes: 18
+depth: advanced
+summary: Know the range, the step size and the speed of each format from FP16 to 4 bits, and choose one for weights, activations and gradients.
+requires: [floating-point-math, roofline-model]
+outcomes:
+  - Compute the largest value, the smallest value and the relative step of a float format from its bits.
+  - Compute memory and speed of a model in BF16, FP8 and block formats.
+  - Predict what an outlier does to a block of 4-bit values.
+sections:
+  - title: What fits before scaling
+    text: |
+      Start with a tensor maximum and the smallest value you need to keep. Compare both with the format limits. Assume round to nearest, subnormal values and no scale. The steps shown are for values immediately above 1.
+
+      | Format | Largest finite value | Smallest positive value | Half the smallest value | Step above 1 |
+      |---|---|---|---|---|
+      | FP32 | $3.4 \times 10^{38}$ | $2^{-149}$ | $2^{-150}$ | $2^{-23}$ |
+      | BF16 | $3.4 \times 10^{38}$ | $2^{-133}$ | $2^{-134}$ | $2^{-7}$ |
+      | FP16 | 65,504 | $2^{-24}$ | $2^{-25}$ | $2^{-10}$ |
+      | FP8 E4M3 | 448 | $2^{-9}$ | $2^{-10}$ | 0.125 |
+      | FP8 E5M2 | 57,344 | $2^{-16}$ | $2^{-17}$ | 0.25 |
+      | FP4 E2M1 | 6 | 0.5 | 0.25 | 0.5 |
+
+      Values below half the smallest positive magnitude round to zero. For example, 0.0005 survives in E5M2 and rounds to zero in E4M3. But in the range from 1 to 2, E4M3 has twice as many steps. If your hardware flushes subnormal values to zero, measure the cutoff again.
+
+      In E4M3, exponent code 15 still holds finite values. With bias 7 and the largest finite fraction 6/8, the limit is $(1 + 6/8)2^8=448$. There is no infinity. Check whether conversion saturates at the limit or returns NaN on overflow.
+  - title: Scale before you round
+    text: |
+      E4M3 covers only 0.00195 to 448, about 5 powers of ten. To use that range, choose a scale $s>0$. Store $q$ as the nearest format value to $x/s$ and use $s\,q$ in the product. For an all-zero block, set $s=1$.
+
+      How many values share a scale is the main design choice. One scale per tensor is cheap, and one outlier can reduce precision for the whole tensor. One scale per channel is the normal choice for 8-bit weights. Block formats go further and give a scale to each small group of neighbors.
+
+      | Block format | Values per block | Scale | Bits per value |
+      |---|---|---|---|
+      | MXFP4 | 32 | E8M0, power of two | $4 + 8/32 = 4.25$ |
+      | NVFP4 | 16 | FP8 E4M3, plus one FP32 per tensor | $4 + 8/16 = 4.5$ |
+
+      Both formats use E2M1 data. Count full blocks without padding. For NVFP4 add 32 bits per tensor to the table cost. Rounding a scale up to a power of two can nearly double it. Rounding to the nearest normal E4M3 scale costs at most 6.25 percent in range. Smaller blocks and finer scales can reduce error. Test both on real tensors.
+    code:
+      lang: python
+      text: |
+        from math import ceil, log2
+
+        grid = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+
+        def quantize(block, scale):
+            def near(x):
+                q = min(grid, key=lambda g: abs(abs(x) / scale - g))
+                return q * scale * (1 if x >= 0 else -1)
+            return [round(near(x), 3) + 0.0 for x in block]
+
+        def mean_error(block, scale):
+            pairs = zip(block, quantize(block, scale))
+            return sum(abs(x - y) for x, y in pairs) / len(block)
+
+        calm = [0.11, -0.42, 0.27, 0.90, -0.05, 0.63, -0.77, 0.34]
+        spiky = calm[:-1] + [9.0]
+        for name, block in (("calm", calm), ("spiky", spiky)):
+            top = max(map(abs, block))
+            free, power = top / 6, 2.0 ** ceil(log2(top / 6))
+            print(name, "free scale", round(mean_error(block, free), 3),
+                  "power of two", round(mean_error(block, power), 3))
+        print(quantize(spiky, 1.5))
+      output: |
+        calm free scale 0.04 power of two 0.051
+        spiky free scale 0.131 power of two 0.319
+        [0.0, -0.75, 0.0, 0.75, 0.0, 0.75, -0.75, 9.0]
+      caption: Toy blocks of eight values. The free scale uses the block maximum divided by 6. Neither case simulates the full storage layout.
+  - title: Speed on tensor cores
+    text: |
+      Dense peaks per GPU in PFLOP/s. Use training rates for Rubin. Check the format and the exact system.
+
+      | GPU | BF16 | FP8 | 4-bit |
+      |---|---|---|---|
+      | H100 | 0.99 PFLOP/s | 1.98 | no support |
+      | B200 | 2.25 | 4.5 | 9 |
+      | B300 | 2.25 | 4.5 | 13.5 |
+      | Rubin in NVL72 | 4 | 17.5 | 35 |
+
+      The inputs lose precision when you quantize them. Even when the kernel returns an FP32 sum, accumulation can round. Compare the result with a higher precision product, especially for long dot products.
+
+      Storage and arithmetic are separate decisions. Weight-only 4-bit inference stores 4 bits, expands them to BF16 in the kernel and uses BF16 arithmetic. The reduction in memory traffic can speed up memory-bound decode, but the compute limit for prefill stays the same. For prefill you need activations in low precision too, and those are harder, because their range changes with the input.
+  - title: Which tensor gets which format
+    text: |
+      Start from the values and not from the hardware.
+
+      - For weights, test one FP8 scale per channel. Compare the error with a block format before you try 4 bits.
+      - Activations have outliers, sometimes 100 times the median, in a few fixed channels. They need fine-grained scales or a rotation that spreads the outliers.
+      - Gradients have a wide range. E5M2 was made for them. With fine-grained scales E4M3 also works.
+      - The running sum, the master weights and the optimizer state stay in FP32 or at least BF16 with a correction. An update of $10^{-4}$ relative size vanishes in a BF16 weight, with round to nearest near 1. The half step immediately above 1 is 0.0039.
+      - Try keeping the first and last layers, norms, softmax and routers in BF16 or FP32. Measure their cost. A large output vocabulary can make the last product expensive.
+
+      INT8 and INT4 use equal steps for a fixed scale. A signed symmetric INT4 scheme can use codes from -7 to 7. For a maximum magnitude of 14, that gives a step of 2. INT8 with codes from -127 to 127 gives a step of 0.11. Compare the error on small values and outliers.
+
+      Training recipes differ. Test a 4-bit pretraining plan at several scales before you use it for a large run.
+  - title: Count the gain before the risk
+    text: |
+      Take a 70B model on a B200 with 8 TB/s. Ignore tensor scales and padding, but count block scales. In BF16 the weights are 140 GB, in FP8 70 GB, in NVFP4 39.4 GB and in MXFP4 37.2 GB. Decode at batch 1 is limited by one read of the weights, so it goes from 57 to 114, 203 and 215 tokens per second at most.
+
+      In training the gain is smaller than the ratio of the peaks. If 70 percent of the step is matrix products, FP8 makes the step $1 / (0.3 + 0.35) = 1.54$ times faster at best. Conversions, scales and layers that stay in BF16 take a part of this, so time a full step.
+
+      Then name the test that would stop you. For inference, compare perplexity and the quality of long outputs on your hardest tasks. A perplexity change of 0.5 percent can hide a loss of some points in long reasoning. For training run the same seed at small scale in both formats and compare the validation loss gap with the gap between two seeds. If a gap of 0.3 percent in loss costs 5 percent more compute to win back, a gain of 25 percent is still worth it. If the gap grows with model size in your ladder, stop.
+worked:
+  problem: |
+    A block holds the values 0.90, 0.50, 0.04 and -0.30. Quantize it to FP4 E2M1 (0, 0.5, 1, 1.5, 2, 3, 4, 6 and negatives). Use the scale max / 6, and then the smallest power of two that is not below it. Compare the errors.
+  steps:
+    - "The free scale is $0.90 / 6 = 0.15$. The scaled values are 6, 3.33, 0.267 and -2."
+    - "The nearest codes are 6, 3, 0.5 and -2. Back in the original units: 0.90, 0.45, 0.075, -0.30."
+    - "The errors are 0, 0.05, 0.035 and 0, a mean of 0.021."
+    - "The power of two is 0.25. The scaled values are 3.6, 2, 0.16 and -1.2."
+    - "The nearest codes are 4, 2, 0 and -1. Back: 1.00, 0.50, 0, -0.25. The errors are 0.10, 0, 0.04 and 0.05, a mean of 0.048."
+  answer: The free scale has a mean error of 0.021 and the power of two 0.048, more than double. With 0.25 the code 6 is never used, so the block has fewer levels. In both cases the value 0.04 is far off, because the smallest step is half of the scale.
+exercise:
+  prompt: |
+    A 34B model runs on one H100 with long prompts (12,000 tokens) and short answers (50 tokens). The team stores the weights in 4 bits and expands them to BF16 in the kernel. Memory falls from 68 to 19 GB, but the time per request falls by only 6 percent. Explain why, and say what you would change.
+  hint: Split the request into prefill and decode. Which limit applies to each?
+  solution: |
+    Prefill of 12,000 tokens needs $2 \times 34 \times 10^9 \times 12{,}000 = 816$ TFLOP. At 70 percent of 989 TFLOP/s that is 1.18 s. The kernel multiplies in BF16, so 4-bit storage does not change this part.
+
+    Decode of 50 tokens at batch 1 reads 68 GB per token in BF16, 20 ms each and 1.0 s in total. In 4 bits it reads 19 GB, 5.7 ms each and 0.28 s in total. On this simple count the request should fall from 2.2 to 1.5 s, by 33 percent.
+
+    The 6 percent gain does not identify the cause. Check cache traffic, unpacking, prefill time and batch size. At batch 20 the weight read per token across the batch falls by a factor of 20. Each user still waits for the entire batch step. Compare request latency separately from tokens per second.
+
+    Change the format of the arithmetic: FP8 weights and activations double the peak on an H100, so prefill can fall to about 0.6 s. The weights then take 34 GB, which still fits. If the prompts share a prefix, cache it first, and measure the gain.
+questions:
+  - id: largest-e4m3
+    kind: number
+    prompt: "E4M3 has an exponent bias of 7. The exponent code 15 is valid for normal values, but the mantissa code 7 in that row is NaN, so the largest mantissa there is 1 + 6/8. What is the largest value of the format?"
+    answer: 448
+    tolerance: 0
+    check: (1 + 6 / 8) * 2 ^ (15 - 7)
+    difficulty: 2
+    why: "$1.75 \\times 2^8 = 448$. If the exponent code 15 were reserved for infinity as in FP16, the largest value would be 240."
+  - id: block-bits
+    kind: number
+    prompt: A block format stores 4 bits per value and one 8-bit scale for 16 values. How many gigabytes do the weights of a 120B model take?
+    answer: 67.5
+    unit: GB
+    tolerance: 0.01
+    check: 120 * (4 + 8 / 16) / 8
+    difficulty: 1
+    why: "Each value takes 4.5 bits, so $120 \\times 4.5 / 8 = 67.5$ GB. The value 60 forgets the scales."
+  - id: lost-update
+    kind: choice
+    prompt: "A weight of 1.0 is stored in BF16. The optimizer subtracts 0.0008 on each step and writes the result back in BF16 with round to nearest. What happens over 1,000 steps?"
+    choices:
+      - The weight falls to about 0.2, with a small rounding error
+      - The weight rounds back to 1.0 after each step
+      - The weight falls to 0.9961 and stays there
+      - The weight jumps between 1.0 and 0.9922
+    answer: 1
+    difficulty: 2
+    why: "Below 1.0 the neighbors are 0.0039 apart, and half of that is 0.00195. The update of 0.0008 rounds back to 1.0 on each step. This is why a master copy can stay in FP32."
+  - id: storage-only
+    kind: choice
+    prompt: You serve a model with long prompts and large batches. The profile shows matrix products at 78 percent of the BF16 peak. The GPU is an H100. Which change raises the compute limit for these products?
+    choices:
+      - 4-bit weights that the kernel expands to BF16 before it multiplies
+      - BF16 weights with a KV cache in 8 bits
+      - An FP32 accumulator in place of a BF16 one
+      - FP8 weights and activations with an FP8 matrix product
+    answer: 3
+    difficulty: 2
+    why: The work is compute bound, so only a faster arithmetic format helps, and FP8 doubles the peak. Weights that are expanded to BF16 save memory traffic, which is not the limit here.
+  - id: outlier-block
+    kind: number
+    prompt: "A block of an E2M1 format has a largest absolute value of 24, and the scale is the largest value divided by 6. Values whose scaled size is below 0.25 round to zero. Below which absolute value does everything in the block become zero?"
+    answer: 1
+    tolerance: 0.001
+    check: 24 / 6 * 0.25
+    difficulty: 2
+    why: "The scale is 4, the smallest code above zero is 0.5, and half of it is 0.25. So $4 \\times 0.25 = 1$. One outlier of 24 erases all normal values below 1 in its block, but not in other blocks."
+  - id: format-for-gradients
+    kind: choice
+    prompt: You try FP8 for gradients with one scale per tensor. In E4M3 a third of the entries become zero. In E5M2 almost none do, but the loss is a little noisier. What explains this?
+    choices:
+      - E5M2 has more range and larger steps
+      - E5M2 has more mantissa bits and a smaller range
+      - E4M3 has no code for negative values
+      - E4M3 saturates at 448, and the clipped values become zero
+    answer: 0
+    difficulty: 2
+    why: The fifth exponent bit lets E5M2 reach down to 0.000015 in place of 0.00195, and the lost mantissa bit doubles the relative step to 25 percent. Clipping at 448 affects the largest values and does not make zeros.
+  - id: go-to-four-bits
+    kind: choice
+    prompt: A vendor shows a 12B model trained in 4 bits with the same loss as in BF16. You plan a 1T model and want the speed. What is the best next step?
+    choices:
+      - Use 4 bits for the full run, since a larger model has more redundancy
+      - Test both formats across model sizes and token counts
+      - Stay with BF16 until another lab reports a 1T run
+      - Use 4 bits for all layers except the optimizer state, and rewind if the loss rises
+    answer: 1
+    difficulty: 3
+    why: The open question is how the gap scales, and paired runs can reveal the trend. The result on one size says nothing about the trend. A rewind plan does not help if a small loss gap only shows at the end.
+  - id: match-format
+    kind: multi
+    prompt: You want FP8 inputs to the hidden matrix products. Small updates disappear, long sums drift and the loss changes after you round logits. Which tensors should keep higher precision to target these failures?
+    choices:
+      - The master copy of the weights
+      - The inputs of the large feed-forward products
+      - The running sum inside a matrix product
+      - The scores that go into the softmax of the loss
+      - The weights as read by the attention output projection
+    answers: [0, 2, 3]
+    difficulty: 3
+    why: Small updates vanish in 8-bit weights, long sums lose their small terms, and the loss is sensitive to errors in the scores. The inputs of the large hidden products are exactly the place where FP8 pays.
+cards:
+  - id: bf16-facts
+    kind: cloze
+    front: "BF16 has {{8}} exponent bits and {{7}} mantissa bits. Its relative step is {{0.0078}}."
+  - id: fp16-facts
+    kind: cloze
+    front: "The largest FP16 value is {{65,504}}, and its relative step is about {{0.001}}."
+  - id: fp8-range
+    kind: cloze
+    front: "The largest value of E4M3 is {{448}}, and of E5M2 it is {{57,344}}."
+  - id: e2m1-codes
+    kind: basic
+    front: "Which nonnegative values does FP4 E2M1 have?"
+    back: "0, 0.5, 1, 1.5, 2, 3, 4 and 6."
+  - id: block-formats
+    kind: basic
+    front: "How do NVFP4 and MXFP4 differ?"
+    back: "NVFP4: 16 values per E4M3 scale, 4.5 bits each plus one FP32 scale per tensor. MXFP4: 32 values per E8M0 scale, 4.25 bits each."
+  - id: weight-only
+    kind: basic
+    front: "What does weight-only 4-bit storage speed up?"
+    back: "Memory-bound work such as decode at a small batch. The arithmetic still runs at the BF16 rate."
+  - id: master-weights
+    kind: basic
+    front: "Why do master weights stay in FP32?"
+    back: "An update smaller than half a step rounds away. In BF16 that is any relative update below about 0.002 to 0.004."
+  - id: precision-speed
+    kind: cloze
+    front: "On an H100, FP8 has {{2}} times the dense tensor-core rate of BF16. A B200 reaches {{9}} PFLOP/s in 4 bits."
+interview:
+  - id: choose-precision
+    level: staff
+    prompt: Your team wants to move the next pretraining run from BF16 to FP8. You decide. What do you need to see, and what stays in high precision?
+    strong:
+      - Estimates the real gain from the share of matrix products, with conversions and exceptions included.
+      - Lists what stays in high precision and gives the reason for each from the size of its values.
+      - Asks for paired runs at several scales and compares the gap with the noise between seeds.
+      - Watches the share of clipped and zeroed values per layer during the run, with an alarm.
+      - Has a way back to BF16 from a checkpoint and knows what it costs in memory and speed.
+    weak:
+      - Quotes the peak FLOP ratio as the expected speedup.
+      - Says that quantization always loses quality, or never does.
+    followUps:
+      - One layer shows 4 percent of clipped activations after 200,000 steps. What do you do?
+      - Would you use the same format for the RL phase after pretraining?

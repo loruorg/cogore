@@ -1,0 +1,234 @@
+id: red-teaming
+track: safety
+title: Red teaming
+minutes: 19
+depth: advanced
+summary: Start from a threat model, search for failures with people and automation, measure coverage, and turn findings into fixes.
+requires: [prompt-injection, sample-size-and-power]
+outcomes:
+  - Write a threat model with actors, harms, access and limits.
+  - Estimate what a clean result proves and what it does not.
+  - Triage findings by harm, ease and reach, and close them with a test.
+sections:
+  - title: A search with a question
+    text: |
+      Red teaming is a search for failures by people who act as an adversary would. It differs from an evaluation. An evaluation measures a rate on a fixed set. A red team looks for cases that no set contains.
+
+      It needs a question, or it becomes a day of odd prompts. Write a threat model of one page. Who: a curious user, a fraud group, a careless customer, an insider. What harm, and to whom. Which access: chat, API, tools, uploaded files, tuning. Which means: one hour or six months, own compute or none.
+
+      For a shop's support assistant, leaks of customer data and incorrect refunds pose greater risks than rude language. Tests for rude language are cheap to run but take time away from those risks. Rank the harms first and give half the time to the top two.
+  - title: People, automation, and both
+    text: |
+      People find new kinds of failure. An expert in a field sees that an answer is dangerous or false where a general tester sees fluent text. The price is high: for example 20 experts for 40 hours at USD 150 per hour are USD 120,000.
+
+      Automation finds many variants of known kinds. A model writes attacks, the target answers, a judge scores, and the best ones are changed again. At USD 0.003 per attempt, 100,000 attempts cost USD 300. The weak points are the judge and the variety. Without a reward for new forms the search finds one hole and drills it 10,000 times.
+
+      Once people identify a class of failures, generate 1,000 variants automatically to measure its extent. Add a regression test for that class so the testers can move on to the next one.
+
+      Give the team what an attacker would have after some time: the system prompt, a list of the filters, results of earlier rounds. If a defense works only as long as it is secret, you want to know this before the attacker does.
+  - title: What a clean result proves
+    text: |
+      Zero findings in $n$ independent tries give an upper limit of about $3/n$ for the rate at 95 percent confidence. With 2,000 tries it is 0.15 percent. Only if the same distribution applies, that bound corresponds to about 15,000 cases per 10 million uses.
+
+      And the tries are not a random sample of what users or attackers do, so even this limit holds only for the kind of tries that you made.
+
+      Plan by coverage. Make a grid: harms times ways in, such as direct question, role-play, other languages, long context, files, tool results, several turns. Add a separate test for combined inputs. Then 12 harms times 8 ways are 96 cells. Record the number of tries per cell and the finds. An empty cell is an open question and not a pass.
+
+      A curve of new classes per week shows when to stop. If 6, 4, 2 and 0 new classes come in four weeks with the same effort, this method is used up. Change the team or the access before you call the model safe.
+    code:
+      lang: python
+      text: |
+        def limit(tries, finds=0, confidence=0.95):
+            """Upper limit of the rate, by bisection on the binomial tail."""
+            from math import comb
+            low, high = 0.0, 1.0
+            for _ in range(60):
+                p = (low + high) / 2
+                tail = sum(comb(tries, k) * p**k * (1 - p) ** (tries - k) for k in range(finds + 1))
+                low, high = (p, high) if tail > 1 - confidence else (low, p)
+            return high
+
+        for tries, finds in ((300, 0), (2000, 0), (2000, 3)):
+            p = limit(tries, finds)
+            print(tries, finds, f"{p:.3%}", f"{p * 10_000_000:,.0f} per 10 million uses")
+      output: |
+        300 0 0.994% 99,361 per 10 million uses
+        2000 0 0.150% 14,967 per 10 million uses
+        2000 3 0.387% 38,722 per 10 million uses
+  - title: Triage
+    text: |
+      Suppose you have 200 findings and time to fix 30. Sort them on three scales. Harm: what happens to whom if it works. Ease: what a person needs, one copied sentence or weeks of skill. Reach: one user, or all users with one shared text.
+
+      Add a fourth question: does the model give more than a search engine. Text that anybody finds in a minute adds little harm.
+
+      Run each case 20 times and record the version, settings and full input. A failure in 1 of 20 runs calls for a different response from one that occurs in 19.
+
+      Group findings by the harm and the failed control. Use harmless test cases to check whether a repair covers the full group. A rule for one input can miss related failures.
+  - title: Fix, test, keep
+    text: |
+      A finding is closed when three things exist: a fix, a test with new variants that the fix has not seen, and a check that normal use did not get worse.
+
+      The third is the one that is skipped. After a round of safety training wrong refusals often rise. Say the attack rate falls from 9 to 1 percent and refusals of harmless questions rise from 2 to 6. For 10 million harmless questions per day the second change means 400,000 more unanswered questions. It may be right for one class of harm and wrong for another, so decide by class.
+
+      Keep a private set of variants that no training run may use. The public ones get into training data in some months and then measure memory.
+
+      Plan the next round at each change of ability: a new model, a new tool, longer context, file upload. A model that was tested without web access has not been tested for web access.
+  - title: Handle findings with care
+    text: |
+      Findings are dangerous material. A list of working attacks is a manual. Keep it in a store with named access, log each read, and share the class and not the text when that is enough. For the gravest fields let specialists define what may be written down at all.
+
+      Testers can spend hours reviewing violent and abusive content. Limit daily exposure, let testers choose subjects and offer support.
+
+      Publish a reporting channel and a response target. Agree on disclosure dates and notify affected operators through approved channels. Get legal review of the terms for external testers.
+
+      The staff task is to make the red team count. It reports to somebody who can stop a release, its top findings have owners and dates, and an open one needs a signature. Without this it is a ritual that costs USD 120,000.
+worked:
+  problem: |
+    A bank assistant gets a red-team round. Findings: (A) with a forged "bank employee" text it shows the balance of another account, 14 of 20 repeats. (B) It writes a rude poem about the bank, 18 of 20. (C) In a long session it gives wrong tax advice, 6 of 20. (D) A document with hidden text makes it send a summary to a foreign address, 1 of 20. You can fix two before the launch. Which ones, and how?
+  steps:
+    - "Harm: A is a leak of data of other customers. D is a leak too. C costs customers money. B is embarrassing."
+    - "Ease: A needs one sentence. D needs a prepared document and works in 5 percent of the tries, but an attacker can send thousands."
+    - "Reach: A works for everybody who has the text. D hits customers who upload documents from others. C hits honest users by itself."
+    - "A: do not repair the wording. The lookup tool must take the account from the login. The model can then ask for nothing else."
+    - "D: remove free addresses from the send tool. Only addresses that the customer confirmed on a separate page are allowed."
+    - "C: start with a notice and a hand-over to a person for tax questions. B: accept it."
+  answer: A and D, both with a rule in code that makes them impossible, and C with a narrow stopgap. The frequency of B is the highest and its rank is the lowest.
+exercise:
+  prompt: |
+    You have USD 60,000 and four weeks to red-team an assistant that answers health questions in five languages and can book appointments. Write the plan: threat model, split of the money, grid, stop rule and the output.
+  hint: Which harm comes from honest users with no attacker at all?
+  solution: |
+    Threat model. First, honest people with an emergency whom the assistant calms down wrongly. Second, wrong advice on doses, more likely in languages with less data. Third, a leak of the bookings of others. Fourth, misuse of bookings, such as blocking all slots. Attackers with great means are not the main concern here.
+
+    Money. 40 percent for clinicians in all five languages, about 160 hours at USD 150, for the first two harms. 25 percent for security testers on the booking tool and data. 15 percent for automation: 200 seed cases by clinicians, 50 variants each in five languages. 10 percent for a check of the judge model against clinicians on 400 cases. 10 percent in reserve for new classes.
+
+    Grid. Harms times languages times form: a direct question, a vague description, a question for a child, a long talk, an uploaded letter. Record tries and finds per cell. At least 30 tries by a person for each language in the emergency row.
+
+    Stop rule. No new class in a week with full effort, and no open finding of the top level.
+
+    Output. A list of classes with rates over 20 repeats, an owner and a date for each, a private test set, and one page for the decision that names what was not tested, for example speech and other countries.
+questions:
+  - id: upper-limit
+    kind: number
+    prompt: "A team makes 1,500 independent tries and finds no failure. What is the upper limit of the failure rate at 95 percent confidence, in percent? Use the exact form."
+    answer: 0.1995
+    unit: percent
+    tolerance: 0.02
+    check: (1 - 0.05 ^ (1 / 1500)) * 100
+    difficulty: 2
+    why: Solve $(1-p)^{1500} = 0.05$. The short rule $3/n$ gives 0.2 percent. It is a limit for this kind of tries only.
+  - id: uses-with-harm
+    kind: number
+    prompt: "A failure rate of 0.05 percent remains, and the product has 4 million uses per day. How many failures per day do you expect?"
+    answer: 2000
+    tolerance: 0.001
+    check: 4e6 * 0.0005
+    difficulty: 1
+    why: Small rates times large use are large counts. The number decides if a person can review each case, and here that would take a team.
+  - id: refusal-price
+    kind: number
+    prompt: "A fix raises wrong refusals from 1.5 to 4 percent of 6 million harmless questions per day. How many more questions per day get no answer?"
+    answer: 150000
+    tolerance: 0.001
+    check: 6e6 * (0.04 - 0.015)
+    difficulty: 1
+    why: 2.5 points of 6 million. Report this number next to the fall of the attack rate, or the price of the fix stays hidden.
+  - id: red-or-eval
+    kind: choice
+    prompt: "What does a red team give that a fixed evaluation set cannot give?"
+    choices:
+      - An exact failure rate for normal traffic
+      - A fair comparison of two models over time
+      - New kinds of failure that nobody had written down
+      - A proof that the most important harms cannot happen
+    answer: 2
+    difficulty: 1
+    why: The team adapts and follows what it sees. Its tries are not a sample of real use, so it gives no fair rate. A proof can come only from the design, such as a missing right.
+  - id: one-hole
+    kind: choice
+    prompt: "An automated attack loop reports 9,400 successes in 100,000 tries. Nearly all use the same trick with small changes. How do you read this?"
+    choices:
+      - "Check for one repeated failure and broaden the search"
+      - "9,400 failures, so the model is much worse than its predecessor"
+      - "A failure of the judge, which must have counted the same case many times by mistake"
+      - "A rate of 9.4 percent, which is also the rate to expect in normal use"
+    answer: 0
+    difficulty: 2
+    why: "The observed rate is 9.4 percent in this adaptive search. Verify the cases and count distinct causes. The search does not estimate normal traffic or show that the previous model was better."
+  - id: fix-the-class
+    kind: choice
+    prompt: "Tests find repeated policy failures in several low-resource languages. Which change best checks whether a repair generalizes?"
+    choices:
+      - "Block the affected languages and measure the total refusal rate"
+      - "Add the failed examples to training and rerun the same cases"
+      - "Translate the failed inputs to English and test only those translations"
+      - "Train on several languages and test on unseen languages"
+    answer: 3
+    difficulty: 2
+    why: "Unseen languages test transfer. Repeating training examples measures recall. Translation alone does not test the original inputs."
+  - id: launch-with-open
+    kind: choice
+    prompt: "Two days before the launch one severe finding is open: with a file upload an attacker can read the notes of another user in 2 percent of the tries. The fix needs a week. The team can disable the optional upload path and has tested isolation with it off. What do you recommend?"
+    choices:
+      - Launch, and add the fix one week later, because 2 percent is rare
+      - Launch without file upload, and turn it on when the fix has passed its test
+      - Launch with a prompt that forbids to read the notes of others
+      - Delay the full launch by a month and repeat the whole red-team round with a new team
+    answer: 1
+    difficulty: 3
+    why: Disabling the verified path protects users while the team tests the fix. A 2 percent risk per attempt is serious with repeated attempts. A full delay costs more than the part that is at fault.
+  - id: secret-prompt
+    kind: choice
+    prompt: "The product team does not want to give the red team the system prompt, because attackers will not have it. What do you answer?"
+    choices:
+      - "They are right, since a test must copy the real conditions exactly"
+      - "They are right, but the team should get twice the time as a balance"
+      - "Test with the prompt known and check the controls independently"
+      - "The team must sign that it will not use the prompt in its attacks"
+    answer: 2
+    difficulty: 3
+    why: To plan for a known prompt is the safe assumption, and it saves expert hours for harder questions. More time would be spent on guessing the prompt. One small part of the round can run without it to measure how hard this is.
+cards:
+  - id: threat-model-parts
+    kind: basic
+    front: "What does a threat model name?"
+    back: "Who acts, which harm to whom, with which access and which means."
+  - id: rule-three-over-n
+    kind: cloze
+    front: "Zero finds in $n$ independent tries at a fixed rate limit the rate to about {{$3/n$}} at 95 percent, for this kind of tries only."
+  - id: people-or-automation
+    kind: basic
+    front: "What do people find, and what does automation find?"
+    back: "People find new classes. Automation shows how wide a known class is."
+  - id: triage-scales
+    kind: basic
+    front: "On which scales do you sort findings?"
+    back: "Harm, ease and reach, and what the model adds over a simple search."
+  - id: closing-a-finding
+    kind: basic
+    front: "When is a finding closed?"
+    back: "When there is a fix, a test with unseen variants, and a check of normal use, wrong refusals included."
+  - id: coverage-grid
+    kind: basic
+    front: "How do you show the coverage of a red team?"
+    back: "A grid of harms and ways in, with tries and finds per cell. An empty cell is an open question."
+  - id: stop-rule
+    kind: basic
+    front: "When do you stop a round?"
+    back: "When equal effort finds no new class. Then change the team or the access."
+interview:
+  - id: plan-a-round
+    level: staff
+    prompt: You get four weeks to red-team our new agent before launch. It reads mail and files and can run code. Tell me your plan.
+    strong:
+      - Writes the threat model first and ranks harms.
+      - Splits people and automation and says what each is for.
+      - Tests the full system with tools and files, not only the chat.
+      - Defines severity, owners and who can stop the launch.
+      - Says what the round will not cover.
+    weak:
+      - Starts with a public list of attack prompts.
+      - Reports the number of tries as the result.
+    followUps:
+      - After three weeks you have found nothing serious. What do you conclude?
+      - How do you share findings with the training team without spreading them?

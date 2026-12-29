@@ -1,0 +1,333 @@
+id: train-a-small-model
+track: pretraining
+title: Train a small decoder on one GPU
+minutes: 26
+depth: core
+summary: Train a byte decoder from random weights on one GPU, predict the loss of each part of a sequence and measure whether the model learned to copy.
+requires: [tokens-to-logits, attention-masks, learning-rate-schedules, next-token-loss]
+outcomes:
+  - Build a disjoint training and validation set with a known prediction limit.
+  - Run a causal decoder and check its gradients, target positions and parameter count.
+  - Compare the loss curve with a baseline and estimate the price of a longer run.
+sections:
+  - title: Make data with a known answer
+    text: |
+      Run the Python blocks in order in one process with PyTorch and a CUDA GPU. The task is to complete a record. Draw 32 letters independently and uniformly from a through p. Append a vertical bar and a second copy of the 32 symbols. A row has 65 bytes. Use each byte as its own token ID from 0 through 255. Decoding is the inverse byte lookup. No vocabulary fitting or unknown token is necessary.
+
+      Give the model bytes 0 through 63 as input and 1 through 64 as targets. There is no shift inside the network. Input position 31 holds the last random letter and predicts the separator. At position 32, the separator is the input and the first letter is the target. Position 63 predicts the last copy byte. A separate row starts a new attention context.
+
+      Make 16,384 training rows and 512 validation rows. Check for repeated source strings before training. A repeated string makes its whole continuation available for memorization. Keep the validation rows fixed across epochs. The split tests copying on new strings at the same length. A longer string needs a different test. The position table below stops at index 63.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        import io
+        import math
+        import random
+        import time
+        import torch
+        from torch import nn
+        from torch.nn import functional as F
+
+        rng = random.Random(37)
+        torch.manual_seed(37)
+        device = torch.device("cuda")
+        words = [bytes(rng.randrange(97, 113) for _ in range(32))
+                 for _ in range(16384 + 512)]
+        assert len(set(words)) == len(words)
+        rows = torch.tensor([list(w + b"|" + w) for w in words],
+                            dtype=torch.long, device=device)
+        train, valid = rows[:16384], rows[16384:]
+        assert torch.equal(valid[:, :32], valid[:, 33:])
+  - title: Count the decoder before training
+    text: |
+      Use width 128 with 4 heads of 32 entries and 2 residual blocks. Each block normalizes before attention and before a feed-forward network. The causal mask lets the current token attend to itself. Every input is one position behind its target. With fixed lengths and one record per row, no padding mask is needed.
+
+      Each block has four attention projections of size $128^2$ and two feed-forward matrices with $128(512)$ entries each. Together these give 196,608 weights. Two layer norms add 512 gains and offsets. The two blocks use 394,240 parameters. Add separate input and output tables of 32,768 entries each, 8,192 position entries and a final norm of 256 entries. The total is 468,224.
+
+      Keep this run in FP32. The weights, gradients and two Adam moments require about $16(468224)=7491584$ bytes before temporary storage. The logits for 32 rows need $32(64)(256)(4)=2097152$ bytes, or 2 MiB. The data also stay on the GPU. Each stored ID uses 8 bytes, so the rows take $16896(65)(8)=8785920$ bytes. Measure peak tensor allocation during training. These estimates omit saved activations, attention workspaces and other buffers.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(128)
+                self.qkv = nn.Linear(128, 384, bias=False)
+                self.out = nn.Linear(128, 128, bias=False)
+                self.ff = nn.Sequential(
+                    nn.LayerNorm(128), nn.Linear(128, 512, bias=False),
+                    nn.GELU(), nn.Linear(512, 128, bias=False))
+
+            def forward(self, x):
+                b, t, d = x.shape
+                parts = self.qkv(self.norm(x)).chunk(3, dim=-1)
+                q, k, v = (u.reshape(b, t, 4, 32).transpose(1, 2)
+                           for u in parts)
+                a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                x = x + self.out(a.transpose(1, 2).reshape(b, t, d))
+                return x + self.ff(x)
+
+        class Decoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.token = nn.Embedding(256, 128)
+                self.pos = nn.Embedding(64, 128)
+                self.layers = nn.Sequential(
+                    Block(), Block(), nn.LayerNorm(128),
+                    nn.Linear(128, 256, bias=False))
+                nn.init.normal_(self.layers[-1].weight, std=0.01)
+
+            def forward(self, ids):
+                p = torch.arange(ids.size(1), device=ids.device)
+                return self.layers(self.token(ids) + self.pos(p))
+
+        model = Decoder().to(device)
+        assert sum(p.numel() for p in model.parameters()) == 468224
+  - title: Predict the curve and test the mask
+    text: |
+      A uniform output over 256 byte IDs costs $\ln 256=5.545$ nats per target. The small output initialization should put the first score near this value. A predictor that knows the alphabet and separator position but guesses every letter independently costs $63\ln(16)/64=2.729$ nats. It predicts the separator exactly.
+
+      The first letter provides context, leaving 31 unseen random letters. Each costs $\ln 16$ in expectation on fresh rows. The separator and all 32 copy targets are determined by the prefix. The ideal expected mean is $31\ln(16)/64=1.343$ nats. A finite validation sample can vary. A large sustained gain below this value calls for a check of the split and mask.
+
+      Measure the two regions separately. A model that guesses uniformly among the 16 letters gets about 6.25 percent of copy bytes correct. The initial model can also predict the 240 other byte IDs. To test causality, change the input at position 40. All logits through position 39 must stay fixed within tolerance. Run the test before fitting. A model can learn to use an illegal connection even if its initial effect is small.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        def losses(batch):
+            scores = model(batch[:, :-1])
+            targets = batch[:, 1:]
+            loss = F.cross_entropy(scores.transpose(1, 2), targets,
+                                   reduction="none")
+            return loss, scores
+
+        @torch.no_grad()
+        def evaluate():
+            model.eval()
+            totals = torch.zeros(4, device=device)
+            for batch in valid.split(64):
+                loss, scores = losses(batch)
+                hits = scores[:, 32:].argmax(-1) == batch[:, 33:]
+                totals += torch.stack([loss.sum(), loss[:, :31].sum(),
+                                       loss[:, 32:].sum(), hits.sum()])
+            model.train()
+            counts = totals.new_tensor([64, 31, 32, 32]) * len(valid)
+            return (totals / counts).tolist()
+
+        with torch.no_grad():
+            x = valid[:2, :-1].clone()
+            before = model(x)
+            x[:, 40] = (x[:, 40] - 96) % 16 + 97
+            torch.testing.assert_close(model(x)[:, :40], before[:, :40])
+        print(0, evaluate())
+  - title: Train for a fixed number of updates
+    text: |
+      Shuffle the row indices once per epoch. One optimizer update uses two groups of 32 rows. Each has exactly 2,048 targets. Backpropagate half of each group mean. Clear the gradients before the first group and clip once after both. This gives 256 updates per epoch. Four epochs use 1,024 updates and 4,194,304 targets.
+
+      For a first trial, use AdamW with decay off. Warm up for 64 updates to 0.001. Decay to 0.0001 at update 1,024. There is no dropout. The norm check stops the run before a nonfinite gradient can enter the optimizer. Before a longer experiment, try to fit one fixed row on a separate copy. Even the random prefix can be memorized on that row. Start again from fresh weights for the validation run.
+
+      The code saves a restart image in memory at each epoch boundary. It includes the CPU random state for the next shuffle. To test recovery, reload the model, optimizer and step. Restore both random states after construction. Compare the next permutation and loss with an uninterrupted run. The schedule depends only on the update number. For a durable save, write the image to a new file and check a restore before discarding the previous one. Keep the row generator seed and data rule with it.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        opt = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0)
+        step = 0
+        for epoch in range(4):
+            order = torch.randperm(len(train)).to(device)
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            total = torch.zeros((), device=device)
+            for indices in order.split(64):
+                step += 1
+                x = max(0, step - 64) / 960
+                rate = 0.0001 + 0.00045 * (1 + math.cos(math.pi * x))
+                opt.param_groups[0]["lr"] = rate * min(1, step / 64)
+                opt.zero_grad(set_to_none=True)
+                for batch in train[indices].split(32):
+                    loss = losses(batch)[0].mean() / 2
+                    loss.backward()
+                    total += loss.detach()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0,
+                                         error_if_nonfinite=True)
+                opt.step()
+            torch.cuda.synchronize()
+            seconds = time.perf_counter() - start
+            peak = torch.cuda.max_memory_allocated()
+            print(step, total.item() / 256, evaluate(), seconds, peak)
+            image = io.BytesIO()
+            torch.save(dict(model=model.state_dict(), opt=opt.state_dict(),
+                            step=step, rng=torch.get_rng_state(),
+                            gpu=torch.cuda.get_rng_state()), image)
+  - title: Decide whether to spend another hour
+    text: |
+      Each epoch line gives the update number, mean training loss, validation results, training seconds and peak allocated bytes. The peak includes the resident data and excludes the subsequent validation pass. The four validation values are total mean loss, random letter loss, copy loss and copy accuracy. Accuracy uses the true previous bytes at every position. To test free generation, start with the 33 byte prefix through the separator. Append one predicted byte at a time for 32 steps. Count complete exact copies separately. With independent 99 percent success per byte, the probability of a perfect string is $0.99^{32}$, or 72.5 percent.
+
+      In one run with seed 37 and PyTorch 2.14.1 on an RTX 4070 SUPER, validation loss started at 5.549 nats. It reached 2.732 after 256 updates and 1.351 after 512. Over that interval copy accuracy went from 6.70 to 100 percent. At step 1,024, random letter loss was 2.774 nats and copy loss was 0.0043. The decoder also copied all 512 strings in free generation. Use the two loss levels to interpret another run. The update at which copying starts can vary.
+
+      If the total stays near 2.73, inspect the copy loss. Check that the separator and the corresponding source position are visible. If training loss falls below 1.34 while validation rises, test fresh strings before adding epochs. An increase in memorization can reduce the training mean without improving copying.
+
+      Time steady epochs separately from the first one. The last epoch took 0.672 seconds for 1,048,576 targets, or about 1.56 million targets per second. Peak tensor allocation was 76,227,072 bytes. The timer excludes the shuffle, evaluation and saves. For a longer job, suppose 1,000 epochs take 672 seconds and other work takes 48 seconds. At USD 3 per GPU hour the 720 seconds cost USD 0.60 under per-second billing. Include idle time if you keep the GPU after training.
+    code:
+      lang: python
+      needs: [torch]
+      caption: Generate each copy without supplying any of its true bytes.
+      text: |
+        model.eval()
+        with torch.no_grad():
+            prefix = valid[:, :33]
+            for _ in range(32):
+                scores = model(prefix)[:, -1]
+                chosen = scores.argmax(-1, keepdim=True)
+                prefix = torch.cat((prefix, chosen), dim=1)
+            exact = (prefix == valid).all(dim=1)
+            print(exact.sum().item(), len(valid))
+worked:
+  problem: |
+    A new version draws 24 independent uniform letters from an alphabet of 8, then emits one separator and copies all 24 letters. The first byte is context. Train for 600 updates of 128 rows at 48,000 targets per second. Validation takes 4 seconds after every 100 updates. Find the ideal expected loss and total time, excluding other overhead.
+  steps:
+    - Each row contains $24+1+24=49$ bytes. The shift leaves 48 targets.
+    - The first input gives one letter. The other 23 unseen letters cost $\ln 8$ each in expectation.
+    - The known separator and copy cost zero for an ideal predictor. The mean is $23\ln(8)/48=0.9964$ nats.
+    - The run uses $600(128)(48)=3686400$ targets. Divide by 48,000 to get 76.8 training seconds.
+    - Six validation calls add 24 seconds.
+  answer: The ideal expected loss is 0.9964 nats per target. The run takes 100.8 seconds under the stated rates.
+exercise:
+  prompt: |
+    Copy accuracy reaches 99 percent with true previous bytes. Test whether the prediction depends on the matching original letter. Design a paired test of the first copy prediction and a second test for later positions. State what should change and what must remain fixed.
+  hint: The first prediction after the separator has no copy history. Each later prediction has one correct source byte.
+  solution: |
+    Make two rows that differ only in the first original letter and its matching target. Compare the logits at the separator. The preferred first copy byte should follow the changed original letter. The model has no earlier copy byte at this point.
+
+    For copy index 12, change original byte 12 and its matching target, holding the other bytes fixed. Compare logits at input position $32+12=44$. The preferred byte should change to match original byte 12. The earlier copy bytes are identical. Repeat over held-out rows. As a negative control, change only the future input at 45. Logits at 44 must remain unchanged.
+questions:
+  - id: targets
+    kind: number
+    prompt: An update uses 3 groups of 16 independent rows. Each row contains 81 bytes before a one-byte target shift. With no padding, how many targets contribute?
+    answer: 3840
+    unit: targets
+    tolerance: 0
+    check: 3*16*(81-1)
+    difficulty: 2
+    why: The first byte supplies context. Counting all 81 bytes would add one extra target per row.
+  - id: floor
+    kind: number
+    prompt: A row contains 16 independent uniform letters from 4 choices, a fixed separator and a copy of the 16 letters. The first letter is context. What is the ideal expected mean loss in nats per target?
+    answer: 0.64983
+    unit: nats
+    tolerance: 0.001
+    check: 15*ln(4)/32
+    difficulty: 2
+    why: The 15 unseen letters have entropy $\ln 4$ each. The denominator also counts the separator and the copies.
+  - id: batch
+    kind: number
+    prompt: Train on 12,288 rows for 3 full epochs. Each update uses 4 groups of 24 rows. How many optimizer updates occur?
+    answer: 384
+    unit: updates
+    tolerance: 0
+    check: 12288*3/(4*24)
+    difficulty: 2
+    why: Each update covers 96 rows. Counting each group as an update overstates the count fourfold.
+  - id: letters
+    kind: choice
+    prompt: The first 32 input bytes are the original letters at indices 0 through 31. The separator is at 32. Which logit position predicts the first copy byte under a one-byte shift?
+    choices:
+      - Position 31, the last source byte
+      - Position 33, the first copy byte
+      - Position 32, the separator byte
+      - Position 0, the original first letter
+    answer: 2
+    difficulty: 2
+    why: Logits at 32 predict byte 33. Logits at 33 already use the first copy byte as context.
+  - id: leakage
+    kind: choice
+    prompt: On fresh independent rows, the loss for unseen random letters from 16 equally likely choices stays near 0.05 nats. What should you check first?
+    choices:
+      - Whether attention can read the target or its later copy
+      - Whether the copy accuracy uses whole strings as its unit
+      - Whether the final learning rate is below its intended floor
+      - Whether one head handles too many letters
+    answer: 0
+    difficulty: 3
+    why: Fresh random letters cost $\ln 16$ in expectation. Changing the rate or number of heads cannot make independent symbols predictable from the past.
+  - id: exact
+    kind: number
+    figure:
+      kind: share
+    prompt: "A model predicts each of 20 positions correctly with probability 0.98, independently. What percent of complete strings are correct?"
+    answer: 66.76
+    unit: percent
+    tolerance: 0.001
+    check: 100*0.98^20
+    difficulty: 2
+    why: Multiply the success probabilities. A byte accuracy of 98 percent does not imply the same whole-string rate.
+  - id: timer
+    kind: choice
+    prompt: CPU timing ends while GPU kernels remain queued. You need elapsed training time for 256 updates, including host overhead. How do you time them?
+    choices:
+      - Sum the recorded durations of all GPU kernels
+      - Read the host clock immediately after the final launch
+      - Synchronize after each individual operation in the model
+      - Synchronize the GPU before and after all 256 updates
+    answer: 3
+    difficulty: 3
+    why: The two waits bound all queued work. A wait after every operation changes overlap and can slow the run.
+  - id: restart
+    kind: choice
+    prompt: You restore weights, optimizer and step at an epoch boundary. The next row order differs. The shuffle uses a CPU random generator. Which state should you restore after rebuilding the model?
+    choices:
+      - The number of targets in the last validation batch
+      - The CPU generator state saved after the epoch
+      - The original seed alone at the start of every epoch
+      - The CUDA random state saved at that step
+    answer: 1
+    difficulty: 3
+    why: Earlier draws advanced the CPU generator. The CUDA generator has separate state and does not determine the CPU permutation.
+cards:
+  - id: id
+    kind: basic
+    front: How many token IDs does a direct byte tokenizer need without special tokens?
+    back: "256."
+  - id: shift
+    kind: basic
+    front: How many targets come from one isolated row of $T$ bytes with a one-byte shift?
+    back: $T-1$.
+  - id: random
+    kind: basic
+    front: What expected loss does an ideal predictor incur on one unseen uniform symbol from $K$ choices?
+    back: $\ln K$ nats.
+  - id: mask
+    kind: basic
+    front: Which logits must stay fixed if you change only the input at position $k$ in a causal model?
+    back: All positions strictly before $k$.
+  - id: prefix
+    kind: basic
+    front: What distinguishes free generation from scoring with true previous bytes?
+    back: The model receives its own earlier predictions as context.
+  - id: rate
+    kind: basic
+    front: How do you get training seconds from a target count and a sustained rate?
+    back: Divide scored targets by scored targets per second.
+  - id: epoch
+    kind: basic
+    front: Which random state determines the next shuffle when the permutation runs on the CPU?
+    back: The CPU generator state at the epoch boundary.
+interview:
+  - id: diagnose-copy
+    level: staff
+    prompt: A small decoder copies strings almost perfectly and keeps reducing training loss. You have one GPU hour left. Decide whether to continue and design a test that would change your decision.
+    strong:
+      - Derives the expected loss of the independent prefix and separates it from copy loss.
+      - Checks disjoint source strings and the causal mask with a future-byte change.
+      - Measures exact free generation and edits the source byte in paired examples.
+      - Prices more updates from steady throughput and tests whether the current split covers the intended task.
+      - Stops if the copy target is met and only training loss improves. Sets a held-out failure rate that would justify more updates.
+    weak:
+      - Trains until the mean reaches zero on the entire dataset.
+      - Reports per-byte accuracy as the exact copy rate.
+    followUps:
+      - What would you change to test another string length?
+      - Which state would reproduce the next shuffle after a restart?

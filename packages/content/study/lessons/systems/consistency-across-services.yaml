@@ -1,0 +1,213 @@
+id: consistency-across-services
+track: systems
+title: Keep an order consistent across services
+minutes: 21
+depth: advanced
+summary: Use a transactional outbox and a saga to book a parcel pickup, recover lost replies and prevent duplicate charges.
+requires: [queues-and-streams, reserve-stock-under-retries]
+outcomes:
+  - Locate the failure between a database commit and a message send.
+  - Define which effect can happen exactly once and for how long.
+  - Recover a pickup after cancellation races with dispatch.
+sections:
+  - title: A pickup with no driver
+    text: |
+      A parcel service sells a pickup for 1,200 cents. The order service owns the booking. A separate dispatch service assigns a driver. In this example the site accepts 800 bookings/s at peak. The app needs a booking ID within 150 ms. It can show pending for 20 s while the service arranges payment and a driver.
+
+      The first design uses a dual write. The order service writes to its database and to a message broker separately. At 0 ms the app sends booking B9. At 12 ms the order database commits it. At 13 ms the worker stops. It never sends the dispatch message due at 15 ms. The client repeats B9. The API finds the original booking and returns it. Correct handling of a duplicate at the API has left a pickup with no driver.
+
+      Reverse the writes. Dispatch receives B9 at 8 ms and assigns a driver at 11 ms. At 12 ms the order database rejects the booking because its delivery window closed. Now a driver visits a pickup that the order service cannot find.
+
+      If a failure separates one pair of writes per 100,000 bookings, 3 million daily bookings leave 30 cases a day. At an assumed USD 8 per manual repair, that is USD 240/day. Neither write order removes the gap.
+  - title: Commit the intent to send
+    text: |
+      Store an outbox row in the same database transaction as the booking. Give the row an event ID, booking ID, sequence number, type and payload version. Allocate each destination's next number by updating a counter on the booking in that transaction. A rollback must leave no gap. A unique client key maps a repeated request to B9. A committed pending booking now has a durable next action. If the database aborts, there is no event to publish.
+
+      A relay claims a short batch of committed rows, sends them to the broker and records completion after a durable acknowledgment. Give a claim an expiry so another relay can recover it. If the relay stops after the send, its replacement can send the same event again. Marking it sent first could lose the only copy of the work.
+
+      Suppose request handling takes 18 ms, the combined commit 14 ms and the reply 28 ms. The client sees pending after 60 ms. A relay that polls every 200 ms adds about 100 ms on average for uniformly timed commits. That delay affects assignment. It need not delay the pending reply.
+
+      At 800 bookings/s and 600 bytes per initial event the outbox grows by 480 kB/s during a broker outage. A 10-minute outage leaves 480,000 events or 288 MB before indexes. A relay able to send 1,200/s drains the backlog at 400/s in 20 minutes. Alert on the oldest unsent event well before the 20 s promise expires.
+  - title: Count effects at the receiver
+    text: |
+      Dispatch receives event 51 twice. In its own transaction it claims a unique pair of consumer name and event ID in an inbox table. The winner changes the assignment, saves a reply event in its outbox and commits. Only then does it acknowledge the incoming message. If it stops before acknowledgment, the next delivery finds the completed claim.
+
+      A separate unique business key on booking and assignment attempt also catches a producer that creates a new event ID for the same command. Define another attempt only after the old assignment has ended. Keep claims through the maximum replay period. A 7-day inbox cannot filter a replay from a 30-day archive. Keep the business constraint or rebuild a separate view with external actions disabled.
+
+      Order matters for different commands. Suppose cancel 53 reaches dispatch before assign 52. Use a sequence specific to this destination. If the last applied number is 51, save 53 as pending before acknowledging it. Otherwise waiting for 52 can block the broker partition that carries it. Recover 52 from the sender's log. Apply consecutive commands under a lock on B9. Commit each effect with its new position and inbox status. A pending claim still needs work. A partition keyed by booking preserves broker order only if the producers send in order. Two relays can reverse that order.
+
+      With eventual delivery and recovery, each valid command changes local state exactly once within the replay period. A handler can run several times. It is idempotent because each later run finds the completed claim. A broker cannot extend that guarantee to a separate payment provider.
+  - title: Stop a saga at an uncertain payment
+    text: |
+      A saga is a series of local transactions. If a later step fails, a new action called a compensation can offset an earlier step. A refund offsets a charge. Both stay in the history. An order coordinator saves each state change and the next command together. For B9, reserve funds, request a tentative driver slot, capture the funds, then confirm the slot. Dispatch must wait for confirmation before it tells the driver to leave.
+
+      At 2 s the slot is ready. At 3 s the provider captures 1,200 cents. Its reply is lost. At 5 s the buyer cancels. The coordinator records cancellation requested. It blocks confirmation and asks the provider for the result under the original capture key. A new key can charge twice. A void of an authorization alone cannot reverse a completed capture.
+
+      Send a release for this slot ID. If capture succeeded, request a refund under its own stable key. If capture failed permanently, void the authorization. Retry failed compensations and show cancellation complete only when both the slot and the funds are free. If the result is still unknown 20 s after booking, show pending review and count a missed deadline. Keep checking against the settlement record.
+
+      A slot can expire while capture is in flight. Dispatch must confirm the same unexpired slot under its lock. If it refuses, refund a successful capture. Never promise a pickup until dispatch confirms.
+
+      Serialize cancel and confirm requests on the booking row. If confirmation won, a status read is unsafe. A driver can leave between the read and the refund. Require the driver app to claim departure at dispatch. Under one assignment lock, either cancel before departure or record departure and reject normal cancellation. Use a separate policy for a driver on the road. If the reply is lost, resolve the original command before refunding.
+  - title: Decide when to reserve a driver
+    text: |
+      Suppose 4 percent of 800 bookings/s fail authorization. Reserving a slot first for 5 s wastes 32 times 5 = 160 slots on average during sustained peak demand. At a capacity price of USD 0.02 per slot-minute, that costs USD 3.20 per peak minute. Authorize first and that part of the waste disappears.
+
+      Now suppose 10 percent of the 768 authorized requests/s find no driver. The service must void 76.8 authorizations/s on average. If the provider allows only 50 voids/s, outstanding voids grow by (76.8 - 50) times 60 = 1,608 per minute. Buyers can see a hold on their funds for a pickup the service refused.
+
+      I would reserve a short driver slot first in districts where that queue grows. Elsewhere I would authorize first. Use one state machine with two explicit starting paths. Measure held slot time, age of unresolved charges and time to release funds by district. If one team owns both records and neither needs a separate store, keeping the booking and slot in one transaction removes a failure boundary. The payment still needs its own recovery path.
+worked:
+  problem: |
+    An empty relay queue stops draining for 90 s at 500 bookings/s. Each booking adds two 750-byte outbox rows. After restart the broker accepts 1,600 sends/s. Exactly 20 percent of sends are duplicates. New traffic continues. Find the backlog, the time to drain and the minimum send rate for recovery in 3 minutes at the same duplicate share.
+  steps:
+    - New work is 500 times 2 = 1,000 distinct rows/s. The outage adds 90,000 rows.
+    - The payload is 90,000 times 750 = 67,500,000 bytes, or 67.5 MB.
+    - Each second 1,600 times 0.8 = 1,280 sends advance the queue. After new work, 280/s remain.
+    - Drain time is 90,000 / 280 = 321.43 s. A 180 s recovery needs 500 extra distinct rows/s.
+    - Divide 1,500 distinct rows/s by 0.8 to get 1,875 sends/s.
+  answer: Allow at least 1,875 sends/s for 3-minute recovery. At 1,600 the backlog takes about 5 minutes 21 seconds to clear. Neither plan rescues the oldest 20-second deadlines.
+exercise:
+  prompt: |
+    A dispatcher commits an inbox ID for a confirmed pickup and then calls the driver app. It stops between the two steps. On replay the inbox says done. Repair the design. The app can store an assignment ID, but a driver may already have seen a message.
+  hint: Put the next instruction inside the transaction that accepts the command.
+  solution: |
+    In one transaction claim the inbox ID, confirm the assignment and write an outbox command to notify the driver. A relay repeats the command until the app acknowledges it. The app stores a unique assignment ID and version with its local task. It displays the current task list from that store.
+
+    A repeated packet must not create a second task. If an older version arrives after cancellation, reject it. The store can prove one task. It cannot prove that a human saw one alert. Reconcile old inbox entries against assignments and missing outbox commands before enabling replay.
+questions:
+  - id: send-gap
+    kind: choice
+    prompt: A booking exists without its first event after a process stop. Which change removes that gap even when the broker is down?
+    choices:
+      - Send before inserting the booking and wait for acknowledgment
+      - Insert the event with the booking in one local commit
+      - Keep a retry list in the same worker that accepted the booking
+      - Send after commit and delay the client reply until the broker answers
+    answer: 1
+    difficulty: 2
+    why: A local commit preserves both records. Delaying the reply still lets a worker stop after the commit and before the send.
+  - id: event-size
+    kind: number
+    prompt: A broker outage lasts 4 minutes. There are 700 new events/s of 900 bytes each. How many decimal MB of payload accumulate?
+    answer: 151.2
+    unit: MB
+    tolerance: 0.001
+    check: 4 * 60 * 700 * 900 / 1e6
+    difficulty: 2
+    why: The service accumulates 168,000 events. Multiplying by the event size gives bytes. Divide by one million for MB.
+  - id: repeated-sends
+    kind: number
+    prompt: A queue holds 84,000 distinct events. New events arrive at 900/s. A relay sends 1,500/s and 12 percent of sends repeat old events. How long until the queue empties?
+    answer: 200
+    unit: s
+    tolerance: 0.001
+    check: 84000 / (1500 * (1 - 0.12) - 900)
+    difficulty: 2
+    why: Only 1,320 sends/s advance distinct work. The net rate is 420/s. Using 600/s would count repeat sends as progress.
+  - id: void-capacity
+    kind: number
+    prompt: A service processes 600 authorizations/s. Exactly 5 percent fail. Of the successful ones, 8 percent need a void. The provider completes 40 voids/s. How many voids will be waiting after 5 minutes of uniform flow from an empty queue?
+    answer: 1680
+    unit: voids
+    tolerance: 0.001
+    check: (600 * 0.95 * 0.08 - 40) * 5 * 60
+    difficulty: 3
+    why: Only 570 authorizations/s succeed. They need 45.6 voids/s. The queue grows by 5.6/s for 300 s. Applying 8 percent to every request would count failed authorizations too.
+  - id: local-order
+    kind: order
+    prompt: Put the first successful delivery in order for a consumer with a transactional inbox and a reply outbox.
+    items:
+      - Receive the command and extract its ID
+      - Claim the ID in a new local transaction
+      - Apply the assignment for that claim
+      - Store the reply event with the resulting assignment ID
+      - Commit the inbox, assignment and reply together
+      - Acknowledge the input message
+    difficulty: 2
+    why: An early acknowledgment can lose an assignment. An early commit of the inbox alone can suppress the replay that would repair it.
+  - id: replay-scope
+    kind: multi
+    prompt: An operator will replay 30 days of events. The inbox keeps 7 days. Which measures can prevent another external charge during this replay?
+    choices:
+      - Send replays to a separate view with payment calls disabled
+      - Reuse a provider key that the provider forgets after 24 hours
+      - Honor permanent completed charge records keyed by order and action
+      - Put each order on its original message partition
+    answers: [0, 2]
+    difficulty: 3
+    why: Isolate the replay or consult durable action history before a call. The old provider key can be new to the provider. Order alone does not filter a duplicate.
+  - id: cancel-gap
+    kind: choice
+    prompt: Capture timed out. A cancel request then won the booking lock before confirmation. What should happen before choosing a void or a refund?
+    choices:
+      - Void the authorization and tell the buyer the cancellation is complete
+      - Retry capture under a fresh key to get a known outcome
+      - Confirm the driver slot until the funds appear on the statement
+      - Block confirmation and resolve the original capture
+    answer: 3
+    difficulty: 3
+    why: A lost reply can hide a successful capture. A void may then do nothing. A confirmed debit calls for a refund.
+  - id: skewed-order
+    kind: choice
+    prompt: Dispatch applied command 17. It gets 19 next. Commands are consecutive deltas for this booking and destination. What protects the result?
+    choices:
+      - Save 19 as pending and recover command 18
+      - Apply 19 and ignore any later arrival of 18
+      - Use the command with the latest sender clock
+      - Replay both by arrival time under a booking lock
+    answer: 0
+    difficulty: 3
+    why: A delta depends on earlier changes. Ignoring 18 might work for a full replacement record. It loses an operation here.
+  - id: leave-race
+    kind: choice
+    prompt: Dispatch has confirmed a slot. The buyer can get a full refund until the driver claims departure. Which result lets the order service refund safely?
+    choices:
+      - A fresh read shows the driver still at the depot
+      - The order service committed a cancel command
+      - Dispatch canceled the slot under the departure lock
+      - The driver app acknowledged the booking message
+    answer: 2
+    difficulty: 3
+    why: Dispatch must exclude a later departure before the refund. A fresh read is already out of date if the driver claims departure while cancellation is in transit.
+cards:
+  - id: outbox
+    kind: basic
+    front: What two records share a transactional outbox commit?
+    back: The business change and the intent to send its event.
+  - id: double-send
+    kind: basic
+    front: When can an outbox relay send twice?
+    back: The broker accepted a send but the relay stopped before saving completion.
+  - id: inbox
+    kind: basic
+    front: What must commit with a consumer's inbox claim?
+    back: Its local effect and any next message it owes.
+  - id: once
+    kind: basic
+    front: How do you qualify an exactly-once claim?
+    back: Name the effect, its unique key, the commit boundary and the replay period.
+  - id: undo
+    kind: basic
+    front: What is a saga compensation?
+    back: A new action that offsets a committed step. It can fail and need a retry.
+  - id: backlog
+    kind: basic
+    front: Which rate drains an outbox after an outage?
+    back: Distinct completions per second minus new events per second.
+interview:
+  - id: who-pays
+    level: staff
+    prompt: Dispatch can hold a driver for only 8 s. The payment provider sometimes takes 30 s to resolve capture. Which promise would you change?
+    strong:
+      - Separates a pending booking from a confirmed pickup and defines the late payment state.
+      - Compares the cost of idle drivers with refunds and delay for buyers.
+      - Resolves the original capture even after second 8. Refunds a late success without confirming a replacement slot by mistake.
+      - Gives dispatch one decision point for cancellation and departure. Tests a lost reply to the winning command.
+    weak:
+      - Keeps a database lock through the provider call.
+      - Assumes a timeout proves that no funds moved.
+    followUps:
+      - What can you still promise if the provider has no action lookup?
+      - How do you prevent a replay from sending a driver twice?
+related:
+  levels: [queue-04, queue-14, queue-13, quorum-20]
+  code: [inventory]

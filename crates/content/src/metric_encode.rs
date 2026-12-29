@@ -1,0 +1,88 @@
+//! One wire table for all metric serializers.
+use crate::Metric;
+use serde::{Serialize, Serializer};
+
+// Do not copy this match into each concrete serializer.
+#[inline(never)]
+fn wire(metric: Metric) -> (u32, &'static str) {
+    match metric {
+        Metric::P50 => (0, "p50"),
+        Metric::P99 => (1, "p99"),
+        Metric::ErrorRate => (2, "errorRate"),
+        Metric::Throughput => (3, "throughput"),
+        Metric::Availability => (4, "availability"),
+        Metric::Durability => (5, "durability"),
+        Metric::Freshness => (6, "freshness"),
+        Metric::Cost => (7, "cost"),
+        Metric::Parts => (8, "parts"),
+        Metric::Edits => (9, "edits"),
+        Metric::LostWrites => (10, "lostWrites"),
+        Metric::StaleReads => (11, "staleReads"),
+        Metric::ReadYourWritesViolations => (12, "readYourWritesViolations"),
+        Metric::Duplicates => (13, "duplicates"),
+        Metric::DoubleSpends => (14, "doubleSpends"),
+        Metric::DoubleBookings => (15, "doubleBookings"),
+        Metric::OutOfOrder => (16, "outOfOrder"),
+        Metric::LateEventsDropped => (17, "lateEventsDropped"),
+        Metric::SplitBrainWrites => (18, "splitBrainWrites"),
+        Metric::DirtyReads => (19, "dirtyReads"),
+        Metric::NonRepeatableReads => (20, "nonRepeatableReads"),
+        Metric::LostUpdates => (21, "lostUpdates"),
+        Metric::WriteSkew => (22, "writeSkew"),
+        Metric::Phantoms => (23, "phantoms"),
+        Metric::CpuUtilization => (24, "cpuUtilization"),
+        Metric::RamGb => (25, "ramGb"),
+        Metric::DiskGb => (26, "diskGb"),
+        Metric::BandwidthMbps => (27, "bandwidthMbps"),
+        Metric::HitRatio => (28, "hitRatio"),
+        Metric::OriginEgressGb => (29, "originEgressGb"),
+        Metric::ReplicaLag => (30, "replicaLag"),
+        Metric::QueueLag => (31, "queueLag"),
+        Metric::CompletionTime => (32, "completionTime"),
+        Metric::Rpo => (33, "rpo"),
+        Metric::Rto => (34, "rto"),
+        Metric::Ttft => (35, "ttft"),
+        Metric::Recall => (36, "recall"),
+        Metric::Precision => (37, "precision"),
+        Metric::Accuracy => (38, "accuracy"),
+        Metric::Quality => (39, "quality"),
+        Metric::FalsePositiveRate => (40, "falsePositiveRate"),
+        Metric::BlockRate => (41, "blockRate"),
+        Metric::SecurityScore => (42, "securityScore"),
+        Metric::TheftRisk => (43, "theftRisk"),
+        Metric::RebufferRate => (44, "rebufferRate"),
+        Metric::DataMismatches => (45, "dataMismatches"),
+        Metric::RemappedKeys => (46, "remappedKeys"),
+        Metric::DetectionTime => (47, "detectionTime"),
+        Metric::ReplayTime => (48, "replayTime"),
+        Metric::SloTime => (49, "sloTime"),
+        Metric::BudgetLoss => (50, "budgetLoss"),
+        Metric::GasCost => (51, "gasCost"),
+        Metric::Pages => (52, "pages"),
+        Metric::FalsePages => (53, "falsePages"),
+        Metric::ChangeExposure => (54, "changeExposure"),
+        Metric::RollbackTime => (55, "rollbackTime"),
+        Metric::DeadLetters => (56, "deadLetters"),
+        Metric::ForbiddenReach => (57, "forbiddenReach"),
+        Metric::TimeToFirstAudio => (58, "timeToFirstAudio"),
+        Metric::TalkOver => (59, "talkOver"),
+        Metric::PriceError => (60, "priceError"),
+        Metric::PriceAge => (61, "priceAge"),
+        Metric::PrekeyExhaustion => (62, "prekeyExhaustion"),
+        Metric::KeyHolders => (63, "keyHolders"),
+        Metric::SupersededUpdates => (64, "supersededUpdates"),
+        Metric::CorruptedReads => (65, "corruptedReads"),
+        Metric::TopKError => (66, "topKError"),
+        Metric::DuplicateIds => (67, "duplicateIds"),
+        Metric::IdDisorder => (68, "idDisorder"),
+        Metric::ClaimDuplicates => (69, "claimDuplicates"),
+        Metric::UnauthenticatedCalls => (70, "unauthenticatedCalls"),
+        Metric::CompromisedRows => (71, "compromisedRows"),
+    }
+}
+impl Serialize for Metric {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (index, name) = wire(*self);
+        serializer.serialize_unit_variant("Metric", index, name)
+    }
+}

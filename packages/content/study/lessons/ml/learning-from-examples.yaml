@@ -1,0 +1,230 @@
+id: learning-from-examples
+track: ml
+title: Learning from examples
+minutes: 15
+depth: foundation
+summary: Choose a loss and a baseline, measure generalization with an error bar, and decide if more data or a new model pays.
+requires: [probability-and-expectation, variance-and-intervals]
+outcomes:
+  - Say what a loss makes a model predict, and pick one from the cost of an error.
+  - Compare a model with a constant, a rule and the noise floor.
+  - Put an error bar on a test score and use a learning curve to choose the next investment.
+sections:
+  - title: Fit a rule to examples
+    text: |
+      A supervised task gives you pairs $(x_i, y_i)$. You choose a family of functions $f_\theta$ and a loss $\ell$, then you search for the parameters with the lowest mean loss on the pairs you have:
+
+      $$\hat R(\theta) = \frac{1}{n} \sum_{i=1}^{n} \ell(f_\theta(x_i), y_i)$$
+
+      This mean is the empirical risk. The true risk is the expected loss on new pairs from the source the model will use in production. The difference between the two is the generalization gap.
+
+      A table with 10,000 distinct inputs can be learned with zero training loss by a program that stores each row. Its answer for row 10,001 is a guess. Training loss alone therefore proves only that the search works. A low training loss is still a useful test: if a flexible model cannot fit 100 distinct rows, check the labels, loss and training code.
+
+      Use a learned rule when the rule is hard to write, examples are cheap and some errors are acceptable. When ten lines of code solve 99 percent of the cases, ship them first. They also become the baseline.
+  - title: The loss decides what the model predicts
+    text: |
+      Take five delivery times: 10, 11, 12, 13 and 54 minutes. For a constant prediction, the mean (20) minimizes squared error and the median (12) minimizes absolute error. No single delivery took about 20 minutes, yet squared error prefers that answer, because one error of 42 costs as much as 1,764 errors of 1.
+
+      For late deliveries that hurt more than early ones, use the pinball loss at level $q$. With the error $u = y - \hat y$ it costs $q\,u$ when $u > 0$ and $(q-1)\,u$ when $u < 0$. Its best constant is the $q$ quantile. At $q = 0.9$ a late minute costs 9 times an early minute.
+
+      The same logic holds for classes. Cross-entropy asks for the true probability $P(y \mid x)$. Accuracy asks only for the most likely class and has no useful gradient. Train on the smooth loss, then make the decision with a threshold that comes from costs.
+
+      Write the cost of each kind of error before you choose. If the team cannot say if one large miss is worse than ten small ones, no metric will settle the argument later.
+    code:
+      lang: python
+      text: |
+        times = [10, 11, 12, 13, 54]
+        losses = {
+            "squared": lambda u: u * u,
+            "absolute": abs,
+            "pinball 0.9": lambda u: 0.9 * u if u > 0 else -0.1 * u,
+        }
+        for name, loss in losses.items():
+            best = min(range(61), key=lambda c: sum(loss(y - c) for y in times))
+            print(name, best)
+      output: |
+        squared 20
+        absolute 12
+        pinball 0.9 54
+  - title: Baselines give a score its meaning
+    text: |
+      An accuracy of 95 percent is bad when 97 percent of the rows have the same class. Report four numbers together:
+
+      | Reference | Example: churn within 30 days | Error |
+      |---|---|---|
+      | Constant | nobody leaves | 8.0% |
+      | Simple rule | leaves if no login for 21 days | 6.5% |
+      | Model | 200 features | 5.2% |
+      | Noise floor | two outcomes for equal inputs | about 4% |
+
+      The model removes $(8.0 - 5.2)/8.0 = 35$ percent of the constant error. It removes $(8.0-5.2)/(8.0-4.0) = 70$ percent of the error that anybody could remove. The second number tells you that a larger model has little left to win.
+
+      The floor is an estimate. For each input, estimate the less frequent class share from many repeated outcomes. Average those shares over inputs. Two experts can agree on the same mistake, so their disagreement alone does not give the floor. It moves when you add a feature, because the floor belongs to the inputs you chose. If a new signal such as an open complaint explains part of the noise, the floor falls. That is why a new data source often beats a new model.
+  - title: How far to trust a test score
+    text: |
+      For one fixed model the test error is a mean of $n$ independent results. With an error rate of 5.2 percent on 10,000 rows the standard error is $\sqrt{0.052 \cdot 0.948 / 10000} = 0.22$ points. A 95 percent interval is about 4.8 to 5.6 percent.
+
+      Choice breaks this. If you try many models on the same test set and keep the best, the winner is partly lucky. A bound for $K$ models fixed before seeing independent test rows holds for all of them at once. For errors between 0 and 1, with probability at least $1-\delta$:
+
+      $$|\hat R - R| \le \sqrt{\frac{\ln(2K/\delta)}{2n}}$$
+
+      At $n = 10{,}000$ and $\delta = 0.05$ this is 1.36 points for one model and 2.30 points for 1,000 models. Comparing more models increases the bound through the logarithm under the square root. For a fixed model count, the bound scales with $1/\sqrt n$, so ten times fewer rows costs 3.2 times more uncertainty.
+
+      The bound counts models, and a neural network has a practically endless set of them. The bound still applies to a fixed list of trained networks on an independent test set. It does not cover an adaptive search on those same rows. Rely on a held-out set and treat parameter counts as weak evidence.
+  - title: Decide between data, model and labels
+    text: |
+      Train the same recipe on 1/4, 1/2 and all of the data. Error often follows a floor plus a power of the data size:
+
+      $$E(n) = E_\infty + c\,n^{-b}$$
+
+      Say the errors are 16.0, 13.07 and 11.0 percent at 10,000, 20,000 and 40,000 rows. The two gains are 2.93 and 2.07 points. Each doubling gives 0.707 times the gain of the one before, so $b = 0.5$. The next doubling gives 1.46 points, and all future doublings including that one give $2.07 \cdot 0.707/(1-0.707) = 5.0$ points. The floor for this recipe is 6 percent.
+
+      Now compare prices. If 40,000 more labels cost USD 8,000, you pay USD 5,500 for each point. If the noise floor is 4 percent and the recipe stops at 6, only a different model or new inputs can reach the last 2 points.
+
+      Here three parameters fit three observations, leaving no independent check. Repeat each size with three samples before you spend money on the curve.
+
+      All of this assumes that future rows look like past rows. The inputs can move, the class rates can move, or the meaning of the label can change. Only a test on later data shows it. The first staff decision is therefore about the test set: it must copy the way the model will be used.
+worked:
+  problem: |
+    A model has a test error of 5.2 percent on 10,000 independent rows. The rule has 6.5 percent on the same rows. The model is right where the rule is wrong on 310 rows, and the rule is right where the model is wrong on 180 rows. Is the gain real, and what is it worth if each error costs USD 3 and the system scores 2 million rows per month?
+  steps:
+    - "The difference in errors is 310 - 180 = 130 rows, which is 1.30 points. It agrees with 6.5 - 5.2."
+    - "Only the 490 rows with different results carry information. If both were equally good, 130 would come from 490 fair coin flips, with a standard deviation of $\\sqrt{490} = 22.1$."
+    - "$130 / 22.1 = 5.9$ standard deviations, so luck is not a serious explanation."
+    - "The interval of the gain is about $1.30 \\pm 1.96 \\cdot 0.22$ points, so 0.87 to 1.73 points."
+    - "The value is $0.013 \\cdot 2{,}000{,}000 \\cdot 3 = 78{,}000$ USD per month. The low end is about USD 52,000."
+  answer: The gain is real. It is worth about USD 78,000 per month, and at least about USD 52,000 at the low end of the interval. Compare this with the cost to run and maintain the model.
+exercise:
+  prompt: |
+    You predict the time a support ticket needs. The mean absolute error of your model is 5.0 hours. A constant (the median) gives 5.6 hours. The errors on 1/4, 1/2 and all of the data are 5.12, 5.05 and 5.01 hours. Your manager offers a budget to label four times as many tickets. Accept or propose something else, with numbers.
+  hint: Extrapolate the learning curve. Then ask what the ticket text does not tell you.
+  solution: |
+    The gains per doubling are 0.07 and 0.04 hours, a ratio of about 0.57. Two more doublings give about 0.023 and 0.013, so 0.036 hours in total. This is 0.7 percent of the current error. Check a paired interval and the value of two minutes per ticket before buying labels.
+
+    The model removes only 11 percent of the constant error, and the curve is almost flat. The recipe is near its floor. Either the inputs lack the cause or the outcome is noise. Sample 50 tickets with large errors and look for a missing signal: the queue length, the staff on shift or a wait for the customer. Test one such feature on the data you have. Measure the gain before paying for another labeling round.
+
+    Also check the target. If the clock runs while a ticket waits for the customer, the label measures the customer. A change of the label can be worth more than any feature.
+questions:
+  - id: best-constant
+    kind: choice
+    prompt: You train with absolute error on delivery times that have a long right tail. Users complain that arrival times are too optimistic about half of the time. What explains it?
+    choices:
+      - The model underfits, because absolute error has weak gradients
+      - Absolute error targets the median of the delivery times
+      - Absolute error targets the mean, which the tail pulls down
+      - The tail is noise, and more data will remove the complaint
+    answer: 1
+    difficulty: 2
+    why: The best constant for absolute error is the median, so about half of the outcomes lie above it even for a perfect model. A quantile loss at 0.8 or 0.9 gives a promise that holds more often. More data only gives a better median.
+  - id: removable-error
+    kind: number
+    prompt: A constant predictor has an error of 12 percent, your model has 7 percent, and the estimated noise floor is 5 percent. What percentage of the removable error did the model remove?
+    answer: 71.4
+    unit: "%"
+    tolerance: 0.01
+    check: (12 - 7) / (12 - 5) * 100
+    difficulty: 1
+    why: The removable error is 12 - 5 = 7 points, and the model removed 5 of them. Division by 12 gives 42 percent, which counts noise that no model can remove.
+  - id: test-standard-error
+    kind: number
+    prompt: One fixed classifier has an error rate of 10 percent on 2,500 independent test rows. What is the standard error of this rate, in percentage points?
+    answer: 0.6
+    unit: points
+    tolerance: 0.02
+    check: 100 * sqrt(0.1 * 0.9 / 2500)
+    difficulty: 2
+    why: The standard error of a rate is $\sqrt{p(1-p)/n} = 0.006$. A division by $n$ and not by $\sqrt n$ would give a far too small error bar.
+  - id: pinball-ratio
+    kind: number
+    prompt: You use the pinball loss at level 0.8. How many times more does one minute of under-prediction cost than one minute of over-prediction?
+    answer: 4
+    tolerance: 0.001
+    check: 0.8 / (1 - 0.8)
+    difficulty: 2
+    why: Under-prediction costs $q = 0.8$ per minute and over-prediction costs $1 - q = 0.2$. The ratio 4 makes the best answer the 80th percentile.
+  - id: next-doubling
+    kind: number
+    prompt: The error is 20.0 percent with 5,000 rows, 16.0 with 10,000 and 13.6 with 20,000. If each doubling keeps the same ratio of gains, what error do you expect with 40,000 rows, in percent?
+    answer: 12.16
+    unit: "%"
+    tolerance: 0.01
+    check: 13.6 - 2.4 * (2.4 / 4)
+    difficulty: 2
+    why: The gains are 4.0 and 2.4 points, a ratio of 0.6. The next gain is 1.44 points. A straight repeat of the last gain gives 11.2 and is too hopeful.
+  - id: spend-the-quarter
+    kind: choice
+    prompt: |
+      A model has 9.0 percent training error and 9.4 percent test error. Two experts who label the same rows disagree on 2 percent of them. The learning curve is flat over the last two doublings. Which investment do you try first?
+    choices:
+      - Buy four times more labels from the same source
+      - Add stronger regularization to close the gap
+      - Try richer inputs or a more flexible model
+      - Clean the labels, since they set the floor
+    answer: 2
+    difficulty: 3
+    why: The 0.4-point gap and flat curve give little evidence for adding rows or regularization. Compare richer inputs and a more flexible model on the same split. Expert disagreement does not measure errors that both experts make.
+  - id: zero-training-error
+    kind: choice
+    prompt: A teammate reports zero training loss after one day and asks to skip the held-out test because the data set is large (1 million rows). What is the best reply?
+    choices:
+      - Accept, because with 1 million rows the gap is always small
+      - Accept, if the model has fewer parameters than rows
+      - Refuse, because zero training loss proves that the model is overfit
+      - Refuse, because a lookup table gets zero loss too
+    answer: 3
+    difficulty: 3
+    why: Zero training loss is possible with pure storage and also with a good rule. It proves neither. Only held-out rows separate the two. Many large networks reach almost zero training loss and still generalize, so the claim that it proves overfitting is also wrong.
+  - id: more-models-bound
+    kind: number
+    prompt: |
+      Use the bound $\sqrt{\ln(2K/\delta)/(2n)}$ with $\delta = 0.05$. You compare 100 models on 5,000 rows. What is the maximum deviation in this bound, in percentage points?
+    answer: 2.88
+    unit: points
+    tolerance: 0.01
+    check: 100 * sqrt(ln(2 * 100 / 0.05) / (2 * 5000))
+    difficulty: 2
+    why: $\ln 4000 = 8.29$, divided by 10,000 and under a root gives 0.0288. For one model it is 1.92 points, so a hundred models cost only 50 percent more.
+cards:
+  - id: loss-to-statistic
+    kind: basic
+    front: Which constants minimize squared error, absolute error and pinball loss at level q?
+    back: The mean, the median and the q quantile.
+  - id: empirical-risk
+    kind: basic
+    front: What is the generalization gap?
+    back: The difference between the expected loss on new data from the source of use and the mean loss on the training data.
+  - id: removable
+    kind: basic
+    front: How do you express model quality against a baseline and a noise floor?
+    back: (baseline error - model error) / (baseline error - floor).
+  - id: rate-error-bar
+    kind: cloze
+    front: "The standard error of an error rate $p$ on $n$ rows is the square root of {{$p(1-p)/n$}}. At 5 percent and 10,000 rows it is {{0.22}} points."
+  - id: selection-price
+    kind: basic
+    front: How does the uncertainty of a test score grow with the number K of models you compare?
+    back: "With $\\sqrt{\\ln K}$. It shrinks with $1/\\sqrt n$ in the number of rows."
+  - id: curve-ratio
+    kind: basic
+    front: Each doubling of the data gives 0.7 times the gain of the last one. What is the exponent b?
+    back: "$2^{-b} = 0.7$, so $b \\approx 0.5$."
+  - id: floor-moves
+    kind: basic
+    front: What can lower the noise floor of a prediction task?
+    back: New inputs that explain part of the noise, or cleaner labels. A larger model on the same inputs cannot.
+interview:
+  - id: is-learning-needed
+    level: senior
+    prompt: A product team asks you for a model that predicts which users will cancel. How do you decide if they need one, and how will you know that it works?
+    strong:
+      - Starts with the action that follows a prediction and the cost of each kind of error.
+      - Sets a constant and a simple rule as baselines before any model.
+      - Builds the test set from a later time period, as in real use.
+      - Gives an error bar and turns the gain into money or retained users.
+      - Knows that a prediction of churn does not show that an offer prevents it, and asks for an experiment.
+    weak:
+      - Starts with the choice of model or library.
+      - Reports accuracy with no baseline.
+    followUps:
+      - The rule gets 80 percent of the gain. Do you still ship the model?
+      - What would you do if labels arrive 30 days late?

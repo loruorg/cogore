@@ -1,0 +1,225 @@
+id: cache-with-a-plan
+track: systems
+title: Cache with a plan for misses
+minutes: 20
+depth: core
+summary: Keep a rental catalog available through expiry and cache loss without letting an old listing confirm a booking.
+requires: [one-machine-first, api-and-data-model]
+outcomes:
+  - Calculate the hit ratio needed to protect a database.
+  - Prevent a slow fill from restoring an old value after an edit.
+  - Set limits for stale data, negative answers and simultaneous fills.
+sections:
+  - title: Decide which answer can be old
+    text: |
+      A rental site lists tools at each branch. The first version caches the full page by branch and tool for 5 minutes. At 10:01 a customer takes the last drill. A page saved at 10:00 can still promise one at 10:04. If the page includes a personal discount, the next customer sees it too.
+
+      Set a rule for each field. In this example, a description may be 5 minutes old. The public price may be 30 s old if the site confirms it again before payment. Show availability as an estimate with a time. Hide it after 30 s. At booking, check the branch and accepted price and reserve the requested quantity in one conditional write. If stock ran out, refuse the booking. Ask the customer to accept a changed price.
+
+      Cache the public view by branch, tool ID, language, currency and response format version. Keep private discounts outside this entry. For a combined public response use the shortest age limit. If the description takes 19 kB and price takes 1 kB, separate entries can avoid fetching all 20 kB on each price refresh. They also cost another lookup.
+  - title: Work backward from the source limit
+    text: |
+      Suppose the site gets 20,000 catalog reads/s. Start with one public entry per view. A cache hit returns the view. On a miss the API fetches it from the database and fills the cache. This is cache-aside. Assume one source query per miss. At hit fraction $h$ and request rate $r$, misses cause $r(1-h)$ source reads/s.
+
+      Suppose a 4 vCPU database with 16 GiB of RAM and network SSD storage can spend 1,200 queries/s on the catalog. Test the indexed join of branch stock, price and tool details while 300 bookings/s run. A booking can cost more than a read. Set the limit where booking p99 still meets its target.
+
+      The cache needs $h \ge 1 - 1200/20000 = 0.94$. At 96% hits the source sees 800 catalog queries/s. At 92% it sees 1,600/s. A drop of four percentage points doubles the work.
+
+      If hits take 2 ms and misses take 82 ms, the mean at 96% is 5.2 ms. The slowest 4% all take 82 ms, so p99 is 82 ms. A 50 ms p99 target fails even while the source is safe. Measure the full distribution by branch. Count background refreshes and retries separately. With shared fills, several misses can cause one source read.
+  - title: Close the race between a read and an edit
+    text: |
+      Write the new price to the database before invalidating the entry. If you delete first, another reader can fetch the old committed price and keep it after the edit. Even the opposite order leaves a race.
+
+      - At 0 ms a miss reads revision 18. Its response stalls.
+      - At 8 ms a writer commits revision 19.
+      - At 12 ms the invalidation deletes the old entry.
+      - At 40 ms the first reader fills the empty key with revision 18.
+
+      Give every change to the public view for a branch and tool a higher revision. When an invalidation arrives, atomically raise the minimum allowed revision and remove any older value. A fill must compare its revision with both the minimum and any stored value in the same operation as its write. Reject a lower revision and discard its reply. In the example, revision 18 fails even with an empty key. A delayed event for 17 must never lower the minimum from 19.
+
+      Keep the minimum and the values it protects on the same cache node for an atomic check. Cover all language and currency variants. Limit the lifetime of a fill. Protect the minimum from eviction until all older fills expire. Reject fills from before a restart. A late event still leaves a stale interval. Record changes in the same transaction as the edit and retry delivery. Even if delivery fails, expire the price 30 s after the original read from a current source.
+  - title: Control the first read after expiry
+    text: |
+      One popular drill gets 4,000 reads/s. A fill takes 80 ms. About $4000 \times 0.080 = 320$ callers arrive during one fill. If each caller starts a query, the same missing key can occupy the entire database pool. This is a cache stampede.
+
+      Let one caller start the fill. Others wait for that result within their deadlines or use a permitted older value. With 16 API processes, one fill per process can still send 16 queries. A shared lease gives one process the right to fill the key. After acquiring it, check the cache again. Another process may have finished while this one waited. Give it an expiry in case the owner stops. Check ownership and revision when publishing. A slow former owner can return after the lease expires.
+
+      On a hit after 20 s, start an early refresh if the key is popular. Stop using the old price at 30 s. Vary the early refresh time across tools while keeping the hard bound. This spreads refresh work across keys. It cannot spread demand for one key. If a cache node itself saturates, use short local copies with the original expiry and measure per-node bytes/s.
+
+      In the board exercise "Stampede", compare database load at expiry with and without shared fills. Check whether callers still meet the 150 ms p99 target.
+  - title: Price a cold cache and an empty answer
+    text: |
+      A broken link sends 600 requests/s for a missing tool. Cache an authoritative absence for 2 s. With one shared fill, that needs about one lookup every 2 s. A new tool can stay hidden for up to 2 s unless creation invalidates the negative entry. A timeout proves nothing about existence. Never turn it into a missing tool. Reserve a separate, bounded space for negative entries so random IDs cannot evict the catalog.
+
+      Suppose 500,000 views take 20 kB each including metadata. Two copies need 20 GB. At an example USD 6 per GB per month they cost USD 120. Allow extra memory for refreshes and the revision checks. At 96% hits, one active cache sends $19{,}200 \times 20$ kB/s, or 384 MB/s. That needs 3.072 Gbit/s before overhead. Test each 16 GiB cache host on a 10 Gbit/s link with its peer down.
+
+      Refreshing every entry every 20 s would cost 25,000 source queries/s. At 96% hits, only 1,200 minus 800 = 400 queries/s remain for refreshes. Limit them to 200/s to leave room for bursts.
+
+      If 20,000 reads/s last all month, 800 misses/s and 200 refreshes/s leave 19,000 avoided queries/s. Over 30 days that is 49.248 billion queries. At an example USD 0.01 per million reads, that saves USD 492.48 before cache costs. The hits alone transfer 995,328 GB. If only the cache path crosses a paid link at USD 0.001 per GB, it adds about USD 995. Compare both network paths. With fixed database pricing, count only capacity you can release or avoid buying.
+
+      If both copies fail, 20,000 reads/s compete for 1,200 source queries/s. Enforce that limit across all API hosts. Serve local copies within their age limits. Reject excess reads once the copies expire. Keep booking capacity separate. Compare the lost bookings during reduced service with the price of an independent cache. Test a cold restart too. A second empty cache still needs the same source.
+worked:
+  problem: |
+    The catalog grows to 30,000 reads/s. The database permits 1,800 catalog queries/s, including 300 background refreshes/s. On average two foreground misses share each source query. Find the minimum foreground hit ratio. Then assume sharing stops.
+  steps:
+    - Subtract 300 refreshes/s from 1,800. Foreground traffic can use 1,500 queries/s.
+    - Two misses per query allow 3,000 misses/s.
+    - The allowed miss fraction is 3,000 / 30,000 = 0.10. The hit ratio must reach 90%.
+    - Without sharing, only 1,500 misses/s fit. Divide by 30,000 for a 5% miss allowance.
+  answer: The minimum is 90% with sharing and 95% without it. At either boundary there is no spare query capacity for a slower fill or a burst.
+exercise:
+  prompt: |
+    At second 0 the source returns price revision 30. The shared cache stores it at second 4. A local process copies it at second 24. At second 25 the database fails for a minute. Price age cannot exceed 30 s. Specify what the local process may return at seconds 29 and 31. Fix a local 10 s timer that would violate the rule.
+  hint: Preserve the source read time across both copies.
+  solution: |
+    At second 29 the price can still appear as an estimate. At second 31 omit it and mark the price unavailable. Do not confirm a booking from the copy. The description can remain if its own lifetime permits.
+
+    The local timer must expire by second 30. Set it to the smaller of 10 s and the remaining 6 s at copy time. Budget for clock error and transport time between hosts. Restarting 10 s at second 24 would keep the value to second 34.
+questions:
+  - id: origin
+    kind: number
+    prompt: A catalog gets 45,000 reads/s. A 97% hit ratio leaves one source query per miss. Another 250 refresh queries/s run in the background. How many queries/s reach the source?
+    answer: 1600
+    unit: queries/s
+    tolerance: 0.001
+    check: 45000 * (1 - 0.97) + 250
+    difficulty: 2
+    why: The 1,350 foreground misses each cost a query. Background refreshes add 250 even when no caller waits for them.
+  - id: burst
+    kind: number
+    prompt: A hot key gets a steady 7,500 reads/s. How many new reads arrive on average during a 60 ms fill, excluding the caller that started it?
+    answer: 450
+    unit: reads
+    tolerance: 0.001
+    check: 7500 * 60 / 1000
+    difficulty: 2
+    why: Multiply by 0.06 s. The requests share a key, so they can wait for one query if the service combines fills.
+  - id: oldest
+    kind: choice
+    prompt: A reader starts a fill for revision 11. The writer commits revision 12 and invalidates before that fill returns. What prevents revision 11 from entering the now empty cache?
+    choices:
+      - Delete the entry again at the start of each edit
+      - Check only the revision of the cached value, if present
+      - Keep a revision floor and check it atomically on fill
+      - Give the old fill a shorter lifetime after it returns
+    answer: 2
+    difficulty: 3
+    why: An empty key has no version to compare. The minimum survives deletion and blocks the late write. A shorter lifetime still admits it.
+  - id: false-absence
+    kind: multi
+    prompt: A branch caches confirmed absences for at most 3 s. It also needs to protect catalog space. Which rules support these goals?
+    choices:
+      - Save a database timeout as a missing row for 3 s
+      - Give negative entries a separate space limit
+      - Include branch ID in each absence key
+      - Invalidate the matching absence after a create commits
+      - Renew the 3 s limit on each hit for popular IDs
+    answers: [1, 2, 3]
+    difficulty: 2
+    why: Scope, create invalidation and bounded space let the cache serve known absences. A timeout gives no evidence. Renewing on every hit can hide a new tool indefinitely.
+  - id: outage
+    kind: choice
+    prompt: All cache nodes fail. Database load reaches its limit. Catalog reads are optional. Prices expire after 30 s and bookings require live data. What protects booking capacity immediately while keeping these rules?
+    choices:
+      - Retry each failed cache lookup against the database
+      - Add API processes to drain the catalog wait list
+      - Extend all local price lifetimes until recovery
+      - Cap catalog queries and reserve capacity for bookings
+    answer: 3
+    difficulty: 3
+    why: Separate capacity and a hard limit bound catalog work. Direct retries raise database demand. Extending all prices could reduce reads but would break the age limit.
+  - id: path
+    kind: order
+    prompt: Order a successful shared fill for an absent key. Another caller might have populated it while this process waited for the lease.
+    items:
+      - Observe a miss on the initial lookup
+      - Acquire the fill lease for this key
+      - Check again under the lease and confirm the miss
+      - Read the row and revision from the source
+      - Atomically validate ownership and version and publish the result
+      - Wake waiting callers with the published value
+    difficulty: 2
+    why: The second check prevents a series of owners from fetching the same completed fill. Ownership can change during the source call, so check it again at publication.
+  - id: remaining
+    kind: number
+    figure:
+      kind: blocks
+      max: 45
+      step: 1
+    prompt: "A source record expires after 45 s. Your local copy starts at age 38 s and may live at most 12 s. How many seconds can you keep it?"
+    answer: 7
+    unit: s
+    tolerance: 0
+    check: min(45 - 38, 12)
+    difficulty: 2
+    why: Seven seconds remain. Starting a new 12 s lifetime would exceed the source limit by 5 s.
+  - id: long-tail
+    kind: choice
+    prompt: Exactly 98% of requests finish in 1 ms. Every other request needs 120 ms. Which number is the nearest-rank p99?
+    choices:
+      - 1 ms
+      - 120 ms
+      - 3.38 ms
+      - 119 ms
+    answer: 1
+    difficulty: 2
+    why: The 99th percentile lies in the slow 2%. The weighted mean of 3.38 ms gives no such guarantee.
+  - id: early-refresh
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The source allows 900 queries/s. Misses use 700/s. Each selected key needs one refresh every 30 s. Which is the largest set you can refresh at a steady rate?"
+    choices:
+      - "A · 6000 keys"
+      - "B · 9000 keys"
+      - "C · 4000 keys"
+      - "D · 12000 keys"
+    answer: 0
+    difficulty: 3
+    why: "You have 200 queries/s left. That covers 6,000 keys in 30 s. Spreading 12,000 refreshes over the same interval still takes 400/s."
+cards:
+  - id: source-rate
+    kind: basic
+    front: What source rate follows from request rate r and hit ratio h with one query per miss and no refreshes?
+    back: r times (1 minus h).
+  - id: stale
+    kind: basic
+    front: Which clock starts a hard cache age limit across several layers?
+    back: The original source read time for a current read. Each layer keeps the remaining lifetime.
+  - id: shared
+    kind: basic
+    front: What does a shared fill save for 200 simultaneous misses?
+    back: Up to 199 duplicate source calls. Waiting readers can still pay the fill delay.
+  - id: late-fill
+    kind: basic
+    front: Why can deletion after commit still leave a stale entry?
+    back: An older read can finish after the delete and repopulate the key.
+  - id: absence
+    kind: basic
+    front: What evidence permits a negative cache entry for a missing item?
+    back: An authoritative lookup found no item in the correct scope.
+  - id: hard-stop
+    kind: basic
+    front: What protects a database when hit ratio falls to zero?
+    back: A limit on source work with capacity reserved for required operations.
+  - id: expiry
+    kind: basic
+    front: What does randomizing early refresh times fix?
+    back: It spreads refresh work across keys. A single popular key still needs shared fills.
+interview:
+  - id: rental
+    level: staff
+    prompt: A catalog reports 99% hits. Every hour for 10 s, bookings fail. Diagnose the failure and propose a cache policy.
+    strong:
+      - Looks at short windows, source queries per miss and the busiest keys.
+      - Tests expiry against other causes. Compares refresh starts and database waits with the first failed booking.
+      - Traces a late fill across a price edit. Enforces field age limits and reserves stock against current data.
+      - Tests full cache loss and prices the capacity needed to keep browsing.
+    weak:
+      - Treats the hourly hit ratio as a bound on peak source traffic.
+      - Uses an expired quantity to accept a booking during an outage.
+    followUps:
+      - What happens if the process with the fill lease stops?
+      - Which fields can the page show when the price store has been down for a minute?
+related:
+  levels: [cache-04, cache-02, cache-03, cache-13]

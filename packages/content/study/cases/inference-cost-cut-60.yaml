@@ -1,0 +1,216 @@
+id: inference-cost-cut-60
+title: Cut the inference bill by 60 percent
+area: inference
+kind: estimation
+minutes: 55
+summary: Find a way to cut a monthly bill from USD 200,000 to USD 80,000 and test whether users still get correct answers on time.
+prompt: |
+  We extract structured fields from incoming documents. The service costs USD 200,000 per month. Finance wants a 60 percent cut with no loss of quality. The team proposes a smaller model, lower precision, a new batch scheduler or fewer workers at night.
+
+  You have six weeks. Choose a plan, show me the bill and tell me what evidence you would require before releasing the old capacity.
+clarify:
+  - ask: What exactly has to fall by 60 percent?
+    answer: The recurring cash bill at the same offered workload for a 30-day month. Our contract charges USD 2.50 per GPU-hour for 100 GPUs all day and USD 20,000 per month for everything else. We can return GPUs by the minute. Count startup. Report one-time work separately.
+  - ask: How does demand change through the day?
+    answer: Each day has one 8-hour peak at 90 documents per second. For the other 16 hours we get 30 per second. These are period averages. The trace includes bursts. Documents average 2,048 input and 64 output tokens. Every document needs an answer. We cannot defer work.
+  - ask: What did the load test measure?
+    answer: Assume one H100 SXM per worker and an 8B model. Fixed batches sustain 1 document per second. Continuous batching with the same model sustains 1.8. The 8-bit version with that scheduler sustains 2.4. These are safe offered rates at the required latency on both mixes, including normal retries. Each test uses the proposed production memory limits.
+  - ask: What are the latency and reserve rules?
+    answer: At least 99 percent of submitted documents must finish within 2 seconds in each traffic period. Rejections and timeouts fail. Keep 3 ready spares above the rounded load in each period. We can reserve peak workers in advance. Startup takes 20 paid minutes including the readiness test.
+  - ask: How quickly can we go back to the old scheduler?
+    answer: The same workers can switch without loading the model again. A shared pool can lend up to 40 warm workers at the same price for time used. It does not guarantee daily supply. Test the switch under load.
+  - ask: What does no quality loss mean to the product owner?
+    answer: Score the whole record against reviewed fields. On both standard and complex forms the observed change must be nonnegative. Each lower bound must exceed minus 0.05 percentage points. Use the agreed normal approximation for 95 percent joint confidence. All required regression tests must pass.
+  - ask: What quality evidence do we have?
+    answer: The small model missed a field in a required test. The 8-bit version lost 0.3 points on complex forms in development. We froze the scheduler-only candidate. On fresh independent documents, 50,000 per group, it gains 85 and loses 75 standard records. It gains 26 and loses 24 complex records. Required tests pass.
+  - ask: What other costs change?
+    answer: The new scheduler and its monitoring add USD 2,000 per month. A temporary replay costs USD 4,000 once. We have two engineers for six weeks. For the base estimate assume no extra billed minutes to drain peak work. Price any overlap separately.
+plan:
+  - phase: Baseline bill
+    minutes: 7
+    aim: Reconcile the invoice with traffic and calculate the maximum paid GPU-hours.
+    cue: "Does the invoice match the traffic? How many GPU-hours can we afford?"
+  - phase: Candidate selection
+    minutes: 9
+    aim: Separate work removed from paid capacity returned. Eliminate choices that fail quality.
+    cue: "Which changes actually cut the bill without hurting quality?"
+  - phase: Daily schedule
+    minutes: 12
+    aim: Size both periods, charge for startup and test the margin against a missed forecast.
+    cue: "Size the two periods for me. What if startup takes longer or the forecast is off?"
+  - phase: Quality evidence
+    minutes: 12
+    aim: Use paired outcomes and a limit on harm in each document group.
+    cue: "How would you catch a quality loss in one group of documents?"
+  - phase: Rollout
+    minutes: 8
+    aim: Protect users during the change and prove the cash saving.
+    cue: "How do we protect users during the switch and check the savings on the next bill?"
+  - phase: Changes
+    minutes: 7
+    aim: Recalculate for a billing minimum, longer peak, weaker quality result and slower startup.
+    cue: "How much room do we have? What change would cost us the most?"
+numbers:
+  - label: Documents offered per 30-day month
+    value: 129600000
+    unit: documents
+    check: (8 * 90 + 16 * 30) * 3600 * 30
+  - label: Current monthly bill
+    value: 200000
+    unit: USD
+    check: 100 * 24 * 30 * 2.5 + 20000
+  - label: Maximum monthly spend after the cut
+    value: 80000
+    unit: USD
+    check: (100 * 24 * 30 * 2.5 + 20000) * (1 - 0.6)
+  - label: Paid GPU-hours available each day with the new scheduler
+    value: 773.3333
+    unit: GPU-hours/day
+    check: (200000 * 0.4 - 20000 - 2000) / (30 * 2.5)
+  - label: Peak workers with reserve
+    value: 53
+    unit: GPUs
+    check: ceil(90 / 1.8) + 3
+  - label: Quiet period workers with reserve
+    value: 20
+    unit: GPUs
+    check: ceil(30 / 1.8) + 3
+  - label: Paid startup each day
+    value: 11
+    unit: GPU-hours/day
+    check: (ceil(90 / 1.8) - ceil(30 / 1.8)) * 20 / 60
+  - label: Total paid time each day
+    value: 755
+    unit: GPU-hours/day
+    check: (ceil(90 / 1.8) + 3) * 8 + (ceil(30 / 1.8) + 3) * 16 + (ceil(90 / 1.8) - ceil(30 / 1.8)) * 20 / 60
+  - label: Projected recurring monthly bill
+    value: 78625
+    unit: USD
+    check: (53 * 8 + 20 * 16 + (53 - 20) * 20 / 60) * 30 * 2.5 + 20000 + 2000
+  - label: Reduction in the recurring bill
+    value: 60.6875
+    unit: percent
+    check: 100 * (1 - (755 * 30 * 2.5 + 22000) / 200000)
+  - label: Lower bound on standard form change
+    value: -0.029584
+    unit: percentage points
+    check: 100 * ((85 - 75) / 50000 - 1.96 * sqrt(((85 + 75) / 50000 - ((85 - 75) / 50000)^2) / 50000))
+    note: Use two one-sided 97.5 percent bounds to control the joint error at 5 percent by the normal approximation.
+  - label: Lower bound on complex form change
+    value: -0.02372
+    unit: percentage points
+    check: 100 * ((26 - 24) / 50000 - 1.96 * sqrt(((26 + 24) / 50000 - ((26 - 24) / 50000)^2) / 50000))
+walkthrough:
+  - title: Price the unit that finance buys
+    text: |
+      I take the invoice and reconcile it against worker start and stop records. At USD 2.50 per hour, 100 GPUs for 720 hours cost USD 180,000. The other USD 20,000 brings the total to USD 200,000. A 60 percent cut leaves USD 80,000. The new scheduler would leave USD 58,000 for GPUs after the extra USD 2,000. That buys 23,200 GPU-hours per month, or 46,400 GPU-minutes per day. That is about 773.33 GPU-hours per day.
+
+      At peak the daily count is 90 times 8 times 3,600, or 2,592,000. The other 16 hours add 30 times 16 times 3,600, or 1,728,000. That gives 4.32 million per day and 129.6 million per month. The current bill is about USD 1.54 per thousand offered documents. At the same volume the new plan would cost about USD 0.61 per thousand. I also compute cost per thousand correct records delivered within 2 seconds. I need the joint count for that number. A cheaper service that drops long forms can look good per GPU-hour.
+
+      I track one document ID from intake to final output. I charge retries, failed attempts and idle time to the service. I count the document once. In each period I compare offered, completed, late and rejected counts with the test load. A decline in usage cannot count toward this target.
+  - title: Test each change on its own
+    text: |
+      The smaller model fails a required field test. The 8-bit version loses 0.3 points on complex forms. Both fail the product rule in the evidence we have. I keep them out of this release. I would reopen the 8-bit option only after a specific repair and a new quality test.
+
+      I inspect a worker timeline at both traffic levels. With fixed batches, short forms finish and leave empty slots until the longest output ends. The new scheduler admits another document at the next step, subject to the memory limit. The test gives 1.8 documents per second per worker at the required latency. At the mean lengths that is about 3,686 input and 115 output tokens per second before retries. I replay the same arrivals, lengths and retry rules. I check for shorter answers caused by truncation.
+
+      I run two cost checks to see if one change suffices. With the old rate, the reserve rule gives 93 workers at peak and 33 at night. Starting the extra 60 once a day takes 20 GPU-hours. The daily total is 744 plus 528 plus 20, or 1,292. At the old fixed costs that gives USD 116,900 per month.
+
+      With the new scheduler and a fixed fleet I need 53 workers around the clock. That costs USD 95,400 for GPUs plus USD 22,000, or USD 117,400. Both options fail alone. I price the combined schedule directly because each change affects the same hours.
+    lab: batch-scheduler
+  - title: Write the schedule that produces the saving
+    text: |
+      At peak, 90 / 1.8 gives 50 workers. I add 3 ready spares. In the quiet period, 30 / 1.8 gives 16.67. I round up to 17 before I add the spares. A fleet of 19 would have only 16 workers left after three losses.
+
+      | Paid work each day | Workers | Hours each | GPU-hours |
+      |---|---|---|---|
+      | Peak service | 53 | 8 | 424 |
+      | Quiet service | 20 | 16 | 320 |
+      | Extra workers starting before peak | 33 | 1/3 | 11 |
+
+      The 20 quiet workers stay ready during startup. Only the 33 extra workers incur the extra 20 minutes. I start them 20 minutes before the scheduled peak and require a successful test request before routing traffic. This estimate assumes a predictable start. I would use actual startup times to price an earlier start. At the end I stop admission to those workers, wait for pending documents and release each GPU as it drains.
+
+      The 755 daily GPU-hours cost USD 56,625 per month. The full estimate is USD 78,625. The recurring saving is 60.6875 percent. Adding the one-time replay gives USD 82,625 for comparison. The first invoice depends on how long both fleets run during the six-week change. I track that overlap and report the 12 engineer-weeks separately.
+
+      The margin is USD 1,375 per month. At USD 2.50 this is 550 GPU-hours, about 18.33 extra per day. Keeping all 33 extra workers for another 30 minutes each day uses 16.5 of those hours. A daily extension of 40 minutes uses 22 and breaks the budget. I log actual billed overlap and startup delay. Borrowing 33 ready workers every day could save the 11 startup hours, or USD 825 a month. I exclude that saving until the pool guarantees supply.
+  - title: Check a small loss that could hide in the average
+    text: |
+      I freeze both systems before the final test. I grade the whole record with one rule and keep the pair of results for every document. A gain means only the candidate passed. A loss means only the current version passed. A changed batch can change rounding and the chosen output even with fixed weights. I inspect disagreements against the reviewed fields, including missing or malformed answers.
+
+      For each group I assign +1 to a gain, -1 to a loss and 0 to a tie. I subtract losses from gains and divide the difference by the total number of pairs. This gives the mean. The mean square is the sum of the two counts divided by that total. Subtract the squared mean and divide by the number of independent pairs. The square root gives the approximate standard error of the mean.
+
+      We specified two groups. I use a one-sided error allowance of 2.5 percent in each. With the normal approximation I subtract 1.96 standard errors from each mean. I multiply by 100 to report percentage points. For standard forms the mean is 10 / 50,000 and the mean square is 160 / 50,000. The standard error is about 0.0253 points. The lower bound is 0.020 minus 1.96 times 0.0253.
+
+      | Forms | Wins | Losses | Change in points | Lower bound in points |
+      |---|---|---|---|---|
+      | Standard | 85 | 75 | +0.020 | -0.0296 |
+      | Complex | 26 | 24 | +0.004 | -0.0237 |
+
+      Both estimates are nonnegative. Both lower bounds exceed minus 0.05 points and the required tests passed. The rule permits a monitored rollout, with some risk of a small loss. Only 50 complex pairs disagree. The normal approximation uses those disagreements to estimate uncertainty. With very few changes I would ask for more independent pairs. Zero changes would give a misleading standard error of zero.
+
+      I check that the documents are independent as stated. If many come from the same customer template, I resample whole independent groups and recalculate the bounds. I keep development comparisons out of this final test.
+    lab: score-interval
+  - title: Return capacity after the evidence arrives
+    text: |
+      In week 1 I reconcile the invoice and fix the comparison rules. In weeks 2 and 3 I replay both traffic periods, including the transition, and measure whole-record accuracy on held-out pairs. I run a test with three workers unavailable. At peak that leaves 50 workers, exactly the tested rate. Of 2,592,000 peak submissions, at most 25,920 can miss. The quiet period allows 17,280 misses out of 1,728,000. I block rollout on a growing queue or a breach in either period.
+
+      In week 4 I test copies on separate workers with writes to customer records disabled. I compare outputs and measure cancellation and retry costs. In week 5 I assign a small share of live traffic by customer, then increase it through a full peak. I keep the previous path warm during the change and charge those hours to transition.
+
+      In week 6 I run the schedule through several real peaks. A failed required test stops rollout. Before returning GPUs I test a switch to fixed batches. At peak I need 93 workers, 40 more than 53. At night I need 33, or 13 more than 20.
+
+      At the old rate, the 40 borrowed workers cover only 40 of 90 documents per second. I must switch 50 more for load and 3 for reserve. I move new arrivals in stages as each worker drains. I test an immediate stop as well. If I cannot use the new scheduler at all, I must switch enough workers before queued documents miss 2 seconds. If that test fails or I cannot secure emergency supply, I keep the old capacity and report the missed target.
+
+      A full hour on the 40 borrowed workers costs USD 100. Without other delays the margin covers 13 hours 45 minutes. One day on the old schedule adds 1,292 minus 755, or 537 GPU-hours including the extra startup. With the new fixed costs still due, that uses USD 1,342.50 of the margin. I charge every use to the actual bill.
+
+      I report the estimate now and confirm the recurring cut only after a full billing period at the agreed demand. I reconcile returned worker minutes against the invoice and check both accuracy groups on fresh reviewed documents. I report the fraction on time for each period, with refusals counted as misses.
+turns:
+  - ask: Finance finds a minimum charge for 40 GPUs around the clock. Extra GPUs are still billed by the minute.
+    answer: |
+      I pay for 40 times 24 hours even at night. I need 13 more for 8 hours and 20 minutes each. The daily total is about 1,068.33 GPU-hours. At USD 2.50 for 30 days plus USD 22,000 the bill is USD 102,125. The planned cut fails. I would renegotiate the floor or move other paid work into those hours only if finance credits the actual reduction in its bill.
+  - ask: Demand stays at 90 per second for 10 hours instead of 8. The quiet rate is unchanged.
+    answer: |
+      Two hours move from 20 to 53 workers. That adds 66 GPU-hours per day. Startup still happens once. At 821 daily GPU-hours the bill is USD 83,575. Monthly volume also rises 10 percent to 142.56 million. I miss the original ceiling by USD 3,575. I would test 2 documents per second per worker on both mixes. With the reserve that needs 48 and 18 workers. The daily total would be 480 plus 252 plus 10, or 742 GPU-hours. The monthly bill would be USD 77,650 if latency and quality still pass.
+  - ask: In the final complex group the candidate gains 100 and loses 100 of 50,000. The mean is equal. Can we release?
+    answer: |
+      The mean change is zero. The standard error is $100 \sqrt{200} / 50000$, or about 0.0283 points. The lower bound is about minus 0.0554 points. It crosses the allowed loss. I hold release. I would inspect those disagreements and plan a new fixed test on untouched data before using another result.
+  - ask: Actual worker startup takes 50 minutes every day and draining adds another 10 minutes for all 33 extra workers.
+    answer: |
+      We budgeted 20 minutes. The extra 40 minutes add 22 GPU-hours per day, or USD 1,650 per month. The total is USD 80,275. I would start earlier to protect latency while I test a faster load or a shorter drain. To regain the target I need to save at least 110 GPU-hours per month, or 6 minutes 40 seconds per extra worker each day on average. Saving 7 whole billed minutes each would cut USD 288.75 and bring the bill to USD 79,986.25.
+rubric:
+  - id: invoice
+    criterion: Reconciles the target with paid time and fixed costs
+    weight: 0.2
+    weak: Equates a 60 percent decrease in compute per token with the requested cut.
+    senior: Derives the USD 80,000 ceiling and counts recurring costs.
+    staff: Converts the ceiling to paid minutes, reconciles retries and idle time and distinguishes recurring savings from the first invoice.
+  - id: choice
+    criterion: Chooses changes from measured work and quality
+    weight: 0.15
+    weak: Adds the advertised savings of several techniques.
+    senior: Rejects the two failed models and uses the measured scheduler rate.
+    staff: Prices each feasible change alone, identifies the shared hours and measures the combined schedule on the same trace.
+  - id: capacity
+    criterion: Makes the daily schedule work at the two load levels
+    weight: 0.2
+    weak: Sizes a constant fleet from the daily average.
+    senior: Gets 53 and 20 workers and pays for startup.
+    staff: Prices the 33-worker transition, tests the reserve and shows how little delay can erase the margin.
+  - id: quality
+    criterion: Tests a small allowed loss in each document group
+    weight: 0.25
+    weak: Calls an unchanged average proof of equal quality.
+    senior: Counts paired gains and losses for each group and checks required fields.
+    staff: Derives simultaneous lower bounds, explains the independence assumption and holds release when the sample cannot exclude unacceptable harm.
+  - id: proof
+    criterion: Verifies the saving after rollout
+    weight: 0.2
+    weak: Releases capacity as soon as a benchmark passes.
+    senior: Stages traffic, checks deadlines and compares the bill.
+    staff: Tests how to restore 93 ready workers when only 40 can come from the shared pool. Charges for overlap and verifies the cut against billed minutes at the agreed demand.
+pitfalls:
+  - Reducing the GPU line by 60 percent while the rest of the bill stays fixed.
+  - Charging startup to the whole peak fleet or assuming returned GPUs cost nothing under a contract floor.
+  - Counting a retry as a second successful document.
+  - Treating the absence of a significant difference as proof that the allowed loss is excluded.
+  - Combining development and final test results after selecting the best candidate.
+lessons: [cost-per-token, continuous-batching, latency-and-goodput, quantized-inference, batch-invariant-inference, sample-size-and-power, regression-gates, load-a-model-fast]

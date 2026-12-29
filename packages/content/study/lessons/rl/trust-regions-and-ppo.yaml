@@ -1,0 +1,219 @@
+id: trust-regions-and-ppo
+track: rl
+title: Trust regions and PPO
+minutes: 20
+depth: advanced
+summary: Reuse a batch for several steps with an importance ratio, limit the change of the policy, and read the signs of a bad PPO run.
+requires: [advantages-and-baselines, entropy-and-kl]
+outcomes:
+  - Explain why a small step in weights can be a large step in behavior, and measure it with KL.
+  - Compute the clipped objective and its gradient for one sample.
+  - Tune epochs, clip range and KL limit from the logs of a run.
+sections:
+  - title: A step in weights is not a step in behavior
+    text: |
+      A supervised update usually leaves the training data unchanged. Limit the size of each policy update because one bad step can lead the policy to collect poor data and never visit the good states again.
+
+      The limit belongs on the behavior. A change of 0.01 in a weight can do nothing or can flip an action. Measure the change with KL(old, new), averaged over the visited states.
+
+      For a policy with two actions at 0.5 and 0.5, a move to 0.6 and 0.4 is a KL of 0.0204 nats. From 0.99 and 0.01 a move of the same size, to 0.89 and 0.11, is 0.081 nats. The second move makes the rare action 11 times more frequent, and KL sees it.
+  - title: The importance ratio
+    text: |
+      A batch comes from the old policy. After the first gradient step you train a new one. Each sample is corrected by the ratio
+
+      $$r_t = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{old}(a_t \mid s_t)} = \exp(\ln \pi_\theta - \ln \pi_{old})$$
+
+      The surrogate objective is $\mathbb{E}[r_t A_t]$. At $\theta = \theta_{old}$ all ratios are 1, and its gradient is the policy gradient. Further away it stays correct for the actions, but not for the states, because the new policy visits other states.
+
+      The trust-region method maximizes the surrogate under a hard limit such as mean KL $\le 0.01$. It solves for the step with the curvature of the KL, through conjugate gradients and a line search. For example, 10 conjugate gradient iterations need 10 products of the KL Hessian with a vector, plus the line search. PPO keeps the idea and drops the solver.
+  - title: The clipped objective
+    text: |
+      $$L = \mathbb{E}\big[\min\big(r_t A_t,\ \mathrm{clip}(r_t, 1-\epsilon, 1+\epsilon)\, A_t\big)\big]$$
+
+      The usual $\epsilon$ is 0.2. Look at one sample. If $A > 0$ you want the ratio to rise. Above 1.2 the objective is flat and the gradient is zero, so this sample pushes no further. If $A < 0$ you want the ratio to fall. Below 0.8 the gradient is zero.
+
+      The min matters on the wrong side. When $A > 0$ and the ratio fell to 0.5, the objective is $0.5 A$ with its full gradient, so the sample pulls the policy back. A clip without the min would cut this rescue off.
+
+      Clipping limits the incentive to change each sample's ratio but cannot bound the change in the policy. When a sample reaches the flat part, others with the same weights can carry its ratio further. Adam also keeps moving from its momentum. Mean KL can pass 0.1 with a clip of 0.2. Check KL even when you use clipping.
+    lab: clip-ratio
+    code:
+      lang: python
+      text: |
+        def clipped(ratio, advantage, eps=0.2):
+            limited = max(1 - eps, min(1 + eps, ratio))
+            value = min(ratio * advantage, limited * advantage)
+            slope = advantage if ratio * advantage <= limited * advantage else 0.0
+            return round(value, 2), slope
+
+        for ratio, advantage in ((1.1, 2), (1.5, 2), (0.5, 2), (1.5, -2), (0.5, -2)):
+            print(ratio, advantage, *clipped(ratio, advantage))
+      output: |
+        1.1 2 2.2 2
+        1.5 2 2.4 0.0
+        0.5 2 1.0 2
+        1.5 -2 -3.0 -2
+        0.5 -2 -1.6 0.0
+  - title: The full loop and its settings
+    text: |
+      One round of PPO:
+
+      1. Collect a batch with the current policy. Store the action, its log probability and the value.
+      2. Compute advantages with GAE. Normalize them to mean 0 and standard deviation 1 over the batch.
+      3. Do several epochs of minibatches on the clipped loss, the value loss and a small entropy bonus.
+      4. Stop the epochs early when the mean KL passes a limit.
+
+      For example, test 1, 2 and 4 epochs at the same rollout budget. Set a KL limit from short runs that preserve held-out scores. For text, distinguish KL per token from KL per answer. At 0.002 nats per token, a 500-token answer accounts for about 1 nat on average.
+
+      Estimate the KL from the samples with $\mathbb{E}[(r - 1) - \ln r]$. Use old-policy samples and the same support for both policies. Then $\mathbb{E}_{old}[r] = 1$. This form is nonnegative and can reduce noise near $r = 1$. Large ratios can raise its variance. Recompute the new log probabilities on the stored actions.
+
+      Normalizing the advantages has a side effect. It removes a common positive scale factor from the policy weights when their standard deviation is nonzero. Guard against division by zero. If all 8 answers have the same advantage, subtracting the mean leaves 8 zeros. Late in a run, when all actions are about equally good, the noise is scaled up to the same size as a real signal was before. Lower the learning rate toward the end, or stop. The value loss needs care as well: a squared error of 10,000 from a target of 100 and a prediction of 0 gives a derivative of -200 for the prediction. Compare gradient norms on shared parameters. Test a smaller value loss weight or separate networks.
+  - title: Read a bad run
+    text: |
+      Before the first minibatch step, check that all ratios are 1. If the mean of $|\ln r|$ is 0.05 there, the old log probabilities come from other code: another precision, dropout that is on, another temperature or a shifted mask. The clip then acts on noise. Fix this first.
+
+      Watch four numbers. The clip fraction counts ratios outside the range. It includes samples that still have a gradient. If it rises from 0.05 to 0.3, compare KL, entropy and critic explained variance with a successful run. No single threshold works for all policies.
+
+      Then choose the remedy by cost. If the KL is too high, use fewer epochs before you lower the learning rate, since fewer epochs also save time. If sampling takes 90 percent of a one-epoch round, a second epoch adds 10 percent to round time. At a sampling share of 30 percent it adds 70 percent. Compare held-out gain per hour. The number of epochs is an economic choice, so set it again when the rollout engine gets faster.
+worked:
+  problem: |
+    The old policy gave a token a log probability of -2.30 and the new one gives -1.90. The advantage is +0.5 and $\epsilon = 0.2$. Find the ratio, the objective, and the gradient for the new log probability. Repeat with an advantage of -0.5.
+  steps:
+    - "Ratio: $e^{-1.90 + 2.30} = e^{0.40} = 1.49$."
+    - "Advantage +0.5: the two terms are $e^{0.40} \\cdot 0.5 \\approx 0.746$ and $1.2 \\cdot 0.5 = 0.6$. The min is 0.6, and it does not depend on the ratio, so the gradient is 0."
+    - "Advantage -0.5: the two terms are $-0.746$ and $-0.6$. The min is $-0.746$."
+    - "The gradient for the log probability is $r A = -0.746$, because $dr/d\\ln\\pi = r$."
+  answer: With a positive advantage the sample is done and adds nothing. With a negative one it pushes the token down with force 0.746, more than at the start, because the policy moved in the wrong direction.
+exercise:
+  prompt: |
+    A PPO run on text has a clip fraction of 0.45, a KL of 0.08 per token in epoch 4 and a reward that rises for 50 rounds, then falls to the start. At epoch 1, before any step, the mean of $|\ln r|$ is 0.0004. Explain what happened and give the new settings.
+  hint: The log probabilities agree at the start, so the code path is probably fine. Look at how far each round goes.
+  solution: |
+    The small initial mean suggests agreement. Check the largest differences too. Test for excessive change within each round. A clip fraction of 0.45 means that almost half of the samples left the range, and the clip cannot pull back samples that gained too much. A KL of 0.08 per token adds up to 40 nats over 500 tokens, so the new policy writes very different answers.
+
+    The advantages hold for answers of the old policy. In epoch 4 they judge a policy that no longer exists. An update that large can make the old advantages unreliable. Test this explanation against changes in prompts and reward scores.
+
+    Go back to a checkpoint before the peak. Use 1 or 2 epochs, stop the round at a KL of 0.002 per token, and halve the learning rate only if the first epoch alone passes the limit. Log the KL per epoch and not only per round.
+questions:
+  - id: ratio-from-logs
+    kind: number
+    prompt: The old log probability of an action is -1.2 and the new one is -1.5. What is the importance ratio?
+    answer: 0.741
+    tolerance: 0.005
+    check: exp(-1.5 + 1.2)
+    difficulty: 1
+    why: The ratio is new over old, $e^{-0.3} = 0.741$. The inverse, 1.35, is the ratio of old over new.
+  - id: clip-objective
+    kind: number
+    prompt: The ratio is 0.6, the advantage is -3 and epsilon is 0.2. What is the clipped objective of this sample?
+    answer: -2.4
+    tolerance: 0.005
+    check: min(0.6 * -3, 0.8 * -3)
+    difficulty: 2
+    why: The two terms are -1.8 and -2.4, and the min is -2.4. It is constant in the ratio, so this sample has no gradient. It already moved far enough.
+  - id: which-has-gradient
+    kind: multi
+    prompt: Epsilon is 0.2. Which samples still have a gradient?
+    choices:
+      - ratio 1.35, advantage +1
+      - ratio 1.35, advantage -1
+      - ratio 0.70, advantage +1
+      - ratio 0.70, advantage -1
+      - ratio 1.05, advantage +1
+    answers: [1, 2, 4]
+    difficulty: 2
+    why: The gradient is zero only when the sample already moved too far in the direction that its advantage wants. That holds for a ratio of 1.35 with +1 and 0.70 with -1. The wrong-way samples keep their full pull.
+  - id: ratio-not-one
+    kind: choice
+    prompt: Before the first gradient step of a round the mean of |ln r| is 0.06 and 12 percent of the samples are clipped. What is the first thing to do?
+    choices:
+      - Raise epsilon to 0.3 so that fewer samples are clipped
+      - Lower the learning rate, because the policy moves too fast
+      - Find why trainer and sampler disagree at equal weights
+      - Normalize the advantages, because large ones cause clipping
+    answer: 2
+    difficulty: 2
+    why: The weights are the same, so every ratio must be 1. No step has run, so the learning rate has no part in it. Usual causes are precision, dropout, temperature and an index shift. A larger epsilon hides the fault.
+  - id: clip-is-not-kl
+    kind: choice
+    prompt: A colleague removes the KL check, because "the clip at 0.2 already limits the policy". What is wrong?
+    choices:
+      - Shared weights and momentum can still move clipped samples
+      - The clip limits only the value function and not the policy
+      - The clip works only for the actions that have a positive advantage
+      - Nothing is wrong when advantages are normalized
+    answer: 0
+    difficulty: 2
+    why: A flat objective gives no force back. Other samples and Adam's momentum move the same weights. The clip acts for both signs, so the third choice is false, and normalization does not constrain the ratio.
+  - id: kl-two-actions
+    kind: number
+    prompt: The old policy has probabilities 0.5 and 0.5. The new one has 0.7 and 0.3. What is KL(old, new) in nats?
+    answer: 0.0872
+    unit: nats
+    tolerance: 0.01
+    check: 0.5 * ln(0.5 / 0.7) + 0.5 * ln(0.5 / 0.3)
+    difficulty: 2
+    why: The terms are -0.168 and +0.255. The other direction, KL(new, old), gives 0.0823. For small changes both are close to half the mean squared log ratio.
+  - id: epochs-choice
+    kind: choice
+    prompt: A new rollout engine makes sampling 5 times faster. Before, sampling took 80 percent of a round and training with 4 epochs took 20 percent. What should you test first?
+    choices:
+      - 8 epochs, because the trainer now waits less
+      - A larger epsilon with 4 epochs, because the data is fresher
+      - The same settings, because epochs do not depend on hardware
+      - 1 or 2 epochs, because fresh samples are now cheap
+    answer: 3
+    difficulty: 3
+    why: Sampling now takes 16 units and training 20. Each extra epoch costs 5 units and uses older data. With 1 epoch a round takes 21 units in place of 36, so you get 1.7 times more fresh rounds. Many epochs made sense only when samples were expensive.
+  - id: reward-cliff
+    kind: choice
+    prompt: The reward climbs for 300 rounds and then drops to zero in 5 rounds. KL per round jumped from 0.01 to 0.4 in the first bad round. The critic and the reward code did not change. Which control directly limits damage from another large update?
+    choices:
+      - Lower the discount to reduce noise in delayed rewards
+      - Stop on a KL breach and restore the last good state
+      - Use a larger critic to improve the advantage estimates
+      - Raise the entropy bonus so the policy explores after a bad round
+    answer: 1
+    difficulty: 3
+    why: KL rose by a factor of 40. Check it after each update and reject a step that exceeds the limit. A stop alone cannot undo that step. An entropy bonus does not limit KL.
+cards:
+  - id: ppo-objective
+    kind: basic
+    front: "Write the clipped PPO objective."
+    back: "$\\min(r A,\\ \\mathrm{clip}(r, 1-\\epsilon, 1+\\epsilon) A)$ with $r = \\pi_{new}/\\pi_{old}$."
+  - id: zero-gradient
+    kind: cloze
+    front: "The clipped gradient is zero when $A > 0$ and the ratio is {{above $1+\\epsilon$}}, or when $A < 0$ and the ratio is {{below $1-\\epsilon$}}."
+  - id: why-min
+    kind: basic
+    front: "Why does PPO take the min and not only the clip?"
+    back: "So that a sample that moved in the wrong direction keeps its gradient and pulls the policy back."
+  - id: first-ratio
+    kind: basic
+    front: "What must all ratios be before the first step of a round?"
+    back: "1. If not, the sampler and the trainer compute log probabilities in different ways."
+  - id: kl-estimate
+    kind: basic
+    front: "Low-noise sample estimate of the KL from old to new?"
+    back: "The mean of $(r - 1) - \\ln r$ over the batch. It is never negative."
+  - id: clip-fraction
+    kind: cloze
+    front: "If clip fraction rises from {{0.05 to 0.3}}, check {{KL and held-out score}} before you change the step size."
+  - id: epochs-economics
+    kind: basic
+    front: "What sets the number of epochs per batch?"
+    back: "The price of sampling against training. Costly samples justify reuse. Cheap samples favor one epoch on fresh data."
+interview:
+  - id: debug-ppo
+    level: staff
+    prompt: You take over a PPO run that is unstable. You may ask for five plots with several curves each. Which ones, and what does each tell you?
+    strong:
+      - Asks for the ratio before the first step, to test the log probability path before anything else.
+      - Compares KL and clip fraction by epoch on one plot. Checks entropy and explained variance against prior runs.
+      - Asks for a held-out task score, separate from the training reward.
+      - Connects each abnormal plot to one change and tests one change at a time.
+    weak:
+      - Starts with a sweep of the learning rate.
+      - Reads the policy loss as a measure of progress.
+    followUps:
+      - KL is fine and the held-out score falls while the reward rises. What is it?
+      - What changes in your settings when one action is a token and the episode has 4,000 of them?

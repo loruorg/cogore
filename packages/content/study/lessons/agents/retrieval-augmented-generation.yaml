@@ -1,0 +1,244 @@
+id: retrieval-augmented-generation
+track: agents
+title: Retrieval-augmented generation
+minutes: 22
+depth: core
+summary: Answer questions from documents, classify each failure into one of five groups and fix the most costly group first.
+requires: [vector-search]
+outcomes:
+  - Choose chunk size and depth from the evidence that a question needs.
+  - Label a wrong answer as missing, not found, cut, ignored or invented.
+  - Compute what a better search can bring before you build it.
+sections:
+  - title: The path of an answer
+    text: |
+      Retrieval-augmented generation has two halves. Offline, documents are parsed, cut into chunks, embedded and indexed. Online, a question is turned into one or more searches, the best chunks go into the prompt, and the model answers with citations.
+
+      For a single pass, count a success only when the answer uses the required evidence. Measure each step on the cases that passed the previous step. Say that 95 percent of the questions have an answer in the documents, parsing and chunking keep it whole in 95 percent, the search puts it in the prompt in 85 percent, and the model uses it right in 92 percent. The product is $0.95 \cdot 0.95 \cdot 0.85 \cdot 0.92 = 0.71$.
+
+      You can also put all the documents in the context. 200 pages are about 100,000 tokens. At USD 2 per million input tokens that is USD 0.20 per question, or USD 0.02 with a cached prefix at a tenth of the price. For one manual that never changes, this can be the best design, with no index at all. For a million pages it is impossible, and for a changing set with access rights it is wrong.
+  - title: Chunks carry the evidence
+    text: |
+      A chunk must be small enough to have one subject and large enough to answer. Common sizes are 200 to 500 tokens. Cut at headings, paragraphs and table borders, and only then at a length limit.
+
+      The usual failure is lost context. A chunk says "The limit is 30 days", and nothing tells which product or which country. Put the document title and the heading path in front of each chunk before you embed it. A short line written by a model for each chunk does more. For 10 million chunks with 500 input tokens each it reads 5 billion tokens, which is USD 500 to 1,000 at a small-model price of USD 0.10 to 0.20 per million.
+
+      For fixed windows, 10 to 20 percent overlap reduces the step to 90 to 80 percent of a window. For long documents this adds about 11 to 25 percent more chunks. A better way is to search small and read large: match on a chunk of 200 tokens and give the model its whole section of 1,000.
+
+      Tables and scans need care of their own. A table cut in the middle has rows without column names. Keep the header with each part. Look at 50 parsed pages by eye before you tune anything else, because a bad parser sets the upper limit for the rest.
+  - title: How much to retrieve
+    text: |
+      More chunks raise the chance that the evidence is there. They also add cost, time and distraction. If recall is 0.75 at 5 chunks, 0.88 at 20 and 0.91 at 50, the step from 20 to 50 buys 3 points for 2.5 times the tokens.
+
+      Models read long prompts unevenly. Evidence in the middle of a long list is used less often than evidence at the start or the end, and near misses pull the answer away from the right one. Test your model. Place the right chunk at positions 1, 10 and 20 and compare.
+
+      Good practice is to fetch 50 to 100, rerank them, and give the model 5 to 20. Remove near copies first. Five versions of one page fill five places and add nothing.
+  - title: Ground, cite, refuse
+    text: |
+      Give each chunk an ID and ask for a citation after each claim. Then check by code that the ID exists in the prompt, and by a model or a person that the chunk supports the claim. A citation to a real chunk that does not say it is the most harmful kind of error, because readers trust it.
+
+      Tell the model what to do when the evidence is absent, and test it. Take 100 questions whose answer you removed from the index. A good system refuses most of them. Track two rates together: wrong answers without evidence, and refusals although the evidence was there. A stricter prompt lowers the first and raises the second.
+
+      When the documents disagree, prefer the newest valid one. Do this with a date field in the index. A model cannot know which of two texts is in force if the prompt does not say it.
+  - title: Five failure classes
+    text: |
+      Take 100 wrong answers and give each to the first class that fits, in this order.
+
+      | Class | Test | Fix |
+      |---|---|---|
+      | Missing | The answer is in no document | Content, or refuse |
+      | Cut | It is in a document and in no chunk as a whole | Parser, chunks |
+      | Not found | A chunk has it, and it is not in the top list | Search, query rewrite |
+      | Ignored | It is in the prompt, and the answer does not use it | Order, fewer chunks, better model |
+      | Invented | The answer claims more than the sources | Prompt, checks, refusal |
+
+      Suppose the counts are 15, 10, 45, 20 and 10. A perfect search can fix at most 45 of 100 errors, and only the part that the model then uses right. A better model touches at most 30.
+
+      It takes one afternoon to classify the failures. Without that check, a team can change embedding models three times while the parser keeps dropping every table.
+    code:
+      lang: python
+      text: |
+        steps = {"in documents": 0.95, "whole in a chunk": 0.95, "retrieved": 0.85, "used right": 0.92}
+
+        def total(rates):
+            out = 1.0
+            for rate in rates.values():
+                out *= rate
+            return out
+
+        base = total(steps)
+        print(f"now {base:.3f}")
+        for name in steps:
+            print(f"perfect '{name}': {total({**steps, name: 1.0}) - base:+.3f}")
+      output: |
+        now 0.706
+        perfect 'in documents': +0.037
+        perfect 'whole in a chunk': +0.037
+        perfect 'retrieved': +0.125
+        perfect 'used right': +0.061
+  - title: One search or many
+    text: |
+      A question such as "which of our three suppliers has the longest warranty" may need three searches. One embedding of the full question finds a mix of all. Let the model split the question, or let it search in a loop, read, and search again.
+
+      A loop works better on questions with several steps but costs more. A single pass is one model call with 5,000 tokens and about 2 s. A loop with four searches is five calls with a growing context, for example 60,000 input tokens and 15 s. A router can send easy questions to the single pass. If 70 percent are easy, the mean cost is $0.7 \cdot 1 + 0.3 \cdot 12 = 4.3$ times the single pass and not 12.
+
+      Choose by the required response time, cost and access checks. A single pass makes cost and time easier to bound. Check access on every retrieval. A loop has a higher ceiling and a long tail. For a legal search used by 200 experts test the loop on questions that need several sources. For a help bot with 25 questions per second start with the single pass and measure which share it fails.
+worked:
+  problem: |
+    A help assistant answers 68 percent of 500 labeled questions right. In a random sample of 100 wrong answers you find: 12 missing, 8 cut, 52 not found, 18 ignored, 10 invented. Two projects are on the table. A reranker with hybrid search would find the chunk in 60 percent of the "not found" cases. A larger model would fix half of "ignored" and "invented" and doubles the cost per answer. When the chunk is found, the current model answers right 85 percent of the time. Which one goes first?
+  steps:
+    - "The error rate is 32 percent, so each point in the sample of 100 is worth 0.32 points of accuracy."
+    - "Search project: $52 \\cdot 0.60 = 31.2$ cases get the chunk, and $31.2 \\cdot 0.85 = 26.5$ become right. That is $26.5 \\cdot 0.32 = 8.5$ points."
+    - "Model project: $(18 + 10) \\cdot 0.5 = 14$ cases, or $14 \\cdot 0.32 = 4.5$ points."
+    - "Check the noise. With 500 questions the standard error of 0.68 is $\\sqrt{0.68 \\cdot 0.32 / 500} = 2.1$ points. This is the error of the original score. Test both predicted gains with paired comparisons on new questions."
+  answer: Test the search project first for an estimated 8.5 points. Measure its cost before launch. The accuracy would go to about 76.5 percent. Then label 100 new errors, because the mix will have changed.
+exercise:
+  prompt: |
+    Your assistant for a bank cites sources in every answer. An audit of 200 answers finds that 14 answers each have one unsupported claim. All other claims have support. Design the control: where it runs, what it blocks, what it costs in time and money, and how you know that it works.
+  hint: You can check the claim against only the cited passage. How many tokens is that compared with the full prompt?
+  solution: |
+    The rate is 7 percent of the answers. Add a check after the answer and before the user sees it. For each claim with a citation, a small model gets the claim and the cited passage and says supported or not. With 4 claims at about 400 tokens each it is 1,600 input tokens, or USD 0.0032 at USD 2 per million. At 10 output tokens per check and USD 10 per million, add USD 0.0004. The four checks cost USD 0.0036 before retries. In parallel, allow the time of the slowest check plus overhead.
+
+    On a "no", drop the claim or answer again once with this passage marked. After a second "no" refuse and show the sources. Do not loop.
+
+    To know that it works, label 300 claim and passage pairs by people, with about half unsupported. Measure how many unsupported ones it catches and how many good ones it blocks. If it catches 80 percent and blocks 3 percent of the good ones, about 7 x 0.2 = 1.4 percent of original answers still have an undetected error. About 3 percent of good claims trigger false alarms. Measure the answer error rate again after retries. The bank must decide on that trade. Repeat the audit each month, because new documents and a new model change both rates.
+questions:
+  - id: chain-of-steps
+    kind: number
+    figure:
+      kind: share
+    prompt: "Documents cover 98% of answers. Of those, 90% fit in one chunk. Retrieval finds 80% of those chunks. The model uses 90% of the hits correctly. What fraction passes all four steps?"
+    answer: 0.635
+    tolerance: 0.02
+    check: 0.98 * 0.9 * 0.8 * 0.9
+    difficulty: 1
+    why: The rates multiply because each step needs the one before. The weakest step is the search at 0.80, but it is not the only one to blame for 0.635.
+  - id: ceiling-of-search
+    kind: number
+    prompt: "Coverage, chunking, search and generation have conditional success rates of 0.98, 0.90, 0.80 and 0.90. Only search becomes perfect. What fraction passes all steps?"
+    answer: 0.794
+    tolerance: 0.02
+    check: 0.98 * 0.9 * 1 * 0.9
+    difficulty: 2
+    why: The other three steps still limit the result. Compute this ceiling before you spend a quarter on search.
+  - id: full-context-cost
+    kind: number
+    prompt: "You put a 60,000 token manual in every prompt. Input costs USD 3 per million tokens, and cached input a tenth of that. What do the manual tokens cost for 1,000 questions when all of them hit the cache, in USD?"
+    answer: 18
+    unit: USD
+    tolerance: 0.02
+    check: 60000 * 1000 * 3 * 0.1 / 1e6
+    difficulty: 2
+    why: 60 million tokens at USD 0.30 per million cost USD 18. Without the cache it is USD 180. A retrieval system must beat 18 and also pay for its upkeep.
+  - id: classify-error
+    kind: choice
+    prompt: "The right passage is chunk 14 of 20 in the prompt. The answer uses chunk 2, which describes an older rule. Which class and which first fix fit?"
+    choices:
+      - Not found, so raise the number of chunks from 20 to 50 and rerank them
+      - Cut, so use larger chunks
+      - Invented, so ask for a citation after each claim
+      - Ignored, so filter old versions and send fewer, better ordered chunks
+    answer: 3
+    difficulty: 2
+    why: The evidence was in the prompt and lost against a near miss. More chunks add more near misses. The answer did have a source, so it was not invented.
+  - id: lost-context
+    kind: choice
+    prompt: "Many wrong answers give the right rule for the wrong country. The chunks read like: the notice period is 14 days. What is the best first fix?"
+    choices:
+      - Add the document title and heading path to each chunk before you embed it
+      - Lower the sampling temperature of the model to zero
+      - Double the overlap between chunks
+      - Use an embedding model with more dimensions, trained on legal text in many languages
+    answer: 0
+    difficulty: 2
+    why: The chunk does not say which country it is about, so no search or model can know. More overlap adds the sentence before, which seldom names the country.
+  - id: refusal-trade
+    kind: choice
+    prompt: "A stricter prompt cuts answers without evidence from 9 to 3 percent. Correct answers also fall from 74 to 66 percent, because the system refuses more. This is a policy lookup. An unsupported answer costs much more than a refusal. A specialist can take all refusals. What do you do?"
+    choices:
+      - Roll back, because accuracy fell by 8 points
+      - Keep it and route refusals to the specialist
+      - Keep it, and hide the refusals from the dashboard
+      - Average the two prompts by using each for half of the users
+    answer: 1
+    difficulty: 3
+    why: In this use a wrong answer costs far more than a refusal, and a person can take the rest. Audit the extra refusals. The prompt can also reject good evidence. With a cheap error, such as a film tip, the rollback could be right.
+  - id: loop-or-pass
+    kind: choice
+    prompt: "A loop of searches lifts accuracy from 72 to 81 percent, with 10 times the cost and a p95 of 25 s. On questions with one fact both reach 88. The help bot must answer simple questions in 4 s. Users accept 30 s for complex questions. The single pass takes 2 s. How do you maximize accuracy within these targets?"
+    choices:
+      - The loop for all, because accuracy matters most
+      - The single pass for all, because of the time limit
+      - The loop for all, with a hard stop after 4 s and the best answer found so far
+      - The single pass by default, and the loop for questions with several facts
+    answer: 3
+    difficulty: 3
+    why: The loop helps only the questions that need several facts. For the others it adds cost with no gain. A hard stop after 4 s cuts the loop before it has read enough and gives the worst of both.
+  - id: citation-check
+    kind: choice
+    prompt: "Every answer has citations, and a script confirms that each cited ID was in the prompt. What does this prove?"
+    choices:
+      - That each claim is supported by its source
+      - Only that the ID occurs in the prompt
+      - That the search found the right chunk
+      - That the answer is free of invented facts
+    answer: 1
+    difficulty: 1
+    why: A real ID can stand behind a claim that the passage does not make. You need a second check that compares the claim with the text.
+  - id: label-order
+    kind: order
+    prompt: You label a wrong answer of a retrieval system. Put the checks in order.
+    items:
+      - Is the answer in any source document
+      - Is it whole in one chunk
+      - Is that chunk in the retrieved list
+      - Does the answer use the chunk
+      - Does the answer claim more than the chunk says
+    difficulty: 2
+    why: Each check makes sense only if the one before passed. The first failure is the cause to fix, and later steps had no chance.
+cards:
+  - id: rag-product
+    kind: basic
+    front: "How do the steps of retrieval-augmented generation combine?"
+    back: "Their success rates multiply. A later step cannot bring back what an earlier one lost."
+  - id: five-classes
+    kind: basic
+    front: "Name the five failure classes of a retrieval system in order."
+    back: "Missing, cut, not found, ignored, invented."
+  - id: chunk-size
+    kind: cloze
+    front: "A common chunk size is {{200 to 500}} tokens, cut at headings and paragraphs first."
+  - id: heading-path
+    kind: basic
+    front: "What do you put in front of each chunk before embedding?"
+    back: "The document title and heading path, so that the chunk says what it is about."
+  - id: small-to-large
+    kind: basic
+    front: "What does it mean to search small and read large?"
+    back: "Match on a small chunk and give the model the section around it."
+  - id: refusal-pair
+    kind: basic
+    front: "Which two rates do you track together for refusals?"
+    back: "Answers without evidence, and refusals although the evidence was there."
+  - id: no-index-option
+    kind: basic
+    front: "When is no retrieval at all the best design?"
+    back: "When all documents fit in a cached prefix, seldom change, and every user may read them."
+interview:
+  - id: improve-rag
+    level: senior
+    prompt: Our document assistant is right 65 percent of the time. You have one quarter and two engineers. What do you do?
+    strong:
+      - Labels a sample of errors by class before any change.
+      - Estimates the gain and cost of each fix. Tests the most promising one.
+      - Looks at the parsed text and the chunks by eye.
+      - Uses a fixed labeled set with a paired comparison for each change.
+      - Tests refusals with questions that have no answer.
+    weak:
+      - Changes the embedding model or the vector store first.
+      - Reports the improvement on ten sample questions.
+    followUps:
+      - Half of the errors are questions with no answer in the documents. What now?
+      - The labeled set was written by the same team that built the search. Why does that matter?
+related:
+  levels: [agent-10, agent-12]

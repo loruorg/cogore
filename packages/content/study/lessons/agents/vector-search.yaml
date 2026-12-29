@@ -1,0 +1,233 @@
+id: vector-search
+track: agents
+title: Vector search
+minutes: 22
+depth: core
+summary: Choose between exact, IVF, HNSW and compressed indexes from recall, latency, memory and the way your data changes.
+requires: [text-embeddings]
+outcomes:
+  - Estimate the time of an exact scan and decide if you need an index at all.
+  - Set the search effort of IVF and HNSW from a measured recall curve.
+  - Plan for filters, deletes and updates, which break an index before size does.
+sections:
+  - title: Start with the exact scan
+    text: |
+      The exact answer compares the query with every vector. The cost is memory bandwidth: a scan reads $n \cdot d \cdot b$ bytes. For 1 million vectors of 768 numbers in fp32 it is 3.1 GB. A server CPU that reads 200 GB/s needs 15 ms for one query with all cores. On a GPU with 3 TB/s it takes about 1 ms, and a batch of queries shares the read.
+
+      At one byte per number the CPU time falls to 4 ms. So below about a million vectors and at a few queries per second, an exact scan is often good enough. An exact scan has recall 1 for the stored vectors. Quantization can still change which neighbors you find relative to fp32.
+
+      An index gives up some recall to read less. Recall at $k$ is the share of the true $k$ nearest that the index returns. Measure it against the exact scan on 1,000 real queries. It says nothing about relevance: an index with recall 0.99 over bad embeddings returns the wrong documents with great precision.
+  - title: IVF, search only near cells
+    text: |
+      An inverted file index clusters the vectors with k-means into $n_{list}$ cells. A query looks at the centers, picks the closest $n_{probe}$ cells, and scans only these.
+
+      The work is about $n_{list} + n \cdot n_{probe} / n_{list}$ comparisons. For 100 million vectors, 65,536 cells and 32 probes it is $65536 + 48828 \approx 114000$, or 0.1 percent of the full scan. A common start is $n_{list}$ between $\sqrt{n}$ and $16\sqrt{n}$, which is 10,000 to 160,000 here.
+
+      A search can miss a true neighbor across the boundary of an unsearched cell. Probing more cells improves recall at the cost of time. You can set the number of probes per query.
+
+      The cells are learned from the data at build time. When new data comes from another distribution, some cells grow large. The time of a query then has a long tail. Watch the size of the largest cell against the mean, and test a rebuild if the largest cell has 5 to 10 times the mean size.
+  - title: HNSW, walk a graph
+    text: |
+      HNSW links each vector to about $M$ near vectors in the upper layers and up to $2M$ in the lowest one. A search starts at the sparse top layer, moves greedily toward the query, and drops down. In the lowest layer it keeps a list of the best $ef$ candidates and stops when the closest unvisited candidate is farther than the worst result in a full list.
+
+      Search can take roughly logarithmic time on favorable data. Measure the distances computed at your recall target. For example, 2,000 distances at 0.5 microseconds each take 1 ms before other costs.
+
+      The price is memory and random reads. With $M = 32$ the links take about $2 \cdot 32 \cdot 4 = 256$ bytes per vector. For 768 numbers in int8 that is 33 percent on top. Each hop reads a vector from a random address. The index therefore wants to stay in RAM. On a disk with 100 µs per read, 2,000 reads in sequence are 200 ms. Layouts for disk pack a node and its links in one block and read several at once.
+
+      Raise $ef$ for recall at query time. Raise $M$ or the build effort only when a high $ef$ no longer helps, because this needs a new build.
+    lab: graph-search
+  - title: Product quantization
+    text: |
+      Product quantization cuts a vector into $m$ parts and replaces each part by the number of its closest center out of 256. The code has $m$ bytes. A vector of 768 numbers in fp32 takes 3,072 bytes. With $m = 96$ it takes 96, a factor of 32.
+
+      Distances come from tables. For each query compute the squared Euclidean distance of each query part to the 256 centers, and then a distance is $m$ lookups and adds. This runs in fast vector instructions.
+
+      The codes lose detail, so the top 10 by code are not the true top 10. Fetch more, for example 200, and score them again with full vectors. The second pass reads $200 \cdot 3$ KB = 0.6 MB, before block and file overhead. Measure random reads at the planned concurrency.
+
+      For 1 billion vectors, full fp32 takes 3.1 TB. The codes take 96 GB and fit in one machine, with the full vectors on SSD. This is the usual step from "many machines" to "one machine with replicas".
+    code:
+      lang: python
+      text: |
+        def work(n, cells, probes, dims, code_bytes, rerank):
+            scanned = n * probes / cells
+            read = scanned * code_bytes + rerank * dims * 4
+            return round(scanned), round(read / 1e6, 1)
+
+        n = 1_000_000_000
+        for probes in (8, 32, 128):
+            print(probes, work(n, 262_144, probes, 768, 96, 200))
+        print(round(n * 96 / 1e9), "GB of codes,", round(n * 768 * 4 / 1e12, 1), "TB in fp32")
+      output: |
+        8 (30518, 3.5)
+        32 (122070, 12.3)
+        128 (488281, 47.5)
+        96 GB of codes, 3.1 TB in fp32
+  - title: Filters, deletes and updates
+    text: |
+      Consider a search limited to documents of one tenant. If you filter after fetching 100 results, a tenant with 0.1 percent of the data keeps 0.1 on average if rank and tenant are independent. Filtering before the search requires a scan of the allowed set. If you filter during the graph walk, you may need to cross excluded nodes to reach good results.
+
+      A rule that works: count the allowed vectors first. Try an exact scan below 100,000. Measure the time at your vector width and load. Above that, filter inside the index with a larger $ef$. For many small tenants, give each its own small segment, and the filter disappears.
+
+      Some graph indexes mark deleted nodes. The node stays as a bridge and wastes work. When 20 to 30 percent are marked, recall and latency suffer, and a rebuild or merge is due. Systems that write small segments and merge them in the background need spare CPU and up to twice the disk during a merge.
+  - title: Choose, and test the choice
+    text: |
+      A short guide for one machine with 256 GB:
+
+      | Vectors | First choice |
+      |---|---|
+      | Below 1 million | Exact scan in int8 |
+      | 1 to 100 million | HNSW with int8 |
+      | 100 million to billions | IVF or a disk graph with codes, then rescoring |
+
+      Plot recall against latency under the load you expect in production. One query on a free server may take 2 ms. At 70 percent use the p99 can be five times that.
+
+      Then price the last points. If recall 0.95 costs 1.5 ms and 0.99 costs 6 ms, the latency rises fourfold. Measure throughput under load before you size the fleet. Test what they bring at the end of the chain. When a reranker reads 100 candidates and the answer uses 5, losing four neighbors may have no effect or may remove the only useful passage. Compare answers with exact search on the same queries.
+worked:
+  problem: |
+    You have 40 million vectors with 1,024 numbers, a budget of one machine with 128 GB of RAM, and a target of 0.95 recall at 10 and 10 ms. Compare HNSW on fp32, HNSW on int8 and IVF with 64-byte codes plus rescoring.
+  steps:
+    - "HNSW on fp32: vectors take $40 \\cdot 10^6 \\cdot 4096 = 164$ GB. It does not fit."
+    - "HNSW on int8 with $M = 32$: vectors 41 GB, links $40 \\cdot 10^6 \\cdot 256 = 10$ GB, together 51 GB. It fits, with room for a copy during a rebuild."
+    - "IVF with codes: $40 \\cdot 10^6 \\cdot 64 = 2.6$ GB in RAM and 164 GB of full vectors on SSD. With 25,000 cells and 64 probes it scans 102,000 codes, about 6.6 MB, and rescoring 200 vectors reads 0.8 MB."
+    - "The byte counts alone cannot show recall or latency. The codes use about 1/20 of the RAM of the graph before IDs, centers and other overhead."
+  answer: Test HNSW on int8 first at about 51 GB. Measure recall against fp32 and latency under load for both options. IVF with codes becomes the better choice when the count grows past about 100 million, because then the int8 graph no longer fits with a safe margin.
+exercise:
+  prompt: |
+    A team reports that vector search returns good results for large customers and empty lists for small ones. The index is one HNSW graph over 30 million chunks of 9,000 customers. The search takes the top 200 and then filters by customer. Explain the effect with a number, and design the fix.
+  hint: How many of the top 200 belong to a customer with 500 chunks, if the texts of all customers are alike?
+  solution: |
+    A customer with 500 chunks holds $500 / (30 \cdot 10^6) = 1.7 \cdot 10^{-5}$ of the data. If the texts are alike, the top 200 contain 0.003 of their chunks on average. Even if their chunks are 100 times more likely to match, the mean is 0.3, so most lists are empty. With equal match rates you need 60,000 candidates for one expected match.
+
+    Fix: choose by the size of the allowed set. Keep the vectors sorted or partitioned by customer. For a customer with up to 100,000 chunks scan the partition exactly: 100,000 vectors with 768 bytes are 77 MB, about 1 ms at 80 GB/s. The few customers above that get their own graph.
+
+    Enforce the tenant ID in the storage layer before each scan. Partitioning alone does not check access. It costs a second code path and a job that moves a customer over the limit. Test both paths with the same labeled queries, and add a test that a query of one customer never returns a chunk of another.
+questions:
+  - id: scan-time
+    kind: number
+    prompt: "A CPU reads 160 GB/s. How many milliseconds does an exact scan of 2 million vectors with 1,024 dimensions at one byte take, if bandwidth is the only limit?"
+    answer: 12.8
+    unit: ms
+    tolerance: 0.02
+    check: 2e6 * 1024 / 160e9 * 1000
+    difficulty: 1
+    why: The scan reads 2.05 GB. In fp32 it would take 51 ms, so the format decides if you need an index.
+  - id: ivf-scan
+    kind: number
+    prompt: "An IVF index holds 200 million vectors in 100,000 equal cells. A query opens 50 cells. How many vectors does it scan?"
+    answer: 100000
+    tolerance: 0
+    check: 200e6 * 50 / 100000
+    difficulty: 1
+    why: Each cell holds 2,000 vectors, and 50 cells hold 100,000. An exact scan of the centers would add 100,000 comparisons. A different index can speed up that step.
+  - id: pq-ratio
+    kind: number
+    prompt: "Vectors have 1,536 dimensions in fp32. Product quantization uses 128 parts with 256 centers each. By what factor do the codes shrink the vectors?"
+    answer: 48
+    tolerance: 0.01
+    check: 1536 * 4 / 128
+    difficulty: 2
+    why: 256 centers need one byte per part, so a code has 128 bytes against 6,144. Each part covers 12 numbers, which is a strong compression and calls for rescoring.
+  - id: recall-meaning
+    kind: choice
+    prompt: "An index has recall at 10 of 0.98 against the exact scan. Users say that half of the answers are wrong. What does this tell you?"
+    choices:
+      - The index is broken, because 0.98 should give 98 percent right answers
+      - The search effort is too low
+      - Neighbor recall alone cannot establish answer quality
+      - The exact scan itself must be wrong
+    answer: 2
+    difficulty: 2
+    why: Recall compares the index with the exact nearest vectors, not with relevant documents. More search effort can win back at most 2 percent of the neighbors.
+  - id: small-tenant
+    kind: choice
+    prompt: "A graph index serves 5,000 tenants with a filter after the search. For tenants with few documents it returns nothing. Which fix is the best one?"
+    choices:
+      - Scan the vectors of a small tenant exactly and keep the graph for large ones
+      - Raise the number of fetched results from 100 to 1,000 before the filter is applied
+      - Raise the number of links per node and build again
+      - Lower the similarity threshold for small tenants
+    answer: 0
+    difficulty: 3
+    why: A few thousand vectors scan in far less than a millisecond, with a recall of 1. With 0.01 percent of the data a tenant would get 0.1 results out of 1,000. More links do not change which vectors are close to the query.
+  - id: graph-on-disk
+    kind: choice
+    prompt: "An HNSW index of 90 GB runs on a machine with 64 GB of RAM and maps the file from SSD. The median is 3 ms and the p99 is 400 ms. Why?"
+    choices:
+      - The graph has too few links, so the walk often ends in the wrong region
+      - The walk makes many random reads in sequence, and some go to disk
+      - The SSD has too little sequential bandwidth for 90 GB
+      - The distance function is too slow on this CPU
+    answer: 1
+    difficulty: 2
+    why: Each hop depends on the one before, so latencies add. At 100 µs per read, 4,000 misses take 400 ms. Sequential bandwidth does not help, because the walk reads small random blocks. Shrink the vectors until all fits.
+  - id: deletes-decay
+    kind: choice
+    prompt: "A graph index replaces 3 percent of its documents each day by delete and insert. After two weeks latency is up by 40 percent and recall is down. What do you do?"
+    choices:
+      - Add replicas to bring the latency down
+      - Raise the search effort each week
+      - Move the index to a GPU to speed up each query
+      - Check deleted nodes and test a rebuild
+    answer: 3
+    difficulty: 3
+    why: If each day adds 3 percent of the live count and no slots are reused, 0.42/1.42 or about 30 percent of all nodes are marked after two weeks. The walk still passes through them. Replicas share the load and leave each query as slow and as wrong as before.
+  - id: price-of-points
+    kind: choice
+    prompt: "Moving from recall 0.95 to 0.99 needs three times the servers, USD 30,000 more per month. A reranker reads 100 candidates after the search. How do you decide?"
+    choices:
+      - Pay it, because recall that is lost here can never come back later
+      - Refuse it, because 0.95 is a standard target
+      - Compare the final answers of the full chain at both settings
+      - Pay it only if the latency stays below 10 ms
+    answer: 2
+    difficulty: 3
+    why: The final answer is what users see, and the lost neighbors are often the weak ones at the edge. It is true that a lost document cannot come back, but only the test on the chain shows how often that matters.
+cards:
+  - id: exact-scan-cost
+    kind: basic
+    front: "What sets the time of an exact vector scan?"
+    back: "Memory bandwidth: $n \\cdot d \\cdot$ bytes divided by the read rate. 1 million x 768 in int8 is about 4 ms at 200 GB/s."
+  - id: ivf-work
+    kind: basic
+    front: "How many comparisons does an IVF query make?"
+    back: "About $n_{list} + n \\cdot n_{probe} / n_{list}$."
+  - id: hnsw-knobs
+    kind: basic
+    front: "Which HNSW setting can you change per query, and which need a new build?"
+    back: "$ef$ of the search is per query. $M$ and the build effort need a new build."
+  - id: hnsw-links
+    kind: cloze
+    front: "With $M = 32$ the links of HNSW take about {{256}} bytes per vector."
+  - id: pq-code
+    kind: basic
+    front: "How large is a product quantization code with $m$ parts and 256 centers?"
+    back: "$m$ bytes. Fetch more candidates and score them again with better vectors."
+  - id: filter-rule
+    kind: basic
+    front: "What do you do when a filter allows fewer than about 100,000 vectors?"
+    back: "Scan them exactly. Measure the scan time for your vector size and hardware."
+  - id: index-recall
+    kind: basic
+    front: "What does the recall of a vector index measure?"
+    back: "The share of the true nearest vectors that it returns. It says nothing about relevance."
+  - id: delete-marks
+    kind: cloze
+    front: "For an index that marks deletes, one example threshold to test a rebuild is {{20 to 30}} percent."
+interview:
+  - id: billion-vectors
+    level: staff
+    prompt: Design vector search over two billion chunks with 5,000 queries per second and new documents visible within one minute.
+    strong:
+      - Computes raw and compressed sizes first and shows what fits in RAM per machine.
+      - Splits a large, compressed main index from a small fresh one that is searched exactly or with a graph.
+      - Handles filters and access rights by design and gives the case of a very small tenant.
+      - Sets recall from the final answer quality and prices the last points.
+      - Plans merges, a model change with a second index, and the loss of one shard.
+    weak:
+      - Names a product and its defaults.
+      - Tests on an idle machine with random vectors.
+    followUps:
+      - One shard answers in 200 ms and the others in 10. What does the user see, and what do you do?
+      - The embedding model changes every six months. What does that cost?
+related:
+  levels: [agent-12]

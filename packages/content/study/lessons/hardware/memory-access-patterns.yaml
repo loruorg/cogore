@@ -1,0 +1,219 @@
+id: memory-access-patterns
+track: hardware
+title: Memory access patterns
+minutes: 17
+depth: core
+summary: Count the memory transactions of a warp, choose a layout and a tile, and remove conflicts in shared memory.
+requires: [gpu-memory-hierarchy]
+outcomes:
+  - Count the 32-byte transactions of a warp for any stride and offset.
+  - Choose a data layout, a tile size and a prefetch plan for a kernel.
+  - Find a bank conflict in shared memory and compute what it costs.
+sections:
+  - title: A warp reads in 32-byte pieces
+    text: |
+      The threads of a warp each give an address. The hardware merges them into aligned pieces of 32 bytes, called sectors. Four sectors make a cache line of 128 bytes. The cost of a load is the number of different sectors it touches, and the value of a load is the number of bytes the threads use.
+
+      A warp that reads 32 neighbor values of 4 bytes needs 128 bytes. If the first address is aligned, that is 4 sectors at 100 percent efficiency. If the start is off by 4 bytes, the same read touches 5 sectors, and 80 percent of the bytes are useful. With a stride of 2 it touches 8 sectors at 50 percent. From a stride of 8 values (32 bytes) every thread has its own sector: 32 sectors, 1,024 bytes moved for 128 used, 12.5 percent.
+
+      Assume that each sector comes from HBM once per request, with no reuse. On an H100 with 3.35 TB/s, the stride of 8 leaves 0.42 TB/s of useful data.
+    lab: coalesced-access
+    code:
+      lang: python
+      text: |
+        def sectors(stride, offset=0, size=4, lanes=32):
+            touched = set()
+            for lane in range(lanes):
+                start = (offset + lane * stride) * size
+                touched.update(range(start // 32, (start + size - 1) // 32 + 1))
+            return len(touched)
+
+        for stride, offset in ((1, 0), (1, 1), (2, 0), (4, 0), (8, 0), (100, 0)):
+            count = sectors(stride, offset)
+            print(stride, offset, count, f"{32 * 4 / (count * 32):.1%}")
+      output: |
+        1 0 4 100.0%
+        1 1 5 80.0%
+        2 0 8 50.0%
+        4 0 16 25.0%
+        8 0 32 12.5%
+        100 0 32 12.5%
+      caption: Stride and offset in values of 4 bytes, sectors, useful share
+  - title: Layout decides the stride
+    text: |
+      The access pattern comes from the order of the axes. A tensor of shape (tokens, 4096) in row order keeps one token together. If thread $i$ reads element $i$ of one token, the stride is 1. If thread $i$ reads the same element of token $i$, the stride is 4,096 values and the kernel wastes 7 of 8 loaded FP32 values. In BF16 it wastes 15 of 16.
+
+      The same rule decides between an array of structures and a structure of arrays. A record with 16 fields of 4 bytes takes 64 bytes. A pass that needs one field reads one sector per record and uses 4 of its 32 bytes. Store each field in its own array and the pass moves 8 times fewer bytes.
+
+      Before you transpose a tensor, compute the price. A materialized transpose is one full read and one full write. For 1 GB that is 2 GB of traffic, 0.6 ms on an H100. It pays only if later kernels save more than that. Often the better move is to change the loop order of the kernel, which can avoid a copy.
+
+      A large stride can still use the cache. If other warps use the rest of each sector soon, they can read it from L1 or L2. For random access to a large table, check the hit rate.
+  - title: Tile for the memory you have
+    text: |
+      A tile is a part of the problem that fits in a fast level of memory, where the kernel reuses it many times. Size it to fit that level regardless of the matrix size.
+
+      Take a matrix product with tiles in shared memory. An A tile of 128 x 64 and a B tile of 64 x 256 in BF16 need $16 + 32 = 48$ KiB. One H100 SM gives at most 228 KiB, so shared memory alone permits 4 such blocks. Each A value is loaded once and used for 256 output columns. Each B value is used for 128 output rows. Without tiles every use is a load.
+
+      The transpose shows the other reason for tiles. A direct transpose reads rows with stride 1 and writes columns with stride $n$, so each written sector holds one useful value. With a tile of 32 x 32 values, the block reads 32 short rows, turns the tile in shared memory and writes 32 short rows. Both sides are now coalesced, and the bytes moved fall by up to 4.5 times for 4-byte values: from $1 + 8$ units to $1 + 1$.
+  - title: Banks in shared memory
+    text: |
+      Shared memory has 32 banks, each 4 bytes wide. Address $a$ in 4-byte words lives in bank $a \bmod 32$. In one cycle each bank serves one word, so a warp gets 128 bytes if its 32 threads hit 32 different banks. If several threads need different words of one bank, the access repeats once for each of them.
+
+      With one 4-byte read per lane and a positive stride of $s$ words the number of passes is $\gcd(s, 32)$. A stride of 1 or 3 needs one pass. A stride of 2 needs 2, a stride of 16 needs 16, and a stride of 32 needs 32. Threads that read the same word do not conflict.
+
+      The classic trap is a 2D tile of width 32 or 64 that a warp reads by column. One extra column of padding makes the stride 33 or 65, which is odd, and the conflict is gone. For a tile of 32 x 32 floats the padding costs 128 bytes, 3 percent.
+  - title: Prefetch, align, and know when to stop
+    text: |
+      A block that loads a tile, computes, then loads the next tile pays the latency each time. With two buffers, one tile computes while the next one loads. A tile of 48 KiB at the fair share of one SM (3.35 TB/s over 132 SMs is 25 GB/s each, or 25 bytes per ns) takes 1.9 µs. Add 0.35 µs of latency. If the compute takes 2 µs, the plain loop needs 4.3 µs per tile and the overlapped loop needs 2.3. Kernel languages call this software pipelining, and the depth (2 to 5 stages) costs shared memory for each stage.
+
+      Alignment is cheap. CUDA device allocations start at a multiple of 256 bytes. You break it yourself with odd row lengths. For tiles 64 elements wide, pad the last axis to a multiple of 64. a vocabulary of 50,257 becomes 50,304, 0.1 percent more memory, and tiles have no ragged edge.
+
+      If a profiler reports 95 percent useful bytes and 85 percent of the bandwidth in use, stop tuning the access pattern. The next gain must come from fewer bytes: fusion, a smaller type, or more reuse per load. If a table lookup is random by nature, sort the indices or accept 12.5 percent, and check that the lookup matters in the step at all.
+worked:
+  problem: |
+    A kernel on an H100 sums the columns of a row-major matrix with 65,536 rows and 4,096 columns in FP32. Version A gives each warp 32 rows of one column. Version B gives each warp 32 neighbor columns of one row and keeps partial sums per column. Compare the bytes and the best time. Ignore cache reuse and the final output write. A keeps each sum in its warp. B writes 8,192 sets of 4,096 FP32 partial sums to HBM and reads them once.
+  steps:
+    - "The matrix has $65{,}536 \\times 4{,}096 = 268.4$ million values, 1.074 GB."
+    - "Version A: the stride is 4,096 values, so each thread touches its own sector. Each value moves 32 bytes: $268.4\\text{M} \\times 32 = 8.59$ GB."
+    - "Time for A at 3.35 TB/s: 2.56 ms."
+    - "Version B: stride 1 and aligned, so each value moves 4 bytes: 1.074 GB, 0.32 ms."
+    - "Version B must merge partial sums. With 8,192 sets and 4,096 sums each, that is $8{,}192 \\times 4{,}096 \\times 4 = 134$ MB written and read again, 268 MB or 0.08 ms."
+  answer: Version A needs at least 2.56 ms and version B at least 0.40 ms with the merge, 6.4 times faster. In a real run L2 can hold some sectors for version A, so measure the bytes before you claim the full factor.
+exercise:
+  prompt: |
+    A block holds a tile of 64 x 64 floats in shared memory. Step 1 processes rows: thread $i$ of a warp reads word $i$ of a row. Step 2 processes columns: thread $i$ reads the word at row $i$ of one column. Compute the passes per access in both steps, then remove the problem and state the cost in bytes.
+  hint: Write the word address as row times width plus column, and take it modulo 32.
+  solution: |
+    In step 1 the stride is 1, so 32 threads hit 32 banks and one pass is enough.
+
+    In step 2 the address is $64 i + c$. Modulo 32 this is $c$ for every thread, so all 32 threads want different words of one bank. The access needs 32 passes. $\gcd(64, 32) = 32$ gives the same answer.
+
+    Make the tile 65 words wide. The address becomes $65 i + c$, and modulo 32 it is $i + c$, 32 different banks. The cost is $64 \times 4 = 256$ bytes on 16 KiB, 1.6 percent.
+
+    A width of 66 is not enough: $\gcd(66, 32) = 2$, so two passes stay. The width must be odd to remove the conflict completely.
+questions:
+  - id: stride-four
+    kind: number
+    prompt: A warp of 32 threads reads 4-byte values with a stride of 4 values, starting at an aligned address. How many 32-byte sectors does it touch?
+    answer: 16
+    unit: sectors
+    tolerance: 0
+    check: 32 * 4 * 4 / 32
+    difficulty: 1
+    why: "The first word starts at byte 0 and the last at byte 496. The sectors cover 512 bytes, which is 16 sectors with 2 useful values in each. The answer 4 is correct only for a stride of 1."
+  - id: bf16-scatter
+    kind: number
+    prompt: "Each thread of a warp reads one BF16 value (2 bytes) from a random place in a 20 GB table. Each read hits a different 32-byte sector. What is the useful share of the moved bytes, in percent?"
+    answer: 6.25
+    unit: percent
+    tolerance: 0.01
+    check: 2 / 32 * 100
+    difficulty: 2
+    why: Each value costs a sector of 32 bytes, so 2 / 32 = 6.25 percent. The table is far larger than L2, so reuse by chance is rare.
+  - id: bank-passes
+    kind: number
+    prompt: A warp reads 4-byte words from shared memory with a stride of 12 words. There are 32 banks. How many passes does the access need?
+    answer: 4
+    unit: passes
+    tolerance: 0
+    check: 32 / 8
+    difficulty: 2
+    why: "The passes are $\\gcd(12, 32) = 4$: the threads use only 8 of the 32 banks, with 4 threads on each. A stride need not be a multiple of 32 to cause a conflict."
+  - id: field-pass
+    kind: choice
+    prompt: A table has 100 million records of 48 bytes. One kernel reads a single 4-byte field of each record and nothing else. What do you do if this kernel runs a thousand times per load of the table?
+    choices:
+      - Keep the records and give each thread 12 records
+      - Copy the field to its own array once, then read that array
+      - Align each record to 64 bytes so that it starts on a sector
+      - Use blocks of 1,024 threads so that more records coalesce
+    answer: 1
+    difficulty: 2
+    why: The field array needs 0.4 GB per pass. In the record table each field sits in a sector of its own, so a pass moves 32 bytes per record, 3.2 GB. Padding to 64 bytes only makes the table larger. The block size does not change which bytes a warp touches.
+  - id: transpose-first
+    kind: choice
+    prompt: A kernel reads a 4 GB FP32 tensor with a bad stride and moves 8 times the useful bytes. It runs once. A transpose first (read 4 GB, write 4 GB) would make it perfect. All kernels move bytes at the same rate. Which plan is faster?
+    choices:
+      - The bad stride, because a transpose always costs more than it saves
+      - The bad stride, because both plans move 32 GB
+      - The transpose, 12 GB against 32 GB
+      - The transpose, 8 GB against 32 GB
+    answer: 2
+    difficulty: 3
+    why: The bad stride moves 32 GB. The transpose moves 8 GB, and the good read then moves 4, together 12 GB. The answer 8 GB forgets the read by the kernel itself. A changed loop order would move only 4 GB, so check that first.
+  - id: slow-shared
+    kind: choice
+    prompt: A kernel keeps a 128 x 128 FP32 tile in shared memory. Each warp reads 32 consecutive words along a row or column. Its row pass is fast. Its column pass takes about 30 times longer with the same number of loads and no traffic to global memory. What is the fix?
+    choices:
+      - Move the tile to L1 by using plain global loads
+      - Halve the tile so that two blocks fit on an SM
+      - Add a barrier after each column
+      - Make each row 129 words wide
+    answer: 3
+    difficulty: 3
+    why: Width 128 puts all 32 threads of a column read in one bank, which takes 32 passes. An odd width spreads them over 32 banks. A smaller tile of 64 words has the same conflict, and a barrier adds time.
+  - id: overlap-tiles
+    kind: number
+    prompt: For each tile a block needs 1.6 µs to load and 2.0 µs to compute. With two buffers the load of the next tile overlaps with the compute. What is the speedup for a long loop?
+    answer: 1.8
+    unit: times
+    tolerance: 0.01
+    check: (1.6 + 2.0) / max(1.6, 2.0)
+    difficulty: 2
+    why: "The plain loop takes 3.6 µs per tile, and the overlapped loop takes the larger part, 2.0 µs. The speedup is 1.8 and can never exceed 2 for one overlap."
+  - id: pattern-steps
+    kind: order
+    prompt: The team will tune only a costly kernel. It will remove wasted traffic before it tests overlap. Put the checks and changes in order.
+    items:
+      - Measure its share of the step time
+      - Measure the bytes moved and compare them with the bytes the algorithm needs
+      - Fix strides and layout until most moved bytes are useful
+      - Overlap loads with compute so that the latency is hidden
+    difficulty: 2
+    why: The share of the step decides if the work pays at all. Wasted bytes come before overlap, because overlap only hides the load of bytes that you should not move.
+cards:
+  - id: sector-size
+    kind: cloze
+    front: "A GPU moves global memory in sectors of {{32}} bytes. A cache line has {{128}} bytes."
+  - id: aligned-warp
+    kind: cloze
+    front: "A warp that reads 32 neighbor 4-byte values needs {{4}} sectors when aligned and {{5}} when shifted by one value."
+  - id: worst-stride
+    kind: basic
+    front: "What is the worst useful share for 4-byte values with a large stride?"
+    back: "12.5 percent: 4 of 32 bytes per sector. For BF16 it is 6.25 percent."
+  - id: bank-rule
+    kind: basic
+    front: "How many passes does a shared memory read with one word per lane and a positive stride of s words need?"
+    back: "gcd(s, 32), because there are 32 banks of 4 bytes."
+  - id: padding-fix
+    kind: basic
+    front: "How do you remove a bank conflict for column reads of a tile?"
+    back: "Pad the row to an odd width, for example 33 or 65 words."
+  - id: transpose-price
+    kind: basic
+    front: "What does it cost to materialize the transpose of a tensor of S bytes?"
+    back: "One read and one write, 2S bytes of traffic. Compare it with the bytes that later kernels save."
+  - id: tile-choice
+    kind: basic
+    front: "What sets the size of a tile?"
+    back: "The size of the fast level and the number of blocks that must share it, not the size of the matrix."
+  - id: vocab-padding
+    kind: cloze
+    front: "For 64-wide tiles, pad the last axis to a multiple of {{64}}. A vocabulary of 50,257 becomes {{50,304}}."
+interview:
+  - id: embedding-lookup
+    level: staff
+    prompt: An embedding table of 60 GB sits in HBM. Each step looks up 50 million random rows of 64 bytes. The lookup takes 15 percent of the step. How do you analyze it and what do you try?
+    strong:
+      - Computes the input bytes, 3.2 GB per step, and the best read time on the part, about 1 ms on an H100.
+      - Notes that a row of 64 bytes is two full sectors, so the stride waste is zero if warps read full aligned rows.
+      - Looks at repeated rows, sorts or groups the indices and measures the hit rate in L2.
+      - Checks bytes in flight and the gradient scatter in the backward pass, including how to combine repeated indices.
+      - Compares the gain with a smaller row type before writing a custom kernel.
+    weak:
+      - Says that random access is slow and stops there.
+      - Adds a cache without a look at the distribution of the indices.
+    followUps:
+      - The rows are 24 bytes now. What changes?
+      - Ten percent of the rows get 80 percent of the lookups. Does that help on a GPU?

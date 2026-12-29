@@ -1,0 +1,244 @@
+id: debugging-round
+track: craft
+title: The debugging round
+minutes: 21
+depth: advanced
+summary: Build a tree of possible causes, ask for a test that separates them and explain how each result changes your next move.
+requires: [how-lab-interviews-work, evaluation-design]
+outcomes:
+  - Separate user harm from an error in the measurement.
+  - Choose the cheapest safe test that can change a decision.
+  - Give an incident update that states what remains unknown.
+sections:
+  - title: Ask for the count behind the alarm
+    text: |
+      Interviewer. "The new model lost 24 points last night. You have 30 minutes before the release meeting."
+
+      Candidate. "I would hold the release. Which test lost points? Did the new model serve any users?"
+
+      Interviewer. "Only the nightly test ran. Each night we score the same 1,000 tasks. We went from 860 passes to 620."
+
+      Use the first 2 minutes to set the limit on what you know. "We lost 240 passes on balance. I have no evidence of a change in live answers. Can I see the counts for wrong, missing and late answers on both runs?"
+
+      The words "on balance" matter. If 270 former passes failed and 30 former failures passed, the difference is still 240. A list of 240 failures chosen at random from the new report can include tasks that never passed.
+
+      Ask for the two run IDs. Keep the task list, version IDs, grading records and timing data for both. A fresh run can replace the very files that explain the change. If users already get bad answers, first limit exposure. Give another engineer the job of keeping the evidence while you do that.
+  - title: Give each branch a prediction
+    text: |
+      Split at the point where an answer becomes a score. For each possible cause, name a result that would make you look elsewhere. You can write a small hypothesis tree as a table.
+
+      | Branch | First check | Result that weakens it |
+      |---|---|---|
+      | Fewer tasks ran | Count distinct task IDs with a final answer | All 1,000 finished before cutoff |
+      | The answers got worse | Apply the old grader to both runs | The same tasks still pass with the new answers |
+      | A new grading rule changed scores | Run both graders on identical task and answer pairs | Both graders agree on each pair |
+      | The report lost grades | Join task IDs to final grade records | The report includes every final grade once |
+
+      A count of 1,000 rows can include 50 retries and omit 50 tasks. Check identities and which attempt the rules select. Split the first branch again if an answer is missing. Did the scheduler send the task? Did a worker start it? Did the worker finish before the deadline?
+
+      Give the interviewer a chance to supply the result. "If the records contain the lost passes, I will test the report. If the records also show a loss, I will compare the same answers under both graders." Stop there. A list of ten more guesses hides which test you chose.
+  - title: Choose the cheapest test that separates two causes
+    text: |
+      Suppose a count takes 20 seconds, a second grading pass takes 4 minutes and a new generation run takes 35 minutes on 16 GPUs. The last option costs 560 GPU-minutes and misses the meeting. A one-second check of free disk space costs less than the count. It tells you little if all writes succeeded and both files are present.
+
+      Ask for the count first. The interviewer gives you 1,000 distinct final answers and 1,000 final grades with 850 passes. The report has 620 passes, 150 failures and 230 blanks, which it treats as failures.
+
+      Say what changed in your view. "I expected the workers to time out. All 1,000 grades exist. I will now match the 230 blank IDs to the raw passes and check when each grade arrived." Equal totals alone cannot tell you which rows went missing. For example, the report can also contain an old pass for a new failure.
+
+      If the interviewer has no row data, compare counts by minute and run ID. A jump near midnight suggests a cutoff. You still need the IDs to identify which grades it excluded.
+  - title: Test the cause and the repair separately
+    text: |
+      Assume the join shows 230 missing passes. The report closed at midnight. Each missing grade reached storage in the next 90 seconds. The test allows 5 more minutes. You have found a timing pattern. A clock error or a delayed write could give the same pattern. Check whether those 230 records came from one worker or one queue.
+
+      Replay the report against one fixed copy of the records. Use the storage receipt time on one clock. Move only the cutoff from midnight to 00:05. If the total moves from 620 to 850, the cutoff hid 230 passes, or 23 percentage points. It leaves 10 fewer passes than yesterday. Check the changed task pairs before you call that gap noise.
+
+      Interviewer. "I can move the report to 00:10. Can we release?"
+
+      Candidate. "A report at 00:10 could include grades that missed the 00:05 deadline. I would publish when all expected IDs have a final grade. If any are missing at 00:05, mark the report incomplete and block release. I still need to inspect the remaining losses."
+
+      Suppose the cutoff includes 00:05:00. Test receipts at 00:04:59, 00:05:00 and 00:05:01. Only the first two count. A late pass must not replace an on-time failure.
+
+      For the remaining gap, replay one new failure beside a task that still passes. Compare the input text and token IDs. If the IDs differ, check the template and the tokenizer. Reuse the old IDs for a test only if both models use the same ID map. If the IDs match, compare the scores for the next token at the first disputed position. Force the same preceding tokens. After one different choice the models see different inputs.
+  - title: Give an update when the first theory fails
+    text: |
+      Try a second incident in 4 minutes. A training step went from 400 to 550 ms. A trace shows a 200 ms host read. The interviewer asks if you want faster storage.
+
+      "How much of the read falls after the last GPU work that can run without the data?" Suppose the answer is 30 ms. If the other work stays fixed, removing the read saves at most 30 ms. At least 120 ms of the increase remains. Ask for a trace of the same step before the change. Look for another wait or more work.
+
+      Score a spoken update with one point each for the measured change, a limit on the theory, the next comparison and a decision supported by the evidence.
+
+      - "I see a 150 ms increase. I will order faster disks." One point. The decision has no support.
+      - "We lost 150 ms. The read can explain at most 30. I will compare both traces at the first idle gap. Hold the disk order until that gap moves in a test with data in memory." Four points.
+
+      If the test still shows 550 ms, drop the disk purchase. Time a run without tracing. A drop to 470 ms suggests 80 ms of tracing overhead. Alternate traced and untraced steps on the same data to check it.
+worked:
+  problem: |
+    A dashboard reports 95 percent success on 2,000 tasks before a change and 80 percent on the same tasks after it. It counts blanks as failures. The new report has 300 blanks. A join finds 270 passes and 30 failures for those blanks. All these grades arrived in time. Among the old failures, 25 now pass. All other reported grades are correct. How much did the report hide? Which task pairs do you inspect?
+  steps:
+    - The old run passed 0.95 times 2,000, or 1,900 tasks. The new report shows 1,600 passes.
+    - Add the 270 lost passes. The 30 lost failures change the count of blanks but add no passes.
+    - The corrected rate is 1,870 / 2,000, or 93.5 percent. The report accounts for 13.5 of the 15 missing points.
+    - The net loss is 30 passes. Since 25 tasks changed to passes, 55 old passes must have failed.
+    - Cross-check the totals. The 100 old failures leave 75 still wrong. Add the 55 new failures to get 130, which agrees with 2,000 minus 1,870.
+  answer: The report hid 270 passes. Inspect the 55 new failures and the 25 gains separately. Keep the release on hold if even one new failure breaks a required test.
+exercise:
+  prompt: |
+    A client waits 3 seconds for the first visible word. The model team reports 180 ms to the first token. You have 5 minutes. Give your first question, two possible causes and a test. Then respond to this result. The gateway received text at 210 ms and sent its first text at 2,980 ms.
+  hint: Match one request across the two timers. Check what counts as text at each point.
+  solution: |
+    "Are both times for the same request and the same start event? Does the first token contain visible text?" A queue before the model or a buffer after it could account for the delay.
+
+    Trace one request with a known visible first token. Measure receipt and send times at the gateway on one clock. The 2,770 ms gap lies inside the gateway interval. Check when the client was ready to read. A blocked write differs from a write that starts late.
+
+    Send timed chunks through a test gateway to a fast reader. Compare write attempts with and without buffering. If a required output check waits for the full answer, keep that check. Ask its owner which parts can run on a partial answer.
+questions:
+  - id: net-loss
+    kind: number
+    prompt: On the same 500 tasks, passes fall from 430 to 405. Nine tasks that failed now pass. How many old passes now fail?
+    answer: 34
+    unit: tasks
+    tolerance: 0
+    check: 430 + 9 - 405
+    difficulty: 2
+    why: There are 25 fewer passes after 9 gains. The losses must total 34. The net change misses those 9.
+  - id: first-split
+    kind: choice
+    prompt: Offline accuracy fell on a fixed set. A missing answer scores zero. Which first request separates missing answers from wrong ones without a rerun?
+    choices:
+      - A histogram of model confidence for the answers that received a grade
+      - A count of worker retries and failed writes during the two test runs
+      - A join from all expected task IDs to each final answer and grade
+      - A comparison of total rows in the two tables of finished attempts
+    answer: 2
+    difficulty: 2
+    why: The join shows missing IDs and wrong answers separately. Retry rows can keep the total row count constant while whole tasks disappear.
+  - id: overlap
+    kind: number
+    prompt: A read lasts 145 ms. Independent compute covers its first 112 ms. The next operation needs the read and the compute. What is the largest saving from a faster read if all else stays fixed?
+    answer: 33
+    unit: ms
+    tolerance: 0
+    check: 145 - 112
+    difficulty: 2
+    why: The next operation can start at 112 ms at the earliest. Counting the full 145 ms gives credit for time already spent on useful work.
+  - id: receipt
+    kind: choice
+    prompt: The client timed out on a request to create a training run. A second run would cost USD 900. Which check can confirm that the service accepted the first request?
+    choices:
+      - Check the durable record for a run with the same client request ID
+      - Check whether the gateway finished sending the request body
+      - Check whether any GPU started to run a job in the last minute
+      - Count timeout errors in the gateway for that team and time range
+    answer: 0
+    difficulty: 3
+    why: A committed record for that ID proves acceptance even if the run is still in a queue. The gateway can send the body before the service commits it. If the record is absent, retry only if the service prevents a second run for the same ID.
+  - id: evidence-change
+    kind: choice
+    prompt: You suspect a new grader. Both graders agree on all 500 answers from each run. The new run has 20 fewer passes on the same tasks. What do you say next?
+    choices:
+      - I will repeat the grading on the saved answers with a longer timeout
+      - I can rule out changes in the task inputs because the grades agree
+      - I can now assign the full loss to the change in the model weights
+      - I will compare both inputs and answers for a task that lost a pass
+    answer: 3
+    difficulty: 3
+    why: The grader swap did not change any saved grade. A longer timeout cannot explain a difference between these complete results. A new prompt can change the answer with the same weights. Compare inputs before blaming weights.
+  - id: missing-data
+    kind: choice
+    prompt: A run has 4 minutes left before a fixed release deadline. Three required grades are missing. Every grade received so far passes. Policy requires a complete set. What do you do?
+    choices:
+      - Publish the current pass rate and count the rest at the next release
+      - Wait up to 4 minutes and block release if any grade is absent
+      - Give each missing grade zero and file a model regression at once
+      - Extend the deadline until the next scheduled report finishes
+    answer: 1
+    difficulty: 2
+    why: A missing grade blocks the decision when time runs out. Treating it as a model error would send the investigation to the wrong team.
+  - id: replay
+    kind: choice
+    prompt: All missing rows have receipt times within a minute of a cutoff. Which experiment isolates the effect of the cutoff on this report?
+    choices:
+      - Run the next job an hour earlier and compare its reported score
+      - Compare average grade times across two sites with different clocks
+      - Rebuild twice from one snapshot and vary only the cutoff time
+      - Increase the job timeout and repeat generation with the old grader
+    answer: 2
+    difficulty: 3
+    why: Fixed records keep delays and answers the same. An earlier job also changes queue load and may produce other answers.
+  - id: first-difference
+    kind: choice
+    prompt: Two model versions use the same tokenizer and prompt. Their first 17 output tokens match. Token 18 differs, and many later scores differ. Which test isolates the first change before sampling?
+    choices:
+      - Compare logits for token 19 after each model chooses token 18
+      - Compare logits for token 18 after the same 17 output tokens
+      - Count the different tokens in each complete sampled answer
+      - Score both completed answers with the same reference grader
+    answer: 1
+    difficulty: 3
+    why: Both models still see identical inputs when they predict token 18. A difference at token 19 could follow from the changed history alone. If the scores at 18 agree, check sampling settings and random draws.
+  - id: evidence-order
+    kind: order
+    prompt: You have a single copy of an incident report. A replay overwrites it. Order the steps for a controlled test of a report filter.
+    items:
+      - Preserve the report, input records and current settings
+      - Reproduce the report from the saved inputs with the original filter
+      - Change only the filter and compare the two sets of task IDs
+      - Add a regression test for the first ID the filter wrongly dropped
+    difficulty: 2
+    why: Check that replay can reproduce the fault before you alter it. A different replay environment could otherwise receive credit for the repair.
+cards:
+  - id: branch
+    kind: basic
+    front: What makes a branch of a hypothesis tree testable?
+    back: A prediction and an observation that would weaken it.
+  - id: costs
+    kind: basic
+    front: Which cheap test comes first in a debugging round?
+    back: The cheapest safe test whose possible results lead to different actions.
+  - id: flips
+    kind: cloze
+    front: On a fixed task set, lost passes equal the net drop in passes plus {{new gains}}.
+  - id: blanks
+    kind: basic
+    front: How do you distinguish an absent result from a wrong one?
+    back: Join expected task IDs to final answers and grades. Keep missing records separate.
+  - id: before-replay
+    kind: basic
+    front: What must a replay do before you test a fix?
+    back: Reproduce the original failure with the original settings.
+  - id: timeout
+    kind: basic
+    front: What does a client timeout alone tell you about a write?
+    back: Completion is unknown. Check the durable record for the request ID.
+  - id: exposed-wait
+    kind: basic
+    front: What part of a read can a faster disk remove from a step?
+    back: At most the wait that delays dependent work on the critical path.
+interview:
+  - id: grade-gap
+    level: senior
+    prompt: A grader reports 400 more failures after a model change. I can give you one query result now or a fresh run tomorrow. What do you ask for?
+    strong:
+      - Asks whether users are affected and whether both runs have the same task set.
+      - Requests counts by task ID and final status across both runs.
+      - Predicts a different next test for missing grades and for changed answers.
+    weak:
+      - Starts a new run before preserving the failed one.
+      - Assumes each extra failure is a worse answer.
+    followUps:
+      - The counts agree but 80 IDs differ. How do you compare the runs?
+      - Which result would make you release today?
+  - id: slower-step
+    level: staff
+    prompt: A step now takes 900 ms instead of 700 ms. We can return GPUs at USD 3 per GPU-hour. The storage team offers to halve a 300 ms read for USD 12,000 per month. Lead the investigation.
+    strong:
+      - Asks for paired traces of the same work and identifies the first extra wait.
+      - Bounds the direct saving at the smaller of 150 ms and the exposed wait. Even a 150 ms saving leaves 50 ms unexplained.
+      - Tests a batch already in memory before proposing a purchase.
+      - Prices the time the team can return. At USD 3 per GPU-hour the purchase must save 4,000 billed GPU-hours per month to break even.
+    weak:
+      - Attributes the full 200 ms to reads without a timeline.
+      - Buys bandwidth on the strength of a storage benchmark.
+    followUps:
+      - The read finishes before the current compute ends. What else could explain the delay?
+      - The trace adds 80 ms per step. How do you check the result?

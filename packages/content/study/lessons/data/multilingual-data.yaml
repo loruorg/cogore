@@ -1,0 +1,225 @@
+id: multilingual-data
+track: data
+title: Multilingual training data
+minutes: 19
+depth: core
+summary: Set language shares, measure how much context each language gets and distinguish cross-language transfer from translation errors.
+requires: [quality-filters, splits-and-leakage]
+outcomes:
+  - Compute token shares and repeated passes for a multilingual run.
+  - Compare tokenizers on matched messages and measure truncation by language.
+  - Test transfer on native tasks and identify faults in translated training pairs.
+sections:
+  - title: Count what survives in each language
+    text: |
+      Suppose a rule requires 50 words per page and counts words by splitting at spaces. For text without spaces between words, the counter can report one word for a whole sentence. The rule can remove useful articles before a language classifier sees them.
+
+      Start from a sample of raw pages. Have fluent readers label the body language, including mixed passages. Compare those labels with the output after extraction, language identification, quality checks and duplicate removal. Count uncertain text separately. A language label on a menu can hide a short article in another language. A document with two languages may contain a real conversation. Keep the order of the turns if the model must handle language changes.
+
+      For example, reviewers identify 500 useful pages in one language. The detector finds 400. Of these, 300 survive a later quality rule. Detector recall is 80 percent. The end-to-end rate is 60 percent. Changing the sampler can repeat the 300 survivors. It cannot recover the other 200. Compare recall by script and source before collecting another crawl.
+  - title: Turn available tokens into a training mix
+    text: |
+      Use the training tokenizer to measure the pool after filtering. Let $N_i$ be the usable tokens in language $i$. One sampling rule assigns a share
+
+      $$q_i=\frac{N_i^\alpha}{\sum_j N_j^\alpha}$$
+
+      With positive pool sizes, $\alpha=1$ samples in proportion to supply. At $\alpha=0$ each language gets an equal share. Between those values the rule increases the relative weight of smaller pools. Some systems specify a temperature $T$ with $\alpha=1/T$.
+
+      For pools of 81, 16 and 1 billion tokens, $\alpha=0.5$ gives weights 9, 4 and 1. Divide by 14. A run of 28 billion tokens then draws 18, 8 and 2 billion tokens. The smallest pool supplies two passes on average. Equal shares would ask it for 9.33 passes. Inspect which documents repeat, especially if sampling uses replacement.
+
+      These are token shares. If you draw equal numbers of documents with mean lengths of 300 and 900 tokens, the first language supplies only a quarter of the tokens. Sample fixed-length blocks. For whole documents, divide each desired token share by its mean document length and normalize the results. For equal token shares at these lengths, draw three documents in the first language for each one in the second. Measure the final shares after truncation and packing.
+    code:
+      lang: python
+      text: |
+        sizes = [81, 16, 1]
+        for alpha in (1.0, 0.5, 0.0):
+            weights = [size ** alpha for size in sizes]
+            budget = [28 * w / sum(weights) for w in weights]
+            passes = [n / size for n, size in zip(budget, sizes)]
+            print(alpha, *(f"{x:.2f}" for x in passes))
+      output: |
+        1.0 0.29 0.29 0.29
+        0.5 0.22 0.50 2.00
+        0.0 0.12 0.58 9.33
+      caption: Expected passes through each pool for the same total token budget.
+  - title: Measure how much meaning fits
+    text: |
+      A shared vocabulary has limited space for frequent strings. If the tokenizer rarely sees a script during training, it can split a common word into many pieces. A byte fallback can preserve every character at a high cost in positions. An unknown token can instead map different words to the same ID. Decode the complete token sequence and compare it with the intended text. One token by itself can contain only part of a UTF-8 character.
+
+      For example, 1,000 matched messages take 24,000 tokens in language A and 42,000 in B. The ratio of totals is 1.75. Compute the distribution of paired length ratios too. A ratio of medians can hide a few messages that exceed the context limit. Use native messages as a second test because translations can follow the source word order.
+
+      At 24 and 42 tokens per message of fixed length, a 1,008-token budget holds 42 messages in A and 24 in B. This gap affects the history available for a reply. If you keep the most recent messages, count how often a required fact falls outside the window. With 30 such messages, A keeps all 30. B loses the first six. Compare mixed-language conversations with the same requests in one language.
+
+      For dense attention over a single unpadded message, a full square score matrix grows from $24^2=576$ to $42^2=1764$ entries per head. That factor of 3.0625 alone cannot predict total latency because fixed costs and parallel work also affect time.
+  - title: Test transfer across languages
+    text: |
+      A shared model updates the same parameters on text in many languages. A rule that it learns for dates or arithmetic in one language may help in another. Updates can also compete for capacity. Test both effects with the same task and scoring rules in the target language.
+
+      Start three runs from one multilingual checkpoint. Fit one classifier on labels in A, one on labels in B and one on both. Evaluate all three on the same native B test. The first run tests zero-shot transfer to B for this task. The model may already have seen B during pretraining. Match label definitions first. If B has an extra class for product names, report performance on the common classes separately.
+
+      Suppose the B-only model scores 68 percent and the joint model scores 73 percent. If the joint run had twice as many updates, repeat the comparison at equal updates and tokens per update. In the B-only and joint runs, hold the number of distinct B examples fixed. Report any repetition. Check A for a loss. Choose a maximum acceptable loss in each language before you compare several seeds. A gain of 3 points on 80 percent of traffic can hide a loss of 7 points on the rest. The overall gain is still $0.8(3)-0.2(7)=1$ point.
+
+      Parallel sentences give another test. In a masked model, hide the same words on the B side in two runs. Supply their true A translations in one run and shuffled translations in the other. Match the source lengths so that the masks stay in the same positions. A gain with correct pairs shows that the model uses the paired context. Shared training on separate texts needs no such pairs.
+  - title: Audit the translated text
+    text: |
+      Three languages give $3 \times 2=6$ translation directions. Quality can differ by direction. To test transfer, train on A to B and B to C. Exclude direct A to C pairs. Compare direct A to C translation with two translations through B on fresh messages. Count replies in the wrong language separately.
+
+      Record source language, target language, original ID and translation method. Check for missing sides and wrong language labels. Inspect a sample of pairs for alignment. A dropped line in one file can shift every later pair by one. Check the meaning of each pair. A change in word order can be correct in the target language.
+
+      Consider a message that says a part ships in 3 to 5 working days. A translation that promises arrival in 3 to 5 days keeps both numbers. It changes the event and drops a condition. Check units, names, negation and local conventions. A place name can need a different script. Blindly restoring the original spelling can make the sentence unnatural.
+
+      Translate a sample back with an independent system to find likely errors. A successful round trip can still hide awkward wording or lost formality. Ask fluent readers to check the intermediate result. Keep all versions of one item in a single split.
+
+      Report scores on translated and native tasks separately. Suppose accuracy rises from 70 to 78 percent on translated prompts and stays at 62 percent on native prompts. Check for repeated phrasing and shared source material before you raise the translated share.
+worked:
+  problem: Two pools hold 36 billion and 4 billion tokens. Allocate 24 billion training tokens in proportion to the square roots of the pool sizes. A matched message takes 30 tokens in the first language and 60 in the second. Find the assigned tokens, average passes and equivalent message counts. Assume fixed lengths and no overhead.
+  steps:
+    - The square roots of 36 and 4 are 6 and 2. Their normalized shares are 6/8 and 2/8.
+    - Multiply 24 billion by each share. The first language gets 18 billion tokens and the second gets 6 billion.
+    - Divide by the supply. The first pool supplies 18/36 = 0.5 passes. The second supplies 6/4 = 1.5 passes.
+    - Divide the allocations by message length. The first gets 600 million message presentations. The second gets 100 million.
+    - The second language accounts for 100/700 = 14.29 percent of presentations.
+  answer: The language with less source text gets 25 percent of tokens and about 14.29 percent of messages. Its 1.5 passes include repeated text. Count distinct messages separately.
+exercise:
+  prompt: A tokenizer change cuts the mean length of messages in B from 64 to 40 tokens. Messages in A still take 20 tokens. Each language gets 800 million tokens. Compute the message counts before and after. Design a test that distinguishes better coverage from lost characters.
+  hint: Check full round trips on pairs of words that differ by one mark.
+  solution: |
+    A gets 40 million messages in both cases. B goes from 800/64 = 12.5 million to 800/40 = 20 million. The increase is 60 percent.
+
+    Decode the full message. Compare with the intended normalized input and check that distinct words stay distinct. Count unknown tokens and test names, accents and mixed scripts. Measure truncation and accuracy on fixed native tasks. A tokenizer that deletes marks can shorten the sequence and destroy the answer.
+questions:
+  - id: normalized-weight
+    kind: number
+    prompt: Three languages have 49, 9 and 4 billion tokens. You sample in proportion to the square root of the counts. What percent of tokens goes to the second language?
+    answer: 25
+    unit: percent
+    tolerance: 0
+    check: 100 * sqrt(9) / (sqrt(49) + sqrt(9) + sqrt(4))
+    difficulty: 2
+    why: The weights are 7, 3 and 2. The second gets 3/12. Dividing 9 by 62 would use proportional sampling.
+  - id: repeat
+    kind: number
+    prompt: A run of 90 billion tokens assigns 8 percent to a pool of 1.8 billion token positions. How many average passes is that?
+    answer: 4
+    unit: passes
+    tolerance: 0
+    check: 90 * 0.08 / 1.8
+    difficulty: 2
+    why: The allocation is 7.2 billion tokens. Divide it by the available 1.8 billion. The percentage alone does not measure repetition.
+  - id: lost-script
+    kind: choice
+    prompt: Two distinct names now have the same token sequence after a tokenizer change. Their original spelling matters. Which test directly identifies the loss?
+    choices:
+      - Compare the mean number of tokens per name
+      - Inspect the decoded strings and normalization steps
+      - Count all messages that exceed the context limit
+      - Measure the cost per generated token in each language
+    answer: 1
+    difficulty: 2
+    why: The decoded pair and intermediate strings can show where the names merged. Shorter sequences can result from either compression or information loss.
+  - id: ratio
+    kind: number
+    prompt: Equal numbers of documents in A and B average 480 and 720 tokens respectively. No text is truncated. What percent of the tokens come from A?
+    answer: 40
+    unit: percent
+    tolerance: 0
+    check: 100 * 480 / (480 + 720)
+    difficulty: 2
+    why: The equal document counts cancel. An allocation of 50 percent each would require equal mean lengths.
+  - id: transfer
+    kind: choice
+    prompt: A model with task labels only in A performs poorly on B. The B test has a label that never occurs in A. Which check isolates transfer on shared labels?
+    choices:
+      - Compare the original aggregate scores for A and B
+      - Add a few labeled examples of the new class from the B test
+      - Translate all B items and score the original set of labels
+      - Score shared labels and report the extra class separately
+    answer: 3
+    difficulty: 3
+    why: A missing class can lower the overall score without a failure on the common task. Translation alone does not align the label sets.
+  - id: alignment
+    kind: choice
+    prompt: In a masked model, how can you test whether the paired translation helps recover hidden target words?
+    choices:
+      - Fix the masks and shuffle sources of equal token length
+      - Move the masks to rare target words and use the original pairs
+      - Compare different target languages with different mask rates
+      - Replace source and target together with a second aligned pair
+    answer: 0
+    difficulty: 3
+    why: Shuffling the partners breaks alignment and leaves the prediction targets fixed. Moving masks changes the difficulty of the task.
+  - id: native
+    kind: choice
+    prompt: A translation passes a round trip. Native users say the form of address is wrong. What should you check?
+    choices:
+      - Exact word overlap between the source and reverse translation
+      - The average token length of the reverse translation
+      - The intermediate wording in context with fluent readers
+      - The confidence of the language classifier on both strings
+    answer: 2
+    difficulty: 3
+    why: The source language may use one form for several levels of politeness. A reverse translation can return the same source for each form.
+  - id: document-weights
+    kind: number
+    figure:
+      kind: share
+    prompt: "Draw whole documents with no overhead. A averages 240 tokens and B averages 600. What percent of draws must come from A for A to supply 40% of tokens in the long run?"
+    answer: 62.5
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (0.4 / 240) / (0.4 / 240 + 0.6 / 600)
+    difficulty: 2
+    why: On average, five A documents give 1,200 tokens and three B documents give 1,800. A needs five of eight draws. Giving A only 40 percent of draws favors the longer B documents.
+  - id: history
+    kind: number
+    prompt: A context has 2,048 positions. Fixed instructions and an answer reserve take 608. Each history message takes 55 tokens including markers. How many complete messages fit?
+    answer: 26
+    unit: messages
+    tolerance: 0
+    check: floor((2048 - 608) / 55)
+    difficulty: 2
+    why: There are 1,440 positions left. The 26 messages use 1,430. A twenty-seventh would exceed the limit.
+cards:
+  - id: exponent
+    kind: basic
+    front: Which exponent in power sampling gives equal shares to all nonempty languages?
+    back: Zero. Each positive pool size raised to zero gives 1.
+  - id: passes
+    kind: basic
+    front: How do you estimate passes through one language pool?
+    back: Divide the tokens assigned to that language by its usable token count.
+  - id: equal-content
+    kind: basic
+    front: How do you compare context use for the same content in two languages?
+    back: Count tokens on matched translations and compare the length ratios.
+  - id: roundtrip
+    kind: basic
+    front: Why decode the whole sequence when you check a byte tokenizer?
+    back: Several tokens can hold parts of one character.
+  - id: source-only
+    kind: basic
+    front: What does zero-shot transfer to B mean for a labeled task?
+    back: The model receives no task labels in B. Pretraining may include B text.
+  - id: directions
+    kind: basic
+    front: How many directed translation pairs exist among $n$ languages if you exclude self-pairs?
+    back: $n(n-1)$.
+  - id: split
+    kind: basic
+    front: How should a split handle translations of the same example?
+    back: Assign them to the same split by original ID.
+interview:
+  - id: smaller-language
+    level: staff
+    prompt: A team doubles a language share from 2 to 4 percent of 100 billion tokens. The pool holds 1 billion tokens. The translated test improves and the native test gets worse. How do you decide what to change?
+    strong:
+      - Checks filter recall and the number of distinct native documents behind the new share.
+      - Computes the increase from two passes to four on average. Measures lost context on paired and native examples.
+      - Checks translation alignment and overlap by parent ID.
+      - Holds the language share at 4 percent and varies the translated fraction at fixed cost. Sets a limit on losses for native tasks and other languages.
+    weak:
+      - Increases the share again without measuring repeated examples.
+      - Uses the translated test as the sole measure of native performance.
+    followUps:
+      - How would you separate a vocabulary issue from a lack of useful text?
+      - Which comparison tests transfer when no labeled training examples exist in the target language?

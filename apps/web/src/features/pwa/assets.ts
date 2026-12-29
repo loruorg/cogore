@@ -1,0 +1,87 @@
+/**
+ * Finds the build files that a page needs, from the text of the built files. The service
+ * worker uses it to save a page with its code, and the build uses it to measure the shell.
+ */
+export const ASSET_FOLDER = "/_astro/";
+const FILE = "[\\w.~@-]+\\.(?:js|css|woff2|wasm)";
+const LOCALE_FILE = /^(?:fr|de|zh|ja|es|pt|ko|it|ru|tr)\./u;
+/** Font files of other scripts. The browser loads and keeps one when a page shows its letters. */
+const OTHER_SCRIPT_FONT = /-(?:cyrillic|cyrillic-ext|latin-ext|vietnamese|symbols2)\./u;
+/**
+ * Large files that only some pages need. A page that uses one loads it itself, and the
+ * worker keeps it from then on.
+ */
+const ON_USE =
+  /^(?:scene-live|cogore_sim_(?:ext|labs)_wasm(?:_bg)?|path-play-builds|worker-history)[.-]/u;
+
+/** A file that is saved in advance, not only when the browser asks for it. */
+export const savedInAdvance = (file: string): boolean =>
+  !LOCALE_FILE.test(file) && !OTHER_SCRIPT_FONT.test(file) && !ON_USE.test(file);
+
+/** The build files that a built HTML page or a style sheet names. */
+export function namedAssets(text: string): string[] {
+  const found = text.matchAll(new RegExp(`/_astro/(${FILE})`, "gu"));
+  return [...new Set([...found].map((match) => match[1] ?? ""))].filter(savedInAdvance);
+}
+
+const STATIC_IMPORT = new RegExp(`\\b(?:from|import)\\s*["'\`]\\./(${FILE})["'\`]`, "gu");
+const URL_IMPORT = new RegExp(`["'\`]/_astro/(${FILE})["'\`]`, "gu");
+const LAZY_IMPORT = new RegExp(
+  `(?:["'\`]([^"'\`\\s]+)["'\`]:\\(\\)=>[\\w$]*\\(?(?:\\(\\)=>)?)?import\\(\\s*["'\`]\\./(${FILE})["'\`]\\s*\\)(?:,__vite__mapDeps\\(\\[([\\d,]*)\\]\\))?`,
+  "gu",
+);
+
+/** The items that a page shows: the one of its address, and the labs inside it. */
+export function pageItems(path: string, html: string): ReadonlySet<string> {
+  const labs = [...html.matchAll(/data-lab="([a-z0-9-]+)"/gu)].map((match) => match[1] ?? "");
+  return new Set([path.split("/").at(-1) ?? "", ...labs]);
+}
+
+/**
+ * The build files that a built script loads, now or later. A map from item files to scripts
+ * (one per lab) gives only the entries of `items`.
+ */
+export function scriptAssets(code: string, items: ReadonlySet<string>): string[] {
+  const found = new Set<string>();
+  const list = /m\.f=\[([^\]]*)\]/u.exec(code)?.[1] ?? "";
+  const bundle = [...list.matchAll(/["'`]([^"'`]+)["'`]/gu)].map(
+    (match) => match[1]?.split("/").at(-1) ?? "",
+  );
+  for (const [, name = ""] of code.matchAll(STATIC_IMPORT)) found.add(name);
+  for (const [, name = ""] of code.matchAll(URL_IMPORT)) found.add(name);
+  for (const [, key, name = "", needs] of code.matchAll(LAZY_IMPORT)) {
+    if (key && !key.split("/").some((part) => items.has(part))) continue;
+    if (!savedInAdvance(name)) continue;
+    found.add(name);
+    for (const index of needs?.split(",") ?? []) if (index) found.add(bundle[Number(index)] ?? "");
+  }
+  found.delete("");
+  return [...found].filter(savedInAdvance);
+}
+
+/** The build files that one built file needs. */
+export const assetsOf = (file: string, text: string, items: ReadonlySet<string>): string[] =>
+  file.endsWith(".js") ? scriptAssets(text, items) : file.endsWith(".css") ? namedAssets(text) : [];
+
+/** Every build file of a page, with the files that its scripts and styles load. */
+export async function pageClosure(
+  html: string,
+  path: string,
+  read: (file: string) => Promise<string | undefined>,
+): Promise<string[]> {
+  const items = pageItems(path, html);
+  const found = new Set<string>();
+  let next = namedAssets(html);
+  while (next.length) {
+    for (const file of next) found.add(file);
+    const texts = await Promise.all(
+      next
+        .filter((file) => /\.(?:js|css)$/u.test(file))
+        .map(async (file) => ({ file, text: (await read(file)) ?? "" })),
+    );
+    next = [...new Set(texts.flatMap(({ file, text }) => assetsOf(file, text, items)))].filter(
+      (file) => !found.has(file),
+    );
+  }
+  return [...found];
+}

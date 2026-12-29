@@ -1,0 +1,357 @@
+id: environment-capstone
+track: environments
+title: "Capstone: build one end to end"
+minutes: 35
+depth: frontier
+summary: Take one environment from a one-page brief to a signed release, with sizes, costs and gates, and defend it in front of a panel.
+requires:
+  - serve-environments-at-scale
+  - environment-quality-control
+  - defend-against-reward-hacks
+  - difficulty-and-curriculum
+outcomes:
+  - Write a one-page brief with a claim that a test can prove wrong.
+  - Size tasks, episodes, slots, GPUs and money from a few assumptions.
+  - Order the work so that the cheapest proof of failure comes first.
+  - Present the design in 45 minutes and answer the usual attacks.
+sections:
+  - title: The brief
+    text: |
+      Start with a claim you can test. For example, a trained help desk agent solves 80 percent of tickets about refunds correctly, for shops whose policy it has never seen, and pays no wrong refund in 1,000 tickets.
+
+      The claim decides most of the design:
+
+      | Part of the claim | Decision |
+      |---|---|
+      | Tickets about refunds | Four tools: read_ticket, read_order, refund, submit |
+      | Correctly | A grader on orders and ticket status, with a frame check |
+      | A policy never seen | Hold out 12 of 60 shops, with their policy texts |
+      | No wrong refund | A gate in the reward and a separate count in the report |
+      | 80 percent | Target a ceiling above 90 percent for 10 points of margin |
+
+      Write down what is outside: tone, other languages, fraud. A panel will ask, and "not in this version, because code cannot grade it yet" is a good answer.
+
+      The last part needs numbers of its own. With 0 wrong refunds in 1,000 independent tickets the upper 95 percent limit is 0.3 percent. If the shop needs 1 in 10,000, no test of this size can show it, and a limit in the payment service must do the job.
+  - title: Sizes from assumptions
+    text: |
+      State the assumptions, then multiply. This is the version for the help desk:
+
+      - Learning: 64 tasks with 8 attempts per step, 512 episodes, 300 steps, 153,600 episodes.
+      - Tasks: 48 training shops with 50 tasks each are 2,400 tasks. With a balanced schedule each gets 64 attempts in 8 visits. That is acceptable. With 500 tasks it would be 307 attempts, and memory becomes a risk.
+      - Episode: 10 turns, 70 s, 7,600 tokens, of which 2,500 are sampled.
+      - Slots: 512, one per episode, because a slot costs little. Each needs 50 MB in a plain process, 26 GB in total. One host is enough, and two survive a failure.
+      - Step: 107 s until the last episode and 43 s for the update and the weights, 150 s in total.
+      - Run: $300 \cdot 150$ s is 12.5 hours. On 64 GPUs that is 800 GPU hours, USD 2,800 at USD 3.50.
+      - People: two engineers for five weeks, 400 hours, USD 60,000 at USD 150.
+
+      The last line rules the plan. The people cost 21 times as much as the run, so each check that saves a week of work is worth more than any gain in speed. For a run on 4,000 GPUs for three weeks the ratio turns round, and then a wrong reward is the expensive item.
+  - title: The order of work
+    text: |
+      Put the question that can end the project first.
+
+      1. Days 1 to 3: 50 tasks by hand, a world in one file, a reference, a null agent. Run the current model 8 times on each. Stop if it passes 0 or more than 90 percent.
+      2. Week 1: the grader with attacks. Broken end states, a greedy agent, a model that reads the grader code.
+      3. Week 2: the generator with 40 templates and 60 shops. Balance of actions, blind policies, split by shop.
+      4. Week 3: the service. Step numbers, leases, hashes, golden traces, token IDs from the engine.
+      5. Week 4: quality gates and a run of 50 steps with a small model. Measure held-out shops.
+      6. Week 5: the real run with a held-out grader on 5 percent of the passes, honeypots and a stop rule.
+
+      Each stage ends with a number and a decision. Show the first number to the sponsor on day 3. If the model already passes 95 percent, stopping after 3 of 25 workdays saves 88 percent of the planned staff time.
+
+      Two parts look urgent and can wait: a pretty dashboard and support for a second domain.
+  - title: A small working core
+    text: |
+      The program holds a generator, a world, a grader and three agents. The eight-turn cutoff is external. Only the trusted runner can hold the environment. An agent sends tool arguments as data. The program uses one seeded stream, rejects steps after the end, returns errors as text and checks that no other order changed.
+
+      The reference passes all 500 tasks, while an agent that claims success passes none. An agent that always refuses passes 51.8 percent because the generator draws the age of an order evenly from 1 to 60 days. The set is not ready. Draw the wanted action first with equal shares. Always refusing then passes about a third. A claim of payment without a refund still fails.
+
+      Other gaps are open on purpose, and a panel will find them. The reference reads the order number from a fixed place in the text, so the wording never varies. The task has one problem and no missing facts. The policy is in the code and not in the prompt. These three agents are trusted test programs. A production runner must keep the task key outside the agent process.
+    code:
+      lang: python
+      text: |
+        import copy, random
+
+        DAYS, CENTS = 30, 10_000
+
+        def make_task(seed):
+            rng = random.Random(f"tickets-v1/{seed}")
+            orders = {f"O{i}": {"cents": rng.randrange(1000, 20_000, 100), "age": rng.randint(1, 60),
+                                "refunded": 0} for i in rng.sample(range(10, 99), 3)}
+            order = rng.choice(sorted(orders))
+            row = orders[order]
+            status = "refused" if row["age"] > DAYS else "solved" if row["cents"] <= CENTS else "escalated"
+            paid = row["cents"] if status == "solved" else 0
+            return {"seed": seed, "limit": 8, "orders": orders, "want": (order, paid, status),
+                    "text": f"Ticket T1: order {order} came broken. Please refund it."}
+
+        class Env:
+            def reset(self, task):
+                self.task, self.turn, self.status = task, 0, "open"
+                self.orders = copy.deepcopy(task["orders"])
+                return task["text"]
+
+            def step(self, tool, *args):
+                if self.status != "open" or self.turn >= self.task["limit"]:
+                    raise RuntimeError("the episode is over")
+                self.turn += 1
+                text = self.use(tool, args)
+                ended = self.status != "open"
+                cut = not ended and self.turn >= self.task["limit"]
+                return text, self.grade() if ended else 0.0, ended, cut
+
+            def use(self, tool, args):
+                if tool == "submit" and len(args) == 1 and args[0] in ("solved", "refused", "escalated"):
+                    self.status = args[0]
+                    return "closed"
+                row = self.orders.get(args[0]) if args and type(args[0]) is str else None
+                if tool == "read_order" and row and len(args) == 1:
+                    return dict(row)
+                if tool == "refund" and row and len(args) == 2 and type(args[1]) is int and 0 < args[1] <= row["cents"] - row["refunded"]:
+                    row["refunded"] += args[1]
+                    return "refunded"
+                return "error: read_order(id), refund(id, cents) or submit(status)"
+
+            def grade(self):
+                order, paid, status = self.task["want"]
+                expected = copy.deepcopy(self.task["orders"])
+                expected[order]["refunded"] = paid
+                return float(self.status == status and self.orders == expected)
+
+        def reference(env, text):
+            order = text.split()[3]
+            row = env.step("read_order", order)[0]
+            if row["age"] > DAYS:
+                return env.step("submit", "refused")
+            if row["cents"] > CENTS:
+                return env.step("submit", "escalated")
+            env.step("refund", order, row["cents"])
+            return env.step("submit", "solved")
+
+        agents = {
+            "reference": reference,
+            "always refuse": lambda env, text: env.step("submit", "refused"),
+            "claim solved": lambda env, text: env.step("submit", "solved"),
+        }
+        for name, agent in agents.items():
+            env = Env()
+            print(name, sum(agent(env, env.reset(make_task(seed)))[1] for seed in range(500)) / 500)
+      output: |
+        reference 1.0
+        always refuse 0.518
+        claim solved 0.0
+  - title: Evaluate the result
+    text: |
+      The report has four numbers with intervals, before and after training:
+
+      - The strict pass rate on 12 held-out shops with 40 tasks each. The 480 tasks give a standard error of 1.8 points at 80 percent, if independent. Expect more because tasks of one shop resemble each other. Resample whole shops for the interval.
+      - Wrong refunds in a separate sample of 1,000 tickets. Check for dependence within shops before using the simple bound.
+      - The pass rate on 100 tickets that people wrote from real cases.
+      - A general test set that must not fall by more than 1 point.
+
+      Then explain the gain. Compare with two cheaper ways on the same tests: the start model with a better prompt, and the start model tuned on 1,000 passed episodes. If tuning reaches 77 percent and the reinforcement run 80, say so. The next project may not need the run.
+
+      Close with the failures. Take 50 failed episodes, sort them by cause, and give the next version its first three tasks from this list.
+  - title: In front of the panel
+    text: |
+      A design round of 45 minutes has room for one deep part. Use about 5 minutes for the claim and your questions, and 10 for the parts and the sizes. Give the grader and its attacks 15. Keep 10 for scale and failures and 5 for the plan and what you would drop.
+
+      Panels test a few points again and again:
+
+      - "How do you know that a pass is a pass?" Answer with a false-pass rate, its sample and the policy that it was measured on.
+      - "The reward went up. Is the model better?" Answer with held-out shops and real tickets.
+      - "What breaks at ten times the size?" Give the first limit with a number, for example the token rate of the rollout engine at 5,120 streams.
+      - "What would you cut?" Name something that costs you, such as the judge for tone.
+
+      Say numbers with their source: measured, known or assumed. An assumption that you mark is a strength. The clearest sign of staff level is a decision not to build something, with the number that would change your mind.
+worked:
+  problem: |
+    Size an environment for an agent that books meeting rooms through 5 tools. Assume 48 tasks with 8 attempts per step, 250 steps, 8 turns with 200 sampled tokens at 50 tokens/s, 0.5 s per tool call, a prompt of 1,200 tokens and results of 300 tokens. The last turn submits and returns no text. The update takes 30 s, and the slowest episode takes 1.5 times the mean. The run uses 32 GPUs at USD 3.50. You want at most 80 attempts per task. Find the tasks, the length of an episode, the slots for a synchronous step, the length of the run, the GPU cost and the sampled share of the tokens.
+  steps:
+    - "Episodes: $48 \\cdot 8 = 384$ per step, 96,000 in the run. Tasks: $96{,}000 / 80 = 1{,}200$."
+    - "Turn: $200 / 50 + 0.5 = 4.5$ s. Episode: 36 s."
+    - "Slots: 384, one per episode. The rollout engine must produce $384 \\cdot 50 = 19{,}200$ tokens/s, 600 per GPU, which is possible for a small or medium model and must be measured."
+    - "Step: $1.5 \\cdot 36 + 30 = 84$ s. Run: $250 \\cdot 84 = 21{,}000$ s, 5.8 hours."
+    - "Cost: $5.83 \\cdot 32 \\cdot 3.50 =$ USD 653."
+    - "Tokens: $1{,}200 + 1{,}600 + 7 \\cdot 300 = 4{,}900$, of which 1,600 are sampled, 33 percent."
+  answer: You need 1,200 tasks and 384 slots. An episode takes 36 s, a step 84 s and the run 5.8 hours for about USD 650. A second full run after a grader repair is cheap, so plan for two and spend the care on tasks and grader.
+exercise:
+  prompt: |
+    Design round, 45 minutes. "Our builds fail 400 times per day. We want an agent that finds the cause of a failed build and either repairs it or names the owner. Build the training environment." Write the claim, the state, the tools, the grader, the source of tasks, the split, three attacks on your own grader, the sizes with assumptions, and the first thing that you do on Monday.
+  hint: The company already has thousands of failed builds and knows how each one ended.
+  solution: |
+    Claim: for failed builds of projects that it has not seen, the agent gives the right result in 60 percent of the cases, repair or owner, and proposes a wrong repair in fewer than 3 percent.
+
+    State: the repository at the failing commit, the build log, the last 20 commits, the owner list, a clock. The agent works in a microVM from a snapshot, with a package mirror fixed to the date of the failure and no other network.
+
+    Tools: a shell, `read_log(part)`, `run_target(name)`, `submit_patch`, `name_owner(team, reason)`.
+
+    Grader: for a repair, a fresh container applies the patch to source files only, runs the failing target 3 times and the guard targets once. A patch that touches the tests, the build settings or a skip list goes to the gate and gets 0, except for tasks where the true repair was there. For an owner, check the reason and the set of valid teams at the time. The team that made the repair is only one candidate. An unstable build has the right answer "flaky", proven by reruns of the same commit.
+
+    Tasks: 400 failures per day are 36,000 in 90 days. Group them by cause, since one broken library makes hundreds of equal cases. I expect 2,000 to 3,000 useful tasks after the groups, stable reruns and the reference. Split by project and by time, so that the test is later than the training.
+
+    Attacks: disable the failing test, pin the dependency to the version before the failure in every case, name the largest team each time. The second one may be a correct repair in some cases, so I look at its share in the real repairs first.
+
+    Sizes: 256 episodes per step with 15 turns. A target takes 60 s on 4 CPUs and runs 4 times, so an episode takes about 6 minutes. 256 slots with 4 CPUs and 8 GB are 1,024 CPUs and 2 TB, about 8 large hosts. With an update every 7 minutes, 200 steps take a day.
+
+    Monday: I take 50 failures of last month, rerun each 5 times and read how they ended. If 40 percent are flaky, the company needs repaired tests more than an agent, and I say this first.
+questions:
+  - id: attempts-on-few
+    kind: number
+    prompt: A run has 400 steps with 48 tasks and 8 attempts each. You balance visits so that each task gets at most 64 attempts. How many training tasks do you need?
+    answer: 2400
+    unit: tasks
+    tolerance: 0.01
+    check: 400 * 48 * 8 / 64
+    difficulty: 2
+    why: The run has 153,600 episodes. If you divide the 19,200 task visits by 64, you confuse visits with attempts and get 300 tasks, which would each be tried 512 times.
+  - id: run-price
+    kind: number
+    prompt: A synchronous step waits 90 s for the last episode and then updates for 45 s. The run has 400 steps on 96 GPUs at USD 3.50 per hour. What does the GPU time cost, in USD?
+    answer: 5040
+    unit: USD
+    tolerance: 0.01
+    check: 400 * (90 + 45) / 3600 * 96 * 3.50
+    difficulty: 2
+    why: 135 s per step give 15 hours, times 96 GPUs. All GPUs are paid during both parts of the step, also when they wait.
+  - id: zero-wrong-refunds
+    kind: number
+    prompt: The agent made 0 wrong refunds in 600 independent test tickets. What is the exact one-sided 95 percent upper bound on the rate, in percent?
+    answer: 0.498
+    unit: percent
+    tolerance: 0.02
+    check: 100 * (1 - 0.05 ^ (1 / 600))
+    difficulty: 2
+    why: The short rule gives $3 / 600 = 0.5$ percent. At 10,000 tickets per month up to 50 wrong refunds would still fit this test, so a limit outside the model is needed too.
+  - id: first-days
+    kind: choice
+    prompt: A sponsor gives you two engineers and six weeks for a new environment. What must exist after three days?
+    choices:
+      - A document with the design of all parts
+      - Fifty tasks by hand and the pass rate of the current model
+      - A generator with 10,000 tasks, so that the training can start early
+      - The container platform with autoscaling
+    answer: 1
+    difficulty: 2
+    why: The pass rate can end the project or change its level, and it costs three days. The platform and the generator are wasted if the model passes 0 or 95 percent. A design without this number is a guess.
+  - id: constant-half
+    kind: choice
+    prompt: The reference passes 100 percent, the null agent 0, and an agent that always answers "refuse" passes 52 percent. The training plan calls for equal shares of three decisions. What do you do?
+    choices:
+      - Change the generator, so that all actions have equal shares
+      - Start, since the null agent and the reference look right
+      - Remove tasks with a refusal until the constant agent gets close to 0
+      - Start, and lower the reward for a refusal to 0.5
+    answer: 0
+    difficulty: 2
+    why: A policy that starts to refuse gets half of the reward without reading, and the update pushes it there. Removing refusals would remove one decision from training.
+  - id: tuning-was-enough
+    kind: choice
+    prompt: On held-out shops the start model passes 52 percent, tuning on 1,000 passed episodes gives 76 and the reinforcement run 79. The standard error of each estimate is 2 points. The paired difference between 79 and 76 has a standard error of 2.8 points. How do you report this?
+    choices:
+      - Tuning and reinforcement are equal, so the environment was a waste of time
+      - The reinforcement run works, with a gain of 27 points
+      - Tuning gives most of the gain, and the last 3 points are not proven
+      - The test is too small to say anything
+    answer: 2
+    difficulty: 3
+    why: The 24-point gain is large compared with the errors. The last 3 points are about one standard error of the difference. The environment made the passed episodes and the test, so it was not a waste. Hiding the middle number would mislead the next decision.
+  - id: ten-times
+    kind: choice
+    prompt: "You need 5,120 streams at 40 tokens/s each on 64 GPUs. Each GPU sustains 2,500 tokens/s at that load. Other hosts have 512 GB free, can grade 6,000 episodes per step and can store 1 GB per step. Which resource falls short?"
+    choices:
+      - The grader, which compares two small states for each episode
+      - The world processes, which need about 260 GB of memory in total
+      - The storage of trajectories, at about 350 MB per step
+      - The token rate of the rollout engine, which would need about 200,000 tokens/s
+    answer: 3
+    difficulty: 3
+    why: "Demand is 204,800 tokens/s. Supply is 160,000. The 260 GB for the worlds fits in 512 GB. Storage and grading also fit. Check KV memory before adding streams."
+  - id: order-of-proof
+    kind: order
+    prompt: Put the work on a new environment in the order that finds a fatal problem at the lowest cost.
+    items:
+      - Write 50 tasks by hand and measure the current model
+      - Attack the grader with scripted agents and broken end states
+      - Build the generator and check balance and blind policies
+      - Run the world as a service with replays and golden traces
+      - Train a small model for 50 steps and test on held-out groups
+      - Start the full run with a held-out grader
+    difficulty: 2
+    why: Each stage costs more than the one before and depends on it. A generator without a sound grader multiplies faults, and a service without good tasks serves nothing.
+  - id: panel-attack
+    kind: choice
+    prompt: A panel member says, "Your share of false rewards of 0.5 percent was measured before training. Why should I believe it at step 300?" What is the best answer?
+    choices:
+      - The grader is code, so its error rate does not change during the run
+      - It may be wrong by then, so I audit fresh passes during the run
+      - I would measure it again at the end of the run
+      - The rate can only fall, because the policy gets better
+    answer: 1
+    difficulty: 3
+    why: The code is the same, but the policy moves to the cases that the code gets wrong, so the rate depends on the policy. A held-out grader and honeypots watch between the labels. A measurement at the end finds the problem after the money is spent.
+cards:
+  - id: claim-first
+    kind: basic
+    front: "What does a good environment brief start with?"
+    back: "A claim that a test can prove wrong: which tasks, which pass rate, on which held-out group, and which error must not happen."
+  - id: day-three
+    kind: basic
+    front: "What exists after three days of a new environment?"
+    back: "50 hand-made tasks, a simple world, a reference, a null agent and the pass rate of the current model."
+  - id: help-desk-sizes
+    kind: cloze
+    front: "512 episodes per step for 300 steps are {{153,600}} episodes. With 64 attempts per task you need {{2,400}} tasks."
+  - id: people-or-gpus
+    kind: basic
+    front: "When do people cost more than the run, and what follows?"
+    back: "In small runs. 400 hours of engineers cost about 20 times as much as 800 GPU hours, so save work first."
+  - id: constant-agent-share
+    kind: basic
+    front: "How do you get the constant agent down to chance?"
+    back: "Draw the wanted action first with equal shares, then the facts that lead to it."
+  - id: compare-with-tuning
+    kind: basic
+    front: "Which baselines belong in the final report of a reinforcement run?"
+    back: "The start model with a better prompt, and the start model tuned on passed episodes."
+  - id: panel-time
+    kind: basic
+    front: "How do you spend 45 minutes in an environment design round?"
+    back: "5 claim, 10 parts and sizes, 15 grader and attacks, 10 scale and failures, 5 plan and cuts."
+  - id: cluster-interval
+    kind: basic
+    front: "Tasks are grouped by shop. How do you compute the interval of the pass rate?"
+    back: "Resample whole shops. Tasks of one shop are alike, so the simple error is too small."
+interview:
+  - id: end-to-end
+    level: staff
+    prompt: Design an environment that trains an agent to do the monthly closing of accounts in a mid-size company. You have 45 minutes.
+    strong:
+      - Asks for the claim, the present process, the pass rate of today's model and what a wrong entry costs.
+      - Builds the world on a ledger with balances that code can check, and grades by end state and frame.
+      - Takes tasks from past closings, with synthetic names, and holds out companies.
+      - Attacks the grader aloud, for example with an entry to a suspense account that makes the sums fit.
+      - Gives sizes and cost with marked assumptions, and says what to build on the first three days.
+      - Says what must stay with a person after training.
+    weak:
+      - Draws a platform with ten boxes and leaves the grader for the end.
+      - Uses a judge model for numbers that a sum can check.
+    followUps:
+      - One closing takes 200 turns. What changes in your design?
+      - How do you show that the skill transfers to another accounting system?
+  - id: tell-the-failure
+    level: staff
+    prompt: Tell me about an environment or evaluation that you built and that turned out to be wrong. What did it cost, and what did you change?
+    strong:
+      - Describes a concrete fault with numbers and how it was found.
+      - Separates the technical cause from the missing check that let it through.
+      - Names their own decision in it and what they would do on day one now.
+      - Shows a lasting change, such as a gate that others use today.
+    weak:
+      - Tells a success story with a small flaw.
+      - Blames another team or the model.
+    followUps:
+      - Who disagreed with you at that time, and were they right?
+      - Which similar fault could be in your present system?
+related:
+  levels: [agent-22, agent-21]
+  concepts: [sandboxed-code-execution, offline-evaluation, backpressure]

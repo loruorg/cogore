@@ -1,0 +1,198 @@
+{
+  "id": "elevator",
+  "title": "Elevator Bank",
+  "difficulty": "medium",
+  "minutes": 60,
+  "concepts": [
+    "queueing",
+    "priority-with-fairness",
+    "load-balancing",
+    "availability"
+  ],
+  "relatedLevels": [
+    "queue-17",
+    "scale-02",
+    "scale-01"
+  ],
+  "brief": "A 16-floor vertical farm has 3 lift cars. The crew rides up at 06:00 and carts of trays ride down all day. Build the controller: take calls, pick a car, move cars in sweeps. Then handle full cars, the morning rush and a car that fails.",
+  "story": "A vertical farm grows greens on 16 floors and moves everything with 3 lift cars. At 06:00 the day crew of 60 rides up from the lobby, and all day carts of trays ride down to packing on floor 0. The old controller sends every car to every call, so 3 cars once met at floor 9 for one cart of basil.",
+  "requirements": [
+    "The building has floors 0 to 15 and 3 cars. Each car has a floor, a direction, a door state and a list of stops.",
+    "A hall call has a floor and a direction, up or down. A car call has a floor and comes from inside one car.",
+    "The controller assigns each hall call to exactly one car.",
+    "A car keeps its direction while it has stops ahead. It turns only when no stop is left ahead.",
+    "A hall call is served only when a car opens its doors at that floor and will go in the asked direction next, or is idle.",
+    "Time moves in ticks. In one tick a car moves one floor, or its doors stay open. Doors stay open for 3 ticks at a stop. Tests drive the ticks.",
+    "For each car, report the floor, direction, door state and planned stops."
+  ],
+  "outOfScope": [
+    "Motors, speed curves and door sensors.",
+    "Lobby keypads where riders enter a target floor.",
+    "Fire, earthquake and service modes.",
+    "Real time and threads in stage 1. Ticks are calls from the test."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Core controller",
+      "ask": "Build the controller for 3 cars and 16 floors. Accept hall calls and car calls, assign each hall call to one car, and move the cars one tick at a time in sweeps.",
+      "checks": [
+        "A car state is one value: idle, moving up, moving down, or doors open. A moving car with open doors cannot be built.",
+        "A car that goes up serves every up stop above it before it turns down.",
+        "A down call at floor 9 stays open when a car passes floor 9 on its way up.",
+        "Each hall call has exactly one car. Two cars never answer one call.",
+        "The rule that picks a car sits behind one interface with one method. Ties go to the lowest car id.",
+        "The same calls and the same number of ticks give the same car positions on every run.",
+        "A test with 20 random calls from a fixed seed ends with no open call after enough ticks."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Full cars and the rush",
+      "ask": "Each car holds 1,000 kg. The test reports load when people or carts get in or out. A car at 900 kg or more skips hall calls but still stops for its car calls. From tick 0 to tick 1,800 the crew arrives at the lobby. Add a rush rule that sends empty cars back to floor 0, and switch rules at run time with no change to car code.",
+      "checks": [
+        "A car with 900 kg or more does not stop for a hall call. That call goes to another car and stays open until a car serves it.",
+        "Load never goes below 0 kg. A boarding that would pass 1,000 kg is refused with a reason.",
+        "The normal rule and the rush rule implement the same interface. The controller swaps them between ticks.",
+        "A swap of rules does not change any open call or any stop list.",
+        "A test runs one rush scenario with each rule and reports the average lobby wait in ticks. The rush rule gives the lower number.",
+        "Car code has no branch on the rule name or the time of day."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Fair waits and a car down",
+      "ask": "Carts make down calls all day, and the crew on high floors waits minutes for an up car. Make sure no hall call waits more than 120 ticks in the test scenario. Also, a car can go out of service at any tick, with calls assigned to it. Its riders get out at the next floor, and its hall calls move to other cars.",
+      "checks": [
+        "Each hall call keeps the tick when it was made. The rule ranks a call that waited 120 ticks or more ahead of any closer call.",
+        "In a test with a steady flow of down calls, an up call at floor 14 is served within 120 ticks.",
+        "A car out of service stops at the next floor in its direction, opens its doors and takes no new calls.",
+        "Every hall call that was assigned to that car gets a new car in the same tick. No call is lost or served twice.",
+        "Car calls inside the failed car are dropped with a reason. They do not move to another car.",
+        "With 1 of 3 cars out, a 20-call test still ends with no open hall call."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      {
+        "name": "Car",
+        "role": "Floor, state, load and stops above and below. Follows its stops one tick at a time. Does not choose calls."
+      },
+      {
+        "name": "HallCall",
+        "role": "Floor, direction and the tick when it was made."
+      },
+      {
+        "name": "CarCall",
+        "role": "A floor pressed inside one car."
+      },
+      {
+        "name": "AssignmentRule",
+        "role": "Gives a cost for a car and a hall call. Normal, rush and aging rules share this interface."
+      },
+      {
+        "name": "Controller",
+        "role": "Owns the cars, the call table from hall call to car, the current rule and the tick loop."
+      }
+    ],
+    "approach": "Split the work into three parts with one job each. A `Car` follows its stops. An `AssignmentRule` gives a cost for a car and a call, and the lowest cost wins, with ties to the lowest car id. The `Controller` owns the call table and the tick loop.\n\n### Car state\n\nUse one value: idle, moving up, moving down, or doors open (with the next direction). A moving car with open doors is then not a state your code can build. Keep two sorted sets of stops, above and below. Going up, the next stop is the lowest stop above. When none is left, turn or go idle.\n\n### Tick order\n\nFix the order and write it down:\n\n1. Add new calls.\n2. Assign every hall call that has no car.\n3. Step each car, in car id order.\n4. Clear the calls that a door opening served in this tick.\n\nA fixed order and integer ticks make every test repeat. A down call at floor 9 is served by a car that opens at 9 and goes down next, or by an idle car. A car that passes 9 on its way up does not clear it.\n\n### Cost\n\nCount the ticks a car needs to reach the floor in its sweep order. If the floor is ahead in the same direction, go straight there. If not, go to the end of the sweep and come back. Add 3 ticks for each stop on the way. This estimate beats nearest floor, because it knows that a car going away is far.\n\nThe call table is the only record of which car serves a hall call. The controller adds a hall stop to a car only when it assigns the call, and removes it only when it takes the call back.\n\n### Stage 2\n\nLoad enters the rule. A car at 900 kg or more is not a candidate for hall calls, and its hall stops go back to the call table for a new assignment. The rush rule is a second rule with the same interface. It sends idle cars to floor 0 and prefers empty cars for lobby calls. The controller holds one rule and can swap it between ticks.\n\n### Stage 3\n\nAging needs the tick of each call. Either subtract a bonus for each tick of wait, or rank calls older than 120 ticks first. A bonus keeps one cost formula. A hard rank is easier to prove in a test.\n\nOut of service is one more car state. The car stops at the next floor in its direction, opens its doors and drops its car calls with a reason. The controller takes every hall call of that car out of the call table and assigns them again in the same tick. Because the call table is the only record, this is one loop.\n\n### Threads\n\nIn a real building, buttons press at any time. Put new calls in a thread-safe queue that step 1 of the tick drains. The tick loop stays on one thread, and the tests stay simple.",
+    "patterns": [
+      "State machine for each car",
+      "Strategy interface for the assignment rule",
+      "One table as the record of assignment",
+      "Fixed tick order for repeatable tests",
+      "Aging to prevent starvation",
+      "Queue in front of a single-threaded loop"
+    ],
+    "pitfalls": [
+      "Each car picks calls on its own, so two cars race to one floor.",
+      "A hall call cleared when any car passes the floor, in any direction.",
+      "Assignment kept on the call and on the car, and the two drift apart.",
+      "Real time or threads in tests, so a failure does not repeat.",
+      "Nearest car with no aging, so high floors wait without limit in a busy hour.",
+      "A car out of service that keeps its hall calls.",
+      "Rush logic as an if branch inside the car."
+    ],
+    "tradeoffs": [
+      "Assign a call once, or plan all calls again on each tick: once is stable and easy to explain, and a full plan finds shorter waits but can make a car change its mind.",
+      "Nearest car or least busy car: nearest gives short waits at low load, and least busy spreads the work when calls bunch at the lobby.",
+      "Aging bonus or hard limit: a bonus keeps one smooth cost, and a hard limit is easier to prove.",
+      "Idle cars park at the lobby in the rush: shorter waits for the crew, longer waits for carts on high floors."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Cars, calls, rules and the controller are separate, and car state cannot be illegal.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "One loop with arrays of flags for doors and directions. Calls and cars mix.",
+        "solid": "Car, call, rule and controller are separate types. Car state is one value.",
+        "strong": "Also, a car only follows its stops, and one call table is the only record of assignment."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Sweeps, call clearing and assignment are right, and runs repeat.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "Calls get lost or served twice, or a car going up clears a down call.",
+        "solid": "Sweep order is right, each call is served once, and tests end with no open call.",
+        "strong": "Also, the tick order is fixed and written down, ties go by car id, and a seeded random test repeats exactly."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "Load, the rush rule, aging and out of service each change one place.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Rush mode and aging are if branches in the car or the main loop.",
+        "solid": "Rules share one interface and swap at run time.",
+        "strong": "Also, car code did not change in stage 2, and out of service needed one new state and one reassign loop."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests drive ticks and check waits with numbers.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Tests check printed output by eye.",
+        "solid": "Tick-driven tests for sweep order, the full-car skip and reassignment.",
+        "strong": "Also, tests compare wait times across rules and prove the 120-tick limit and the out-of-service case with fixed seeds."
+      }
+    },
+    {
+      "id": "communication",
+      "criterion": "Debrief answers explain the rule and its cost with numbers.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Answers describe the code line by line.",
+        "solid": "Answers explain the cost rule and why the car does not pick calls.",
+        "strong": "Also, answers compare rules with wait numbers from the tests and name who pays for the rush rule."
+      }
+    }
+  ],
+  "debrief": [
+    "Walk through one tick of your controller. In what order do things happen, and why that order?",
+    "Your rule gets a down call at floor 9. Give the cost it computes for each of the 3 cars.",
+    "What changed in your code for full cars and the rush rule? What did not change?",
+    "Car 2 fails with 3 hall calls assigned. Trace each call until a car serves it.",
+    "Buttons now call your controller from many threads. What would you lock, and what stays on one thread?",
+    "Your rush rule cut the lobby wait. Which riders paid for it, and by how many ticks?"
+  ],
+  "hints": [
+    "Let the controller assign calls. Each car follows its own list of stops.",
+    "Give each car a cost for a call: ticks to reach the floor in its sweep order. Pick the lowest, and break ties by car id.",
+    "Keep one table from hall call to car. Reassignment is then a change to that table and to two stop lists. Add the tick of each call, and let old calls beat close ones."
+  ],
+  "selfReview": [
+    "A car state cannot be moving with open doors.",
+    "One place in the code records which car serves a hall call.",
+    "A hall call clears only for a car going the asked way, or an idle car.",
+    "Tests drive ticks and give the same result on each run.",
+    "Rules swap with no change to car code.",
+    "A failed car gives up every one of its hall calls in a test.",
+    "An up call on floor 14 waits at most 120 ticks under steady down traffic."
+  ]
+}

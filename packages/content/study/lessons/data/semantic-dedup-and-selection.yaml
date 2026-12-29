@@ -1,0 +1,208 @@
+id: semantic-dedup-and-selection
+track: data
+title: Semantic duplicates and data selection
+minutes: 22
+depth: advanced
+summary: Find paraphrases with embeddings, estimate the effect of a training update and decide when to repeat a selected set.
+requires: [embeddings-clusters-pca, gradient-descent-dynamics, exact-and-near-duplicates]
+outcomes:
+  - Measure the cost and recall of a search for duplicate passages.
+  - Estimate a change in target loss from two gradients.
+  - Compare a repeated selection with fresh text at equal training cost.
+sections:
+  - title: Decide which differences matter
+    text: |
+      "The pump stops below 4 bar" and "Pressure under 4 bar cuts power to the pump" share few long word sequences. Both describe a stop at low pressure. A third line, "The pump starts below 4 bar", shares almost every word with the first. It specifies the opposite action. A lexical filter can miss the first pair and merge the second.
+
+      For a semantic check, define what a retained passage must preserve. In this example, check the device, direction of change, pressure and action. Keep both passages if one adds a cause that the other lacks and you need that cause. Ask reviewers to label pairs against this rule.
+
+      Encode each passage as a vector with the same encoder and settings. If you average token vectors, exclude padding from the sum and the count. Encode one sentence alone and again beside a longer sentence. A change in direction can expose a padding error. Reject an empty input or a zero vector. Normalize each vector to length 1. The dot product then gives cosine similarity. At cosine 0.98 the squared distance is $2-2(0.98)=0.04$. A short distance suggests a pair to check. It cannot tell you which verb changed.
+  - title: Search a few nearby clusters
+    text: |
+      Suppose you have 12 million passage vectors with 512 coordinates each. At 2 bytes per coordinate the vectors take 12.288 GB. Even if they fit in memory, comparing all pairs costs about 72 trillion dot products.
+
+      Use k-means on a sample of the $N$ vectors to fit $k$ centroids. Assign each vector to its closest centroid. For a query, score the centroids and search the lists of the $p$ closest ones. For equal lists, a full centroid scan and no limit on list reads, the number of scores is
+
+      $$k + pN/k$$
+
+      With 6,000 lists and 3 probes, you score 6,000 centroids and 6,000 passages per query. In this cost model, the two terms are equal at $k=\sqrt{pN}=6000$. Their product is fixed, so this choice minimizes their sum. Real lists can differ in size. Log the distribution of vectors read per query. A common template can fill one list and attract most queries.
+
+      A pair can fall on either side of a cluster boundary. For a sample of queries, scan all vectors and count every pair above the similarity cutoff. Exclude the query itself. If you recover 855 of 900 such pairs, search recall is 95 percent. Try more probes and a larger return limit separately. A limit of 10 results misses some copies in a family of 40 even with exact search.
+
+      If you compress the vectors, measure that loss separately. For example, product quantization can encode 16 parts of a vector with one byte per part. The codes take 192 MB for 12 million vectors, plus shared tables and IDs. Score the same lists with and without compression. Count pairs that cross the cutoff.
+  - title: Verify a deletion
+    text: |
+      Search recall measures agreement with an exact vector search. You also need reviewed pairs to test whether the encoder finds true duplicates. Include pairs from low scores and from known families that the search missed. A second model that reads both passages can reject a false match. It has no chance to recover a missing pair.
+
+      For example, reviewers check 300 proposed deletions at random. In 12 cases the retained text lacks a required fact. The sample estimates that 4 percent of deletions lose information. Inspect errors by topic. Look for a shared introduction that fills a 512-token encoder input before either conclusion starts. Split long records into passages and check coverage of the full record before dropping it.
+
+      Sort candidates by the quality of the source. Compare each proposed deletion directly with a retained passage. Keep the reason and the survivor ID. Recount topics and actions after the pass. If a clustering method marks some passages as noise, keep them separate. A shared noise label tells you only that the method could not assign a cluster.
+  - title: Estimate the effect of one update
+    text: |
+      After duplicate removal you can still have more tokens than the run can use. Set aside a development set for selection. Let $g_D$ be its mean loss gradient and $g_i$ the gradient of a candidate batch. One plain gradient descent step changes the parameters by $-\eta g_i$. A first-order estimate of the change in development loss is
+
+      $$\Delta L_D \approx -\eta g_D^\top g_i$$
+
+      For $g_D=(2,-1)$ and $g_i=(1,3)$ the dot product is $-1$. At a learning rate of 0.01 the predicted loss rises by 0.01. A smaller gradient $(1,0)$ gives a drop of 0.02. A large gradient can point in the wrong direction.
+
+      Use equal token counts and average each loss over tokens. This estimate measures local influence at one checkpoint. With an adaptive optimizer, take the dot product of $g_D$ with the actual proposed parameter change, including its sign. Curvature and later steps can change the ranking. A small proxy model can cut the cost of computing gradients. Projecting gradients into fewer dimensions can cut storage and comparison cost. Check either shortcut against the loss changes from actual updates on the target model. Keep final tests separate because the selection already used the development set.
+    code:
+      lang: python
+      text: |
+        target = (2, -1)
+        for name, grad in [("A", (1, 3)), ("B", (1, 0)), ("C", (2, -2))]:
+            dot = sum(a * b for a, b in zip(target, grad))
+            print(name, f"{-0.01 * dot:+.3f}")
+      output: |
+        A +0.010
+        B -0.020
+        C -0.060
+      caption: The sign is the predicted change in loss for one step from the same checkpoint.
+  - title: Price another pass through the same text
+    text: |
+      An epoch is one pass through a set. A selection of 3 billion token positions for a 12 billion token run requires 4 full passes if you use each token once per pass. Shuffling the order changes batches. It adds no new facts. Several batches with high initial scores can all teach the same fact. Recompute scores after a block of updates or cap the tokens from one cluster. A cap of 2 million tokens on each of two clusters with 18 million and 2 million tokens raises the smaller share from 10 to 50 percent.
+
+      To limit repetition within a selection, give each passage a relevance score from 0 to 1. Start with the most relevant passage. For each later choice, subtract half the highest cosine similarity to a passage already selected. A passage with relevance 0.9 and similarity 0.8 scores 0.5. Another with relevance 0.7 and similarity 0.2 scores 0.6. The second wins under this rule. Check whether the extra variety helps on unseen topics.
+
+      Compare alternatives from the same checkpoint. Suppose a first pass reduces held-out loss from 2.60 to 2.44 nats per token. A repeat gets to 2.40. The second gain of 0.04 is a quarter of the first. To measure the cost of repetition, compare with 3 billion fresh tokens starting at 2.44. If they reach 2.38, the fresh block wins by 0.02. The first two passes alone cannot separate repetition from slower learning late in a run.
+
+      Run a random equal-token baseline and repeat the comparison across seeds. Count the cost of scoring and measure loss on rare topics separately. Choose the repeat count from these gains and costs. It can change with the model and the selection.
+worked:
+  problem: Each training block costs 100 GPU hours and uses 1 billion tokens. You have 400 GPU hours. Scoring a pool costs 100 GPU hours and leaves 1 billion selected tokens. Three passes over them lower validation loss by 0.12, 0.05 and 0.01 nats per token. Four random fresh blocks lower it by 0.06, 0.05, 0.04 and 0.04. Compare at equal training tokens and at equal total cost.
+  steps:
+    - The selection fits (400 - 100) / 100 = 3 blocks. That gives 3 epochs.
+    - The cumulative drop after 3 selected blocks is 0.12 + 0.05 + 0.01 = 0.18.
+    - Three random blocks give 0.06 + 0.05 + 0.04 = 0.15. Selection wins by 0.03 at equal tokens.
+    - Without scoring, 400 GPU hours buy 4 random blocks. Their total drop is 0.15 + 0.04 = 0.19.
+  answer: At equal total cost the random run wins by 0.01 nats per token in this example. Check run variation before using that difference to choose a policy.
+exercise:
+  prompt: A test set has exactly 500 true duplicate pairs. Exact vector search above a threshold returns 400 of them. Approximate search applies the same cutoff to exact scores within the lists it scans. It finds 360 of those 400. A verifier accepts 342 of those 360. It also accepts 18 false matches and no other pairs. Compute recall at each stage relative to its input, total recall and final precision.
+  hint: A missed pair cannot reach the next stage. The false matches enter only the precision denominator.
+  solution: |
+    The threshold finds 400/500 = 80 percent. The index recovers 360/400 = 90 percent. The verifier keeps 342/360 = 95 percent. The product is 68.4 percent, also 342/500.
+
+    Precision is 342/(342 + 18) = 95 percent. The threshold lost 100 real pairs, the search lost 40 and verification lost 18. Inspect the 100 misses before spending more on the index.
+questions:
+  - id: search-cost
+    kind: number
+    prompt: An index holds 8 million vectors in 4,000 equal lists. A query scores all centroids and scans 5 lists. How many scores does it compute in total?
+    answer: 14000
+    unit: scores
+    tolerance: 0
+    check: 4000 + 5 * 8e6 / 4000
+    difficulty: 2
+    why: Each list holds 2,000 vectors. The 10,000 passage scores omit the 4,000 centroid scores.
+  - id: cosine
+    kind: number
+    prompt: Two unit vectors have cosine similarity 0.91. What is their squared Euclidean distance?
+    answer: 0.18
+    tolerance: 0.001
+    check: 2 - 2 * 0.91
+    difficulty: 1
+    why: Expanding the square gives two unit squared norms minus twice the dot product. A value of 0.09 is cosine distance.
+  - id: missing-neighbors
+    kind: choice
+    prompt: Exact search finds 40 copies above a cutoff. At the same cutoff, the index returns exactly 10 even when it scans every list. What should you check first?
+    choices:
+      - The maximum number of results per query
+      - The number of centroids in the full search
+      - The similarity cutoff for the exact results
+      - The size of the sample used to fit centroids
+    answer: 0
+    difficulty: 3
+    why: A top ten limit excludes the rest even if every score is exact. More probes cannot help after all lists have been read.
+  - id: update
+    kind: number
+    prompt: The development gradient is (3, 1). A candidate gradient is (-1, 5). Use plain gradient descent at rate 0.02. What is the signed first-order change in development loss?
+    answer: -0.04
+    tolerance: 0.001
+    check: -0.02 * (3 * (-1) + 5)
+    difficulty: 2
+    why: The dot product is 2. Descent subtracts the gradient, so the change is negative. A positive 0.04 is the predicted size of the improvement.
+  - id: transfer
+    kind: choice
+    prompt: You chose data by its effect on a set of 200 math questions. Which score can test transfer to unseen problem families?
+    choices:
+      - The change on those 200 questions after the final epoch
+      - The score on new numbers in the same question templates
+      - The mean gradient score for all rejected batches
+      - The score on families held out before selection
+    answer: 3
+    difficulty: 3
+    why: Selection already used the 200 questions. A change of numbers can leave the same solution pattern in both sets.
+  - id: long-match
+    kind: choice
+    prompt: Reports with a common 600-token introduction have identical vectors. The encoder reads the first 512 tokens. How do you protect distinct conclusions?
+    choices:
+      - Require an exact match of the current vectors
+      - Compare sections that include the conclusions
+      - Search more lists for each full report vector
+      - Raise the number of coordinates in the stored vectors
+    answer: 1
+    difficulty: 3
+    why: The encoder never saw either conclusion. An exact comparison of the truncated vectors still loses that difference.
+  - id: marginal
+    kind: choice
+    prompt: Loss falls less on epoch two than on epoch one. Which comparison estimates the penalty of repetition at that point?
+    choices:
+      - Compare the training loss slopes of both epochs
+      - Train a new model on the second epoch in reverse order
+      - Branch after epoch one. Compare a repeat with matched fresh data
+      - Compare loss after epoch one with loss halfway through epoch two
+    answer: 2
+    difficulty: 3
+    why: Start both branches with the same model and optimizer state. Match source quality, token count and schedule. The two original slopes also differ in how much the model has already learned.
+  - id: combined
+    kind: number
+    prompt: A candidate search recovers 85 percent of true pairs. Verification keeps 80 percent of those true pairs. What percent of all true pairs survives?
+    answer: 68
+    unit: percent
+    tolerance: 0
+    check: 100 * 0.85 * 0.8
+    difficulty: 2
+    why: Multiply the conditional rates. Their average describes neither stage nor the whole process.
+cards:
+  - id: dot
+    kind: basic
+    front: How can you normalize two nonzero vectors so their dot product gives cosine similarity?
+    back: Divide each vector by its own length.
+  - id: probes
+    kind: basic
+    front: What kind of miss can a second cluster probe fix?
+    back: A close neighbor on the other side of a cluster boundary.
+  - id: verify
+    kind: basic
+    front: Why can exact vector search still miss a duplicate?
+    back: The encoder can put equivalent passages below the similarity cutoff.
+  - id: direction
+    kind: basic
+    front: What sign of the candidate and development gradient dot product favors a small plain descent step?
+    back: Positive. The update goes against the candidate gradient and should lower development loss.
+  - id: local
+    kind: basic
+    front: Why can the predicted influence of a batch change during training?
+    back: The gradients depend on the current parameters.
+  - id: epochs
+    kind: basic
+    front: How do you count full passes when every selected token repeats equally?
+    back: Divide training tokens by the size of the selected token pool.
+  - id: marginal-cost
+    kind: basic
+    front: What cost can reverse a selection gain at equal training tokens?
+    back: The cost of scoring the pool. A random baseline can spend those hours on more training.
+interview:
+  - id: filter-or-repeat
+    level: staff
+    prompt: A team proposes to remove 70 percent of training tokens by embedding similarity and repeat the rest to reach the original token count. How do you measure the risk and decide if the work pays?
+    strong:
+      - Computes 1 / 0.3, or three full passes and one third of another. Checks which examples get the fourth exposure.
+      - Tests search recall against exact scores and deletion errors against human judgments.
+      - Looks at lost facts in rare domains and checks encoder truncation.
+      - Compares repeated and fresh blocks from one checkpoint with a separate test set.
+      - Compares both equal training tokens and equal total cost. Charges for the encoder, index and verification.
+    weak:
+      - Treats every cluster as a set of copies.
+      - Assumes a fixed number of repeats is safe for all models.
+    followUps:
+      - How do you separate a poor embedding from a poor index?
+      - What changes if you reuse the index for ten runs?

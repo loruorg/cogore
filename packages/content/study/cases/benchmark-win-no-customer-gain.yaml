@@ -1,0 +1,207 @@
+id: benchmark-win-no-customer-gain
+title: A benchmark win that customers do not see
+area: evaluation
+kind: debugging
+minutes: 45
+summary: The new model gains 7 points on a coding benchmark, and customers accept fewer of its answers. Test what each number measures. Start with the cheapest test.
+prompt: |
+  Our new model scores 71 percent on our main coding benchmark. The old one scored 64. The benchmark has 500 tasks. We shipped the new model to half of the users of our coding assistant two weeks ago.
+
+  The product team reports that users accept 31.0 percent of the suggestions from the new model and 32.5 percent from the old one. The researchers say that the product metric is broken. The product team says that the benchmark is useless.
+
+  You own evaluation. Find out what is going on. I will play both teams and give you data when you ask for it.
+clarify:
+  - ask: How many suggestions are behind the two acceptance rates?
+    answer: About 40,000 in each group, from 2,000 users per group. The split is random by user.
+  - ask: Did both models run on the same benchmark tasks with the same harness?
+    answer: The same tasks. The new model was run by its own team, with their settings. The old score is from the report of the last release.
+  - ask: What differs between the two settings?
+    answer: "Good question. You find that the new run allowed 32,000 output tokens and three tries with the test output shown. The old run allowed 8,000 tokens and one try."
+  - ask: Does the product use the same settings as the benchmark?
+    answer: No. The product allows 4,000 output tokens, shows no test results to the model and stops after 20 seconds.
+  - ask: What does a typical product request look like?
+    answer: Half are edits of under 20 lines in an open file. The benchmark tasks are repairs across several files in public Python projects.
+  - ask: What counts as accepted?
+    answer: The user presses accept. We also log if the text is still there after 30 minutes.
+plan:
+  - phase: Pin down both claims
+    minutes: 8
+    aim: Ask how each number was made. Test if each difference is larger than its noise.
+    cue: "How did we get those two numbers? Could the difference be noise?"
+  - phase: Hypotheses
+    minutes: 7
+    aim: List the causes in groups and order them by likelihood and by the price of a test.
+    cue: "What's your best explanation? Which other causes would be cheap to rule out?"
+  - phase: Tests
+    minutes: 17
+    aim: Run the cheap tests first and say what each result would mean.
+    cue: "Pick a test you can run today. What will the result tell you?"
+  - phase: Conclusion and fix
+    minutes: 8
+    aim: Say what is true about the model, and what to do with the release this week.
+    cue: "The release meeting is this week. What can you tell both teams?"
+  - phase: Prevention
+    minutes: 5
+    aim: Change the evaluation so that this gap shows before the next release.
+    cue: "How would you catch this before we ship again?"
+numbers:
+  - label: Standard error of the benchmark gain, unpaired
+    value: 2.95
+    unit: points
+    check: 100 * sqrt(0.71 * 0.29 / 500 + 0.64 * 0.36 / 500)
+    note: This rough check ignores task pairs and the change of settings.
+  - label: Standard error of the acceptance gap, suggestions as independent
+    value: 0.33
+    unit: points
+    check: 100 * sqrt(0.31 * 0.69 / 40000 + 0.325 * 0.675 / 40000)
+  - label: Suggestions per user
+    value: 20
+    unit: suggestions
+    check: 40000 / 2000
+  - label: Factor on the variance from repeated users
+    value: 2.9
+    unit: times
+    check: 1 + (20 - 1) * 0.1
+    note: Assume exactly 20 suggestions per user and a correlation of 0.1 within a user. Measure it in the logs.
+  - label: Corrected standard error of the acceptance gap
+    value: 0.56
+    unit: points
+    check: 100 * sqrt(0.31 * 0.69 / 40000 + 0.325 * 0.675 / 40000) * sqrt(1 + 19 * 0.1)
+    note: The gap of 1.5 points is 2.7 corrected standard errors.
+  - label: Gain that is left with equal settings
+    value: 2
+    unit: points
+    check: 100 * (330 / 500 - 320 / 500)
+    note: The new model solves 330 tasks and the old one 320 when both use the old settings.
+  - label: Share of new answers that hit the product time limit
+    value: 14
+    unit: percent
+    check: 100 * 5600 / 40000
+  - label: Acceptance of new answers that arrive in time
+    value: 35.7
+    unit: percent
+    check: 100 * (0.31 * 40000 - 0.02 * 5600) / (40000 - 5600)
+    note: Answers that hit the limit are accepted 2 percent of the time.
+  - label: Acceptance of old answers that arrive in time
+    value: 33.4
+    unit: percent
+    check: 100 * (0.325 * 40000 - 0.05 * 1200) / (40000 - 1200)
+    note: The old model hits the limit on 1,200 answers, and 5 percent of those are accepted.
+walkthrough:
+  - title: Estimate the uncertainty in both differences
+    text: |
+      Two teams disagree, and each says that the other number is broken. Before I take a side, I check if there is anything to explain.
+
+      The benchmark gain is 7 points on 500 tasks. The standard error of the difference is about 3 points if I treat the two runs as separate samples. That gives 2.4 standard errors under independence. The tasks are paired. I need the counts of tasks that each model alone solved to estimate the paired error.
+
+      The acceptance gap is 1.5 points on 40,000 suggestions in each group. If each suggestion were independent, the standard error would be 0.33 points. They are not: each user gives about 20, and a user who likes the tool accepts more of them. With exactly 20 suggestions per user and a correlation of 0.1 within a user, the variance grows by a factor of $1 + 19 \cdot 0.1 = 2.9$, and the standard error becomes 0.56. The gap is still 2.7 standard errors. This is a sensitivity check. I resample users with all their suggestions in each group to check the gap.
+  - title: Hypotheses in three groups
+    text: |
+      I write the causes in groups, so that I do not chase the first one that sounds good.
+
+      The benchmark number is inflated:
+      - The two runs used different settings.
+      - The tasks leaked into the training data of the new model.
+      - The tests of the benchmark accept wrong repairs.
+
+      The product number is biased:
+      - The split by user is broken, or one group got more new users.
+      - The product failed for the new model in a way that is not about quality, such as a time limit, a format error or a slow server.
+
+      Both are true, and they measure different work:
+      - The new model is better at large repairs and worse at small edits.
+      - It writes longer answers that users dislike in an editor.
+
+      I order the tests by price. Reading the two run configurations costs ten minutes. Comparing the two user groups costs an hour. Splitting the product logs by outcome costs an afternoon. A contamination study costs days. I start with the cheap ones, and I do not wait for one result before I start the next.
+  - title: The benchmark run
+    text: |
+      The configurations differ. The new run allowed 32,000 output tokens and three tries with the test output visible. The old score came from the last release report: 8,000 tokens and one try. These are two different tests with the same name.
+
+      I run both models again with the old settings, on the same day, with the same harness. The new model solves 330 tasks and the old one 320. The gain falls from 7 points to 2. A net gain of 10 could mean 10 wins and no losses or 110 wins and 100 losses. These give very different uncertainty.
+
+      The gap shrank by 5 points. To isolate the effect of the settings, I run each model under both sets of limits with the same tasks and runner. The product has a third configuration. It allows 4,000 tokens, one try and no test output.
+
+      I also look at contamination, because it is cheap to start. I search the training data for the names of the repositories and for long overlaps with their fixes. This runs in the background while I continue.
+    lab: score-interval
+  - title: The product logs
+    text: |
+      First the split. Both groups have 2,000 users with similar history, and the share of new users is the same. I also check the assignment logs for users in both groups and requests missing from one group.
+
+      Then I break the outcomes down. The product stops an answer after 20 seconds. For the new model 5,600 answers of 40,000 hit this limit, 14 percent. For the old model 1,200 did, 3 percent. An answer that is cut off almost never gets accepted: 2 percent for the new model and 5 for the old one.
+
+      If I keep only the answers that arrived in time, the new model has an acceptance of 35.7 percent and the old one 33.4 percent. This comparison selects different requests for each model. The time limit may remove harder requests from one group.
+
+      The traces suggest one reason. The new model was tuned with long budgets, and it writes a long explanation before the code. In a 20-second limit, that is often the whole answer.
+
+      I check the other hypothesis on the same data. I split by kind of task: small edits and edits across several files. Among complete answers the new model gains in both groups. I compare all requests within each group before I draw a conclusion about small edits.
+  - title: What I tell both teams
+    text: |
+      Both teams were right about their own numbers and wrong about the other one.
+
+      To the researchers: "Five of the seven points disappear with the old settings. With equal settings the gain is 2 points. Please report every score with the settings, and compare with a run of the old model in the same week."
+
+      To the product team: "The new model hits the time limit on 14 percent of requests. The old one hits it on 3 percent. We can test a shorter reply. The acceptance rate measures the model and the time limit together."
+
+      For the release this week I see three options:
+
+      1. Limit the length of the explanation for this product with an instruction and a token limit, then run a short test with users.
+      2. Raise the time limit to 30 seconds. This may hurt users who wait.
+      3. Return to the old model until a version for short answers is ready.
+
+      I return most users to the old model. I test the first option against the old model with a random split of 10 percent of users. Before the test I set a sample size from user data. I require the lower one-sided 95 percent bound on the acceptance gap to exceed an agreed loss limit, for example -0.5 points. I also require fewer than 4 percent cut answers. I keep the old model if the result is unclear.
+  - title: Make the gap visible next time
+    text: |
+      The evaluation failed in two places, and both are mine to fix.
+
+      The benchmark had no fixed harness. I write one configuration for each product use and run every model with it. A score without a configuration does not go into a report. The run with the long budget stays as a research result under another name.
+
+      No offline test copied the limits of the product. I add a product test of 300 tasks that look like real requests: half small edits, a 4,000-token limit, a 20-second wall clock with the real serving stack. It measures the share of answers that finish and the length, as well as the result. I replay both releases to check if this test would have caught the problem.
+
+      I also want one number from the product in the release report: acceptance after 30 minutes, which counts only text that the user kept. A model can win acceptance with code that users delete later.
+turns:
+  - ask: The contamination search finds 40 of the 500 tasks in the training data of the new model.
+    answer: |
+      I remove the 40 tasks and score both models again on the other 460, with the old settings. If the gain of 2 points vanishes, we have no clear gain on this subset, and I say so in the report. I also check if the old model saw the same tasks, because it used the same crawl in part. Then I ask for a list of the repositories in each training set before each release, and I keep a set of tasks from projects that were written after the data cutoff.
+  - ask: After the short-answer fix, acceptance is 33.0 percent for the new model and 32.5 for the old one.
+    answer: |
+      The gain is 0.5 points. The first test had a different sample size. I need user counts and a new interval for this test. A result near zero can still allow a large loss. I check the lower bound against the agreed limit, the share of cut answers and the kept code before release.
+  - ask: The head of research asks why your team did not catch the harness change before.
+    answer: |
+      Because we let each team run its own score and put it next to an old score in the same table. That was my mistake as owner. I would say so in those words. Then I show the fix: one harness per use, both models in the same week, and the product test. I would also invite one researcher to own the research harness with me, because the long-budget result is valuable and should be reported in a form that nobody can mistake for the product.
+rubric:
+  - id: noise
+    criterion: Estimates uncertainty before explaining the differences
+    weight: 0.15
+    weak: Takes both numbers as facts, or calls one of them noise without a computation.
+    senior: Computes intervals for both differences.
+    staff: Also corrects for repeated users and asks for a paired comparison of the benchmark.
+  - id: hypotheses
+    criterion: Builds a complete list of causes and orders the tests by price
+    weight: 0.25
+    weak: Picks one story, such as contamination, and tries to prove it.
+    senior: Lists causes on both sides and tests the likely ones.
+    staff: Groups the causes as benchmark, product and both true, runs cheap tests in parallel, and states what each result would mean.
+  - id: evidence
+    criterion: Separates observed gaps from possible causes
+    weight: 0.25
+    weak: Concludes that benchmarks are useless or that users are wrong.
+    senior: Finds the harness difference or the time limit.
+    staff: Finds both, requests matched runs and explains why complete answers alone can give a biased result.
+  - id: decision
+    criterion: Gives a decision for this week
+    weight: 0.2
+    weak: Asks for more study before any action.
+    senior: Proposes a fix for the release.
+    staff: Gives options with their price, sets a loss limit in advance and states when to keep the old model.
+  - id: prevention
+    criterion: Changes the evaluation, not only the model
+    weight: 0.15
+    weak: Promises more care next time.
+    senior: Fixes the harness configuration for each score.
+    staff: Adds a product test with the real limits, takes ownership of the miss, and adds a kept-code measure to the report.
+pitfalls:
+  - Choosing a side. The teams then hear that one of them was stupid, and the next problem gets hidden.
+  - Starting with a contamination study of several days while a ten-minute look at the configuration waits.
+  - Reading the product metric as model quality when the product cuts 14 percent of the answers.
+  - Ending with "we need better benchmarks" and no specific test.
+lessons: [harness-effects, evaluation-design, sample-size-and-power, online-experiments, benchmark-contamination, agent-evaluation, debugging-round, latency-and-goodput]

@@ -1,0 +1,52 @@
+id: dynamic-batcher
+title: A dynamic batcher with a deadline
+minutes: 50
+level: interview
+summary: Collect single requests into batches with asyncio, bound the wait and keep errors inside their batch.
+needs: []
+brief: |
+  Suppose a GPU can process 32 items in one batch. Each batch takes 20 ms plus 1 ms per item. One item at a time gives 48 items per second. Batches of 32 give 615. Requests arrive one by one, so the batcher needs a deadline in case a batch never fills.
+
+  You write the class `Batcher`. A caller awaits `submit(item)` and gets the result of this item. A batch starts when `max_size` items wait, or when the oldest one has waited `max_wait` seconds. Only one batch runs at a time.
+
+  Handle batch errors, cancelled calls and shutdown. The tests use an event loop that advances the clock to the next timer without waiting. Take the time from `asyncio.get_running_loop().time()`, and construct what needs a running loop inside `submit` or `__init__`, which the checks call from a coroutine.
+tasks:
+  - title: Submit and collect
+    ask: Write `__init__` and `submit`. Each caller gets the result of its own item.
+  - title: When a batch starts
+    ask: Start a batch when it is full, or when the oldest item reaches its deadline. A new item must not move this deadline. While a batch runs, new items wait, and overdue ones start as soon as it ends.
+  - title: Errors and callers that leave
+    ask: If `run_batch` raises an error or returns the wrong number of results, each caller of this batch gets an error, and the next batch runs as usual. If a caller cancels, remove its item from the queue. If the batch is already running, let the other callers get their results.
+  - title: Close
+    ask: Write `close`. It refuses new items, runs the waiting ones without delay and returns when all callers have their results.
+hints:
+  - Split the work between two roles. Callers queue an item and wait on a future. One background task decides when to start a batch.
+  - The background task waits for one of two things, a change in the queue or the deadline of the oldest item. After each wake-up it looks at the whole state again.
+  - "An `asyncio.Event` plus `asyncio.wait_for(event.wait(), time_left)` does this. Clear the event before you wait. Store the deadline with each item when it arrives."
+  - Set a result only on a future that is not done. Remove the item in a `finally` around the `await` in `submit`, so that a cancelled caller cleans up after itself.
+notes: |
+  One task makes all decisions, so there is no race and no lock. It asks the same questions after each wake-up: is the batch full, is the oldest item overdue, is the batcher closed? If not, it sleeps until the oldest deadline or until something changes.
+
+  The longest wait of an item is `max_wait` plus the batches that run before it. Under load `max_wait` has no effect, because the queue fills while a batch runs. It matters at low load, where it is pure delay. So keep it small: a few milliseconds for a model that needs 20.
+
+  What the checks catch:
+  - A timer that starts again with each new item. With an item every 0.4 seconds and a wait of 1 second, the batch starts only when the items stop.
+  - An error that ends the background task. All later callers then wait for ever, and nothing is in the log.
+  - `set_result` on a future whose caller was cancelled. It raises `InvalidStateError` and ends the background task in the same way.
+  - Cancelled items that stay in the queue. They cost GPU time, and their old deadline starts batches too early.
+  - Two batches at the same time on one device.
+
+  Keep a reference to the background task. The event loop holds only a weak one, and a task without a reference can disappear in the middle of its work.
+
+  This design gives the same error object to each caller of a batch. For a single bad item, 31 good ones fail too. A common answer is to run the items of a failed batch again, in halves, until the bad one is alone.
+
+  Follow-up questions for practice
+  - Arrivals are faster than the GPU. The queue grows without a limit, and soon each answer comes too late. Bound the queue and refuse at once when it is full.
+  - Requests have their own deadlines. Order the queue by deadline, and drop an item that can no longer make it.
+  - Items differ in length. Padding wastes the work, so limit the tokens in a batch and group items of similar length.
+  - Does this fit text generation? Only for the first step. Outputs end at different times, so a scheduler that forms a new batch for each token does better.
+extend:
+  - Bound the queue, and let `submit` fail at once when it is full.
+  - Split a failed batch in halves until only the bad items fail.
+  - Give each item a cost, and limit the total cost of a batch in place of the number of items.
+lessons: [systems-coding-round, latency-and-goodput, continuous-batching, request-routing]

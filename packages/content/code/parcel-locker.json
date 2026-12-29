@@ -1,0 +1,202 @@
+{
+  "id": "parcel-locker",
+  "title": "Parcel Locker",
+  "difficulty": "easy",
+  "minutes": 40,
+  "concepts": [
+    "capacity",
+    "transactions",
+    "authentication",
+    "delayed-jobs"
+  ],
+  "relatedLevels": [
+    "quorum-18",
+    "lock-06",
+    "queue-12"
+  ],
+  "brief": "A wall of 40 lockers in 3 sizes stands at an island ferry pier. Couriers load it at night and residents collect with a code. Build the locker bank: fit, codes, pickup and returns. Then add online holds and stop code guessing.",
+  "story": "The last ferry reaches the island at 22:10. A courier van rolls off and fills a wall of 40 lockers on the pier, and residents collect their parcels on the way to the 07:00 boat. Anything left for 3 days goes back on the ferry. Last month two parcels went into one door, and a resident went home with a stranger's boots.",
+  "requirements": [
+    "The bank has compartments in 3 sizes: small, medium and large. Each compartment has an id and a size.",
+    "A deposit puts a parcel in a free compartment of its size. If none is free, it uses the next bigger size. A parcel never goes into a smaller compartment.",
+    "A deposit returns a pickup code of 6 digits that is unique among active parcels in the bank.",
+    "A correct code opens its compartment once. After pickup the compartment is free and the code no longer works.",
+    "A parcel that is not collected within 72 hours is due for return. The courier gets a list of due parcels and takes them out.",
+    "When no compartment fits, the deposit fails with a clear reason and changes nothing.",
+    "Time comes from a clock that tests can set."
+  ],
+  "outOfScope": [
+    "Payments and messages to residents. Return the code to the caller.",
+    "Door and keypad hardware. A door open is a call that succeeds.",
+    "More than one locker bank.",
+    "Saving state to disk."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Core bank",
+      "ask": "Build deposit, pickup and the return list for one bank of 40 compartments: 20 small, 14 medium and 6 large. Use an injected clock.",
+      "checks": [
+        "A compartment state is one value, such as free or occupied, not a set of booleans.",
+        "A small parcel takes a small compartment first and moves up one size only when all small ones are taken.",
+        "A large parcel never goes into a small or medium compartment. With all 6 large ones taken, it fails with a reason.",
+        "Pickup codes come from a secure random source. A test fills all 40 compartments and finds no duplicate code.",
+        "A correct code frees the compartment. The same code a second time fails.",
+        "With the clock at 72 hours and 1 minute after a deposit, the parcel is on the return list. At 71 hours it is not.",
+        "A second run of the return sweep does not list or return a parcel twice."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Hold at checkout",
+      "ask": "A shop on the mainland now holds a compartment when a buyer pays, up to 48 hours before the courier comes. A hold has a size and expires 48 hours after it is made. The courier deposits into the held compartment with the hold id. Shops make holds from their own threads while walk-up couriers keep using the bank.",
+      "checks": [
+        "A held compartment is never given to a walk-up deposit.",
+        "Two holds made at the same time never get the same compartment. A test runs 100 threads against 10 free compartments and gets exactly 10 holds.",
+        "Finding a free compartment and marking it held is one step, under one lock or with one compare-and-set.",
+        "Free counts for each size never go below 0 and always match the compartment states.",
+        "An expired hold returns its compartment to free. A deposit with an expired hold id falls back to normal fit, or fails with a clear reason.",
+        "Hold expiry and new claims cannot both act on one compartment at the same time."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "The keypad",
+      "ask": "Someone stands at the keypad at 03:00 and tries codes. With 6 digits and 40 active codes, about 1 random guess in 25,000 opens a door. Limit guesses at the keypad: after 5 wrong codes within 15 minutes, refuse all codes for 15 minutes. Each next lockout is twice as long, up to 8 hours. The length resets after 24 hours with no wrong code.",
+      "checks": [
+        "The limiter is its own object with the injected clock. The bank asks it before it checks a code.",
+        "A code entered during a lockout is not compared with any parcel, so it cannot open a door.",
+        "A test sends 1 wrong code every 10 seconds for 8 hours and counts at most 30 checked codes.",
+        "The error for a wrong code is the same whether or not that code was ever issued.",
+        "A correct code after 3 wrong ones still opens the compartment.",
+        "After 24 hours with no wrong code, the next lockout is 15 minutes again."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      {
+        "name": "Compartment",
+        "role": "Id, size and one state: free, held or occupied."
+      },
+      {
+        "name": "Parcel",
+        "role": "Size, compartment, pickup code, deposit time and due time for return."
+      },
+      {
+        "name": "LockerBank",
+        "role": "Owns compartments, the free set for each size and the map from code to parcel. The only place that changes a compartment."
+      },
+      {
+        "name": "Hold",
+        "role": "Id, compartment and expiry. A claim that a courier deposit fills later."
+      },
+      {
+        "name": "GuessLimiter",
+        "role": "Counts wrong codes at the keypad and says whether the next code may be checked."
+      },
+      {
+        "name": "Clock",
+        "role": "Gives the time. Tests set it."
+      }
+    ],
+    "approach": "Model the compartment first. Each compartment has an id, a size and one state: free, occupied, and from stage 2 also held. A parcel record holds the code, the compartment, the deposit time and the due time for return.\n\n### Fit\n\nSizes have an order: small, medium, large. For each size from the parcel size upward, take the first free compartment. Keep a free set for each size, so a deposit does not scan 40 doors and the free counts are the set sizes.\n\n### Codes\n\nDraw 6 digits from a secure random source. Draw again if the code is in use. Keep a map from active code to parcel, so a pickup is one lookup. On pickup, remove the code and free the compartment in the same step. A second try with the same code finds nothing.\n\n### Returns\n\nEach parcel has a due time: deposit time plus 72 hours. The sweep lists parcels with a due time at or before now and marks them for return. A marked parcel is not listed again, so a second sweep has no new effect. The courier then takes each one out, which frees the compartment and removes the code.\n\n### Stage 2: holds\n\nA hold is a claim on a compartment with an expiry. Find and claim must be one step: under one lock for the bank, or with a compare-and-set on the compartment state. A version that reads the free count in one call and claims in a second call gives one compartment to two shops.\n\nDo the numbers. The bank has 40 compartments and a few deposits each minute. One lock is free almost all the time. Contention is not the problem here. The gap between check and claim is.\n\nCheck hold expiry under the same lock as claims. Otherwise a sweep can free a compartment while a courier loads it.\n\n### Stage 3: the keypad\n\n6 digits give 1,000,000 codes. With 40 active codes, a random guess wins 1 time in 25,000. A guesser at 1 try every 10 seconds makes 2,880 tries in 8 hours, a chance of about 1 in 9.\n\nPut a limiter in front of the code check. It keeps the times of recent wrong codes, locks the keypad after 5 in 15 minutes and doubles each lockout up to 8 hours. The same 8 hours now allow about 30 checked codes, a chance of about 1 in 830.\n\nA lockout also blocks real residents at 06:45. Say what you would add: a staff reset, a longer code, or a second factor such as the phone that got the code.",
+    "patterns": [
+      "State held as one value for each compartment",
+      "Free set for each size",
+      "Atomic find-and-claim",
+      "Injected clock",
+      "Repeat-safe sweep for due items",
+      "Limiter in front of a secret check"
+    ],
+    "pitfalls": [
+      "A free count read in one call and a claim in another. Two shops get one compartment.",
+      "A separate free counter that drifts from the compartment states after an error.",
+      "Codes from a plain random generator or a counter, so the next code is easy to guess.",
+      "A code that stays valid after pickup.",
+      "A return sweep that adds a parcel to the courier list on every run.",
+      "Wall-clock time in tests, so the 72-hour test takes 72 hours or fails at random.",
+      "A different error text for a code that never existed, which tells a guesser which codes are close."
+    ],
+    "tradeoffs": [
+      "One lock for the bank, or a compare-and-set on each compartment: one lock is simple and fast enough for 40 doors. A compare-and-set scales further and needs a retry loop.",
+      "Free sets kept on each change, or counts made from a scan: a scan of 40 compartments is cheap, and kept sets are cheap too if they change in the same step as the state.",
+      "Lockout at the keypad, or a longer code: a lockout stops guessing but blocks real residents. 8 digits cut the odds 100 times with no lockout, but people mistype more.",
+      "Expire holds in a sweep, or check expiry when a claim reads the compartment: a sweep keeps counts current, and a lazy check needs no timer."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "requirements",
+      "criterion": "Fit order, single-use codes, returns and holds behave as the brief says.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "A parcel goes into a smaller compartment, a code works twice, or due parcels are missed.",
+        "solid": "Fit order, code use, the 72-hour return and hold expiry all work as stated.",
+        "strong": "Also, every failure has a clear reason, and a failed call changes nothing."
+      }
+    },
+    {
+      "id": "modeling",
+      "criterion": "Compartment state, parcels, holds and the limiter are separate and cannot disagree.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "Booleans such as isFree and isHeld that can both be true. Codes live on the compartment and on the parcel.",
+        "solid": "One state value for each compartment. The bank is the only place that changes it.",
+        "strong": "Also, free sets, the code map and the states change together in one step, and the limiter knows nothing about parcels."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Holds and deposits from many threads never share a compartment.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "No lock, or a check in one call and a claim in another.",
+        "solid": "Find and claim run as one step under a lock, and a thread test proves it.",
+        "strong": "Also, hold expiry runs under the same lock, and the notes explain why one lock is enough at this load."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Time rules and the guess limit hold at their edges.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Off-by-one errors at 72 hours or at 5 wrong codes, or a lockout that still checks codes.",
+        "solid": "Edge tests at 71 and 72 hours and at the fifth wrong code pass.",
+        "strong": "Also, the 8-hour guess test counts at most 30 checked codes, and the lockout length resets after 24 quiet hours."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests use a fake clock and real threads where it matters.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Tests sleep in real time, or there are no tests for holds.",
+        "solid": "A fake clock drives every time rule, and one thread test covers holds.",
+        "strong": "Also, tests cover duplicate codes, a double sweep, an expired hold and a lockout during a correct code."
+      }
+    }
+  ],
+  "debrief": [
+    "Show the code path where two shops ask for a hold at the same moment. What makes only one of them win?",
+    "Where do the free counts come from, and how do you know they match the compartments?",
+    "Trace a parcel from deposit to return when nobody collects it. What does a second sweep do?",
+    "How many codes can a guesser try in one night with your limiter? Show the math.",
+    "Your lockout blocks a resident at 06:45. What would you change, and what does that cost?"
+  ],
+  "hints": [
+    "List every place where your code reads state and then changes it. Each one is a race once shops hold compartments from their own threads.",
+    "Give each compartment one state value and keep a free set for each size. Change the state, the set and the code map together, in one step.",
+    "Put a separate limiter in front of the code check. Keep the times of recent wrong codes and a lockout end time, and read both from the injected clock."
+  ],
+  "selfReview": [
+    "A compartment state is one value.",
+    "Find and claim is one step under one lock or one compare-and-set.",
+    "A 100-thread test gets exactly as many holds as free compartments.",
+    "Codes come from a secure random source and are unique among active parcels.",
+    "A used code fails on a second try.",
+    "A second return sweep has no new effect.",
+    "Every time rule is tested with a fake clock at its edge.",
+    "A wrong code during a lockout is never compared with a parcel code."
+  ]
+}

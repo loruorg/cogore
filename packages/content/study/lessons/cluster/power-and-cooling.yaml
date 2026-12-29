@@ -1,0 +1,210 @@
+id: power-and-cooling
+track: cluster
+title: Power and cooling
+minutes: 20
+depth: advanced
+summary: Turn a site limit in megawatts into GPUs, size the coolant flow and keep a synchronous job from shaking the power supply.
+requires: [overlap-communication]
+outcomes:
+  - Compute how many GPUs a site can feed and how much coolant a rack needs.
+  - Explain the power swings of a synchronous job and compare the ways to smooth them.
+  - Decide on a power cap from the performance curve and the scarce resource.
+sections:
+  - title: From megawatts to GPUs
+    text: |
+      The chip is only a part of the load. A DGX H100 with 8 GPUs has 5.6 kW of GPUs and a maximum of 10.2 kW with CPUs, memory, network cards and fans. That is 1.28 kW per GPU. Allow 1.4 kW per GPU with switches and storage in this example. A rack with 72 GB300 GPUs is planned at up to 142 kW, or 2.0 kW per GPU, and 2.2 with network and storage.
+
+      Power usage effectiveness (PUE) is total site power over the power of the IT equipment. Use a value measured at the planned load and temperature. Annual PUE can hide summer limits.
+
+      $$N = \frac{P_{\text{site}}}{\text{PUE} \cdot p_{\text{GPU}}}$$
+
+      A site of 100 MW with PUE 1.2 feeds 83 MW of IT. That is 59,500 H100 GPUs at 1.4 kW or 37,900 GB300 GPUs at 2.2 kW. Ask if the 100 MW are the contract with the utility, the transformer rating or the part with backup power. These three numbers often differ.
+  - title: Density
+    text: |
+      Air carries little heat. One cubic meter of air takes 1.2 kJ per degree. A rack of 40 kW with a rise of 15 degrees needs 2.2 cubic meters per second. At 140 kW the same rise needs 7.8 cubic meters per second. Check the available airflow.
+
+      Water takes 4,180 kJ per cubic meter and degree. The flow for a heat load $Q$ is
+
+      $$\dot m = \frac{Q}{c \, \Delta T}$$
+
+      If 120 kW go into water with a rise of 10 degrees, the rack needs $120 / (4.18 \cdot 10) = 2.9$ kg/s, or 172 liters per minute. The remaining 20 kW from power supplies, cables and small parts still need air, unless the design is fully liquid cooled.
+
+      A higher permitted inlet temperature can reduce chiller use. Check local weather and the coolant limits for the equipment.
+
+      If the pumps stop, 30 kg of water in a rack that makes 120 kW warm up by about 1 degree per second. This bulk estimate cannot set a safe shutdown time. Local parts can heat faster. Verify automatic protection and backup flow with the equipment and facility teams.
+  - title: Power swings
+    text: |
+      A web cluster averages out over millions of requests. A synchronous job does not. All GPUs compute together, then all wait in the same collective, then all compute again. If 16,384 GPUs fall from 700 to 200 W, the load drops by 8.2 MW in milliseconds and comes back a moment later, once per step.
+
+      Power supplies and backup systems must handle each sudden change in load. The utility limits how fast a site may change its load. A swing can be amplified when it repeats near a natural frequency of the grid or of a generator. Give the utility the measured load trace and step period.
+
+      Longer drops come from events: a save that stops training, an evaluation, a crash of the job. After a crash the site loses most of its load in a second.
+  - title: Ways to smooth the load
+    text: |
+      Storage in the rack covers short gaps. Suppose a shelf can absorb 65 J per GPU. A 500 W drop fills this reserve in 130 ms. It covers gaps inside a step and nothing longer. Batteries in the row or at the site cover seconds to minutes and cost space and capital.
+
+      Firmware can hold a floor. Recent GPUs can limit how fast their power rises and can burn power in idle moments. This turns part of the saved energy into heat. For gaps of 0.2 s in each 2 s step and a floor that adds 300 W, the cost is 30 W per GPU on average, or 4 percent of 700 W.
+
+      First try a change to the job: overlap communication with compute, so that the GPUs do not fall idle together. This can also shorten the step. Save in the background. Start a large job in stages over some minutes, and stop it in stages when you have a choice.
+
+      Test all of this before the site carries its full load. Agree on test limits with the electrical team. Start with a small load and measure the change at the site meter.
+  - title: Power caps
+    text: |
+      Chip power rises much faster than speed at the top of the range, because the voltage must rise with the clock. The loss from a cap depends on the workload. For example, a cap of 960 W in place of 1,200 W could reduce speed by 4 percent on a memory-limited job. A compute-limited job can lose more. Measure the curve on your own step.
+
+      The decision depends on what is scarce. If you have a fixed number of GPUs and spare power, compare the value of the lost work with the energy saving. If the site is out of power and you can buy chips, a cap lets you feed more of them. Always count the fixed load beside the chip: with 600 W for CPU, network and cooling, a cap from 1,200 to 960 W saves 13 percent per GPU slot and not 20.
+
+      For equal work per rank on identical GPUs, test a uniform cap first. A synchronous step runs at the speed of the slowest rank, so a cap on half of the racks slows all of them and saves only half the energy per second of a uniform cap. Under the same cap, some chips reach higher clock speeds than others. Check both the spread and the mean.
+worked:
+  problem: |
+    A site has 20 MW for IT equipment. A GPU at 1,200 W has speed 1.00. At a cap of 960 W it has 0.96. Each GPU also needs 600 W for CPU, network and other parts. A GPU slot costs USD 50,000. Energy costs USD 0.08 per kWh. Assume full use, linear scaling and a 4 year life with no resale. Compare both settings for the site limit. Then compare them for 10,000 GPUs that you own already.
+  steps:
+    - "At 1,200 W: 20 MW / 1,800 W = 11,111 GPUs with a total speed of 11,111."
+    - "At 960 W: 20 MW / 1,560 W = 12,820 GPUs with a total speed of 12,820 x 0.96 = 12,307.2. That is 10.8 percent more from the same site."
+    - "The cap needs 1,709 more GPUs, which cost USD 85.5 million. They add about 1,196 units of speed at USD 71,400 each, against USD 50,000 at a site with free power."
+    - "With 10,000 owned GPUs, full power needs 18 MW and fits. A cap would lose 4 percent, the same as 400 GPUs or USD 20 million, and would save 2.4 MW."
+    - "At USD 0.08 per kWh, 2.4 MW cost USD 1.7 million per year. Over 4 years this saves USD 6.7 million against USD 20 million of equivalent capacity."
+  answer: Cap at 960 W if power is the limit and a new site would take years. The extra speed costs about 43 percent more per unit, so check that added output justifies the expense. With a fixed fleet that fits in the power limit, run at full power.
+exercise:
+  prompt: |
+    A utility allows your site to change its load by at most 5 MW per minute, and by 2 MW inside one second. You run one job on 24,000 GPUs. In a synchronous save of 25 s, each GPU falls from 1,000 to 300 W. Compute the swing. Then propose three measures with an estimate of what each one does.
+  hint: Compute the full drop first, then the share that you must hide. How many joules per GPU is that over 25 s?
+  solution: |
+    The drop is 24,000 x 700 W = 16.8 MW within a second or so. That is 8.4 times the allowed fast change, and the return is as large.
+
+    Measure 1: save in the background. If staging takes under 1 s, the long dip disappears. This is the best measure, because it also returns training time. A short dip of up to 16.8 MW remains.
+
+    Measure 2: storage. To hold the site load steady, storage must absorb 16.8 MW on the drop. For 25 s this takes 17.5 kJ per GPU, or 420 MJ (117 kWh) for the site. The example 65 J per GPU in a rack shelf last 0.09 s, so they do not help here. For a stall of 0.5 s you need 350 J per GPU, with the same power rating. Check the charge rate as well as capacity.
+
+    Measure 3: a power floor. With ramps limited by software and a floor of 920 W, the drop is 24,000 x 80 W = 1.9 MW, inside both limits for a single change. Verify the rolling minute limit for repeated changes. It burns 620 W more per GPU during the dip, or 15.5 kJ for a dip of 25 s.
+
+    Also plan for a crash of the job. Then no save logic runs, and the floor must be held by the GPU itself or by batteries while the load ramps down over 16.8 / 5 = 3.4 minutes.
+questions:
+  - id: site-gpus
+    kind: number
+    prompt: A site has 60 MW in total and a PUE of 1.25. Each GPU needs 2.0 kW of IT power with its share of CPU, network and storage. How many GPUs can it feed?
+    answer: 24000
+    unit: GPUs
+    tolerance: 0.01
+    check: 60e6 / 1.25 / 2000
+    difficulty: 2
+    why: 48 MW reach the IT equipment, and 48 MW / 2 kW = 24,000. The answer 30,000 forgets the cooling and losses in the PUE.
+  - id: coolant-flow
+    kind: number
+    prompt: A rack puts 100 kW into its water loop. The water may warm up by 12 degrees. The specific heat is 4.18 kJ per kg and degree. What flow does it need, in kg/s?
+    answer: 1.99
+    unit: kg/s
+    tolerance: 0.02
+    check: 100 / (4.18 * 12)
+    difficulty: 2
+    why: Flow is heat divided by specific heat times the temperature rise. That is about 120 liters per minute. Half of the temperature rise needs twice the flow.
+  - id: swing-size
+    kind: number
+    prompt: A synchronous job uses 32,768 GPUs. Between compute and communication each GPU changes from 900 to 350 W. How large is the swing of the site load, in MW?
+    answer: 18
+    unit: MW
+    tolerance: 0.02
+    check: 32768 * (900 - 350) / 1e6
+    difficulty: 2
+    why: All GPUs switch together, so the differences add. In a cluster with many separate jobs, the swings would partly cancel.
+  - id: shelf-energy
+    kind: number
+    prompt: A rack stores 65 J per GPU for smoothing. For how many milliseconds can it cover a drop of 400 W per GPU?
+    answer: 162.5
+    unit: ms
+    tolerance: 0.02
+    check: 65 / 400 * 1000
+    difficulty: 1
+    why: Energy divided by power gives time. This covers short waits inside a step. A synchronous save of 20 s would need 8,000 J per GPU.
+  - id: cap-decision
+    kind: choice
+    prompt: A lab owns 8,000 GPUs. The site has 30 percent of its power free. A manager proposes a power cap that saves 20 percent of GPU power for 5 percent less speed. Each GPU draws 1 kW and delivers work worth USD 3 per hour. The queue is full. Electricity costs USD 0.08 per kWh. What is right for the lab?
+    choices:
+      - Use the cap, because 20 percent is more than 5 percent
+      - Use the cap on half of the GPUs of each job as a compromise
+      - Run without the cap, because speed is worth more here
+      - Use the cap only during synchronous saves
+    answer: 2
+    difficulty: 3
+    why: Five percent of a GPU at USD 3 per hour is 15 cents per hour. Twenty percent of 1 kW saves about 2 cents. A cap on half of the GPUs slows the whole synchronous job and saves only half. The answer changes when the site is out of power.
+  - id: uneven-cap
+    kind: choice
+    prompt: To stay below a feeder limit, the site caps 10 of 100 racks at 70 percent power. One synchronous job uses all 100 racks. The capped GPUs run 15 percent slower. What happens to the job?
+    choices:
+      - It runs about 1.5 percent slower, the mean over all racks
+      - Its compute time grows by about 18 percent
+      - Nothing, because the all-reduce hides the difference
+      - Only the capped racks train on fewer tokens
+    answer: 1
+    difficulty: 2
+    why: Each step waits for the slowest rank. At 85 percent of the speed the compute part takes 1/0.85 = 1.18 times as long. Test a small equal cap if the feeder layout permits it.
+  - id: smoothing-first
+    kind: choice
+    prompt: The step has a gap of 300 ms in which all GPUs wait for the gradient all-reduce, and the site sees a swing of 12 MW every 2 s. Which measure do you try first?
+    choices:
+      - Buy batteries for the full swing
+      - Burn power in each gap with a dummy load on all GPUs
+      - Lower the clocks of all GPUs by 20 percent
+      - Overlap the all-reduce with the backward pass
+    answer: 3
+    difficulty: 3
+    why: Overlap removes the common idle time and can cut step time by up to 15 percent. A dummy load removes the swing but turns idle time into heat. Batteries work and cost money and months. Lower clocks shrink the swing a little and slow everything.
+  - id: pump-failure
+    kind: choice
+    prompt: The coolant pumps of a row fail. Each rack makes 120 kW and holds 30 kg of water. Fans remove only residual heat. Which measure responds directly to the loss of flow?
+    choices:
+      - Automatic load protection and backup power for the coolant pumps
+      - A page to the facility team, with a contract for a response time of 15 minutes
+      - Higher fan speed on the parts outside the coolant loop
+      - More cooling capacity at the inlet to the failed pumps
+    answer: 0
+    difficulty: 2
+    why: Even a uniform water temperature would rise about one degree per second. A manual response is too slow. The fans in this design cannot remove 120 kW. A larger chiller does not help when no water flows.
+cards:
+  - id: site-formula
+    kind: cloze
+    front: "GPUs per site = {{site power / (PUE x IT power per GPU)}}."
+  - id: h100-server-power
+    kind: cloze
+    front: "A DGX H100 with 8 GPUs draws at most about {{10.2}} kW, or {{1.3}} kW per GPU."
+  - id: rack-power-gb300
+    kind: cloze
+    front: "Plan a GB300 rack with 72 GPUs at up to about {{140}} kW."
+  - id: flow-formula
+    kind: basic
+    front: "Coolant flow for heat $Q$ and temperature rise $\\Delta T$?"
+    back: "$Q/(c\\,\\Delta T)$ with $c = 4.18$ kJ per kg and degree. 120 kW at 10 degrees needs 2.9 kg/s."
+  - id: why-swings
+    kind: basic
+    front: "Why does a training job swing more than a web cluster of the same size?"
+    back: "All GPUs compute and wait at the same moment, so the changes add and do not average out."
+  - id: cap-rule
+    kind: basic
+    front: "When does a power cap make sense?"
+    back: "When power is scarce and you can add GPUs. With a fixed fleet and free power, run at full power."
+  - id: cap-uniform
+    kind: basic
+    front: "Why test a uniform cap first for a balanced synchronous job?"
+    back: "The slowest rank sets the step time, so a partial cap costs full speed and saves little."
+  - id: air-limit
+    kind: basic
+    front: "How do you check the limit of air cooling?"
+    back: "Compare required flow with available flow. At a 15 degree rise, 40 kW needs about 2.2 cubic meters per second."
+interview:
+  - id: site-plan
+    level: staff
+    prompt: You get a site with 50 MW in 12 months. Tell me how many GPUs to order, how to cool them, and what you tell the utility.
+    strong:
+      - Clarifies what the 50 MW include, then works through PUE and IT power per GPU with network and storage.
+      - Chooses rack density and liquid cooling with a flow calculation.
+      - Gives the utility the size and period of the load swings and the plan to limit them.
+      - Uses a power and performance curve to choose the cap and the number of GPUs together.
+      - Keeps a reserve for hot days, failures of cooling units and growth.
+    weak:
+      - Divides 50 MW by the power of the chip.
+      - Does not mention load swings.
+    followUps:
+      - The transformers arrive 6 months late and you get 20 MW first. What do you install?
+      - Would you give a job the right to change its own power cap?
+related:
+  concepts: [rack-and-power-spread, capacity]

@@ -1,0 +1,236 @@
+id: quantized-inference
+track: inference
+title: Quantized inference
+minutes: 20
+depth: advanced
+summary: Choose bits, scales and calibration for weights, activations and the KV cache, then prove that quality holds.
+requires: [low-precision-formats, kv-cache-memory]
+outcomes:
+  - Compute the error of a uniform grid and the gain from a scale per channel.
+  - Predict which phase gets faster from quantized weights, activations or cache.
+  - Design a quality test that finds the damage a mean score hides.
+sections:
+  - title: A grid, a scale and an error
+    text: |
+      Symmetric integer quantization stores $x$ as a small integer and a scale:
+
+      $$q = \text{clip}\!\left(\text{round}\!\left(\frac{x}{s}\right), -Q, Q\right), \qquad \hat{x} = s\,q$$
+
+      For 4 bits $Q = 7$, for 8 bits $Q = 127$. If the scale covers the largest value, $s = \max|x| / Q$. Inside the range the error is at most $s/2$. If errors are uniform in that interval, their root mean square is $s / \sqrt{12}$.
+
+      One large value sets the scale for all others. Take weights with a maximum of 0.7: the 4-bit step is 0.1. If one weight of 2.8 joins, the step is 0.4 and every weight with magnitude below 0.2 becomes zero. You can clip the outlier and accept a large error on one value for a smaller error on the rest. The best limit for the mean square error of 4-bit data is often far below the maximum.
+
+      Small floats work in another way. FP8 with 4 exponent and 3 mantissa bits has a relative error of at most 1/16 over a wide range. Large and small values keep the same relative precision, which is why FP8 needs less care with outliers than INT8.
+    lab: quantize-weights
+  - title: Choose where scales live
+    text: |
+      A scale per tensor is cheap and poor. The rows of a weight matrix differ in size by 10 times or more. Take channel A with a maximum of 0.7 and channel B with 0.07. With one 4-bit scale the step is 0.1, and all of B rounds to 0 or ±0.1. With a scale per channel, B gets a step of 0.01 and its error bound falls by a factor of 10. The extra scales cost almost nothing.
+
+      At 4 bits people go further and use a scale per group of 32 to 128 weights. The overhead counts now. A 16-bit scale for 32 weights adds 0.5 bits, so 4-bit weights cost 4.5 bits. A 70B model takes 39.4 GB, and 36.1 GB with groups of 128.
+
+      Some parts stay in higher precision in most recipes: embeddings, the output layer, norms and the router of a mixture model. They are a few percent of the bytes and a large share of the damage. Check the size of the output layer before you copy this rule to a small model, where it can be 10 percent or more.
+  - title: Which phase gets faster
+    text: |
+      Weight-only quantization stores weights in 4 or 8 bits and expands them to 16 bits just before the multiply. The memory read shrinks and the arithmetic stays. For the 70B model, 32 sequences and 4,000 tokens of context, a decode step reads 70 GB of FP8 weights and 42 GB of cache. With 4.5-bit weights it reads 39 + 42 = 81 GB, so the memory time falls by 27 percent at fixed bandwidth. Prefill gains nothing and can lose time to the expansion.
+
+      To use a faster low-precision multiply in prefill, quantize activations too. On an H100, dense FP8 has 2 times the peak of bf16. Blackwell GPUs support a 4-bit float with block scales. A B200 has a dense peak of 9 PFLOP/s in FP4 and 4.5 in FP8.
+
+      Cache quantization helps capacity and the KV read. For 64 sequences of 16,000 tokens the cache is 336 GB against 70 GB of weights, so 8 bits in the cache save 168 GB per step and 4-bit weights save 31.
+
+      Find the largest term for your traffic first. A popular format may do little to reduce it.
+  - title: Outliers and calibration
+    text: |
+      Activations are harder than weights, because they depend on the input and a few channels can be 10 to 100 times larger than the rest. In INT8 with one scale, a value of 100 gives a step of 0.79, and normal values near 1 keep one or two levels.
+
+      With dynamic scaling, you compute the scale per token at run time. To move the outlier into the weights instead, divide a channel of activations by $c$ and multiply the matching weights by $c$, which leaves the product unchanged. Or rotate activations with an orthogonal matrix, which spreads one spike over many channels, and put the inverse into the weights.
+
+      For 4-bit weights, calibration on real activations matters more than the rounding of each weight. Second-order methods quantize one column at a time and adjust the remaining weights to cancel the error in the output. Activation-aware methods protect the channels with large inputs. Use a few hundred samples from your own traffic, with the chat template and with long outputs. A calibration set of plain web text is a common reason for a drop in tool calls.
+
+      If this is not enough, train with the rounding in the loop. It costs GPU time and needs the training data. Labs that release 4-bit models often do it.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        def quantize(values, bits, limit):
+            top = 2 ** (bits - 1) - 1
+            step = limit / top
+            return [max(-top, min(top, round(v / step))) * step for v in values]
+
+        def rms(a, b):
+            return sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a))
+
+        big = [0.70, -0.31, 0.22, -0.47]
+        small = [0.070, -0.031, 0.022, -0.047]
+        shared = quantize(small, 4, 0.70)
+        own = quantize(small, 4, 0.070)
+        print([round(v, 3) for v in shared], round(rms(small, shared), 4))
+        print([round(v, 3) for v in own], round(rms(small, own), 4))
+      output: |
+        [0.1, 0.0, 0.0, 0.0] 0.0337
+        [0.07, -0.03, 0.02, -0.05] 0.0019
+  - title: Prove that quality holds
+    text: |
+      Perplexity moves by a fraction of a percent while a product breaks. Test in this order:
+
+      1. Compare distributions with the reference model on the same tokens: KL divergence per token, and how often the best token changes. This is cheap, sees small damage and finds bugs in one layer.
+      2. Run your task set with paired comparison. Each task runs on both models, and only the tasks where the result differs count. If the quantized model loses 40 and wins 22 of them, $z = (40 - 22)/\sqrt{62} = 2.3$, so the loss is probably real.
+      3. Test the tails: long reasoning, long contexts, rare languages, code, tool calls, refusals. An answer of 10,000 tokens has 10,000 chances to take a wrong turn.
+      4. Watch the length of outputs and the loop rate. A quantized reasoning model that needs 15 percent more tokens has lost most of its price advantage.
+
+      If 4-bit weights save 20 percent of the GPU hours and cost 1 point of task success, ask what a failed task costs. For an agent whose failures need a person, 1 point can cost more than all the GPUs. Include the cost of any fallback.
+
+      Evidence on general rules is mixed. FP8 weights and activations are close to neutral for most large models. At 4 bits results differ by model, method and task, so trust your own test and not a table from another model.
+worked:
+  problem: |
+    One channel holds the weights 0.42, -0.10, 0.05 and 1.40. Quantize to 4 bits, symmetric. Round ties to even. Compare a limit at the maximum with a limit at 0.70. Give the values, the mean square error and the choice.
+  steps:
+    - "Limit 1.40: the step is $1.40 / 7 = 0.2$. The integers are round(2.1) = 2, round(-0.5), round(0.25) = 0 and 7. Take -0.5 to 0, as round-half-to-even does."
+    - "The stored values are 0.4, 0, 0 and 1.4. The errors are 0.02, 0.10, 0.05 and 0."
+    - "Mean square error: $(0.0004 + 0.01 + 0.0025 + 0) / 4 = 0.0032$."
+    - "Limit 0.70: the step is 0.1. The integers are 4, -1, round(0.5) = 0 and 7 after the clip."
+    - "The stored values are 0.4, -0.1, 0 and 0.7. The errors are 0.02, 0, 0.05 and 0.70."
+    - "Mean square error: $(0.0004 + 0 + 0.0025 + 0.49) / 4 = 0.123$."
+  answer: Keep the maximum here. With only 4 weights the clipped value carries almost all of the error. In a channel of 4,096 weights with one such outlier, its error is divided by 4,096 and clipping wins only if it saves more squared error on the other weights. A smaller group for the outlier avoids the choice.
+exercise:
+  prompt: |
+    A 30B model runs on one 80 GB GPU in bf16 (60 GB). The cache holds 200 KB per token at 16 bits. Traffic: 8 sequences with 6,000 tokens each, and a mean TTFT target that is met. The team wants room for 24 sequences and a lower TPOT. Usable memory is 74 GB. Compare 8-bit weights, 4.5-bit weights and an 8-bit cache, alone and together. Which plan do you test first?
+  hint: Compute the memory for 24 sequences, then the bytes per step.
+  solution: |
+    One sequence needs $6{,}000 \times 200$ KB = 1.2 GB. 24 sequences need 28.8 GB, or 14.4 GB with an 8-bit cache.
+
+    Today: 60 + 9.6 = 69.6 GB for 8 sequences. 24 sequences need 88.8 GB, which does not fit.
+
+    - 8-bit weights: 30 + 28.8 = 58.8 GB. Fits.
+    - 4.5-bit weights: 16.9 + 28.8 = 45.7 GB. Fits.
+    - 8-bit cache alone: 60 + 14.4 = 74.4 GB. Does not fit.
+    - 8-bit weights and cache: 44.4 GB. Fits.
+
+    With 4.5-bit weights and 8-bit KV the total is 31.3 GB. These byte counts predict TPOT only at fixed bandwidth with negligible conversion cost and spare compute.
+
+    On supported hardware, test FP8 weights with FP8 activations first. This gives the room, cuts bytes by 16 percent at 3 times the batch and can speed up prefill on supported hardware. Then add the 8-bit cache, which needs about the same bytes as 4.5-bit weights. Take 4-bit weights only if this is still not enough, and with a paired test on your own tasks.
+questions:
+  - id: grid-step
+    kind: number
+    prompt: A channel has a largest absolute weight of 0.84. You use symmetric 4-bit integers from -7 to 7 with no clipping. What is the step size?
+    answer: 0.12
+    tolerance: 0.01
+    check: 0.84 / 7
+    difficulty: 1
+    why: The scale maps the largest value to 7, so $0.84 / 7 = 0.12$. Division by 16 levels ignores the sign and gives 0.0525.
+  - id: group-overhead
+    kind: number
+    prompt: A 100B model stores weights in 4 bits with one 16-bit scale per group of 64 weights. How large are the weights?
+    answer: 53.1
+    unit: GB
+    tolerance: 0.01
+    check: 100e9 * (4 + 16 / 64) / 8 / 1e9
+    difficulty: 2
+    why: Each weight costs $4 + 0.25 = 4.25$ bits, so 53.1 GB. Without the scales you get 50 GB.
+  - id: step-saving
+    kind: number
+    prompt: A decode step reads 60 GB of 8-bit weights and 90 GB of 16-bit KV cache. You store the cache in 8 bits. Assume fixed bandwidth and no extra work. By how many percent does a memory-bound step get shorter?
+    answer: 30
+    unit: percent
+    tolerance: 0.02
+    check: (1 - (60 + 45) / (60 + 90)) * 100
+    difficulty: 2
+    why: The step reads 105 GB in place of 150. Cutting the weights to 4 bits would save only 30 GB, or 20 percent.
+  - id: no-prefill-gain
+    kind: choice
+    prompt: A team ships 4-bit weights that are expanded to bf16 before each multiply. Decode is faster. TTFT on long prompts is a little worse. Why?
+    choices:
+      - The KV cache of the prompt is also in 4 bits and must be expanded
+      - Prefill still uses bf16 and now pays to expand weights
+      - Calibration used short prompts, so long prompts need more steps
+      - The scales per group fill the cache of the GPU during prefill
+    answer: 1
+    difficulty: 2
+    why: Prefill shares one weight read over thousands of tokens, so fewer weight bytes save little. The multiplies are unchanged. To gain there, activations must be quantized and the multiply must run in 8 or 4 bits.
+  - id: outlier-remedy
+    kind: choice
+    prompt: "One activation channel is 50 times larger than the others. You use INT8 with one scale per token. Which change keeps the product exact before rounding and removes the problem?"
+    choices:
+      - Clip the channel at the 99th percentile of all activations
+      - Give each output channel of the weights its own scale
+      - Use a larger calibration set, so that the outlier becomes rare in the statistics
+      - Divide the channel by a constant and multiply its weights by it
+    answer: 3
+    difficulty: 2
+    why: $(x/c)(cw) = xw$, so the product does not change and the activation range shrinks. A scale per output channel of the weights does not touch the input channel with the spike. Clipping changes the product.
+  - id: paired-result
+    kind: number
+    prompt: On a paired test the quantized model fails 50 tasks that the reference solves, and solves 30 that the reference fails. All other tasks agree. What is the absolute paired z statistic without continuity correction?
+    answer: 2.236
+    tolerance: 0.01
+    check: (50 - 30) / sqrt(50 + 30)
+    difficulty: 2
+    why: Only the 80 tasks that differ carry information. $20 / \sqrt{80} = 2.24$, so chance alone is an unlikely reason.
+  - id: reasoning-regression
+    kind: choice
+    prompt: A 4-bit reasoning model has the same accuracy as the reference on short questions and saves 22 percent of the cost per token. On real traffic, answers are 25 percent longer and success is unchanged. TPOT stays fixed. Release requires at least 10 percent less cost per solved task. What do you conclude?
+    choices:
+      - Ship it, because the cost per token fell and the success rate is equal
+      - Ship it, and cut the token limit by 25 percent to get the length back
+      - Hold the release. The saving per solved task is too small
+      - Do not ship it, because longer answers prove that the calibration set was too small
+    answer: 2
+    difficulty: 3
+    why: "The cost per task is $0.78 \\times 1.25 = 0.975$ of the old one. A gain of 2.5 percent does not pay for longer waits and new risk. A lower limit cuts answers off. The length alone does not tell you the cause."
+  - id: first-format
+    kind: choice
+    prompt: A dense 120B model in bf16 serves short prompts and long outputs at a small batch on 4 GPUs. Weight reads take 90 percent of TPOT. Fast FP8 kernels are available. Quality rules are strict. What do you try first?
+    choices:
+      - FP8 weights and activations, then measure before any 4-bit format
+      - A 4-bit cache, because it changes no weights
+      - 2-bit weights with groups of 32, because decode is memory bound
+      - INT8 with one scale per tensor, because it is the simplest format to run
+    answer: 0
+    difficulty: 3
+    why: At a small batch with short contexts, weights dominate the read, and FP8 halves them with low risk. The cache is small here, so 4 bits there save little. One scale per tensor often fails on outliers.
+cards:
+  - id: grid-error
+    kind: cloze
+    front: "With uniform rounding error and no clipping, a grid with step $s$ has a maximum error of {{$s/2$}} and a root mean square error of {{$s$ / 3.46}}, because 3.46 is the square root of 12."
+  - id: per-channel
+    kind: basic
+    front: "Why use a scale per channel?"
+    back: "Channels differ in size by 10 times or more. One shared scale rounds the small channels to nearly nothing."
+  - id: effective-bits
+    kind: cloze
+    front: "4-bit weights with a 16-bit scale per 32 weights cost {{4.5}} bits each."
+  - id: weight-only
+    kind: cloze
+    front: "Weight-only quantization can speed up memory-bound {{decode}} but often gives little gain in compute-bound {{prefill}}."
+  - id: keep-high
+    kind: basic
+    front: "Which parts usually stay in higher precision?"
+    back: "Embeddings, the output layer, norms and the router of a mixture model."
+  - id: calibration-data
+    kind: basic
+    front: "Which data do you calibrate on?"
+    back: "A few hundred samples of your own traffic, with the chat template, tool calls and long outputs."
+  - id: quality-order
+    kind: basic
+    front: "In what order do you test a quantized model?"
+    back: "KL and changed best tokens against the reference, a paired task set, the tails, then output length and loops."
+  - id: cost-per-task
+    kind: basic
+    front: "Which cost decides whether to ship a quantized model?"
+    back: "Cost per solved task: cost per token × tokens per task / success rate."
+interview:
+  - id: four-bit-launch
+    level: staff
+    prompt: Finance wants the flagship model in 4 bits by next month. How do you decide, and what would make you refuse?
+    strong:
+      - Splits the step into weights, cache and compute, and shows what 4-bit weights can save at most for this traffic.
+      - Offers cheaper steps first, such as FP8, an 8-bit cache or a higher prefix hit ratio.
+      - Plans a paired test on real tasks with a stated loss that is acceptable.
+      - Tests long outputs, tools, rare languages and safety behavior.
+      - Compares cost per solved task and plans a canary with a way back.
+    weak:
+      - Quotes perplexity as proof.
+      - Assumes that half the bits give half the cost.
+    followUps:
+      - The test shows a loss of 0.8 points with an interval of ±0.9. What do you do?
+      - The draft model for speculation was trained on the full-precision model. What do you check?

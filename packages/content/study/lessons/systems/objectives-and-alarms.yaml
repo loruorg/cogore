@@ -1,0 +1,223 @@
+id: objectives-and-alarms
+track: systems
+title: Set an objective and decide when to page
+minutes: 20
+depth: advanced
+summary: Measure whether passengers get a route on time, calculate the error budget and use traces to decide when an operator must act.
+requires: [overload-and-failure]
+outcomes:
+  - Define a good request from the passenger's point of view.
+  - Convert a failure rate into budget use at steady load and during a rush.
+  - Use a trace to isolate the delay that changes the end time.
+sections:
+  - title: Start the clock before admission
+    text: |
+      A transit app gives passengers a route to the next train. In this example the service level objective (SLO) is 99.9 percent good searches over 30 days. A good search shows a usable route or a correct no-route result within 800 ms of submission. Arrival predictions must be at most 60 s old when shown. A fast blank map fails.
+
+      The service level indicator (SLI) is the number of good searches divided by eligible searches. Assign an ID at submission. Count each supported search once. If the first attempt fails but a retry shows a valid route at 750 ms, count one success. A final refusal or timeout counts as one failure. Exclude malformed input under a fixed validation rule. A retry keeps the ID and the original start time. Log elapsed time on one client clock. Use a schedule check to detect a wrong no-route answer.
+
+      Suppose clients submit 10,000 searches. The gateway refuses 120, the route engine times out on 20 more and 10 other passengers see old predictions. The engine reports 9,860 timely responses out of 9,880, about 99.80 percent. Passengers get 9,850 good results out of 10,000, or 98.5 percent.
+
+      Buffer submission and display events on the device. Match them after a reporting delay. Count a known start with no timely result as bad. Compare start counts with independent gateway records by search ID. A client that drops off the network before either event arrives is invisible to both. Use scheduled test searches to detect that gap. Mark intervals with incomplete coverage as uncertain.
+  - title: A fast p99 during a station outage
+    text: |
+      At 08:00 a release sends one station to a slow route shard. At 08:01 its queue reaches 2 s. At 08:02 clients stop waiting after 1 s. At 08:03 the dashboard removes incomplete calls from its latency graph. The station's slow calls vanish from the graph. Passengers there still see no route.
+
+      Even a graph that keeps those calls can hide the loss. Use nearest rank for the next citywide sample. Sort the durations and select position $\lceil 0.99 n \rceil$ counting from 1. Suppose 9,920 searches take 200 ms and 80 end in timeout at 1,000 ms. Position 9,900 is still 200 ms even if all timeouts stay in the data. The failure share is 0.8 percent, eight times the allowed share.
+
+      If all 80 timeouts belong to the same station and it had only 80 searches, its own p99 is 1,000 ms. Averaging the two groups' p99 values gives 600 ms. That is neither the fleet percentile nor the delay at the failed station. Sum compatible histogram counts before estimating a fleet percentile. Keep a bucket edge at 800 ms and a separate counter for the full success rule. A time bucket cannot test freshness.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        def p99(times):
+            return sorted(times)[ceil(0.99 * len(times)) - 1]
+
+        fast = [200] * 9920
+        slow = [1000] * 80
+        print(p99(fast + slow), (p99(fast) + p99(slow)) / 2)
+        print(sum(t > 800 for t in fast + slow))
+      output: |
+        200 600.0
+        80
+  - title: Price a minute of failure in searches
+    text: |
+      At a mean of 100 searches/s, 30 days contain 259.2 million searches. A target of 99.9 percent permits 0.001 times that count, or 259,200 bad searches. This is the error budget. The exact budget uses the actual eligible count for the period. At constant traffic it equals 2,592 s of complete failure, or 43.2 minutes.
+
+      The morning rush brings 600 searches/s. A 3-minute outage loses 108,000 searches. Against the forecast budget that costs 41.67 percent. At night with 10 searches/s the same outage costs 1,800 searches, about 0.69 percent. A fixed allowance in minutes would price those outages equally.
+
+      The burn rate divides the observed bad fraction by the allowed fraction. At 1.2 percent bad, burn is 12. At the mean traffic rate, a full budget lasts 30 / 12 = 2.5 days at that rate. At 600/s the service loses 7.2 searches/s. A full forecast budget then lasts 36,000 s, or 10 hours, if the reference count stays fixed. For a rolling window, also check which past errors and requests leave it during the forecast.
+  - title: Page for a fault that still needs action
+    text: |
+      Choose how much loss deserves an interruption. Suppose the team will page if one hour consumes at least 2 percent of the forecast budget and the problem continues. That is 5,184 bad searches. At 100/s one hour contains 360,000 searches. The threshold is 1.44 percent bad or 14.4 times normal budget use.
+
+      Check a second window over the last 5 minutes. At 100 searches/s a burn of 14.4 there means 432 misses. Require both thresholds to page for a sustained fault. After a fix the short window clears first. During the rush use the actual count of 5,184 for the long window and check for an ongoing high loss rate, such as 432 misses in 5 minutes. At 600/s those same counts correspond to 0.24 percent bad, or a burn rate of 2.4. A fixed 1.44 percent trigger could miss this loss. Use the actual volume to report burn rate separately from the count that triggers a page.
+
+      A total outage at a small station may never reach that count. Run test searches from each district. For example, page the routing team if two independent probes both fail three consecutive 30 s checks in a district and a route switch is available. Open a daytime ticket for slow budget loss with no urgent action. Include the affected group, loss count, release ID and first safe action in the page. Group the downstream alarms under it.
+  - title: Find the delay worth removing
+    text: |
+      One trace shows 100 ms before routing, then two calls in parallel. Timetable lookup takes 180 ms. Live predictions take 670 ms, including 480 ms in a queue. Rendering adds 90 ms after both calls. The client sees 100 + 670 + 90 = 860 ms. Cutting timetable time in half saves zero on this trace. Removing 100 ms of prediction wait would bring it to 760 ms.
+
+      Pass a trace ID across calls and give each operation a span with a parent and elapsed time. Link retries to the same search. Check queue entry and service start separately. Compare slow traces with good ones from the same station and release. Record route class and version. Keep IDs out of metric labels. At 100 new search IDs/s, a label per ID would add 8.64 million series a day for one counter. Keep passenger details and raw journeys out of traces.
+
+      Suppose one trace takes 12 kB. At 100/s, full collection produces 103.68 GB/day. At USD 0.40 per GB stored that costs USD 41.47/day. Storing a 2 percent random sample costs about USD 0.83/day. It can miss a rare failure. Keep full counters, a small random sample and selected failures within a separate byte limit. Selecting after completion needs a buffer. For 10 s of traces at the 600/s peak, reserve at least 72 MB before overhead. I would pay for it first on stations with repeat incidents. I would spend the same money on independent probes if entire districts disappear from telemetry.
+worked:
+  problem: |
+    A 30-day period has 80 million eligible searches and a 99.95 percent target. Before a release 27,200 are bad. In the next 10 minutes 400 searches/s arrive and 2 percent fail. These searches are part of the 80 million. Find the budget left and the time to exhaust it if the same loss rate continues.
+  steps:
+    - Allowed loss is 0.0005 times 80 million = 40,000 searches.
+    - The release interval has 400 times 600 = 240,000 searches. It adds 4,800 failures.
+    - Total loss reaches 32,000. The remaining budget is 8,000, or 20 percent.
+    - Loss is 8/s. With the stated fixed total the remaining budget lasts 8,000 / 8 = 1,000 s.
+  answer: The team has 16 minutes 40 seconds at this loss rate. A rollback that leaves the rate unchanged for 20 minutes would finish too late. Stop the rollout and divert traffic if that takes effect sooner.
+exercise:
+  prompt: |
+    A page requires 5,184 misses in an hour and 432 in the last 5 minutes. At 09:00 the counts are 7,000 and 30. At 09:10 they are 7,600 and 500. Decide when to page. A new release began at 09:07. Name a check before rollback.
+  hint: Test both windows at each instant. Compare like requests across releases.
+  solution: |
+    At 09:00 the short window is below threshold. Record the loss and check for recovery. At 09:10 both counts exceed their limits. Page now. The earlier 7,000 losses predate the new release. Compare the bad fraction by release in the same districts and inspect queue spans. If both versions wait for the same stalled feed, changing versions may do nothing. Switch to a working feed if available.
+questions:
+  - id: peak-loss
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "The error budget is 0.1% of 150 million searches. All 500 searches/s fail for 90 s. What percent of the budget does that use?"
+    answer: 30
+    unit: percent
+    tolerance: 0.001
+    check: 90 * 500 / (150e6 * 0.001) * 100
+    difficulty: 2
+    why: The loss is 45,000 out of 150,000 allowed failures. The share of calendar time ignores rush traffic.
+  - id: burn
+    kind: number
+    prompt: An objective is 99.95 percent good. A window has 600 bad out of 80,000 eligible searches. What is the burn rate as a multiple of the allowed bad fraction?
+    answer: 15
+    unit: times
+    tolerance: 0.001
+    check: (600 / 80000) / 0.0005
+    difficulty: 2
+    why: The bad share is 0.75 percent. Divide by 0.05 percent. Dividing by the good share gives no budget rate.
+  - id: cut-path
+    kind: number
+    figure:
+      kind: blocks
+      max: 420
+      step: 5
+    prompt: "A client spends 80 ms before two parallel calls and 100 ms after both. The calls take 300 and 420 ms. If the second drops to 200 ms, how many ms does the client save?"
+    answer: 120
+    unit: ms
+    tolerance: 0
+    check: max(300,420) - max(300,200)
+    difficulty: 2
+    why: The 300 ms call becomes the longer branch. The original 220 ms reduction saves only 120 ms at the client.
+  - id: p99-limit
+    kind: choice
+    prompt: Of 20,000 searches, 19,820 succeed in 100 ms and 180 time out at 2 s. The SLO permits 0.1 percent failures. Which statement fits nearest-rank p99?
+    choices:
+      - The p99 is 2 s because every timeout counts as a failure
+      - The p99 is 100 ms and the error budget burns at 9 times its allowance
+      - The p99 is 100 ms so the objective passes if the latency limit is 800 ms
+      - The p99 depends on whether the 180 timeouts came from one station or many
+    answer: 1
+    difficulty: 2
+    why: Rank 19,800 is fast. The 180 failures are 0.9 percent. Counting all timeouts still leaves p99 below the limit.
+  - id: page-now
+    kind: choice
+    prompt: A page needs at least 3,000 bad searches in one hour and at least 250 in the last 5 minutes. Counts are 6,200 and 14. Probes pass. What does this rule require?
+    choices:
+      - Record the loss and check again at the next interval
+      - Page until the hourly count drops below 3,000
+      - Remove the old failures from the monthly budget
+      - Page because the hourly count exceeded twice its limit
+    answer: 0
+    difficulty: 3
+    why: The short window prevents this page after apparent recovery. The loss still counts. A high past count alone does not meet both conditions.
+  - id: scope
+    kind: multi
+    prompt: The objective counts valid searches from submission through display. Which practices preserve the denominator and timing?
+    choices:
+      - Start the timer when the engine accepts the request
+      - Keep the original start time after a retry
+      - Count a final gateway refusal of a valid search as bad
+      - Drop all searches with no matching display event after the reporting deadline
+      - Count one eligible search even when it made three attempts
+    answers: [1, 2, 4]
+    difficulty: 3
+    why: Use one clock and one outcome per intent. Starting at the engine hides waits and refusals. Removing missing outcomes rewards a broken response path.
+  - id: fleet
+    kind: choice
+    prompt: Every server exports a p99 and cumulative latency buckets with the same edges. Which calculation estimates the fleet p99 over one interval?
+    choices:
+      - Average p99 values with request counts as weights
+      - Take the highest p99 among servers with more than 100 requests
+      - Combine bucket count increases and find the 99th percentile
+      - Find each server's slowest one percent and take the median of that set
+    answer: 2
+    difficulty: 3
+    why: Counts add across servers. Even a weighted mean of percentiles loses information about which requests occupy the fleet tail.
+  - id: trace-order
+    kind: order
+    prompt: Order the analysis of a search with two parallel child spans. You need to predict the saving from a change to the slower child.
+    items:
+      - Join the spans for one search by trace ID and parent
+      - Identify the slower branch at the join in that trace
+      - Substitute its proposed duration and recompute the join time
+      - Subtract the new end time from the original end time
+    difficulty: 2
+    why: The other branch can set the new end time. Subtracting the whole reduction before recomputing the join overstates the saving.
+  - id: rush-hour
+    kind: choice
+    prompt: Page when an hour costs at least 2 percent of a 250,000-search budget and the last 5 minutes cost at least 400 searches. During a rush 2 million searches in an hour include 6,000 failures. The last 5 minutes include 480 of them. The SLO is 99.9 percent. What should the operator do?
+    choices:
+      - Wait for the hourly burn rate to reach 14.4
+      - Wait for the short window to lose 5,000 searches
+      - Count 480 more failures against the hourly budget
+      - Page now at an hourly burn rate of 3
+    answer: 3
+    difficulty: 3
+    why: The hour cost 2.4 percent of the budget. The short window also crossed its limit. Failures were 0.3 percent of requests. A fixed burn threshold of 14.4 would miss the surge in volume.
+cards:
+  - id: sli
+    kind: basic
+    front: What is a request-based service level indicator?
+    back: Good eligible requests divided by all eligible requests.
+  - id: allowance
+    kind: basic
+    front: What is the error budget for a 99.9 percent request objective?
+    back: One bad request per 1,000 eligible requests over the period.
+  - id: rate
+    kind: basic
+    front: How do you compute burn rate?
+    back: Observed bad fraction divided by allowed bad fraction.
+  - id: second-window
+    kind: basic
+    front: Why add a short window to a long-window page?
+    back: Check that the loss still needs action.
+  - id: histogram
+    kind: basic
+    front: What do you combine before estimating p99 across hosts?
+    back: Counts in compatible latency buckets for the same interval.
+  - id: trace-bias
+    kind: basic
+    front: Why keep full counters if you retain slow traces?
+    back: A sample selected by delay cannot give the population failure rate without correction.
+interview:
+  - id: district-outage
+    level: staff
+    prompt: A city averages 100 searches/s with a 99.9 percent objective over 30 days. A district with 0.03 percent of that traffic lost every route for two hours. The city met its objective. Would you add a page per district?
+    strong:
+      - Estimates 216 missed searches. That costs about 0.083 percent of the city's 259,200-search monthly budget at the stated rate.
+      - Checks traffic volume and routing alternatives before setting district thresholds.
+      - Uses independent probes for quiet periods and groups pages for a shared failure.
+      - Gives an operator a specific action and measures time to recovery.
+    weak:
+      - Averages district p99 values to give each district equal weight.
+      - Pages for each isolated failure at a quiet station.
+    followUps:
+      - How do you tell a closed station from a failed route engine?
+      - Would you keep all failure traces during a citywide outage?
+related:
+  levels: [guard-17, watch-01, watch-04, watch-05, watch-06]
+  code: [logging-service]

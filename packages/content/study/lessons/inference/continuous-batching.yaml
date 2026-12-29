@@ -1,0 +1,232 @@
+id: continuous-batching
+track: inference
+title: Continuous batching
+minutes: 18
+depth: core
+summary: Schedule work at each step, admit requests against memory and latency, and stop one request from blocking the others.
+requires: [kv-cache-memory]
+outcomes:
+  - Compute the waste of static batching for given output lengths.
+  - Predict the running batch from the arrival rate and the step time.
+  - Choose an admission and fairness policy and name its failure mode.
+sections:
+  - title: Static batches waste slots
+    text: |
+      A static batch starts together and ends together. The batch must run until its longest answer is done, and finished sequences keep their slots.
+
+      Count only decode steps after the first token. Four requests need 20, 50, 100 and 400 more tokens. The batch runs 400 steps with 4 slots, so it holds 1,600 slot-steps. Only 570 make a useful token: 36 percent. The short request also waits for the long one if the server returns the batch as a unit, and new arrivals wait for the full batch to end.
+
+      Output lengths in real traffic have a long tail. For independent exponential lengths, the expected maximum of 32 is about 4 times the mean ($1 + 1/2 + \dots + 1/32 \approx 4.06$), so a static batch of 32 uses about 25 percent of its slots. Sorting requests by expected length helps offline jobs. Online, nobody knows the length in advance.
+  - title: Schedule every step
+    text: |
+      Continuous batching makes the decision again at each model step. After a step the scheduler removes sequences that ended, gives their memory back, admits waiting requests and builds the next batch. A request leaves when it is done and never waits for a neighbor.
+
+      This works because sequences in a step do not depend on each other. Attention reads a separate cache for each one. The feed-forward layers see a flat list of tokens, and it does not matter which request a token belongs to. One step can hold 40 sequences that decode one token and 600 tokens of a new prompt.
+
+      The scheduler has three limits per step: the number of sequences, the number of tokens (it bounds the step time) and the free cache blocks. The first one that runs out decides. A good dashboard shows which limit applied at each step. Without it, teams raise the sequence limit when memory is the real wall.
+
+      The scheduler itself costs time. If the host needs 3 ms to pick, build and launch a step of 6 ms, the GPU is idle for a third of the time. Engines now prepare step $n+1$ while step $n$ runs, and fix the plan when a sequence turns out to have ended.
+    lab: batch-scheduler
+  - title: The batch size is a result
+    text: |
+      In an online service, traffic determines the batch size. Say requests arrive at rate $\lambda$ and need $N$ decode steps each. Assume a steady batch and ignore prefill. The step time is $a + bB$, where $a$ covers the weights and $b$ the KV read of one sequence. The number of running sequences is rate times duration:
+
+      $$B = \lambda N (a + bB) \quad\Rightarrow\quad B = \frac{\lambda N a}{1 - \lambda N b}$$
+
+      For example, for a 70B model on eight H100 SXM GPUs with contexts of 4,000 tokens, $a = 3.7$ ms and $b = 0.07$ ms. With $N = 400$:
+
+      | Requests/s | Output tokens/s | Batch | TPOT |
+      |---|---|---|---|
+      | 5 | 2,000 | 8.6 | 4.3 ms |
+      | 20 | 8,000 | 67.3 | 8.4 ms |
+      | 30 | 12,000 | 277.5 | 23.1 ms |
+      | 35 | 14,000 | 2,590 | 185 ms |
+
+      The rate has a wall at $1/b = 14{,}300$ tokens/s. Near it the batch grows without limit, and in practice memory ends first: 506 GB holds 386 sequences of 1.31 GB. The table leaves out the time for prefill, so the real wall is lower. The lesson of the curve: a rise from 80 to 96 percent of the limit multiplies step time by 5 in this model.
+    code:
+      lang: python
+      text: |
+        a, b = 3.7e-3, 0.07e-3   # seconds per step, seconds per sequence
+        tokens = 400
+
+        def steady(rate):
+            load = rate * tokens
+            batch = load * a / (1 - load * b)
+            return batch, a + b * batch
+
+        for rate in (5, 20, 30, 35):
+            batch, step = steady(rate)
+            print(rate, round(batch, 1), round(step * 1e3, 1))
+      output: |
+        5 8.6 4.3
+        20 67.3 8.4
+        30 277.5 23.1
+        35 2590.0 185.0
+  - title: Admission is a promise
+    text: |
+      When the server admits a request, it promises memory that it does not have yet, because the output length is unknown. Three policies exist.
+
+      - Reserve the maximum. It never preempts. With a limit of 8,000 output tokens and a real mean of 400, most of the memory stays empty.
+      - Admit on the prompt alone. The batch is full, and preemption starts when the outputs grow together.
+      - Admit on the prompt plus a reserve, for example 5 percent of the pool or the expected growth of the running set. This is the usual compromise.
+
+      Predicted output lengths can improve the third policy. Use a prediction only as a hint and keep preemption as the safety net, because a prediction is wrong exactly for the long tail.
+
+      Set a target for TPOT and refuse to admit when the next sequence would break it. A request that waits 300 ms in the queue is better than 100 streams that slow down for a minute.
+  - title: Fairness and head-of-line blocking
+    text: |
+      A first come, first served queue has two failure modes.
+
+      A request with 100,000 prompt tokens stands at the head of the queue and does not fit in the free blocks. Everything behind it waits, even requests of 200 tokens. If you let small requests pass, the large one can starve. The fix is a rule with a limit: small requests may pass for, say, 2 s, then the head gets the next free blocks.
+
+      A single customer sends 500 requests at once. In arrival order, the next customer waits for all of them. Count the tokens served to each customer, weight output tokens by their real cost, and admit next from the customer with the least service. Give a customer who returns after a pause the current minimum, not zero, or the pause becomes a credit.
+
+      With known lengths and all jobs ready on one server, shortest job first minimizes mean wait, and it hurts exactly the long, expensive requests. If you use classes, add aging: priority rises with the wait, to reduce starvation. A hard wait limit also needs a bound on load and job size. The choice is a product decision. Write down who waits during overload before the overload comes.
+worked:
+  problem: |
+    A server has a step time of $2 + 0.05B$ ms. Each answer needs 600 decode steps. Ignore prefill. Memory holds at most 200 sequences. The TPOT target is 8 ms. Which request rate can it accept, and which limit decides?
+  steps:
+    - "TPOT target: $2 + 0.05B = 8$ gives $B = 120$ sequences."
+    - "Memory allows 200, so the latency target decides."
+    - "At $B = 120$ each sequence makes $1 / 0.008 = 125$ tokens/s. The server makes $120 \\times 125 = 15{,}000$ tokens/s."
+    - "Divide by 600 decode tokens per answer: 25 requests per second."
+    - "Check with the formula: $\\lambda N = 15{,}000$ per second, so $B = 15{,}000 \\times 0.002 / (1 - 15{,}000 \\times 0.00005) = 30 / 0.25 = 120$."
+    - "The wall is 1,000 ms/s divided by 0.05 ms/token = 20,000 tokens/s, or 33 requests per second. The target uses 75 percent of it."
+  answer: 25 requests per second, with 120 running sequences. The TPOT target is the limit. At 33 requests per second the batch would grow until memory ends.
+exercise:
+  prompt: |
+    Two customers share a server. Customer A sends 300 requests at 09:00:00. Customer B sends 1 request at 09:00:01. The server runs 60 sequences and each takes 10 s. When does B start with first come, first served? Design a rule that starts B sooner and say what it costs A.
+  hint: How many groups of 60 stand in front of B?
+  solution: |
+    A fills 5 groups of 60. Group 1 starts at 0 s and group 5 at 40 s. B is number 301, so it starts when group 5 ends, at 50 s.
+
+    With a fair rule, the server tracks the tokens served to each customer and admits next from the one with the least. Give B the active minimum and break ties in favor of a customer with no active requests. B gets the first slot that opens. All 60 sequences of group 1 started together, so this is at 10 s. If outputs differ in length, slots open earlier.
+
+    A pays one slot for 10 s: one request in each of groups 2 to 5 moves to the next group. Mean wait rises by 40 / 300 = 0.13 s, or 0.67 percent.
+
+    To start B at once, keep a few slots free for customers with no running request, for example 3 of 60. This costs 5 percent of the capacity when no such customer comes. Preemption of an A request is the other way, and it costs the recompute.
+questions:
+  - id: static-use
+    kind: number
+    prompt: A static batch has 4 requests with 30, 60, 120 and 300 decode steps after prefill. What percent of the slot-steps make a useful token?
+    answer: 42.5
+    unit: percent
+    tolerance: 0.01
+    check: (30 + 60 + 120 + 300) / (4 * 300) * 100
+    difficulty: 1
+    why: The batch runs 300 steps with 4 slots, so 1,200 slot-steps for 510 useful tokens. The longest answer sets the length for all.
+  - id: running-batch
+    kind: number
+    prompt: The step time is 4 ms + 0.1 ms per running sequence. Requests arrive at 10 per second and need 500 decode steps each. Ignore prefill. How many sequences run on average in the steady state?
+    answer: 40
+    unit: sequences
+    tolerance: 0.02
+    check: 10 * 500 * 0.004 / (1 - 10 * 500 * 0.0001)
+    difficulty: 2
+    why: "$B = 5{,}000 \\times (0.004 + 0.0001 B)$ gives $0.5B = 20$, so 40. With the empty step time of 4 ms alone you get 20, because you miss that a larger batch slows each request."
+  - id: throughput-wall
+    kind: number
+    prompt: The step time is 5 ms + 0.08 ms per sequence. Ignore memory size and prefill. What is the highest output rate this server can approach?
+    answer: 12500
+    unit: tokens/s
+    tolerance: 0.01
+    check: 1 / 0.00008
+    difficulty: 2
+    why: The rate is $B / (a + bB)$, which goes to $1/b$ for a large batch. The fixed 5 ms only decides how fast you approach the limit.
+  - id: which-limit
+    kind: choice
+    prompt: The scheduler log shows that each step has 38 of 256 allowed sequences, 700 of 8,192 allowed tokens and 0 free cache blocks. The queue grows. Which change helps?
+    choices:
+      - Raise the limit of 256 sequences
+      - Raise the limit of 8,192 tokens per step, so that prefill can run sooner
+      - Give the cache more room, with fewer bits or more memory
+      - Move tokenization to a faster host
+    answer: 2
+    difficulty: 2
+    why: Only the block limit is reached. The sequence and token limits have a lot of room, so raising them changes nothing.
+  - id: overload-choice
+    kind: choice
+    prompt: A chat service runs at 78 percent of its throughput wall with TPOT at 11 ms and a target of 15 ms. Marketing expects 20 percent more traffic tomorrow. No new GPUs are available. What is the best plan?
+    choices:
+      - Do nothing, because 94 percent of the wall is below 100 percent and the batch adapts itself
+      - Set an admission limit at the batch where TPOT is 15 ms, and queue or refuse the rest
+      - Reserve the maximum output length for each request, so that nothing is preempted
+      - Remove the sequence limit, so that no request waits in the queue
+    answer: 1
+    difficulty: 3
+    why: "In the steady batch model, step time scales as $a / (1 - \\text{load})$. From 0.78 to 0.936 it grows $0.22 / 0.064 = 3.4$ times, to about 38 ms. All users would miss the target. A limit keeps the promise for most and makes the wait visible for the rest."
+  - id: head-of-line
+    kind: choice
+    prompt: The pool holds 120,000 tokens. Free blocks can hold 30,000 tokens. The head of the queue needs 90,000. Behind it stand 200 requests of 500 tokens. All running requests finish in 2 s. How do you reduce idle space without preemption or starvation?
+    choices:
+      - Let small requests pass the head for a bounded time, then hold blocks for the head
+      - Always admit the smallest request first
+      - Refuse requests above 30,000 tokens for ever
+      - Preempt running requests until 90,000 tokens are free, then admit the head at once
+    answer: 0
+    difficulty: 3
+    why: Bounded passing uses free blocks and reserves room for the large request after the time limit. Smallest first starves it when small requests never stop. Preemption throws away finished work of many requests for one.
+  - id: pause-credit
+    kind: choice
+    prompt: A fair scheduler admits from the customer with the fewest tokens served so far. Customer Z was idle for 6 hours and now sends 2,000 requests. The other customers stall. What is the bug?
+    choices:
+      - The scheduler counts output tokens and prompt tokens with one common weight
+      - The scheduler should count requests and not tokens
+      - The scheduler needs a higher limit of sequences for customer Z
+      - The counter of Z did not move up to the active minimum when Z came back
+    answer: 3
+    difficulty: 2
+    why: Six idle hours became a credit, so Z wins each decision until its counter catches up. Lift the counter of a returning customer to the minimum of the active ones. The token weights affect the price, but they do not cause a long stall of all others.
+  - id: step-order
+    kind: order
+    prompt: The previous model step just ended. Put the work of a decode-first scheduler in order. Recover free blocks before allocation.
+    items:
+      - Append the sampled tokens and check the stop conditions
+      - Release the slots and blocks of finished sequences
+      - Give a block to each running sequence that needs one
+      - Admit waiting requests while tokens and blocks remain
+      - Launch the model step
+    difficulty: 2
+    why: Finished sequences must return their blocks before anybody asks for them. Running sequences come before new ones, or admission causes a preemption at once.
+cards:
+  - id: what-is-continuous
+    kind: basic
+    front: "What does continuous batching change against static batching?"
+    back: "The batch is rebuilt at each model step. Finished sequences leave at once and new ones join."
+  - id: steady-batch
+    kind: cloze
+    front: "With step time $a + bB$ and load $\\lambda N$, the running batch is {{$\\lambda N a / (1 - \\lambda N b)$}}."
+  - id: rate-wall
+    kind: cloze
+    front: "The decode rate of a server with step time $a + bB$ can never pass {{$1/b$}}."
+  - id: three-limits
+    kind: basic
+    front: "Which three limits can end the admission for a step?"
+    back: "The number of sequences, the number of tokens in the step, and the free cache blocks."
+  - id: admission-policies
+    kind: basic
+    front: "What is wrong with reserving the maximum output length at admission?"
+    back: "Most answers are much shorter, so most of the reserved cache stays empty and the batch is small."
+  - id: head-blocking
+    kind: basic
+    front: "How do you stop a large request from blocking the queue without starving it?"
+    back: "Let small requests pass for a bounded time, then hold free blocks for the large one."
+  - id: host-overhead
+    kind: cloze
+    front: "If the host needs 3 ms between steps of 6 ms, the GPU is idle for {{a third}} of the time. The fix is {{to prepare the next step while the current one runs}}."
+interview:
+  - id: design-scheduler
+    level: staff
+    prompt: Design the scheduler of an inference server that chat users and batch jobs share.
+    strong:
+      - States the targets first, for example TTFT and TPOT for chat and a deadline for batch jobs.
+      - Lists the step limits (sequences, tokens, blocks) and says which one the workload will hit.
+      - Uses batch work as filler that chat can preempt, and prices the recompute.
+      - Has a rule against starvation and a counter of service per customer.
+      - Describes behavior in overload, with refusal at admission and a visible queue time.
+    weak:
+      - Picks first come, first served and adds more replicas for every problem.
+      - Has no answer for unknown output lengths.
+    followUps:
+      - Batch jobs never finish during the day. What do you change?
+      - How do you test the scheduler without GPUs?

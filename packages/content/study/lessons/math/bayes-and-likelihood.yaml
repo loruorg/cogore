@@ -1,0 +1,227 @@
+id: bayes-and-likelihood
+track: math
+title: Bayes and likelihood
+minutes: 17
+depth: foundation
+summary: Update a belief with evidence, see why training minimizes cross-entropy, and read a regularizer as a prior.
+requires: [probability-and-expectation, logs-and-exponents]
+outcomes:
+  - Compute the precision of a detector from its error rates and the base rate.
+  - Derive cross-entropy and squared error from maximum likelihood, and name the noise each one assumes.
+  - Convert a prior on the weights into an L2 penalty and say when it has less effect.
+sections:
+  - title: Evidence multiplies the odds
+    text: |
+      Bayes' rule turns the probability of the evidence given a cause into the probability of the cause given the evidence:
+
+      $$P(H \mid E) = \frac{P(E \mid H)\,P(H)}{P(E)}$$
+
+      The odds form is easier to use in your head. Odds are $P/(1-P)$. The new odds are the old odds times the likelihood ratio:
+
+      $$\frac{P(H \mid E)}{P(\bar H \mid E)} = \frac{P(E \mid H)}{P(E \mid \bar H)} \cdot \frac{P(H)}{P(\bar H)}$$
+
+      A ratio of 10 moves odds of 1 to 1 up to 10 to 1, or 91 percent. The same ratio moves odds of 1 to 1,000 only to 1 percent. The same evidence gives different results because the starting odds differ.
+
+      If the pieces of evidence are independent given each class, their log likelihood ratios add to the prior log odds. A logistic classifier also adds terms. Its intercept gives the log odds at zero features. Those can differ from the prior log odds.
+  - title: Rare events make weak alarms
+    text: |
+      A detector finds 95 percent of contaminated documents and flags 2 percent of clean ones. In the corpus 1 percent is contaminated. A flagged document is contaminated with probability
+
+      $$\frac{0.95 \cdot 0.01}{0.95 \cdot 0.01 + 0.02 \cdot 0.99} = \frac{0.0095}{0.0293} = 0.32$$
+
+      Two of three alarms are false, although the detector sounds excellent. In 1 billion documents it flags 29.3 million, of which 19.8 million are clean.
+
+      For rare events the false positive rate decides. Cutting it from 2 percent to 0.2 percent raises the precision to 83 percent. Raising the detection from 95 to 100 percent gives only 34 percent.
+
+      A second detector helps if its errors are independent of the first given each class. With a likelihood ratio of 20 it lifts the odds from 0.48 to 9.6, or 91 percent. If both detectors use the same n-gram match, they make the same mistakes, and the second one adds nothing. Measure the second detector on both the true and false positives of the first before you multiply.
+  - title: Maximum likelihood gives the usual losses
+    text: |
+      A model with parameters $\theta$ gives each observation a probability or density. The likelihood is the joint probability or density of all the data, read as a function of $\theta$. For independent examples it is a product, so take the log and change the sign:
+
+      $$-\ln \prod_i p_\theta(y_i \mid x_i) = -\sum_i \ln p_\theta(y_i \mid x_i)$$
+
+      Divide by the number of examples and this is the cross-entropy loss. If the model outputs a distribution over classes and you pick the parameters that make the data most probable, you minimize cross-entropy.
+
+      For a number $y$ with normal noise of fixed variance $\sigma^2$, the same step gives $(y - \hat y)^2 / (2\sigma^2)$ plus a constant. This noise model gives squared error. You can also use squared error to estimate a conditional mean without assuming normal noise. If the noise has heavy tails, a few outliers dominate, because an error of 10 counts 100 times more than an error of 1. The absolute error corresponds to Laplace noise and targets the conditional median.
+
+      The sum treats examples as independent. A corpus with a document copied 100 times gives that document 100 votes. Deduplication removes those extra votes. Related examples can still be dependent.
+  - title: A prior becomes a penalty
+    text: |
+      Now give the weights a prior: before any data, the weights are independent and normal with mean 0 and variance $\tau^2$. The most probable weights after the data minimize the negative log likelihood plus the negative log prior:
+
+      $$\sum_i \ell_i(w) + \frac{\lVert w \rVert^2}{2\tau^2}$$
+
+      Divide by the number of examples $N$ to get the mean loss plus $\frac{\lambda}{2}\lVert w \rVert^2$ with $\lambda = 1/(N\tau^2)$. An L2 penalty corresponds to a normal prior and an L1 penalty to independent Laplace priors. The corner of the penalty at zero can give exact zeros at the optimum.
+
+      With $N = 1{,}000$ and $\tau = 0.1$, $\lambda$ is 0.1 and the prior matters. With $N = 10^9$ it is $10^{-7}$ so its coefficient is much smaller. More data makes a fixed prior weaker. A run might also use decoupled weight decay of 0.1. That number is not this $\lambda$. It acts on the size of the weights and through it on the effective step size, and the prior is a poor explanation for it.
+  - title: Small counts need a prior
+    text: |
+      A new model passes 3 of 3 hard tasks. Maximum likelihood says that its pass rate is 1.0. Three tasks give little evidence about the rate on future tasks. A Beta prior acts like tasks that you have seen before the test: $\alpha$ passes and $\beta$ failures. After $c$ passes in $n$ tasks the mean is
+
+      $$\frac{c + \alpha}{n + \alpha + \beta}$$
+
+      With a flat prior, $\alpha = \beta = 1$, the estimate is $4/5 = 0.8$. If earlier models passed about 20 percent of such tasks, a prior with $\alpha = 2$ and $\beta = 8$ gives $5/13 = 0.38$.
+
+      State which prior you chose. For a result that goes to people outside the team, report the raw count, 3 of 3, and an interval. For an internal choice between 40 model variants with 10 tasks each, a prior from the variants themselves can reduce error in estimates of extreme rates. With equal sample sizes, a shared prior leaves their order unchanged. The price is that it also pulls back a variant that is truly better, until it has enough data. If that cost is high, buy more tasks for the top 5 instead of arguing about the prior.
+    code:
+      lang: python
+      text: |
+        def precision(base, found, false_alarm):
+            hit = base * found
+            miss = (1 - base) * false_alarm
+            return hit / (hit + miss)
+
+        print(round(precision(0.01, 0.95, 0.02), 2))
+        print(round(precision(0.01, 0.95, 0.002), 2))
+        print(round(precision(0.01, 1.00, 0.02), 2))
+        print(round(precision(0.20, 0.95, 0.02), 2))
+      output: |
+        0.32
+        0.83
+        0.34
+        0.92
+worked:
+  problem: |
+    A grader marks answers of a model as correct. It accepts 98 percent of correct answers and 5 percent of wrong ones. On a benchmark it reports that 30 percent of the answers are correct. Assume the grader rates hold in each group. Find the true rate, the share of accepted answers that are wrong, and the same share if training raises the true rate of a hard subset from 0 to 1 percent.
+  steps:
+    - "Let $p$ be the true rate. The reported rate is $0.98p + 0.05(1-p) = 0.30$."
+    - "Solve: $0.93p = 0.25$, so $p = 0.269$. The report is 3.1 points too high."
+    - "Wrong answers among the accepted: $0.05 \\cdot 0.731 / 0.30 = 0.122$, so 12 percent."
+    - "On the hard subset with a true rate of 1 percent, the accepted share is $0.98 \\cdot 0.01 + 0.05 \\cdot 0.99 = 0.0593$."
+    - "Wrong answers among them: $0.0495/0.0593 = 0.835$."
+  answer: The true rate is 26.9 percent, and 12 percent of accepted answers are wrong. On the hard subset 83.5 percent of the rewards go to wrong answers, so audit the rewards before training. A correction to the reported mean cannot repair individual rewards.
+exercise:
+  prompt: |
+    A monitor looks at GPU nodes for silent data corruption. About 1 node in 2,000 is bad. The test catches a bad node 90 percent of the time and flags a good node with probability 0.5 percent. Find the probability that a flagged node is bad. Then design a cheap two-step procedure, and compute its result if the second run is independent and if half of the false alarms repeat. In both cases 90 percent of flagged bad nodes fail again.
+  hint: Use odds. The likelihood ratio of one positive test is 0.9 / 0.005.
+  solution: |
+    The prior odds are 1 to 1,999. One positive test multiplies them by $0.9/0.005 = 180$, which gives 0.090, a probability of 8.3 percent. In a fleet of 10,000 nodes you flag about 4.5 bad and 50 good nodes.
+
+    Two steps: test all nodes, then test only the flagged ones again. This costs 0.5 percent more tests.
+
+    If the second run is independent, the odds multiply by 180 again: $0.090 \cdot 180 = 16.2$, a probability of 94 percent. You then drain about 4.3 nodes, and 4.05 of them are truly bad, 81 percent of all bad nodes.
+
+    If half of the false alarms repeat, for example because of a cooling problem that the test reads as corruption, the second ratio is $0.9/0.5 = 1.8$. The odds become 0.16, a probability of 14 percent. The second run then adds almost nothing. Choose a second test with another mechanism, such as a comparison of results with a known good node. Measure how often false alarms repeat before you trust the 94 percent.
+questions:
+  - id: precision-from-base
+    kind: number
+    prompt: A filter finds 90 percent of toxic documents and flags 1 percent of normal ones. 0.5 percent of documents are toxic. What percentage of flagged documents is toxic?
+    answer: 31.1
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 0.9*0.005 / (0.9*0.005 + 0.01*0.995)
+    difficulty: 2
+    why: "Toxic and flagged is 0.45 percent of all documents, and normal and flagged is 0.995 percent. The answer 90 percent confuses the chance of a flag given toxic text with the chance of toxic text given a flag."
+  - id: update-odds
+    kind: number
+    figure:
+      kind: share
+    prompt: "A node has a 0.2 probability of a fault. A test gives a likelihood ratio of 12 in favor of a fault. What is the new probability?"
+    answer: 0.75
+    tolerance: 0.01
+    check: (0.25 * 12) / (1 + 0.25 * 12)
+    difficulty: 2
+    why: The odds are $0.2/0.8 = 0.25$. Times 12 they are 3 to 1, which is 0.75. Multiplying the probability by 12 gives 2.4, which is no probability at all.
+  - id: true-rate-behind-grader
+    kind: number
+    prompt: A grader accepts 100 percent of correct answers and 10 percent of wrong ones. It reports 46 percent. What is the true share of correct answers?
+    answer: 0.4
+    tolerance: 0.01
+    check: (0.46 - 0.10) / (1 - 0.10)
+    difficulty: 2
+    why: "Solve $p + 0.1(1-p) = 0.46$. Subtracting 10 points directly gives 0.36, which forgets that only wrong answers can be accepted by mistake."
+  - id: which-loss
+    kind: choice
+    prompt: You predict the duration of jobs. Most errors are small, but 1 percent of jobs hang and take 50 times longer for reasons that no feature shows. Which loss do you choose for the conditional median duration, and why?
+    choices:
+      - Squared error, because it is the maximum likelihood choice for any noise
+      - Absolute error, which targets the median
+      - Cross-entropy, because all modern models use it
+      - Squared error with a smaller learning rate, because this limits the outliers
+    answer: 1
+    difficulty: 2
+    why: Squared error follows from normal noise with one fixed variance. An error 50 times larger then counts 2,500 times more, and 1 percent of jobs set the fit. A smaller learning rate does not change that objective. Absolute error grows linearly and targets the median.
+  - id: prior-to-lambda
+    kind: number
+    prompt: "Weights have independent zero-mean normal priors with standard deviation 0.5. You have 20,000 examples and minimize the mean loss plus $\\frac{\\lambda}{2}\\lVert w \\rVert^2$. Which $\\lambda$ matches the prior?"
+    answer: 0.0002
+    tolerance: 0.01
+    check: 1 / (20000 * 0.5^2)
+    difficulty: 2
+    why: "$\\lambda = 1/(N\\tau^2) = 1/5000$. If you forget the division by $N$ you get 4, which would crush the weights. A sum over examples and a mean over examples need different penalties."
+  - id: small-count
+    kind: number
+    prompt: A model passes 1 of 2 tasks. Your prior is a Beta distribution with 3 passes and 17 failures. What is the posterior mean of the pass rate?
+    answer: 0.1818
+    tolerance: 0.01
+    check: (1 + 3) / (2 + 3 + 17)
+    difficulty: 1
+    why: Add the counts of the prior and of the data, which gives 4 passes in 22 tasks. Two tasks can only move a prior that is worth 20 tasks a little, from 0.15 to 0.18.
+  - id: improve-detector
+    kind: choice
+    prompt: A contamination detector has 85 percent detection and a 1 percent false alarm rate at a base rate of 0.1 percent. You need at least 75 percent detection. Which change gives the largest demonstrated rise in precision?
+    choices:
+      - Raise the detection from 85 to 99 percent at the same false alarm rate
+      - Use a second detector that shares the same n-gram index
+      - Retrain on a set with 50 percent contaminated documents and keep the default threshold
+      - Cut false alarms to 0.1 percent, with detection at 75 percent
+    answer: 3
+    difficulty: 3
+    why: "Precision is 7.8 percent now. Better detection gives 9.0 percent. A false alarm rate of 0.1 percent gives 43 percent, at the price of 10 points of detection. A balanced training set or a second detector gives no guaranteed operating point."
+  - id: correlated-evidence
+    kind: choice
+    prompt: Three monitors flag the same training run as broken. Each one has a likelihood ratio of 10. An engineer multiplies them and claims odds of 1,000 to 1 on top of the prior. What do you ask first?
+    choices:
+      - Whether the prior was above 50 percent
+      - Whether the three monitors read the same metric
+      - Whether each monitor was tested on at least 1,000 runs
+      - Whether the ratios should be added and not multiplied
+    answer: 1
+    difficulty: 3
+    why: The product is valid if the monitors are independent given the state of the run. If all three use the same test on the same loss value, there is one piece of evidence and the ratio stays 10. Small test samples are a real problem too, but shared inputs can remove two of the three factors at once.
+cards:
+  - id: odds-form
+    kind: cloze
+    front: "New odds = {{likelihood ratio}} times {{old odds}}."
+  - id: base-rate-example
+    kind: basic
+    front: "Detection 95 percent, false alarms 2 percent, base rate 1 percent. What is the precision?"
+    back: "About 32 percent. Two of three alarms are false."
+  - id: rare-event-lever
+    kind: basic
+    front: When detection is already 95 percent and events are rare, which rate has more room to improve precision?
+    back: "The false positive rate. The detection rate can at most add a small factor."
+  - id: mle-class
+    kind: basic
+    front: "Which loss does maximum likelihood give for class labels?"
+    back: "Cross-entropy: the mean of $-\\ln p(y \\mid x)$."
+  - id: mle-normal
+    kind: basic
+    front: Which noise model gives squared error by maximum likelihood?
+    back: "Normal noise with the same variance for every example."
+  - id: l2-prior
+    kind: cloze
+    front: "A normal prior with variance $\\tau^2$ on the weights is an L2 penalty with $\\lambda = $ {{$1/(N\\tau^2)$}} on the mean loss."
+  - id: beta-mean
+    kind: basic
+    front: "What is the mean of a pass rate with a Beta prior $(\\alpha, \\beta)$ after $c$ of $n$ passes?"
+    back: "$(c + \\alpha)/(n + \\alpha + \\beta)$"
+  - id: independent-evidence
+    kind: basic
+    front: "When may you multiply two likelihood ratios?"
+    back: "When the two pieces of evidence are independent given the truth. Shared inputs or shared mistakes break this."
+interview:
+  - id: grader-as-reward
+    level: staff
+    prompt: A reward checker is 97 percent accurate on your test set. The team wants to use it to train on problems that the model solves 1 percent of the time. What do you think?
+    strong:
+      - Asks for the false positive rate and the false negative rate apart, because one accuracy hides both.
+      - Computes the share of rewards that go to wrong answers at a base rate of 1 percent, and shows that it can be over half.
+      - Notes that training can select for false positives, so the rate may grow during the run.
+      - Proposes easier problems first, a stricter checker for rare passes, and an audit of accepted answers by hand.
+    weak:
+      - Says that 97 percent is good enough because training averages out noise.
+      - Proposes only a larger test set.
+    followUps:
+      - How many accepted answers do you audit, and how often?
+      - The false negative rate is 20 percent. Does it matter as much?

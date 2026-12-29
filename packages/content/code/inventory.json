@@ -1,0 +1,193 @@
+{
+  "id": "inventory",
+  "title": "Stock across warehouses",
+  "difficulty": "hard",
+  "minutes": 75,
+  "concepts": ["transactions", "concurrency", "idempotency-key", "double-entry-ledger", "reconciliation", "saga"],
+  "relatedLevels": ["quorum-16", "store-01", "queue-13", "chain-01", "chain-04", "queue-04"],
+  "brief": "Build the stock core for a seed co-op with three barns. Track stock for each item in each barn, reserve it for orders, ship or release it, and keep a history that can rebuild every count. No order may take stock that is not there.",
+  "story": "A seed co-op sells seed packets and garden tools from three barns in three valleys. Orders come from a web shop and from a market stall tablet that is often offline. Last spring the shop sold 40 packets of a rare tomato seed, and the barns had 12 between them. Before the spring catalog goes out, both sales channels need to use one inventory system.",
+  "requirements": [
+    "Model items, barns and stock. For each item in each barn, track on hand, reserved and available. Available is on hand minus reserved.",
+    "Receive stock into a barn. Adjust a count after a manual check. An adjustment needs a reason.",
+    "Reserve stock for an order. An order has 1 or more lines. The reservation takes every line or none.",
+    "Pick the barn for each line by a rule. The first rule: the barn nearest to the delivery region that has enough stock.",
+    "Ship a reservation: on hand and reserved both go down. Cancel a reservation: reserved goes down.",
+    "A reservation that is not shipped within 30 minutes expires and frees its stock.",
+    "Available stock never goes below 0, also when many orders reserve the same item at once.",
+    "Every change writes an append-only movement with item, barn, quantity, type, reason and time. A replay of the movements gives the same counts."
+  ],
+  "outOfScope": [
+    "Prices, payments and invoices.",
+    "Purchase orders to suppliers.",
+    "Lot numbers, expiry dates and shelf locations inside a barn.",
+    "UI, HTTP and a real database. Keep state in memory behind interfaces.",
+    "Shipping labels and carriers."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Stock, reserve, ship",
+      "ask": "Build the core model, receive, adjust, reserve for a multi-line order, ship, cancel and expiry. Write a movement for every change. Prove with a parallel test that available never goes below 0.",
+      "checks": [
+        "Available comes from on hand and reserved. There is no third stored counter that can drift.",
+        "An order with 2 lines, where the second line has too little stock, reserves nothing. Stock for the first line does not change.",
+        "A test with 20 threads that each reserve 1 unit of an item with 12 in stock gives exactly 12 reservations and 8 refusals.",
+        "Two orders that reserve the same two items in opposite line order finish with no deadlock.",
+        "Ship and cancel of the same reservation cannot both succeed. A second ship returns the first result or a clear error.",
+        "After the fake clock moves 30 minutes, the reservation is expired and its stock is available again.",
+        "A replay of all movements from empty gives the same on hand and reserved for each item and barn as the live counters."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Split lines and transfers",
+      "ask": "The rare seeds sit in small amounts in every barn. A line may now split across barns when no single barn has enough. The co-op also moves stock between barns by van, and the trip takes a day. Make the barn choice a pluggable rule, and add stock that is in transit.",
+      "checks": [
+        "Allocation is a strategy behind one interface. At least two exist: nearest barn first, and fewest barns for the whole order.",
+        "A line for 10 packets with 6 in barn A and 5 in barn B reserves 6 and 4, or another split that the rule explains. The reservation keeps one entry for each barn.",
+        "A transfer moves stock from on hand at the source to in transit, then to on hand at the target. Stock in transit is never available for orders.",
+        "On hand plus in transit for an item stays the same across a transfer. A test checks it.",
+        "A van load that is lost ends with an adjustment movement that has a reason. No counter changes without a movement.",
+        "A third allocation rule needs no edit to the reserve code."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Retries and the offline stall",
+      "ask": "The web shop retries a reserve when it times out. The market tablet sells from barn C while offline and sends its sales in one batch when it comes back. It can send the same batch twice. Offline sales can sell stock that the shop already reserved. Make each command safe to repeat, never show negative available stock, and report every count that drifts from its movements.",
+      "checks": [
+        "Each command has a command id. A repeat with the same id returns the stored result and writes no second movement.",
+        "The command id and its result are saved in the same atomic step as the movements, so a crash cannot keep one without the other.",
+        "An offline sale always lowers on hand, because the goods have left. If on hand then falls below reserved, the newest reservations for that item become short, and a shortfall record lists them. Available never shows below 0.",
+        "A reconcile job sums the movements for each item and barn, compares the sums with the counters, and lists every difference.",
+        "A test sends the same tablet batch twice and checks that on hand changed once."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      { "name": "Item", "role": "Value: SKU and name. It has no stock data." },
+      { "name": "Barn", "role": "A warehouse with an id and a region." },
+      { "name": "StockLevel", "role": "Counts for one item in one barn: on hand, reserved and in transit. Checks its own rules." },
+      { "name": "Movement", "role": "Append-only record of one change: item, barn, quantity, type, reason, command id and time." },
+      { "name": "Reservation", "role": "Stock held for one order: one entry for each line and barn, an end time and a state." },
+      { "name": "InventoryService", "role": "Entry point for receive, adjust, reserve, ship, cancel and transfer. Runs each command as one atomic step." },
+      { "name": "AllocationStrategy", "role": "Rule that picks barns and amounts for each order line." },
+      { "name": "CommandLog", "role": "Maps a command id to its result, so a repeat is safe." },
+      { "name": "Reconciler", "role": "Rebuilds counts from movements and lists every difference." },
+      { "name": "Clock", "role": "Time source for expiry. Tests use a fake clock." }
+    ],
+    "approach": "Begin with the rule that must hold: for each item in each barn, reserved is never more than on hand. Available is the difference, so it never goes below 0.\n\nGive each count one owner. `StockLevel` holds on hand, reserved and in transit for one item in one barn. Compute available from them. Do not store it as another number. Every change goes through a method on `StockLevel` that checks the rule and returns a `Movement`. The service appends the movement and saves the new counts in one step. The movement log is then the history, and the counters are a fast copy of it. This is the ledger idea: a balance is the sum of its entries, so you can rebuild it and check it.\n\nMake the multi-line reserve atomic. An order can touch several items and barns. Lock every `StockLevel` that the order needs in one fixed order, such as item id then barn id. Check every line, then write every line, then release the locks. The fixed order stops two orders from waiting on each other in a cycle. In a database the same plan is one transaction that locks rows in key order, or a conditional update such as `reserved + n <= on_hand` on each row.\n\nModel the reservation as a state machine: `ACTIVE` to `SHIPPED`, `CANCELLED` or `EXPIRED`. Ship, cancel and expiry all check the state under the same lock, so only one of them wins. A reservation keeps an end time from an injected clock. Expiry can be lazy at read time with a sweep for memory, or a sweep alone if the sweep runs often.\n\nStage 2 adds allocation and transit. The reserve path asks an `AllocationStrategy` for a plan: a list of barn and quantity pairs for each line. Then it locks those levels and checks again, because stock can change between the plan and the lock. If the check fails, plan again or refuse. A transfer is two movements. First on hand at the source goes down and in transit goes up. Later in transit goes down and on hand at the target goes up. Stock in transit belongs to no barn's available count. A lost van load is an adjustment with a reason, never a silent fix.\n\nStage 3 adds repeats and offline sales. Give every command an id. Before the work, look up the id in a `CommandLog`. After the work, save the id and the result in the same atomic step as the movements. A repeat then returns the old result and writes nothing.\n\nAn offline sale is a fact: the goods have left the stall. Record the sale against on hand. If on hand is now below reserved, do not let available go negative. Mark the newest reservations for that item as short until reserved fits again, and write a shortfall record for a person to resolve. The physical count stays true, and the conflict is visible.\n\nReconcile. A `Reconciler` replays the movements for each item and barn and compares the sums with the live counts. In a correct system it finds nothing. Run it anyway, because it catches bugs, lost writes and manual edits.\n\nTest with a fake clock: 20 threads against 12 units, two orders that lock the same items in opposite order, a batch sent twice, and a replay that must match the counters.",
+    "patterns": [
+      "Ledger of movements with counters as a fast copy",
+      "State machine for reservations",
+      "Strategy for barn allocation",
+      "Lock ordering for multi-row updates",
+      "Plan, then lock and check again",
+      "Idempotency key saved with the effect",
+      "Reconciliation job"
+    ],
+    "pitfalls": [
+      "A stored available counter that drifts from on hand and reserved.",
+      "Check stock, then reserve in a second step with no lock, so two orders take the last unit.",
+      "Locks taken in line order, so two orders deadlock on the same two items.",
+      "An allocation plan that is trusted after the lock with no second check.",
+      "A command id saved in a separate step after the movements. A crash between the two repeats the effect.",
+      "Negative available stock after an offline sale, which breaks every rule that reads it.",
+      "A counter changed by hand with no movement, so replay and live counts disagree."
+    ],
+    "tradeoffs": [
+      "Counters plus a movement log give fast reads and full history, but both must change in one step. A log alone is simpler, and reads are slower.",
+      "A lock for each item and barn lets orders for different items run in parallel. One lock for each order, or one global lock, is simpler and slower.",
+      "Nearest barn first ships fast but can split orders. Fewest barns ships fewer boxes but travels further.",
+      "Accepting offline sales keeps the stall selling but can short a web order. Blocking offline sales keeps counts safe and loses sales.",
+      "Lazy expiry is exact at read time. A sweep alone is simpler, but it frees stock late by up to its interval."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Stock, reservations and movements are clear types, and each count has one owner.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Stock is a map of numbers on a service. There is no movement history, or the history cannot rebuild the counts.",
+        "solid": "Item, Barn, StockLevel, Reservation and Movement are separate types. Available is computed.",
+        "strong": "Also, movements are the source of truth, counters are a checked copy, and reservation states are a closed type."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Reserves are all or nothing, each reservation ends in one state, and the counts always match the movements.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Part of a reservation stays after a failure, or ship and cancel can both succeed.",
+        "solid": "A multi-line reserve is all or nothing. Ship, cancel and expiry give one final state. A replay matches the counts.",
+        "strong": "Also, transfers keep on hand plus in transit the same, repeat commands write no second movement, and offline sales never make available negative."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Parallel orders never oversell and never deadlock.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "Check and reserve are separate steps. No parallel test.",
+        "solid": "Locks for each item and barn, taken in a fixed order. A 20-thread test gives exactly 12 reservations.",
+        "strong": "Also, the plan is checked again under the lock, a test with opposite line order proves no deadlock, and no slow work runs inside a lock."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "Allocation rules and new movement types fit with no edit to the reserve path.",
+      "weight": 0.1,
+      "signals": {
+        "weak": "Barn choice is an if block inside reserve.",
+        "solid": "Allocation is a strategy with two implementations.",
+        "strong": "Also, transit and shortfall fit as new movement types and states with no edit to the reserve path."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests prove the race, the deadlock case, expiry, repeats and the replay.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "No tests, or only one happy path.",
+        "solid": "Tests cover all-or-nothing reserve, the 20-thread race, expiry with a fake clock, and replay.",
+        "strong": "Tests also cover opposite lock order, a batch sent twice, a transfer total, and an offline sale that makes a shortfall."
+      }
+    },
+    {
+      "id": "communication",
+      "criterion": "The notes and debrief explain the lock order, the offline rule and each tradeoff.",
+      "weight": 0.1,
+      "signals": {
+        "weak": "No notes on the main choices.",
+        "solid": "Notes explain the lock order and the rule for offline sales.",
+        "strong": "Notes give each tradeoff with its cost, such as the sweep delay, and say what changes with a real database."
+      }
+    }
+  ],
+  "debrief": [
+    "Two web orders want the last packet of the rare tomato seed in the same barn. Walk through your code step by step.",
+    "Why is available not a stored field in your design? If it is, what keeps it true?",
+    "The tablet sends the same batch twice, and the process crashes after the first movements. What happens on the retry?",
+    "An offline sale leaves on hand below reserved. Which order loses, and who finds out?",
+    "Your allocation rule picked barn A, but barn A changed before you took the lock. What does your code do?",
+    "How would your design change if stock lived in one database with row locks?"
+  ],
+  "hints": [
+    "Write down the one rule about on hand and reserved that must never break. Then find every code path that can break it.",
+    "Record every change as a movement, and change the counters only in the same step. For an order with many lines, lock all the rows it needs in one fixed order.",
+    "Plan the barns first, then lock and check again. Save each command id with its movements in the same step. Let an offline sale lower on hand, and mark reservations as short so available never goes below 0."
+  ],
+  "selfReview": [
+    "Available is never stored as an independent number.",
+    "Every counter change writes a movement in the same atomic step.",
+    "A multi-line reserve takes all lines or none.",
+    "Locks are taken in one fixed order.",
+    "Ship, cancel and expiry of one reservation give exactly one final state.",
+    "A repeated command id writes no second movement.",
+    "A replay of movements from empty matches the live counters.",
+    "Stock in transit is never available for orders."
+  ]
+}

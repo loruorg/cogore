@@ -1,0 +1,210 @@
+id: multi-head-variants
+track: architecture
+title: Multi-head, grouped-query and multi-query attention
+minutes: 19
+depth: advanced
+summary: Choose how many key and value heads to keep, calculate the cache on each device and check what sharing changes in attention.
+requires: [attention-math, normalization]
+outcomes:
+  - Map query heads to key and value heads and size the projection matrices.
+  - Compute logical and physical cache sizes when several devices share the work.
+  - Separate a loss of capacity from a head mapping error or a score scale error.
+sections:
+  - title: Count the projections by their output widths
+    text: |
+      For each token, every query head computes a separate distribution over keys. In ordinary multi-head attention (MHA), each head also has its own key and value projections. Let $H$ count query heads, $G$ count key and value (KV) heads, and $d$ be the width of each query, key and value. MHA sets $G=H$.
+
+      With residual width $D=2304$, $H=24$ and $d=96$, the query projection has shape $[2304,2304]$. Reshape its last axis into 24 groups of 96. The matching MHA key and value projections have the same size. Concatenate 24 head outputs and use a fourth matrix to return to the residual width. These four projections contain $4 \times 2304^2=21{,}233{,}664$ weights without bias.
+
+      Here $d=D/H$. Check the actual projection width before using that shortcut. A model with $D=2304$ could use 24 query heads of width 128. Then $W_Q$ maps 2,304 inputs to 3,072 outputs, and $W_O$ maps 3,072 back to 2,304. Standard scaled attention still divides by $\sqrt{128}$ with one KV head. Check that $W_O$ accepts $Hd$ inputs. Rounding $D/H$ down can leave too few columns in the concatenated output.
+  - title: Share a key and value without sharing the query
+    text: |
+      Grouped-query attention (GQA) assigns several query heads to one KV head. Take 24 query heads and 6 KV heads in contiguous groups. Queries 0 through 3 use KV head 0. Queries 4 through 7 use KV head 1. In general, query $h$ reads KV head $\lfloor h/(H/G)\rfloor$ for equal contiguous groups. Multi-query attention (MQA) takes this to $G=1$.
+
+      Even in MQA the 24 queries can select different tokens. Suppose two shared keys are $(1,0)$ and $(0,1)$. Queries $(4,0)$ and $(0,4)$ favor opposite keys. Both queries mix the same two value vectors. MQA gives them no separate value projections.
+
+      For $G=6$ and $d=96$, each of $W_K$ and $W_V$ now has 576 output columns. The count across all four projections becomes $2Dd(H+G)=13{,}271{,}040$ weights. Cutting the KV head count by a factor of four saves 37.5 percent of the projection weights. The number of score rows stays the same because all 24 queries still need score products.
+    code:
+      lang: python
+      text: |
+        def read_one_key(queries, bank):
+            group, remainder = divmod(queries, len(bank))
+            if remainder:
+                raise ValueError("Use an equal number of queries per KV head")
+            return [bank[h // group] for h in range(queries)]
+
+        print(read_one_key(6, [11, 23, 47]))
+        print(read_one_key(6, [11]))
+      output: |
+        [11, 11, 23, 23, 47, 47]
+        [11, 11, 11, 11, 11, 11]
+      caption: With one visible token, each query returns the value of its assigned KV head.
+  - title: Set a cache budget
+    text: |
+      When generating one more token, the decoder can reuse the keys and values at each earlier position. Each KV head stores $d$ numbers for the key and another $d$ for the value. With $L$ layers, $S$ stored tokens across requests and $b$ bytes per number, the cache payload is
+
+      $$M=2LSGdb.$$
+
+      For 24 layers, 8,192 tokens and two-byte values at width 96, a single KV head across the layers costs 9 KiB per token. The full cache takes 72 MiB with MQA, 432 MiB with six KV heads and 1,728 MiB with MHA. These numbers exclude unused slots, metadata and extra copies. If layers differ, sum their individual costs.
+
+      The lab uses 32 layers, 32 query heads and width 128. At 32,768 tokens, each KV head across all layers costs 512 MiB. A 3 GiB limit leaves room for six. Six does not divide 32 into equal groups. Of the GQA choices in the lab, four is the largest count that fits. Each group of eight query heads shares one KV head. All four groups together use 2 GiB.
+
+      Store the compact array. A kernel can reuse one tile of keys for multiple queries. In the lab example, copying the four KV heads into a temporary array of 32 heads takes another 16 GiB. Check temporary allocations as well as the stored cache.
+    lab: kv-sharing
+  - title: Check how the devices split the heads
+    text: |
+      Suppose eight devices each run four consecutive heads from a set of 32 query heads. With eight KV heads, each device can keep its own single KV head. With four KV heads, each group spans two devices. A design that avoids communication during attention can keep one copy on each of those two devices.
+
+      In that layout the model has four distinct KV heads and eight physical copies in total. Moving from eight heads to four halves the logical size. It saves zero bytes per device. Even MQA needs one local copy on every device under this rule. Other layouts split the sequence or exchange keys and values. Include that traffic when comparing latency.
+
+      If device boundaries cut across groups, count the distinct KV heads on each device. For example, give one device queries 5 through 9 in groups of four. It needs heads 1 and 2. A device with queries 10 through 14 needs heads 2 and 3. Head 2 occupies space on both.
+
+      Read the allocated shape on each device and measure bytes read per generated token at the intended batch size. At short context, reading the model weights can take most of the time. At long context, reuse of the same KV tile can matter more. A fourfold drop in cache payload alone gives no fixed speedup.
+  - title: Control the score scale and test quality
+    text: |
+      A high loss after a change to GQA can come from a wrong group layout. Disable dropout. Use one visible token with a different constant value for each KV head. Every query must return its group's value before projection. An interleaved pattern where you expect contiguous groups identifies the wrong mapping. Next, compare multiple tokens against a reference that explicitly repeats heads.
+
+      Check query and key norms by layer. A fixed divisor cannot compensate if both vectors triple in length and keep their directions. Their dot product changes by a factor of nine. One form of QK-norm applies RMSNorm to each projected query and key over its own $d$ coordinates before scoring. With unit gains, negligible epsilon and nonzero vectors, the new lengths are about $\sqrt d$. At $d=64$ a cosine of 0.5 gives a scaled score near 4. Learned gains can change that scale. Normalizing the whole projection instead couples the heads.
+
+      Sharing also limits which features the model can keep in separate values. To compare quality, train candidates with the same data order and token budget. Report the different parameter counts and compute. Check validation loss and long-range tasks with several competing matches. If MQA misses the quality target, test the smallest larger group count that fits the physical budget.
+worked:
+  problem: |
+    A decoder has 36 layers, 24 query heads and width 128 per head. One request holds 16,384 tokens. Cache entries take two bytes. Both the devices and the KV heads use equal contiguous groups of queries. There are six devices. Compare 6 KV heads with 3 if each device stores all KV heads that its queries read.
+  steps:
+    - One KV head across all layers takes $2 \times 36 \times 128 \times 2 = 18{,}432$ bytes per token.
+    - Multiply by 16,384 and divide by $2^{20}$ to get 288 MiB per head.
+    - With 6 KV heads each group has 4 queries. Each device has 4 queries and stores one KV head.
+    - Logical and physical totals both equal $6 \times 288=1728$ MiB.
+    - With 3 KV heads each group has 8 queries. Each spans two devices, so both devices store the same head.
+    - Three distinct heads take 864 MiB. Six physical copies still take 1,728 MiB.
+  answer: Both designs need 288 MiB per device. Reducing the count to 3 saves 864 MiB only in the logical cache.
+exercise:
+  prompt: |
+    A checkpoint uses 12 query heads and 3 KV heads in contiguous groups. A new kernel returns values 2, 5, 9, 2, 5, 9, 2, 5, 9, 2, 5, 9 for a single visible token. The three value heads hold 2, 5 and 9. Find the fault and give a second test for the keys.
+  hint: With one key, the query cannot affect the softmax result.
+  solution: |
+    The observed mapping matches the remainder of the query index divided by 3. The checkpoint needs integer division by 4. Expect four copies of 2, then four of 5, then four of 9.
+
+    Give each head two values, 1 and 0. Set the same query in every head. For the three key heads, set the first score minus the second to 0, $\ln 2$ and $-\ln 2$ after scaling. The outputs should form groups of four at 0.5, two thirds and one third. This checks key routing even if the value mapping now passes.
+questions:
+  - id: which-group
+    kind: number
+    prompt: A layer has 40 query heads and 5 KV heads in equal contiguous groups. Which zero-based KV head does query 29 use?
+    answer: 3
+    tolerance: 0
+    check: floor(29 / (40 / 5))
+    difficulty: 1
+    why: Each group spans eight queries. Query 29 falls in 24 through 31. Taking the remainder modulo five would give 4.
+  - id: matrix
+    kind: choice
+    prompt: Residual width is 3,072. There are 32 query heads and 4 KV heads of width 128 each. What shape does the key projection matrix have for row inputs?
+    choices: ["3,072 by 4,096", "3,072 by 512", "4,096 by 512", "3,072 by 384"]
+    answer: 1
+    difficulty: 2
+    why: Four key heads produce 512 features from each residual row. Dividing 3,072 by 32 would ignore the explicit head width.
+  - id: memory
+    kind: number
+    prompt: A decoder has 20 layers, 16 query heads, 4 KV heads and width 64 for both keys and values. How many KiB per token does its cache need at two bytes per number without copies?
+    answer: 20
+    unit: KiB
+    tolerance: 0
+    check: 2 * 20 * 4 * 64 * 2 / 1024
+    difficulty: 2
+    why: The payload uses four KV heads. Using all 16 queries in the product would give the MHA size of 80 KiB.
+  - id: same-compute
+    kind: choice
+    prompt: You change 16 KV heads to 4 and keep all 16 query heads, widths and visible tokens fixed. Which count stays the same in the layer?
+    choices:
+      - Weights in the key projection
+      - Stored values per token before replication
+      - Dot products of queries with keys
+      - Total attention projection parameters
+    answer: 2
+    difficulty: 2
+    why: Each query still needs one score per visible key position. The key and value projections lose columns.
+  - id: score
+    kind: number
+    prompt: Per-head QK-norm gives both vectors RMS 1. They have width 100 and cosine 0.3. What is their dot product after division by the square root of the width?
+    answer: 3
+    tolerance: 0.001
+    check: sqrt(100) * sqrt(100) * 0.3 / sqrt(100)
+    difficulty: 2
+    why: RMS 1 means length 10 here. Unit length would give a different scale.
+  - id: device-budget
+    kind: choice
+    prompt: Eight devices split 24 query heads into equal contiguous sets. Six KV heads each serve four consecutive queries. Each device stores a full copy of every KV head it reads. At 256 MiB per KV head, what is the largest cache payload on any device?
+    choices:
+      - 512 MiB
+      - 192 MiB
+      - 256 MiB
+      - 768 MiB
+    answer: 0
+    difficulty: 3
+    why: Each device has three queries. Queries 3, 4 and 5 use heads 0 and 1, so that device needs 512 MiB. Three consecutive queries can span at most two groups. Dividing the logical total by eight gives 192 MiB and ignores copies.
+  - id: single-key
+    kind: choice
+    prompt: With one legal key and dropout off, every query returns a neighboring group's distinct value before projection. Which fault best explains this?
+    choices:
+      - The score divisor uses the model width
+      - The key vectors have large norms
+      - The kernel normalizes each query twice
+      - The kernel selected the wrong value head
+    answer: 3
+    difficulty: 3
+    why: A single finite score gets weight 1 regardless of scale. Only the selected value can account for the group pattern here.
+  - id: shared-choice
+    kind: choice
+    prompt: Two MQA heads at the same position read the same two visible tokens from one KV head. What can still differ between the queries?
+    choices:
+      - The cached key at the first position
+      - The weight on the first position
+      - The cached value at the second position
+      - The number of visible key positions
+    answer: 1
+    difficulty: 2
+    why: Each query has its own dot products. One shared KV head fixes the keys and values, while the mask fixes the visible positions.
+cards:
+  - id: gqa
+    kind: basic
+    front: How many query heads share one KV head in equal groups?
+    back: $H/G$ for $H$ query heads and $G$ KV heads.
+  - id: limits
+    kind: basic
+    front: Which KV head counts give MHA and MQA with H query heads?
+    back: MHA uses H. MQA uses one.
+  - id: cache
+    kind: basic
+    front: How many bytes per token do L layers with G KV heads of width d need at b bytes per number?
+    back: $2LGdb$ before copies and allocation overhead.
+  - id: projections
+    kind: basic
+    front: Which projection matrices lose columns when you reduce the KV head count at fixed query count and head width?
+    back: The key and value projections.
+  - id: repetition
+    kind: basic
+    front: Why can fewer KV heads leave cache size per device unchanged?
+    back: Each device may still need one complete local head.
+  - id: qk
+    kind: basic
+    front: What does per-head RMS QK-norm normalize?
+    back: Each projected query and key over its own head coordinates.
+  - id: test
+    kind: basic
+    front: What does one visible token with a distinct value per KV head test?
+    back: The value head mapping. One key gives no information about score accuracy.
+interview:
+  - id: choose-heads
+    level: staff
+    prompt: You can fit 4 KV heads in the logical budget. A team proposes MQA to cut latency by another factor of four. How do you evaluate the change?
+    strong:
+      - Computes the device layout and the number of physical KV copies.
+      - Checks that the kernel reuses shared keys instead of expanding them.
+      - Separates projection work, pair work and bytes read at the target batch and length.
+      - Tests quality at a matched training budget and checks retrieval with competing keys.
+      - Sets a quality limit before the test. Keeps four heads if sharing costs accuracy beyond that limit or saves no time on the target devices.
+    weak:
+      - Predicts latency directly from the logical cache ratio.
+      - Assumes all queries return the same vector in MQA.
+    followUps:
+      - What changes if the queries span eight devices?
+      - How could you isolate a QK-norm change from the effect of head sharing?

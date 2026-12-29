@@ -1,0 +1,262 @@
+id: score-free-form-answers
+track: evaluation
+title: Score free-form answers
+minutes: 17
+depth: core
+summary: Extract, normalize and check open answers with code, measure the error of the grader and correct the score for it.
+requires: [evaluation-design]
+outcomes:
+  - Build a grader as extraction, normalization and comparison, with tests for each part.
+  - Measure false passes and false fails, and correct a pass rate for them.
+  - Choose between exact match, symbolic checks, unit tests and a model judge.
+sections:
+  - title: Three stages, three kinds of error
+    text: |
+      A model writes "So the total is \$1,250.00, or about 1.3 thousand." The reference is 1250. A grader must extract the final answer, normalize it, and compare. Each stage fails in its own way:
+
+      | Stage | False fail | False pass |
+      |---|---|---|
+      | Extraction | the answer is not in the expected box | takes a number from the reasoning |
+      | Normalization | `1,250` against `1250` | drops a unit or a minus sign |
+      | Comparison | `1/2` against `0.5` | too much tolerance |
+
+      The errors are not equal between models. A model that was trained to write a box around its answer passes a strict extractor. A better model that ends with a sentence fails. A gap of 5 points can be pure format.
+
+      So measure two numbers for each model: the share of outputs with no extracted answer, and the share of those that a person can read as correct. If the first is above 1 to 2 percent, or differs between models, repair the grader before you compare.
+
+      Ask for the format in the prompt and give one clear marker. Take the last marker in the output and not the first, because models revise. Reject two different values under one marker.
+  - title: Normalize and compare
+    text: |
+      Compare values, not strings. Check the unit, currency and number format before you remove separators. Parse fractions, percent signs and scientific notation into exact numbers. Use exact fractions where you can, because a float comparison of 0.1 + 0.2 with 0.3 fails.
+
+      Specify a tolerance for each item. For measurements, use the required precision. For a count such as "how many people", require an exact answer.
+
+      For formulas, use a computer algebra system: subtract the two and simplify to zero. A failed simplification does not mean that they differ. Then test at random points: a mismatch can reveal an error. Agreement at 20 points within $10^{-9}$ can miss a narrow interval or a missing endpoint. Check the domains and send uncertain cases for review. Take care with roots and logs, where a wrong domain gives false results. Set a time limit, because some simplifications never end.
+
+      Sets, intervals and matrices need a parser each. If the answer types are few, ask for JSON with a schema. It moves work from the grader to the prompt, and it costs weak models some points for format.
+    code:
+      lang: python
+      text: |
+        import re
+        from fractions import Fraction
+
+        def value(text):
+            text = text.strip().removeprefix("$")
+            if "," in text:
+                if not re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", text):
+                    return None
+                text = text.replace(",", "")
+            percent = text.endswith("%")
+            try:
+                number = Fraction(text.removesuffix("%"))
+            except (ValueError, ZeroDivisionError):
+                return None
+            return number / 100 if percent else number
+
+        def grade(output, reference):
+            found = re.findall(r"^ANSWER:[ \t]*(.*)$", output, re.MULTILINE)
+            if not found:
+                return "no answer"
+            got = value(found[-1])
+            return "pass" if got is not None and got == value(reference) else "fail"
+
+        print(grade("ANSWER: 7\nWait.\nANSWER: $1,250.00", "1250"))
+        print(grade("ANSWER: 1/2", "50%"), grade("It is 0.5", "0.5"), grade("ANSWER: -3", "3"))
+      output: |
+        pass
+        pass no answer fail
+  - title: Code is graded by running it
+    text: |
+      For programs, run hidden tests in a sandbox with limits on time, memory and network. The tests define the task, and weak tests define a weak task. Suppose that 10 percent of the wrong solutions pass the tests. At a true pass rate of 60 percent the report shows 64.
+
+      Measure test strength. Take known wrong solutions, or change one operator in the reference solution, and count how many the tests catch. If 30 of 200 mutants survive, look at them one by one: some are equal to the original, and the others are missing tests. The opposite fault is a test that is too narrow, for example one that checks the exact text of an error message that the task never named. It rejects correct work.
+
+      Run the reference solution 5 times, each time in a fresh copy of the same sandbox. An item whose reference fails once is broken or flaky. At a flake rate of 0.5 percent per run, 2 to 3 of 500 correct solutions fail by chance.
+
+      Set the time limit from the reference, for example 10 times its run time and at least 10 seconds. A limit near the edge turns machine load into score.
+
+      Keep the grader outside the sandbox. Send inputs to the program and compare outputs in the grader. Copying hidden tests into the sandbox after generation can still expose them at run time.
+  - title: Measure the grader
+    text: |
+      A grader is a classifier. Let people label a sample and count two rates: false fails $f_n$ (correct answers marked wrong) and false passes $f_p$ (wrong answers marked right). With a true rate $a$ the report shows
+
+      $$r = a(1-f_n) + (1-a)f_p, \qquad a = \frac{r - f_p}{1 - f_n - f_p}$$
+
+      With $a = 0.70$, $f_n = 0.08$ and $f_p = 0.02$ the report shows 65.0 percent. The formula gives back 70.
+
+      If the two error rates sum to 1, the score carries no information about the true rate. Near that limit the correction is unstable. The two rates often come from small samples, so the correction adds its own error. A valid correction requires error rates for each model. For example, a verbose model can have $f_n = 0.12$ and a terse one 0.02. Take care when you correct a published score. If possible, fix the grader itself.
+
+      Two cheap graders with different designs, such as a symbolic grader and a small model, agree on perhaps 95 percent of the outputs. Read the 5 percent where they differ. On 5,000 outputs that is 250 to read, and it finds most errors that are not shared by both. Add a random 100 agreements to check for shared errors. Weight the two groups by their original sizes when you estimate error rates.
+  - title: Choose the cheapest grader that is right
+    text: |
+      In order of preference:
+
+      1. Exact value from a closed form: number, label, ID. Check normalization on a labeled sample.
+      2. A program that checks the property: tests pass, the equation holds, the SQL result matches, the plan obeys all limits. It accepts answers that the author did not think of.
+      3. A model that compares with a reference answer. Good for short facts with many wordings. It needs an audit.
+      4. A model that judges with no reference. The last choice, for style and open writing.
+
+      Multiple choice tests recognition. It can give hints, and a random guess among 4 options succeeds 25 percent of the time. Compare both formats on the same items. The gap can change with the model and the options.
+
+      Rewrite the task before you build a clever grader. "Discuss the bug" becomes "give the file and line of the bug". You lose some realism and gain a grader with no judgment. Keep some open questions to check whether the two formats rank the models in the same order.
+
+      Version the grader. A fix that turns 40 failures in 2,000 items into passes moves the score by 2 points. Score all old outputs again with the new version. This is cheap when you store the raw outputs, and impossible when you store only pass or fail.
+worked:
+  problem: |
+    Two models answer 1,000 math items. The strict grader reports 71 percent for A and 68 for B. People check samples: for A, 2 percent of correct answers are marked wrong, for B 11 percent, because B writes answers as sentences. False passes are 1 percent for both. What are the corrected scores? What do you do?
+  steps:
+    - "Model A: $(0.71 - 0.01)/(1 - 0.02 - 0.01) = 0.70/0.97 = 72.2$ percent."
+    - "Model B: $(0.68 - 0.01)/(1 - 0.11 - 0.01) = 0.67/0.88 = 76.1$ percent."
+    - "The order changes: B leads by 4.0 points."
+    - "Suppose that the 11 percent come from 22 of 200 correct answers. The standard error of the rate is $\\sqrt{0.11 \\cdot 0.89/200} = 2.2$ points, which moves the corrected score of B by about 1.9 points."
+    - "This accounts for only one source of error. Check the revised extractor on a fresh sample before you claim a lead."
+  answer: The corrected scores are 72.2 for A and 76.1 for B. Do not publish the correction. Extend the extractor to read sentences, score the stored outputs of both models again, and check the false fails once more.
+exercise:
+  prompt: |
+    You must grade 3,000 answers to "Which command and flags solve this?" for a shell assistant. Exact match against a reference gives 34 percent. Assume all exact matches are correct. A random sample of 50 failures shows that 20 were correct. Design the grader and estimate the true pass rate.
+  hint: Many commands do the same thing. What can you observe besides the text of the command?
+  solution: |
+    The estimate first. Fails are 66 percent of all answers, and 20 of 50 fails were correct, so about $0.66 \cdot 0.40 = 26$ percent of all answers are false fails. The true rate is near 60 percent, with a standard error of about $0.66 \cdot \sqrt{0.4 \cdot 0.6/50} = 4.6$ points. Exact match is useless here.
+
+    Grade the effect. For each item build a small container with files that make the task concrete. Run the reference and the answer in separate copies of the same state, then compare the final file tree, the standard output after sorting where order does not matter, and the exit code. Use two different start states per item. A command that prints the right answer by luck in one state then fails in the other.
+
+    Block the network, limit to 10 seconds and throw the container away after each run. At 1 second per run, 3,000 answers with 2 states take 100 minutes on one core and ideally 2 minutes on 50. Running the references adds the same cost.
+
+    Some items cannot run, such as changes to a disk layout. Send these to a model judge with the reference, and report them on their own line.
+
+    At the end, read 100 disagreements between the effect grader and exact match. Passes in exact match that fail in the effect test can indicate a faulty reference or test environment.
+questions:
+  - id: observed-rate
+    kind: number
+    prompt: A model is truly correct on 80 percent of the items. The grader marks 5 percent of correct answers wrong and 10 percent of wrong answers right. What pass rate does it report, in percent?
+    answer: 78
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (0.8 * 0.95 + 0.2 * 0.10)
+    difficulty: 1
+    why: Correct answers give 76 points and false passes add 2. The two errors hide each other partly, so a plausible total does not show a good grader.
+  - id: corrected-rate
+    kind: number
+    prompt: A grader reports 50 percent. Its false fail rate is 12 percent of correct answers and its false pass rate 4 percent of wrong ones. What is the true rate, in percent?
+    answer: 54.8
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (0.50 - 0.04) / (1 - 0.12 - 0.04)
+    difficulty: 2
+    why: $(0.50-0.04)/0.84 = 0.548$. Adding 12 and subtracting 4 gives 58, because it applies both rates to all answers.
+  - id: flaky-tests
+    kind: number
+    prompt: An evaluation has 800 items. Each run of a correct solution fails by chance in 1.5 percent of the cases. A model solves 60 percent of the items correctly. How many correct solutions are marked wrong on average?
+    answer: 7.2
+    unit: items
+    tolerance: 0.01
+    check: 800 * 0.6 * 0.015
+    difficulty: 1
+    why: Only the 480 correct solutions can suffer, and 1.5 percent of them is 7.2, or 0.9 points of score. That is as large as many gains that teams report.
+  - id: extraction-gap
+    kind: choice
+    prompt: |
+      The task accepts any answer format. Model X beats model Y by 6 points. In 1 percent of the outputs of X and 9 percent of those of Y the grader finds no answer. What do you do next?
+    choices:
+      - Report X as better, because following the format is part of the ability
+      - Drop the items where either model has no extracted answer
+      - Audit misses for both models, fix extraction and score again
+      - Give Y half credit for each missing answer
+    answer: 2
+    difficulty: 2
+    why: The gap is smaller than the difference in missing answers, so it may be format only. Dropping items removes the hard ones, where outputs are cut or odd, and biases both. If format matters for the product, measure it as its own metric.
+  - id: numeric-tolerance
+    kind: choice
+    prompt: A grader uses a relative tolerance of 5 percent for all numeric answers. The three measurement tasks permit this error. Which task requires an exact count?
+    choices:
+      - "Estimate the mass of the Earth in kilograms"
+      - "What is the drag force on this car in newtons, from the measured data?"
+      - "How many primes are there below 1,000?"
+      - "What is the half life of the sample, read from the plot?"
+    answer: 2
+    difficulty: 1
+    why: The count is exactly 168, and a tolerance of 5 percent accepts 160 to 176. The other answers depend on measured or rounded inputs, so a tolerance is fair. Store the tolerance with each item.
+  - id: weak-tests
+    kind: choice
+    prompt: |
+      A coding set has 5 tests per task. You change one operator in each of 300 reference solutions, and 75 of the changed programs still pass. The team wants to compare two models that are 2 points apart. What is the best use of a week?
+    choices:
+      - Read the survivors and add the missing tests
+      - Run 10 attempts per task to lower the noise
+      - Add 300 more tasks with 5 tests each
+      - Replace the tests by a model judge that reads the code
+    answer: 0
+    difficulty: 3
+    why: A quarter of the changes pass. This does not give the false pass rate on model outputs. More attempts or tasks measure the same wrong quantity more exactly. Some survivors are equal programs, so you must read them. A judge misses subtle faults that a test finds.
+  - id: grader-order
+    kind: order
+    prompt: Order these steps. Test references before you pay for labels. Use the measured error rates to approve the version.
+    items:
+      - Fix the answer format in the prompt and give one marker
+      - Write extraction and normalization with unit tests
+      - Run the grader on the reference answers, which must all pass
+      - Label a sample of real outputs from each model by hand
+      - Compute false passes and false fails per model
+      - Freeze the version and score all stored outputs
+    difficulty: 2
+    why: The reference test is cheap and finds broken items before people spend time. Labels must come from real outputs of each model, because their formats differ. Freeze only after the rates are known.
+  - id: rewrite-the-task
+    kind: choice
+    prompt: |
+      A set asks "explain the security flaw in this function", graded by a model judge that agrees with experts on 78 percent of the items. Experts agree with each other on 81 percent. You need a daily measure of whether the model can locate and classify the flaw. Each item has one verified line and class. What do you change?
+    choices:
+      - Use three judges and take the majority
+      - Ask for the line and class of the flaw, and grade by code
+      - Raise the judge to a stronger model until it agrees on 95 percent
+      - Drop the items on which the experts disagree
+    answer: 1
+    difficulty: 3
+    why: Expert disagreement does not set a hard ceiling for a judge. The verified line and class directly test the stated skill. A majority vote can repeat a shared error. Keep a small open set to check that the ranking still holds. Dropping unclear items makes the set easier and hides the problem.
+cards:
+  - id: three-stages
+    kind: cloze
+    front: "A grader has three stages: {{extract}}, {{normalize}} and {{compare}}."
+  - id: grader-correction
+    kind: basic
+    front: How do you correct a reported rate r for false fails and false passes?
+    back: "$(r - f_p)/(1 - f_n - f_p)$."
+  - id: missing-answers
+    kind: basic
+    front: Which grader number do you compare between models first?
+    back: The share of outputs with no extracted answer. A difference can explain the whole gap.
+  - id: last-marker
+    kind: basic
+    front: An output holds two final answers. Which one do you grade?
+    back: The last marked one, because models revise. Fix the rule before the run.
+  - id: mutant-test
+    kind: basic
+    front: How do you measure the strength of hidden tests?
+    back: Make small changes to correct solutions and count how many changed programs still pass. Read the survivors.
+  - id: reference-first
+    kind: basic
+    front: What do you run before any model on a coding set?
+    back: The reference solutions, several times in the same sandbox. A single failure marks a broken or flaky item.
+  - id: random-points
+    kind: basic
+    front: Symbolic simplification cannot decide if two formulas are equal. What do you do?
+    back: Check domains and boundary cases. Test random points for counterexamples. Agreement is not proof.
+  - id: keep-raw
+    kind: basic
+    front: Why store raw outputs and not only pass or fail?
+    back: A new grader version can then score all old models again, so the history stays comparable.
+interview:
+  - id: suspicious-drop
+    level: senior
+    prompt: After a change of the post-training data, the score on a math set falls by 7 points. How do you find out if the model got worse at math?
+    strong:
+      - Checks the share of missing and cut-off answers before anything else.
+      - Compares the items that changed from pass to fail and reads 30 of them.
+      - Runs a second, more tolerant grader on the stored outputs of both versions.
+      - Looks at output length against the token limit.
+      - Only then looks for a loss of ability, on another math set.
+    weak:
+      - Reverts the data change at once.
+      - Adds seeds without checking extraction errors.
+    followUps:
+      - Half of the drop is format. The product needs that new format. What do you report?
+      - How would you have caught this before the full run?

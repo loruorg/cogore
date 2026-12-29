@@ -1,0 +1,231 @@
+id: images-to-tokens
+track: multimodal
+title: Images to tokens
+minutes: 19
+depth: core
+summary: Turn an image into a sequence with patches or discrete codes, and choose resolution from the detail that a task needs.
+requires: [tokens-to-logits, attention-math]
+outcomes:
+  - Compute the token count of an image from its size, patch and merge factor.
+  - Choose a resolution from the size of the smallest detail that matters.
+  - Explain what a discrete image code keeps and what it loses.
+sections:
+  - title: Patches
+    text: |
+      A transformer needs a sequence. Cut the image into squares of $p \times p$ pixels, flatten each one, and map it to the model width with one matrix. An image of 224 x 224 with $p = 14$ gives $16 \times 16 = 256$ patches. Each holds $14 \cdot 14 \cdot 3 = 588$ numbers.
+
+      The cost grows fast. Twice the side length is four times the tokens, and the attention term is 16 times larger. At 448 x 448 there are 1,024 patches, at 1,344 x 1,344 there are 9,216.
+
+      The patch matrix is a convolution with kernel and stride $p$. A 14 x 14 RGB patch has 588 values. A linear map to width 1,024 can preserve them if it has rank 588. A 32 x 32 RGB patch has 3,072 values, so the first layer must throw information away. Test small text after compression.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def patchify(image, p):  # (H, W, C) -> (H/p * W/p, p*p*C)
+            h, w, c = image.shape
+            grid = image.reshape(h // p, p, w // p, p, c).transpose(0, 2, 1, 3, 4)
+            return grid.reshape(-1, p * p * c)
+
+        image = np.arange(28 * 42 * 3).reshape(28, 42, 3)
+        patches = patchify(image, 14)
+        print(patches.shape, np.array_equal(patches[1], image[:14, 14:28].reshape(-1)))
+        for side in (224, 448, 1344):
+            print(side, (side // 14) ** 2, (side // 28) ** 2)
+      output: |
+        (6, 588) True
+        224 256 64
+        448 1024 256
+        1344 9216 2304
+  - title: Encoders and what they learn
+    text: |
+      A vision encoder is a transformer over patches with no causal mask, since all of the image is there at once. Common sizes run from 0.3 to 6 billion parameters.
+
+      Its training decides what the vectors carry. Contrastive training on pairs of image and caption gives features that match words. It is strong on what is in the image and weak on where, how many and what is written, because a caption seldom says that. Training without labels, where a student predicts the features of a teacher on other crops, keeps shape and position. Many systems join both kinds or train the encoder further together with the language model.
+
+      Take the output of the last or the one before last layer. The pooled vector of the encoder is one summary for the whole image. For questions about details you need the vector of every patch.
+
+      Position is two-dimensional. Learned position tables are tied to one grid and must be interpolated for another size. Rotary positions with half the pairs for rows and half for columns accept different grids. Test quality beyond the training sizes.
+  - title: Choose a resolution for small details
+    text: |
+      The model can only answer what the pixels show. As a trial setting, aim for letters 10 pixels high. Check accuracy by font and scan quality. An A4 page has about 80 lines with small print. Letters of 2 mm on a page of 297 mm need a page height of about 1,500 pixels. At $1{,}060 \times 1{,}500$ and one token per 28 x 28 pixels padding to whole blocks gives 38 x 54 = 2,052 tokens.
+
+      After the encoder, merge each group of 2 x 2 neighboring patches into one token with four times the width. With $p = 14$ one token then covers 28 x 28 pixels. The encoder still works on the full grid, and the language model reads a quarter.
+
+      Three ways handle any size. Scale to a fixed square, which bends the image and kills small text. Tiles, where a large image is cut into squares of for example 448 plus one small overview. Objects on a border are split between tiles. Native size, where the token count follows the image and batches mix lengths with masks. Newer models tend to the last one, with a limit on tokens per image.
+
+      Offer the limit as a setting. For example, start tests at 256 tokens for photos and 3,000 for dense forms.
+  - title: Discrete codes
+    text: |
+      To generate images with a next-token loss, each token must come from a finite list. An autoencoder maps the image to a small grid of vectors and replaces each by the closest of $K$ learned codes. The index is the token. A decoder turns the codes back into pixels.
+
+      With a downsampling of 16 an image of 256 x 256 becomes 16 x 16 = 256 tokens. With $K = 16384$ each has 14 bits, so the image takes 448 bytes. The raw pixels take 196,608 bytes. At this compression factor of 439, faces, text and fine texture lose detail first.
+
+      Two failures are typical. Codebook collapse: only a few hundred of the 16,384 codes are used. Watch the usage and the entropy of the codes. Remedies are a small code dimension such as 8, a moving average for the updates and a restart of unused codes. The other failure is a decoder that invents detail. The image looks sharp, and the number on the sign is wrong. Mean pixel error can hide this, so read text in the output with an OCR check.
+
+      Continuous latents with a diffusion head avoid the finite list. The price is a second kind of loss in the model.
+  - title: What it costs in a model
+    text: |
+      Take a chat with 5 screenshots at 1,500 tokens each. That is 7,500 input tokens, as much as 10 pages of text. An agent that takes a screenshot at each of 40 turns collects 60,000 tokens. Drop old screenshots and keep the last 2 or 3.
+
+      Estimate the work of the dense layers in two parts. Ignore attention, memory traffic and fixed costs. An encoder of 1 billion parameters on 6,000 patches needs about $2 \cdot 10^9 \cdot 6000 = 12$ TFLOP, 30 ms at 400 TFLOP/s of useful speed. The prefill of 1,500 tokens in a 70B model is 210 TFLOP, about 0.5 s. So for a large model the token count costs more than the encoder.
+
+      For video, one frame per second at 256 tokens gives 15,360 tokens per minute and 0.9 million per hour. Join pairs of frames, lower the resolution, or choose frames by change.
+
+      If misread digits account for 85 percent of errors on forms, test higher resolution. If the model reads the digits correctly, check its reasoning first. Test it: give the model the true text of 50 failed images. A correction suggests an input problem. Check whether the change of format also helped.
+worked:
+  problem: |
+    A form has a size of 210 x 297 mm. The smallest digits are 2.2 mm high and need 12 pixels. The encoder uses patches of 14 and a merge of 2 x 2. Find the image size, the patches, the tokens for the language model, and the monthly cost for 2 million forms at USD 0.50 per million input tokens. Compare with half the resolution.
+  steps:
+    - "Pixels per mm: $12 / 2.2 = 5.45$. The image is $210 \\cdot 12 / 2.2 \\approx 1145.45$ by $297 \\cdot 12 / 2.2 = 1620$ pixels."
+    - "Round up to multiples of 28: $1148 \\times 1624$, which is $41 \\cdot 28$ by $58 \\cdot 28$."
+    - "Patches: $82 \\cdot 116 = 9512$. Tokens after the merge: $41 \\cdot 58 = 2378$."
+    - "Per month: $2 \\cdot 10^6 \\cdot 2378 = 4.76 \\cdot 10^9$ tokens, USD 2,378."
+    - "At half scale, pad 573 x 810 pixels to 588 x 812. This gives 21 x 29 = 609 tokens and USD 609 per month. The digits are then 6 pixels high."
+  answer: 2,378 tokens per form and about USD 2,400 per month. Half the resolution saves USD 1,769 per month and makes the digits hard to read. Compare that saving with the cost of correcting extra errors.
+exercise:
+  prompt: |
+    An agent reads dashboards from screenshots of 2,560 x 1,440 pixels. The service scales each image to at most 1,024 pixels on the long side. The agent confuses 3 and 8 in small table cells. Explain the fault with numbers and offer two designs. Compare their tokens.
+  hint: How high is a digit of 14 pixels after the scaling?
+  solution: |
+    The scale is $1024 / 2560 = 0.4$. A digit of 14 pixels becomes 5.6 pixels high. At this size the inner strokes of a 3 and an 8 are about one pixel, so the information is gone before the model starts. No prompt can bring it back.
+
+    Design one sends the full image. Pad each side to a multiple of 28. This gives $92 \cdot 52 = 4784$ tokens. The scaled one, 1,024 x 576, has about $37 \cdot 21 = 777$.
+
+    Design two looks twice. The scaled overview costs 777 tokens. The model asks for a region, for example 800 x 400 pixels at full size, which is $29 \cdot 15 = 435$ tokens. With two regions it is 1,647 tokens and one or two more turns of about 2 s each.
+
+    Take design one if most questions need many cells, and design two if they need one. Better than both, when it exists, is the data behind the dashboard: an API call of 200 tokens has no misread digits.
+questions:
+  - id: patch-count
+    kind: number
+    figure:
+      kind: blocks
+      max: 2048
+      step: 16
+    prompt: "An image measures 896 by 672 pixels. Each square patch is 14 pixels wide. Each 2 by 2 group of patches becomes one token. How many tokens reach the model?"
+    answer: 768
+    unit: tokens
+    tolerance: 0.001
+    check: (896 / 28) * (672 / 28)
+    difficulty: 1
+    why: One token covers 28 x 28 pixels, so there are $32 \cdot 24 = 768$. Without the merge it would be 3,072.
+  - id: code-bits
+    kind: number
+    prompt: "An image of 512 x 512 pixels is encoded with a downsampling of 16 and a codebook of 8,192 entries. How many bytes do the codes occupy when packed at 13 bits each?"
+    answer: 1664
+    unit: bytes
+    tolerance: 0
+    check: (512 / 16) ^ 2 * log2(8192) / 8
+    difficulty: 2
+    why: There are 1,024 codes of 13 bits. An 8-bit RGB image of this size uses 786,432 bytes. The decoder estimates details that the codes omit.
+  - id: digit-height
+    kind: number
+    figure:
+      kind: blocks
+      max: 30
+      step: 1
+    prompt: "A scan shrinks from 3,300 to 1,100 pixels high. Its digits were 30 pixels high. How tall are they now?"
+    answer: 10
+    unit: pixels
+    tolerance: 0.01
+    check: 30 * 1100 / 3300
+    difficulty: 1
+    why: The scale is one third. Test accuracy at this size. Font and contrast also matter.
+  - id: pooled-vector
+    kind: choice
+    prompt: "A team feeds one pooled vector per image into a language model. It names objects well and fails to say which one is on the left. Why?"
+    choices:
+      - The language model cannot process directions such as left and right
+      - Pooling can hide the positions of objects
+      - The images have too few pixels for an answer on positions
+      - The position encoding of the text is wrong
+    answer: 1
+    difficulty: 2
+    why: A pooled summary can discard spatial detail. Compare with the same encoder before pooling. Use the vectors of all patches with their positions. More pixels do not help when they end in the same single vector.
+  - id: dead-codes
+    kind: choice
+    prompt: "An image tokenizer has 16,384 codes. After training 600 of them make up 99 percent of all tokens, and images look blurred. What is the problem and a good first step?"
+    choices:
+      - The codebook is too small, so double it to 32,768 codes
+      - The decoder is too weak, so add layers until the images are sharp
+      - The learning rate of the encoder is too low for the number of codes
+      - Check for collapse and restart unused codes
+    answer: 3
+    difficulty: 2
+    why: Even uniform use of those 600 codes gives only about 9.23 bits of entropy within that group. Fixed-width storage still uses 14 bits per code. A larger codebook leaves even more codes unused. A stronger decoder hides the blur with invented detail.
+  - id: see-or-reason
+    kind: choice
+    prompt: "A model answers 60 percent of the questions on charts right. With the true data table as text in place of the image it answers 63 percent right. What do you improve?"
+    choices:
+      - The resolution of the charts
+      - The vision encoder, because charts are hard to see
+      - The way the model reasons over the numbers
+      - The number of tiles per chart
+    answer: 2
+    difficulty: 3
+    why: The table still leaves 37 percent wrong. Check reasoning on those cases before increasing resolution. A net gain of 3 points can hide both fixes and new errors. Compare paired results.
+  - id: tile-border
+    kind: choice
+    prompt: "A model with tiles of 448 pixels reads long table rows wrong when they cross from one tile to the next. Which change addresses the cause with the least cost?"
+    choices:
+      - Twice as many tiles at twice the resolution
+      - Use a single grid or overlap adjacent tiles
+      - A larger language model that can guess the missing half of a row
+      - A smaller patch size of 7 pixels, with four times the tokens
+    answer: 1
+    difficulty: 3
+    why: The cut at the border breaks the row, so keep one grid or let each row appear whole in some tile. More and smaller tiles make more borders. Smaller patches add tokens and keep the cut.
+  - id: screenshots-agent
+    kind: choice
+    prompt: "A computer agent sends a screenshot of 1,400 tokens per turn and keeps all of them. After 60 turns it is slow and mixes up old and new screens. What do you change first?"
+    choices:
+      - Keep the last two or three screenshots and a text note for older ones
+      - Scale all screenshots to 300 tokens
+      - Use a model with a window of 1 million tokens
+      - Take a screenshot only in every fifth turn and act without sight between them
+    answer: 0
+    difficulty: 2
+    why: Old screens show a state that is gone, and they fill 84,000 tokens. Small screenshots make text unreadable at each turn. To act without sight adds errors that the agent finds late. Remove old ones in batches to limit cache invalidations.
+cards:
+  - id: patch-formula
+    kind: basic
+    front: "How many tokens does an image of $H \\times W$ give with patch $p$ and a 2 x 2 merge?"
+    back: "$HW / (2p)^2$. For aligned sides with $p = 14$ it is one token per 28 x 28 pixels."
+  - id: resolution-cost
+    kind: cloze
+    front: "Twice the side length of an image gives {{4}} times the tokens."
+  - id: letter-height
+    kind: cloze
+    front: "A starting height to test for small text is {{10}} pixels. Check it on real scans."
+  - id: caption-features
+    kind: basic
+    front: "What are contrastive image features weak at?"
+    back: "Position, counting and written text, because captions seldom state them."
+  - id: vq-bits
+    kind: basic
+    front: "How many bits does one code of a codebook with $K$ entries hold?"
+    back: "At most $\\log_2 K$. 16,384 codes give 14 bits, less when many codes are unused."
+  - id: collapse-signs
+    kind: basic
+    front: "How do you see a codebook collapse?"
+    back: "Few codes make up nearly all tokens. Watch usage and entropy."
+  - id: seeing-test
+    kind: basic
+    front: "How do you separate a seeing error from a reasoning error?"
+    back: "Give the true text or data of the failed images. Compare paired errors. Corrections suggest a problem with visual input."
+interview:
+  - id: document-reader
+    level: senior
+    prompt: Design the image input for a model that must read scanned contracts and also describe holiday photos.
+    strong:
+      - Derives the resolution from the letter height and turns it into tokens.
+      - Tests native sizes or tiles against a token budget for each task.
+      - Explains the merge step and why the encoder still sees the full grid.
+      - Tests reading and reasoning apart.
+    weak:
+      - Scales all images to one square.
+      - Picks an encoder by its score on photo classification.
+    followUps:
+      - Your p95 latency is too high for large scans. Where do you cut?
+      - Would you use discrete codes here?

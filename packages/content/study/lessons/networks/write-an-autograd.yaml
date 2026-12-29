@@ -1,0 +1,307 @@
+id: write-an-autograd
+track: networks
+title: Write an autograd engine
+minutes: 22
+depth: core
+summary: Build a reverse-mode engine in about 40 lines, order its graph correctly and check its gradients.
+requires: [backpropagation]
+outcomes:
+  - Write a small engine that records a graph and runs the reverse pass.
+  - Explain why the order must be topological, and avoid the recursion limit.
+  - Test an engine against finite differences and list what a tensor version adds.
+sections:
+  - title: What the engine must remember
+    text: |
+      An autograd engine watches the forward pass and writes down what happened. For each value it needs four things: the number, the gradient so far, the values it was made from, and the local slope for each of them.
+
+      You can store a small function for each operation and run it later, or compute the slopes immediately and store the numbers. For scalars, storing numbers takes less code and makes testing easier. Each value keeps a list of parent and slope pairs.
+
+      | Operation | Slope for the first input | Slope for the second |
+      |---|---|---|
+      | $a + b$ | 1 | 1 |
+      | $a \cdot b$ | $b$ | $a$ |
+      | $a^k$ | $k a^{k-1}$ | |
+      | $\tanh a$ | $1 - \tanh^2 a$ | |
+
+      For large tensors, explicit slopes cost too much memory. The slope of a matrix product is a full Jacobian, so it stores a function that computes the vector-Jacobian product, and the tensors that this function needs.
+  - title: The engine
+    text: |
+      Subtraction adds a value times $-1$. Division multiplies by a power of $-1$. Assume constant real exponents and inputs where the power and its derivative exist. Handle exponent 0 separately to avoid division by zero at a zero input.
+
+      The `backward` method lists the graph in topological order, sets the gradient of the output to 1, and walks the list in reverse. Use `+=` to keep both contributions when a value has two uses. This engine assumes a fresh graph for each pass.
+
+      The example is $L = x^2y^2 + x^2y$ at $x = 2$, $y = 3$, built from shared parts. The correct gradients are 48 and 28.
+    code:
+      lang: python
+      text: |
+        from math import tanh
+
+        class Value:
+            def __init__(self, data, parents=()):
+                self.data, self.grad, self.parents = data, 0.0, parents
+
+            def __add__(self, other):
+                other = wrap(other)
+                return Value(self.data + other.data, ((self, 1.0), (other, 1.0)))
+
+            def __mul__(self, other):
+                other = wrap(other)
+                return Value(self.data * other.data,
+                             ((self, other.data), (other, self.data)))
+
+            def __pow__(self, k):
+                slope = 0.0 if k == 0 else k * self.data ** (k - 1)
+                return Value(self.data ** k, ((self, slope),))
+
+            def tanh(self):
+                t = tanh(self.data)
+                return Value(t, ((self, 1 - t * t),))
+
+            def __neg__(self): return self * -1.0
+            def __sub__(self, other): return self + (-wrap(other))
+            def __truediv__(self, other): return self * wrap(other) ** -1
+            __radd__, __rmul__ = __add__, __mul__
+
+            def backward(self):
+                order, seen, stack = [], set(), [(self, False)]
+                while stack:
+                    node, ready = stack.pop()
+                    if ready:
+                        order.append(node)
+                    elif node not in seen:
+                        seen.add(node)
+                        stack.append((node, True))
+                        stack.extend((p, False) for p, _ in node.parents)
+                self.grad = 1.0
+                for node in reversed(order):
+                    for parent, slope in node.parents:
+                        parent.grad += slope * node.grad
+
+        def wrap(x):
+            return x if isinstance(x, Value) else Value(float(x))
+
+        x, y = Value(2.0), Value(3.0)
+        a = x * y
+        loss = a * (a + x)
+        loss.backward()
+        print(loss.data, x.grad, y.grad)
+      output: |
+        48.0 48.0 28.0
+  - title: Why the order matters
+    text: |
+      A node may send its gradient on only when it is complete. That means that all nodes that use it have run. A topological order lists every node after its parents, so the reversed list has every user before the values it used.
+
+      A plain breadth-first walk from the loss visits nodes by distance, and a value with one short path and one long path runs too early. A recursive walk that sends gradients along each path separately gives the right result, but it walks every path. A chain of 50 steps that each use the last value twice has $2^{50}$ paths.
+
+      The engine above uses a stack of its own. A recursive version is shorter and stops at a depth of about 1,000 in Python with the default limit. A loop over 1,000 tokens reaches that depth at once.
+
+      The cost of the order is one visit for each edge. A production engine does the same with counters: it counts the users of each node in advance and runs a node when its counter reaches zero. This also lets independent branches run at the same time.
+  - title: Check the gradients
+    text: |
+      Test each operation alone, then a mixed expression, against central differences in 64-bit floats. Choose inputs away from special points: 0, 1 and equal values hide errors. At $a = b$, for example, swapped slopes of a product give the right answer.
+
+      Four tests catch most bugs in small engines. Use a value twice in one operation, such as `x * x`, then try using it in two places far apart. Put a constant on the left, as in `2 - x`. Call `backward` again on a new loss and check that it adds to the old gradients or starts from zero, as specified.
+
+      For example, build $a=x^2$ at $x=3$ and call backward on $2a$ and then on $3a$. If you accumulate leaf gradients, the expected total is $12+18=30$. If you reuse the intermediate gradient of $a$, the second pass sends $5 \cdot 6=30$ and the total becomes 42. To support repeated calls, reset intermediate gradients before each pass and state whether leaves accumulate. For the engine above, build a fresh graph instead.
+
+      The engine above has one gap that this list finds. `2 - x` fails with an error, because `__rsub__` is missing. An error is the good case. A silent wrong number is the bad one.
+  - title: From scalars to tensors
+    text: |
+      A dense layer with 200,000 weights and 100 outputs needs 200,000 scalar products and 199,900 sums before bias. A tensor engine records one node for each matrix operation, so the overhead is spread over millions of numbers. Tensor operations also require checks for broadcasting, tensor lifetime and mutation.
+
+      When you add a vector of shape $(d)$ to a matrix of shape $(T, d)$ by broadcasting, the gradient for the vector arrives with shape $(T, d)$. Sum it over $T$. If you miss this step, a shape error is the best outcome.
+
+      A saved loss can keep its graph alive. PyTorch normally frees saved tensors during backward. If you retain the graph, each stored loss can keep the activations too. Store a detached scalar for a plot.
+
+      If code changes a tensor in place after it was saved, the backward pass uses the wrong value. A production engine gives each tensor a version number and raises an error when it changed. Check each saved version before you use the tensor.
+worked:
+  problem: |
+    Trace the engine on $L = t \cdot t + t$ with $t = \tanh(x)$ at $x = 0.5$. List the topological order, the gradient of each node, and compare $\partial L / \partial x$ with a central difference with a step of 0.001.
+  steps:
+    - "Forward: $t = \\tanh 0.5 = 0.46212$, $p = t \\cdot t = 0.21355$, $L = 0.67567$."
+    - "A valid topological order is $x, t, p, L$. The reverse pass visits $L, p, t, x$."
+    - "$L$ has gradient 1. It adds 1 to $p$ and 1 to $t$."
+    - "$p$ has two edges to $t$, each with the slope 0.46212. It adds 0.92423 to $t$, which now has 1.92423. Both edges point to the same object, and the engine handles them one after the other."
+    - "$t$ has the slope $1 - 0.21355 = 0.78645$, so $x$ gets $1.92423 \\cdot 0.78645 = 1.51331$."
+    - "Central difference: $L(0.501) - L(0.499) = 0.003026618$, divided by 0.002 gives 1.51331."
+  answer: The gradient is 1.5133 by both methods. If the node $t$ ran before $p$, it would send only its first part, and $x$ would get 0.786.
+exercise:
+  prompt: |
+    Add an operation `log` to the engine and a function `check` that compares the gradients of any function of several values with central differences. Test it on $f(a, b) = \ln(a) \cdot b + b / a$ at $a = 1.7$ and $b = -0.6$. Compute the exact gradients by hand as a third opinion.
+  hint: The slope of the log is one divided by the input. For the check, call the function again with plain numbers wrapped in new values.
+  solution: |
+    The new operation is one line: `Value(log(self.data), ((self, 1 / self.data),))`.
+
+    By hand: $\partial f/\partial a = b/a - b/a^2$ and $\partial f/\partial b = \ln a + 1/a$. At the given point these are $-0.35294 + 0.20761 = -0.14533$ and $0.53063 + 0.58824 = 1.11886$.
+
+    The check must build a new graph for each call, because old nodes hold old gradients. It tests the largest error over the inputs. Use an absolute error near zero and a relative error for large slopes. The code below is a compact version with only the operations that this function needs.
+  code:
+    lang: python
+    text: |
+      from math import log
+
+      class V:
+          def __init__(self, data, parents=()):
+              self.data, self.grad, self.parents = data, 0.0, parents
+          def __add__(self, o):
+              return V(self.data + o.data, ((self, 1.0), (o, 1.0)))
+          def __mul__(self, o):
+              return V(self.data * o.data, ((self, o.data), (o, self.data)))
+          def inverse(self):
+              return V(1 / self.data, ((self, -1 / self.data ** 2),))
+          def log(self):
+              return V(log(self.data), ((self, 1 / self.data),))
+          def backward(self):
+              order, seen = [], set()
+              def visit(node):
+                  if node not in seen:
+                      seen.add(node)
+                      for parent, _ in node.parents:
+                          visit(parent)
+                      order.append(node)
+              visit(self)
+              self.grad = 1.0
+              for node in reversed(order):
+                  for parent, slope in node.parents:
+                      parent.grad += slope * node.grad
+
+      def check(f, point, h=1e-5):
+          values = [V(p) for p in point]
+          f(*values).backward()
+          worst = 0.0
+          for i, value in enumerate(values):
+              up = [V(p + h * (i == j)) for j, p in enumerate(point)]
+              down = [V(p - h * (i == j)) for j, p in enumerate(point)]
+              slope = (f(*up).data - f(*down).data) / (2 * h)
+              worst = max(worst, abs(slope - value.grad) / max(1.0, abs(slope), abs(value.grad)))
+          return [round(v.grad, 5) for v in values], worst < 1e-7
+
+      print(check(lambda a, b: a.log() * b + b * a.inverse(), [1.7, -0.6]))
+    output: |
+      ([-0.14533, 1.11886], True)
+questions:
+  - id: plus-equals
+    kind: number
+    prompt: "An engine writes `parent.grad = slope * node.grad` where it should add. What gradient does it give for $x$ in `y = x * x` at $x = 5$?"
+    answer: 5
+    tolerance: 0.001
+    check: 1 * 5
+    difficulty: 1
+    why: Both edges of the product write the value 5, and the second write replaces the first. The correct value is 10. The error is exactly a factor of 2 here, which looks like a missing constant.
+  - id: why-topological
+    kind: choice
+    prompt: Why does the reverse pass need a reverse topological order?
+    choices:
+      - Because the gradient of the loss must be set to 1 before anything else
+      - Because a node must have its full gradient before it sends it on
+      - Because parents were created before their children in memory
+      - Because a graph with a cycle could not be differentiated otherwise
+    answer: 1
+    difficulty: 1
+    why: A node that runs early sends an incomplete gradient, and the rest never arrives below it. Creation order also works as a topological order in an eager engine, but it is a consequence and not the reason.
+  - id: path-explosion
+    kind: number
+    prompt: "A program runs `x = x + x` 30 times. An engine sends gradients along every path from the output to the input separately. How many paths does it walk?"
+    answer: 1073741824
+    tolerance: 0
+    check: 2 ^ 30
+    difficulty: 2
+    why: Each step doubles the number of paths. With a topological order the engine visits 60 edges and gets the same gradient, which is also $2^{30}$ here.
+  - id: broadcast-gradient
+    kind: choice
+    prompt: A bias of shape (64) is added to activations of shape (32, 100, 64). The gradient of the output has shape (32, 100, 64). What must the engine do for the bias?
+    choices:
+      - "Average over the batch and token axes"
+      - "Keep the first token from each sequence"
+      - "Sum over the batch and token axes"
+      - "Reshape the result to the bias shape"
+    answer: 2
+    difficulty: 2
+    why: The bias was used 3,200 times, and the gradients of all uses add. An average is 3,200 times too small. If the loss is a mean, that factor is already inside the arriving gradient.
+  - id: memory-grows
+    kind: choice
+    prompt: "GPU memory grows by 300 MB per step. You store each loss with `history.append(loss)` and retain the graph during backward. Storing only the loss value stops the growth. What explains this?"
+    choices:
+      - The optimizer adds new moments on each step
+      - Each saved loss keeps its whole graph alive
+      - The plot library copies the weights
+      - The gradients are not cleared, so they take more memory on each step
+    answer: 1
+    difficulty: 2
+    why: "Each loss still points to saved tensors because you retain the graph. Gradient buffers have a fixed size even if you forget to clear them."
+  - id: hidden-test
+    kind: multi
+    prompt: An engine has the two slopes of a product swapped. Which test points hide this bug?
+    choices:
+      - "$a = 3$, $b = 3$"
+      - "$a = 2$, $b = -5$"
+      - "The expression `x * x` at any $x$"
+      - "$a = 0.1$, $b = 7$"
+      - "$a = -1$, $b = -1$"
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: The bug is invisible when both factors are equal, because the slopes are then equal too. Test with different values for all inputs.
+  - id: in-place-danger
+    kind: choice
+    prompt: "Your tensor engine permits in-place changes. Memory is too tight to copy saved activations. Which check detects changes to inputs needed by a later backward pass?"
+    choices:
+      - "Check for nonfinite gradients after every layer"
+      - "Compare the shape of each input with its saved shape"
+      - "Check each operation against finite differences once"
+      - "Check saved version counters during backward"
+    answer: 3
+    difficulty: 3
+    why: "An in-place change can preserve shape and leave finite gradients. A changed version detects it before the saved tensor is read. Testing operations alone misses later edits to shared tensors."
+  - id: closure-or-slope
+    kind: choice
+    prompt: "A layer maps 8 million inputs to 8 million outputs. You need one loss gradient on an 80 GB GPU. How do you apply the derivative of a matrix product to the output gradient?"
+    choices:
+      - "Apply a vector-Jacobian product"
+      - "Save a dense fp16 Jacobian for reuse"
+      - "Use only the diagonal of the input Jacobian"
+      - "Use one forward difference per input"
+    answer: 0
+    difficulty: 3
+    why: "The full input Jacobian has 64 trillion entries, or 128 TB in fp16. Its diagonal misses cross terms. Separate differences need millions of passes. Two matrix products give both input gradients directly."
+cards:
+  - id: node-fields
+    kind: basic
+    front: "What does a node of a scalar autograd engine store?"
+    back: "Its value, its gradient, its parents and the local slope for each parent."
+  - id: engine-loop
+    kind: basic
+    front: "Write the core line of the reverse pass."
+    back: "`parent.grad += slope * node.grad`, for nodes in reverse topological order."
+  - id: seed-gradient
+    kind: cloze
+    front: "The reverse pass starts by setting the gradient of {{the output}} to {{1}}."
+  - id: ready-node
+    kind: basic
+    front: "When may a node run its backward step?"
+    back: "When all of its users have run, so that its gradient is complete."
+  - id: broadcast-rule
+    kind: cloze
+    front: "The gradient of a broadcast tensor is {{summed}} over the axes that were stretched."
+  - id: log-the-loss
+    kind: basic
+    front: "Why convert a loss to a number before you store it for a plot?"
+    back: "A loss can keep its graph alive. If backward retains saved tensors, they stay in memory too."
+  - id: test-points
+    kind: basic
+    front: "Which inputs hide errors in a gradient test?"
+    back: "0, 1 and equal values. Use different, ordinary numbers for each input."
+interview:
+  - id: build-it-live
+    level: senior
+    prompt: Write a reverse-mode autograd engine for scalars in 20 minutes, with addition, multiplication and one nonlinearity. Then tell me what you change for tensors.
+    strong:
+      - Gets the accumulation and the topological order right, and says why both are needed.
+      - Tests with a value that is used twice and with finite differences, without being asked.
+      - For tensors, names vector-Jacobian products, broadcasting, saved tensors and their lifetime.
+      - Mentions recursion depth or replaces the recursion with a stack.
+    weak:
+      - Overwrites gradients, and finds out only when the interviewer asks.
+      - Tests with a single expression in which every value is used once.
+    followUps:
+      - How do you support a second derivative?
+      - How would you free activations as early as possible?

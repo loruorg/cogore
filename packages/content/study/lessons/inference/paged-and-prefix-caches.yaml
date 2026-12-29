@@ -1,0 +1,244 @@
+id: paged-and-prefix-caches
+track: inference
+title: Paged and prefix caches
+minutes: 18
+depth: advanced
+summary: Store the KV cache in blocks, share equal prefixes between requests and compute what a hit ratio is worth.
+requires: [kv-cache-memory]
+outcomes:
+  - Compute the waste of contiguous and paged allocation.
+  - Trace blocks, reference counts and copy on write through a branch.
+  - Turn a hit ratio into saved prefill time and fix a prompt that never hits.
+sections:
+  - title: Blocks in place of one long array
+    text: |
+      A sequence grows by one entry per step, and its final length is unknown. If each sequence owns one fixed contiguous array, you must reserve the longest length at the start. With a limit of 8,192 tokens and a mean of 1,500, the server wastes 82 percent of the cache. If you resize arrays instead, free gaps may be too small.
+
+      A paged cache cuts memory into blocks of equal size, for example 16 tokens. A block table maps the logical position of a sequence to a physical block. With zero-based indices, position 37 is in logical block 2, offset 5. The attention kernel follows the table. Sequences take a new block only when the last one is full.
+
+      Gaps between arrays disappear, because every free block fits every request. If final lengths are uniform modulo 16, the last block wastes 7.5 tokens on average. For a 70B model with 320 KiB per token that is 2.5 MB per sequence, below 1 percent at 1,500 tokens.
+
+      Block size is a compromise. Large blocks mean smaller tables and longer transfers, but more waste and coarser sharing. At 256 tokens the mean waste is 127.5 tokens, or 42 MB per sequence.
+    lab: kv-pages
+  - title: Share, count, copy
+    text: |
+      The table permits two sequences to point at the same block. Each block has a reference count.
+
+      Take a prompt of 40 tokens in blocks of 16: blocks A and B are full, C holds 8 tokens. Ask for four samples. All four tables point at A, B and C, and each count is 4. The first sample writes its token 41. Block C has a count above 1, so the server copies C to a new block, writes there and lowers the count of C to 3. The second and third samples do the same. The last sample finds a count of 1 and writes in place.
+
+      Without sharing, four samples hold 12 blocks for the prompt. With sharing they hold A, B and four versions of C: 6 blocks. For a prompt of 8,000 tokens and 16 samples, sharing holds 500 blocks for the prompt in place of 8,000.
+
+      Full blocks are immutable, so only the last, partly filled block may need a copy. A block returns to the free pool when its count is 0. A count that leaks by one is a slow loss of capacity, so compare the sum of the counts with the tables in a test and in production.
+  - title: Find the longest shared prefix
+    text: |
+      The keys and values at position $t$ depend on tokens 1 to $t$ and on nothing later. Two requests with the same first 3,000 tokens have the same cache for them. Keep finished blocks for requests with the same model, positions and other inputs.
+
+      One way is a hash per full block:
+
+      $$h_i = \text{hash}(h_{i-1}, \text{tokens of block } i, \text{extras})$$
+
+      The parent hash makes the key cover the whole prefix. Equal tokens after a different start get a different key. The extras hold all other inputs that change the values: the adapter ID, the hash of an image, the model version and the positions. Also include a tenant salt to restrict reuse. The other way is a radix tree over tokens, where each path is a prefix. It finds the same matches and makes eviction order natural.
+
+      In this block cache only full blocks match, so a shared prefix of 1,000 tokens with blocks of 256 gives 768 tokens. If you save only KV, run at least the last prompt token again to get its scores. Evict blocks with a count of 0 from the leaves first, by least recent use. A prefix lookup stops at a missing parent until it returns.
+    code:
+      lang: python
+      text: |
+        from hashlib import sha256
+
+        def keys(tokens, block, salt=""):
+            parent, found = salt, []
+            for start in range(0, len(tokens) - block + 1, block):
+                part = tokens[start:start + block]
+                parent = sha256(f"{parent}|{part}".encode()).hexdigest()
+                found.append(parent)
+            return found
+
+        def hit(cache, tokens, block, salt=""):
+            count = 0
+            for key in keys(tokens, block, salt):
+                if key not in cache:
+                    break
+                count += block
+            return min(count, len(tokens) - 1)
+
+        system = list(range(1000))
+        cache = set(keys(system + [7] * 500, 16))
+        print(hit(cache, system + [8] * 300, 16))
+        print(hit(cache, [99] + system, 16))
+        print(hit(cache, system + [8] * 300, 16, salt="tenant-b"))
+      output: |
+        992
+        0
+        0
+  - title: What a hit is worth
+    text: |
+      Measure the hit ratio in tokens: cached prompt tokens divided by all prompt tokens. A ratio per request can be 100 percent while the server reuses only a system prompt of 200 tokens.
+
+      At fixed cost per uncached token, with prefill as the limit, a hit ratio $h$ cuts prefill work to $1-h$ and the server accepts $1/(1-h)$ times the prompt rate before prefill is full. The step from 80 to 90 percent halves the work, and so does the step from 90 to 95. Near the top, a few points are worth a lot.
+
+      Suppose an agent calls the model 50 times, and each call adds 2,000 tokens. Without reuse the prompts add up to $2{,}000 \cdot 50 \cdot 51 / 2 = 2.55$ million tokens. With perfect reuse the server prefills 100,000. The hit ratio is 96 percent and the uncached count falls by a factor of 25.5. New queries still attend to the cached prefix.
+
+      A hit does not shrink decode. The cached tokens are still read at each step, and they still hold memory. At 320 KiB per token, 100,000 cached tokens occupy 32.8 GB whether they were computed or found.
+  - title: Prompts that hit, and prompts that must not
+    text: |
+      One changed token ends the match for everything after it. The typical killers are a timestamp in the first line, tool definitions in random order, JSON with unstable key order, and an agent that edits its old messages to save tokens. Put stable text first, then the text of the tenant, then the conversation, then the changing part. Append and do not edit.
+
+      Cutting the history of an agent has a price. If you remove 20,000 tokens from the middle of a context of 100,000, all tokens after the cut must run again. With the cut after token 10,000, that is 70,000 tokens, or 1.6 s of a server that prefills 45,000 tokens/s. Do it seldom and in one large step.
+
+      A shared cache can expose prefix use through timing. A tenant can send a guess and measure TTFT. A fast answer can reveal use of this prefix. Put a tenant salt in the hash and share across tenants only text that is public, such as your own system prompt. Preload any public blocks you share. A hit must not depend on another tenant using them.
+
+      Models with a recurrent state need snapshots at chosen points, and models with windowed layers need only the last window of those layers at the cut. Ask your engine what it really supports before you count on a hit ratio.
+worked:
+  problem: |
+    A support product sends 30 requests per second. Each prompt has 6,000 tokens: 3,500 of system text and tools, equal for all, then 2,500 of customer text. The server prefills 45,000 tokens/s. The cache uses blocks of 16. Find the prefill load without and with prefix reuse. Then a developer replaces tokens after token 1,000 with a different time on each request. The prompt stays at 6,000 tokens. What is the new load?
+  steps:
+    - "Without reuse: $30 \\times 6{,}000 = 180{,}000$ tokens/s, which is 4.0 servers of prefill."
+    - "Shared full blocks: $\\lfloor 3{,}500 / 16 \\rfloor = 218$ blocks, so 3,488 tokens hit."
+    - "Each request prefills $6{,}000 - 3{,}488 = 2{,}512$ tokens. The load is 75,360 tokens/s, or 1.67 servers. The hit ratio is 58 percent."
+    - "With the time after token 1,000: $\\lfloor 1{,}000 / 16 \\rfloor = 62$ blocks, so 992 tokens hit."
+    - "Each request prefills 5,008 tokens. The load is 150,240 tokens/s, or 3.34 servers. The hit ratio is 17 percent."
+  answer: Reuse cuts prefill from 4.0 to 1.67 servers. One line with the time brings it back to 3.34. Move the line behind the shared text and the loss disappears.
+exercise:
+  prompt: |
+    An agent product reports a request hit ratio of 99 percent, but the prefill servers are full. A trace shows prompts with a mean of 60,000 tokens and 5,100 cached tokens. The system prompt and tools have 5,120 tokens. The agent keeps a list of open files at the top of its history and rewrites it on each turn. Explain the numbers, and propose a fix with an estimate of the gain.
+  hint: Where is the first token that changes between two turns?
+  solution: |
+    The request ratio counts any hit. Each request hits the system prompt, so it is near 100 percent. The token ratio is $5{,}100 / 60{,}000 = 8.5$ percent.
+
+    The list of open files comes right after the tools. It changes on every turn, so the match ends there, and the full history of about 55,000 tokens runs again.
+
+    Move the list to the end of the prompt, after the last message, or append a short note only when the list changes. Then all earlier turns match. If a turn adds 2,000 tokens and the list has 500, about 2,500 tokens need prefill in place of 54,900. This cuts the uncached count by a factor of 22, and the token ratio rises to about 96 percent.
+
+    Check two things after the change: that the model still uses the list at its new place, and that the cache is large enough to keep each session between turns.
+questions:
+  - id: contiguous-waste
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: A server reserves 4,096 tokens for each sequence. The mean sequence uses 1,024. What percent of the reserved cache is empty?
+    answer: 75
+    unit: percent
+    tolerance: 0.01
+    check: (1 - 1024 / 4096) * 100
+    difficulty: 1
+    why: One quarter is used. Paging removes nearly all of this waste, because a sequence takes a block only when it needs one.
+  - id: agent-prefill
+    kind: number
+    prompt: An agent makes 30 calls. Call number k has a prompt of k × 4,000 tokens, and each prompt extends the one before. With perfect prefix reuse, by what factor does the count of tokens to prefill fall?
+    answer: 15.5
+    unit: times
+    tolerance: 0.01
+    check: (4000 * 30 * 31 / 2) / (4000 * 30)
+    difficulty: 2
+    why: Without reuse the sum is $4{,}000 \cdot 30 \cdot 31 / 2 = 1.86$ million tokens. With reuse only the new 4,000 tokens per call run, 120,000 in all. The ratio is $(n+1)/2$.
+  - id: block-hit
+    kind: number
+    prompt: Two prompts share exactly their first 5,000 tokens. The cache uses blocks of 128 tokens. How many tokens of the second prompt come from the cache?
+    answer: 4992
+    unit: tokens
+    tolerance: 0.0005
+    check: floor(5000 / 128) * 128
+    difficulty: 2
+    why: Only full blocks match. 5,000 / 128 gives 39 full blocks, or 4,992 tokens. Block 40 holds 8 shared tokens and then differs.
+  - id: when-copy
+    kind: choice
+    prompt: Four samples share a prompt of 40 tokens in blocks of 16. When does the server copy a block?
+    choices:
+      - At the fork, when it copies all three prompt blocks for each new sample
+      - When a sample writes into the third block and others still use it
+      - When a sample fills its last block and starts a new one
+      - When the prompt leaves the cache and must be saved
+    answer: 1
+    difficulty: 1
+    why: Full blocks never change, so they stay shared. Only the partly filled block gets a write, and a count above 1 makes a copy necessary. A new block after a full one is a plain allocation.
+  - id: hit-ratio-step
+    kind: choice
+    prompt: The token hit ratio rises from 90 to 95 percent with the same traffic and fixed cost per uncached token. What happens to prefill and decode work?
+    choices:
+      - Prefill falls by 5 percent and decode stays
+      - Prefill and decode both fall by half
+      - Prefill falls by half and decode stays
+      - Prefill falls by half and the KV read in decode falls by 5 percent
+    answer: 2
+    difficulty: 2
+    why: Uncached tokens go from 10 to 5 percent, which is half the work. Decode reads the same context for each step. It does not matter if the entries were computed or found.
+  - id: missing-extra
+    kind: choice
+    prompt: After a team turns on LoRA adapters, some answers of adapter B sound like adapter A. It happens only for prompts that share a long system text. Which cause fits best?
+    choices:
+      - The hash of a block does not include the adapter ID
+      - The blocks are too large, so the last block is shared by mistake
+      - The sampler uses the same seed for both adapters
+      - Eviction removes parents before their children
+    answer: 0
+    difficulty: 2
+    why: An adapter changes keys and values, so equal tokens do not mean an equal cache. Without the adapter in the key, B reads the cache of A. A wrong eviction order gives misses and never wrong content.
+  - id: compact-history
+    kind: choice
+    prompt: "An agent has a context of 120,000 tokens. You can (1) remove 2,000 old tokens near the start on every turn, or (2) remove 40,000 once every 20 turns. Each turn adds 2,000 tokens. Quality is equal. Prefix reuse works. Which policy minimizes recomputation?"
+    choices:
+      - Option 1, because the context stays smaller on average
+      - Option 1, because small cuts keep more of the prefix valid
+      - They cost the same, because both remove 40,000 tokens in 20 turns
+      - Option 2, because fewer cuts invalidate less history
+    answer: 3
+    difficulty: 3
+    why: "Every cut near the start invalidates what follows. Option 1 pays about 120,000 tokens of prefill on each of 20 turns, 2.4 million in all. Option 2 pays about 80,000 once. Both policies must also process new tokens. Option 2 starts with a shorter context after its large cut."
+  - id: tenant-sharing
+    kind: choice
+    prompt: Two customers of a cloud API often send the same public license text of 10,000 tokens. The team wants to share the cached blocks across customers to save prefill. What is the best policy?
+    choices:
+      - Share all blocks, because KV blocks hold no readable text
+      - Share all blocks, and add random noise of 5 ms to TTFT
+      - Salt by customer and preload any shared public blocks
+      - Turn off prefix caching for all customers, because every hit can be seen in TTFT
+    answer: 2
+    difficulty: 3
+    why: A hit is visible as a shorter TTFT, so a customer could test if another one sent a text. At 50,000 tokens/s, 10,000 tokens save 200 ms, and 5 ms of noise cannot hide that. The salt keeps reuse inside each customer, where most hits are.
+cards:
+  - id: tail-waste
+    kind: cloze
+    front: "With uniform lengths modulo $b$, a sequence wastes {{$(b-1)/2$}} tokens on average, all in its {{last block}}."
+  - id: chain-hash
+    kind: basic
+    front: "Which inputs go into the hash of a KV block?"
+    back: "The hash of the parent block, the tokens of the block, and extras: adapter ID, image hash, tenant salt."
+  - id: copy-rule
+    kind: basic
+    front: "When does a paged cache copy a block?"
+    back: "On a write to a partly filled block with a reference count above 1."
+  - id: hit-capacity
+    kind: cloze
+    front: "With prefill as the limit and fixed cost per miss, at a token hit ratio $h$ the server accepts {{$1/(1-h)$}} times the prompt rate. From 90 to 95 percent the prefill work {{halves}}."
+  - id: agent-ratio
+    kind: cloze
+    front: "For $n$ calls that each append the same number of tokens, prefix reuse cuts the count of tokens to prefill by {{$(n+1)/2$}} times."
+  - id: prompt-order
+    kind: basic
+    front: "In which order do you build a prompt for prefix reuse?"
+    back: "Stable text and tools, tenant text, conversation, then the changing part. Append and never edit."
+  - id: decode-unchanged
+    kind: basic
+    front: "What does a prefix hit not save?"
+    back: "The KV read at each decode step and the memory of the context while the request runs."
+  - id: cache-leak
+    kind: basic
+    front: "How does a shared prefix cache leak data, and what stops it?"
+    back: "Timing can reveal another tenant's prefix. Isolate private entries by tenant and preload any shared public prefixes."
+interview:
+  - id: hit-ratio-drop
+    level: staff
+    prompt: The token hit ratio of your agent product fell from 92 to 70 percent after a release. How do you find the cause, and how bad is it?
+    strong:
+      - Computes the change from 8 to 30 percent misses. Checks volume and cost per token before assuming a factor of 3.75.
+      - Compares two consecutive prompts of one session and finds the first token that differs.
+      - Separates a changed prefix from early eviction by looking at the age of evicted blocks.
+      - Checks routing, because a session that moves to another replica also misses.
+      - Proposes an alarm on the token hit ratio per client version.
+    weak:
+      - Adds memory to the cache with no evidence of eviction.
+      - Reports only the hit ratio per request.
+    followUps:
+      - The prompts are identical and the blocks were not evicted. What is left?
+      - How do you test prompt stability before a release?

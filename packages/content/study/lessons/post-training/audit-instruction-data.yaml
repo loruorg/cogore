@@ -1,0 +1,270 @@
+id: audit-instruction-data
+track: post-training
+title: Audit instruction data before a training run
+minutes: 21
+depth: core
+summary: Remove prompt copies across splits, repair stop labels and decide whether each source supplies enough training targets.
+requires: [splits-and-leakage, supervised-fine-tuning, chat-templates-and-masks]
+outcomes:
+  - Trace a held-out prompt through a chain of duplicates.
+  - Rebuild the mask for a complete answer and reject a cut answer.
+  - Measure the share of valid targets from each source.
+sections:
+  - title: Trace a test prompt through the export
+    text: |
+      A team trains an assistant to read parts lists. It wants at least 40% of the target tokens from short desk answers. The rest can come from repair guides. Audit the example export before you accept the batch. Each row has one prompt and one assistant answer. The prompt column gives a key for the exact text after space cleanup. The family column comes from the original task generator.
+
+      | ID | Split | Source | Family | Prompt | Answer IDs |
+      |---|---|---|---|---|---|
+      | A | test | desk | cap | p | 31 |
+      | B | train | guide | cap | q | 32 33 |
+      | C | train | desk | lid | q | 32 33 |
+      | D | train | desk | pin | r | 41 |
+      | E | train | guide | bolt | s | 51 52 53 54 |
+      | F | train | desk | nut | t | 61 62 |
+      | G | train | guide | rod | u | 71 72 |
+      | H | train | guide | peg | r | 41 |
+
+      Treat a shared family or prompt key as a link. List every training row you can reach from A. An exact match to p finds no training row. A family match to cap finds B. The repeated q links B to C even though their family labels differ. A prompt index that ignores B after removal loses that link.
+  - title: Freeze the split before choosing copies
+    text: |
+      Follow the links until the set stops growing. Start at A. The first pass adds B. The next adds C. Keep A for the test and exclude both related training rows. Do this before choosing the best copy of any training prompt.
+
+      D and H also form a group. Their prompt and answer match. Keep the first row under the export's fixed order. Count its source as desk. This leaves D, E, F and G. A family can contain distinct tasks. Keep distinct training prompts from a clean family if the data policy allows them. An exact prompt with conflicting answers needs a content check before either answer can enter training.
+
+      This rule can remove too much. A generic prompt such as "Read the label" can join many different images. Include the image identity in the key for such tasks. Inspect the largest group before you accept a split. For this text export the largest group has 3 rows.
+    code:
+      lang: python
+      text: |
+        families = "cap cap lid pin bolt nut rod peg".split()
+        data = dict(zip("ABCDEFGH", zip(families, "pqqrstur")))
+        held = {"A"}
+        while True:
+            more = {i for i,(f,p) in data.items()
+                    if any(f == data[j][0] or p == data[j][1] for j in held)}
+            if more == held:
+                break
+            held = more
+            print(sorted(held))
+        answers = {"D": [41], "E": [51,52,53,54], "F": [61,62],
+                   "G": [71,72], "H": [41]}
+        kept = {}
+        for i, (family, prompt) in data.items():
+            if i not in held:
+                first = kept.setdefault(prompt, i)
+                assert answers[first] == answers[i]
+        print(list(kept.values()))
+      output: |
+        ['A', 'B']
+        ['A', 'B', 'C']
+        ['D', 'E', 'F', 'G']
+  - title: Repair only a real end
+    text: |
+      The renderer supplies a user marker 8, one prompt token, a user end 9 and an assistant marker 7. Prompt keys r, s, t and u map to 21, 22, 23 and 24. A complete answer ends with another 9. Only assistant content and its end carry loss. The source records mark D, E and F complete. G hit the export limit. Its original continuation is unavailable.
+
+      | ID | Rendered tail after 7 | Old target bits for that tail |
+      |---|---|---|
+      | D | 41 9 | 1 0 |
+      | E | 51 52 53 54 9 | 1 1 1 1 1 |
+      | F | 61 62 | 1 1 |
+      | G | 71 72 | 1 1 |
+
+      A bit of 1 includes that token in the loss. A bit of 0 excludes it. In D, unmask the existing 9. In F, append 9 and mark it as a target. The renderer has enough room for that token. Drop G. Adding a stop there would teach an early end. If the source did not say which answers were complete, put both missing ends aside for inspection.
+
+      Use the role and position to identify a stop. If you enable every 9 in D, the user end also carries loss. A count of two end tokens in the inputs is correct. A count of two end targets is a fault.
+  - title: Check the shift at the assistant marker
+    text: |
+      Write D as `[8, 21, 9, 7, 41, 9]`. Its target bits by token are `[0, 0, 0, 0, 1, 1]`. For each score slot, read the bit of the next token. Count from slot 0. Slot 3 predicts 41 and slot 4 predicts 9. The last slot has no successor.
+
+      A loader prints `(4, 41), (5, 9)` as its score and label pairs. The label count is correct. The first wrong value is the slot for 41. Slot 4 can already read 41. Compare the prefix through slot 3 with the prompt that the serving system sends. Both must end at marker 7.
+
+      Check this alignment at the loss input. Some interfaces accept labels at token positions and shift inside the loss. A second shift outside would move each target one more slot to the left. Record which component owns the shift and test one answer with a single content token.
+  - title: Accept or rebalance the batch
+    text: |
+      Before repair, the old bits give desk 1 target from D and 2 from F. E and G supply 7 guide targets. The desk share is 3/10, or 30%. Dropping G removes 2 targets. Repairing D and F adds 2. A check of the total alone misses both changes.
+
+      Compute the new desk share. D supplies 2 targets, E supplies 5 and F supplies 3. The token mean gives desk 5 of 10 loss terms, or 50%. Counting rows gives $2/3$. Counting only answer content gives $3/7$. Neither fraction measures this objective.
+
+      Accept the batch under the 40% rule. Keep a second count for end targets. They supply 3 of the 10 terms. If outputs get short after tuning, compare that fraction with the desired answer lengths before you change the stop rule. Repeating D adds as many stop targets as content targets.
+
+      This share measures the coefficient of each source in a token mean. Gradient sizes can differ even for equal coefficients. If the trainer averages each row first, D and E get equal total weight. Under that rule desk gets two of three row means, or about 66.67%.
+    code:
+      lang: python
+      text: |
+        rows = [
+            ("D","desk",21,[41,9],[1,0],True),
+            ("E","guide",22,[51,52,53,54,9],[1,1,1,1,1],True),
+            ("F","desk",23,[61,62],[1,1],True),
+            ("G","guide",24,[71,72],[1,1],False)]
+        old = {"desk": 0, "guide": 0}
+        totals = {"desk": 0, "guide": 0}
+        stops = 0
+        content = {src: 0 for src in totals}
+        accepted = []
+        for key,src,prompt,tail,bits,complete in rows:
+            assert len(bits) == len(tail)
+            old[src] += sum(bits)
+            if not complete:
+                continue
+            prefix = [8,prompt,9,7]
+            tail = tail if tail[-1] == 9 else tail + [9]
+            tokens = prefix + tail
+            mask = [0]*len(prefix) + [1]*len(tail)
+            pairs = [(j,t) for j,t in enumerate(tokens[1:]) if mask[j+1]]
+            assert tokens[:pairs[0][0]+1] == prefix
+            print(key, pairs)
+            totals[src] += len(pairs)
+            stops += pairs[-1][1] == 9
+            accepted.append(src)
+            content[src] += len(pairs)-1
+        n = sum(totals.values())
+        print(old, old["desk"]/sum(old.values()))
+        print(accepted.count("desk"), len(accepted), content["desk"], n-stops)
+        print(totals, stops, totals["desk"]/n, totals["desk"]/n >= 0.4)
+      output: |
+        D [(3, 41), (4, 9)]
+        E [(3, 51), (4, 52), (5, 53), (6, 54), (7, 9)]
+        F [(3, 61), (4, 62), (5, 9)]
+        {'desk': 3, 'guide': 7} 0.3
+        2 3 3 7
+        {'desk': 5, 'guide': 5} 3 0.5 True
+worked:
+  problem: |
+    A new batch has 4 complete desk answers of 1 content token each. Two complete guide answers have 6 content tokens each. Each answer has a stop target. The desk share must reach 40%. Find the fewest extra distinct desk answers of the same length that meet the rule.
+  steps:
+    - Each desk row contributes 2 targets. Each guide row contributes 7. The current share is 8/22, about 36.36%.
+    - Each extra desk row adds 2 to the numerator and 2 to the denominator.
+    - For k extra rows require 8 + 2k to be at least 0.4 times (22 + 2k).
+    - This gives 1.2k at least 0.8. Round up to one row. Verify that 10/24 is about 41.67%.
+  answer: Add one clean desk row. Recheck its family before you admit it.
+exercise:
+  prompt: |
+    The new desk row is a copy of a held-out prompt. Another proposal removes one guide answer. Check both options. How many guide targets does the second option lose?
+  hint: Run the split check before the share check.
+  solution: |
+    Reject the copy even though it would raise the share to 41.67%. Removing one guide drops 7 targets. The share becomes 8/15, about 53.33%. This meets the floor at the cost of half the guide rows. Prefer a clean new desk row if one is available.
+  code:
+    lang: python
+    text: |
+      desk, guide = 4*(1+1), 2*(6+1)
+      for extra, removed in [(0,0), (1,0), (0,1)]:
+          d, g = desk + 2*extra, guide - 7*removed
+          print(d, d+g, f"{d/(d+g):.2%}", guide-g)
+    output: |
+      8 22 36.36% 0
+      10 24 41.67% 0
+      8 15 53.33% 7
+questions:
+  - id: links
+    kind: multi
+    prompt: Each pair gives (family, prompt). Test has (a, m). Training has J (a, n), K (b, n), L (b, o), M (c, p) and N (d, o). Exclude every training row connected to test by either key. Which rows must you exclude?
+    choices: [J, K, L, M, N]
+    answers: [0, 1, 2, 4]
+    difficulty: 3
+    why: J shares a with test. The n link adds K, b adds L and o adds N. Stopping after the first match leaves three linked rows.
+  - id: share
+    kind: number
+    prompt: Source X has 3 complete answers of 2 content tokens each. Source Y has one of 8 content tokens. Add one stop target per answer. What percent of the valid targets come from X?
+    answer: 50
+    unit: percent
+    tolerance: 0
+    check: 100*3*(2+1)/(3*(2+1)+8+1)
+    difficulty: 2
+    why: Both sources give 9 targets. A count of rows would give X 75% even though the loss uses a token mean.
+  - id: cut
+    kind: choice
+    prompt: Two tails lack a stop. J has a verified complete source and room for one token. K ended at the export limit mid-word. You require complete answers. What should you do?
+    choices:
+      - Append a stop to both and train on both tails
+      - Restore the stop on J and reject the cut answer K
+      - Keep both and mask each last content token
+      - Exclude J and append a stop to the longer K
+    answer: 1
+    difficulty: 3
+    why: Only J has a known end. Appending a stop to K would turn a length limit into a target.
+  - id: first
+    kind: number
+    prompt: A row has 11 prompt tokens including the assistant marker. The next token starts the answer. With zero-based causal score slots, which slot predicts that first answer token?
+    answer: 10
+    unit: slot
+    tolerance: 0
+    check: 11-1
+    difficulty: 2
+    why: Slot 10 ends the prefix. Slot 11 already includes the first answer token and should predict its successor.
+  - id: weights
+    kind: choice
+    prompt: Source A has one row with 2 targets. B has one with 8. The trainer averages each row's loss and then averages the two rows. What fraction of the objective belongs to A?
+    choices: ["One fifth of the objective", "Two thirds of the objective", "One quarter of the objective", "One half of the objective"]
+    answer: 3
+    difficulty: 2
+    why: Each row receives half. One fifth applies only when all ten targets have equal coefficients.
+  - id: build
+    kind: order
+    prompt: The split rule uses all prompt links. The renderer takes clean training rows only. Order the audit.
+    items:
+      - Build groups from all prompt and family links
+      - Exclude groups that touch test from the training pool
+      - Select clean unique training answers from the pool
+      - Render the selected rows and repair verified ends
+      - Count the shifted targets by source
+    difficulty: 2
+    why: Dropping a duplicate before you form groups can erase a link to test. Counting before the stop repair gives the wrong shares.
+  - id: duplicate-end
+    kind: choice
+    prompt: A single-turn row uses the same end ID for user and assistant. Both ends carry loss after a repair. The task trains only on assistant output. Which change keeps only the correct stop target?
+    choices:
+      - Enable the end inside the assistant span
+      - Disable the end ID throughout the vocabulary
+      - Enable only tokens before the assistant marker
+      - Set every final content token to the end ID
+    answer: 0
+    difficulty: 2
+    why: The role tells you which end the model should emit. Masking the ID everywhere also removes the assistant stop.
+  - id: dropped
+    kind: number
+    prompt: Six complete answers each have 4 content targets and one stop target. Two rows belong to the test family. In the remaining rows one stop bit is off. How many targets must remain after exclusion and repair?
+    answer: 20
+    unit: targets
+    tolerance: 0
+    check: (6-2)*(4+1)
+    difficulty: 2
+    why: Four valid rows contribute five targets each. A result of 19 leaves the verified stop masked.
+cards:
+  - id: family
+    kind: basic
+    front: Why form prompt groups before removing duplicate rows?
+    back: A duplicate can link a training family to a test family.
+  - id: end
+    kind: basic
+    front: What evidence permits a missing assistant stop to be restored?
+    back: The original answer is complete and the rendered row has room for the stop.
+  - id: prefix
+    kind: basic
+    front: Which score predicts the first assistant token?
+    back: The score at the last slot of the serving prompt.
+  - id: bit
+    kind: basic
+    front: Which token's target bit applies to score slot i in a causal shift?
+    back: The bit at slot i + 1 in the same example.
+  - id: share
+    kind: basic
+    front: How do you measure a source's weight in a mean over valid tokens?
+    back: Divide its valid target count by the total valid target count.
+  - id: conflict
+    kind: basic
+    front: What should happen to duplicate prompts with conflicting answers?
+    back: Hold them for a content check before choosing an answer.
+interview:
+  - id: early-stop
+    level: staff
+    prompt: A data refresh raises the test score and doubles the rate of incomplete answers. What do you check before another training run?
+    strong:
+      - Checks family and prompt links across splits. Tests the gain again on untouched families.
+      - Separates a generated stop from a length limit by comparing finish reasons under the same decoding settings.
+      - Compares rendered prefixes and shifted labels against source answers with known ends.
+      - Measures stop and content shares by source under the actual loss reduction.
+    weak:
+      - Changes the generation limit without inspecting the training rows.
+    followUps:
+      - What if a single prompt key joins most of the test set?
+      - Which row would you keep as a regression test?

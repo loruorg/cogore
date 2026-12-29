@@ -1,0 +1,196 @@
+id: news-feed-with-celebrities
+title: Build a news feed when a celebrity posts
+area: infrastructure
+kind: design
+minutes: 55
+summary: Choose which authors need fan-out on read and keep a chronological feed current during a live event, a deletion and a cache failure.
+prompt: |
+  Readers follow reporters, friends and a few people with millions of followers. During a match, a goal appears on the scorer's profile at once. It takes minutes to reach the home feed. Design the feed and tell me how you would prove the delay is gone.
+clarify:
+  - ask: What order do readers expect? What may change between pages?
+    answer: Newest first. Return 20 posts per page. No duplicates as a reader pages through a session. Later arrivals may wait for refresh. An old item can disappear after a deletion, block or unfollow.
+  - ask: What traffic arrives during a match?
+    answer: There are 25 million daily readers. Peak traffic is 60,000 first pages/s and 15,000 later pages/s. Ordinary authors publish 2,000 posts/s with a mean of 180 followers per post. Treat all reads as requests for full pages when sizing.
+  - ask: How many large authors are there, and do they post together?
+    answer: There are 40 large authors. Each has 8 million followers. Four of them each publish one post at the same instant after a goal. No large author publishes again for a minute.
+  - ask: How much overlap is there between readers and authors?
+    answer: The reader behind a page request follows 4 large authors and 200 ordinary authors on average. The busiest readers follow all 40 large authors. In the first minute after a goal, the scorer's followers open 900,000 pages. Count one lookup per relevant open.
+  - ask: What are the latency and freshness targets?
+    answer: At least 99 percent of pages must finish within 200 ms. Within 5 s a new post must be eligible for the next refresh for at least 99 percent of its followers. A read that starts after a removal commits must omit that item. Test freshness on followers at publication who still have access at the deadline. New followers can start with the next post.
+  - ask: What can the feed store sustain?
+    answer: The store accepts 600,000 logical inbox inserts/s across all partitions, including the cost of replication. Each reference takes 24 bytes. Keep up to 500 per reader. Each post body is 1.5 kB without media. Store three copies of each inbox.
+  - ask: How fast are the read paths?
+    answer: For a planning trace allow 25 ms for the follow list, 40 ms for the inbox, 35 ms for a cache lookup or 150 ms on a miss, 10 ms to merge, 60 ms to check permissions and fetch details, and 25 ms for transport. Each requested large author list needs one logical lookup.
+  - ask: Which costs should I compare?
+    answer: Use USD 0.50 per million inbox inserts and USD 1.25 per million cached list lookups. A read of a large author's source list costs USD 20 per million. The source can handle 5,000 large-author list reads/s. Size body reads separately. Treat each cached lookup as billable even on a miss.
+plan:
+  - phase: Define a correct feed
+    minutes: 6
+    aim: Separate publication, eligibility, display order and removal.
+    cue: "When should a post appear in my feed? When should it disappear?"
+  - phase: Check the first design
+    minutes: 9
+    aim: Calculate backlog and compare both pure fan-out policies.
+    cue: "How far behind do we get if we do all the work on writes? What about reads?"
+  - phase: Write path
+    minutes: 10
+    aim: Store posts, order changes and isolate large authors.
+    cue: "A reporter posts to millions of followers. What do you store right away?"
+  - phase: Read path
+    minutes: 12
+    aim: Merge recent lists, paginate and enforce current permissions.
+    cue: "I'm on page two. How do you merge the lists and check what I can still see?"
+  - phase: Match test
+    minutes: 10
+    aim: Measure freshness and page latency through concurrent posts and a cache loss.
+    cue: "Posts are coming in and we lose the cache. What happens to freshness and page time?"
+  - phase: Changes
+    minutes: 8
+    aim: Reprice fan-out and revise the design for new constraints.
+    cue: "Suppose the posting pattern changes. Which costs do you need to check again?"
+numbers:
+  - label: Ordinary inbox writes at peak
+    value: 360000
+    unit: inserts/s
+    check: 2000 * 180
+  - label: Spare store rate
+    value: 240000
+    unit: inserts/s
+    check: 600000 - 2000 * 180
+  - label: Logical bytes to copy four simultaneous posts to every follower
+    value: 768
+    unit: MB
+    check: 4 * 8e6 * 24 / 1e6
+  - label: Time to copy all four posts with ordinary work protected
+    value: 133.333
+    unit: s
+    check: 4 * 8e6 / (600000 - 2000 * 180)
+  - label: Required total insertion rate for 99 percent coverage of all four in five seconds
+    value: 6696000
+    unit: inserts/s
+    check: 4 * 8e6 * 0.99 / 5 + 2000 * 180
+  - label: Logical list lookups per second if every author is read on demand
+    value: 15300000
+    unit: lookups/s
+    check: (60000 + 15000) * (200 + 4)
+  - label: Large author list lookups per second under the mixed policy
+    value: 300000
+    unit: lookups/s
+    check: (60000 + 15000) * 4
+  - label: Full inboxes for the daily readers with three copies
+    value: 900
+    unit: GB
+    check: 25e6 * 500 * 24 * 3 / 1e9
+  - label: Body bytes sent per second before media and headers
+    value: 2.25
+    unit: GB/s
+    check: (60000 + 15000) * 20 * 1500 / 1e9
+  - label: Page time for the warm trace with a parallel inbox read
+    value: 155
+    unit: ms
+    check: max(40, 25 + 35) + 10 + 60 + 25
+  - label: Cost of copying one scorer post to all followers
+    value: 4
+    unit: USD
+    check: 8e6 / 1e6 * 0.5
+  - label: Cost of cached scorer lookups for the first minute before source reads
+    value: 1.125
+    unit: USD
+    check: 900000 / 1e6 * 1.25
+walkthrough:
+  - title: Define the delay the reader reported
+    text: |
+      I start a post's clock at the durable publication commit. I stop it for a follower when a fresh page request can find that post in the right position. The follower need not open the app. A post can be eligible and still fall below the first 20 items. I measure its expected position using publication time and a unique post ID. I exclude readers who were not entitled to the post. I check removals separately because their deadline is different.
+
+      The 40 large accounts have 320 million follow links. Some followers may be inactive today. I use the four lists per page to size reads and the full follower count to size writes.
+
+      The first design writes a post to the author page and then inserts an ID in each follower's inbox. The profile is current as soon as the author write commits. A follower waits for a worker to reach that part of the follower list. A faster profile query cannot fix this delay.
+
+      At 0 s after a goal four publications commit. At 1 s the workers have room for 240,000 of the 32 million new references. At 5 s they have room for 1.2 million, or 3.75 percent. An equal split reaches only 300,000 followers per author. The last copies arrive after about 133 s at this rate. If the first author gets every spare write, the other three have no coverage yet. If the workers use one shared queue, ordinary posts can become late too.
+  - title: Choose where to pay for fan-out
+    text: |
+      Ordinary work costs 2,000 times 180 = 360,000 inserts/s. To copy 99 percent of all four large posts within 5 s as well takes 6,696,000 inserts/s in total. That is more than 11 times the available rate. The new references alone are 768 MB before copies. Compressing an ID saves bytes. The stated limit counts inserts.
+
+      The other extreme is to fetch every followed author's list on demand. At 75,000 pages/s and 204 authors per page I get 15.3 million logical list reads/s. Batching reduces network calls but the store still has to find the lists. I choose a ready inbox for ordinary authors and a shared recent list for each large author. That leaves 300,000 logical large-list reads/s. I distribute the hot lists to local caches and batch requests to each cache host.
+
+      My first cutoff comes from the worst concurrent burst. Split 240,000 spare inserts/s among four simultaneous authors. Each gets 300,000 inserts in 5 s before any margin for retries or follower scans. I would move an author to the read path before this point. I also measure posts per minute, active readership and failed writes per author. One publisher with 100,000 followers and four posts in a second can exceed its share.
+
+      For the scorer a full push costs USD 4. The first minute of lookups costs USD 1.125 before source reads. With no misses the tie is 3.2 million relevant opens for one post. If one percent of the 900,000 lookups also reach the source, 9,000 reads add USD 0.18. I need the entire period the post is visible to compare costs. Multiple posts share one list read. I would still choose the read path if copying were cheaper but could not meet the deadline.
+  - title: Publish once and let the views catch up
+    text: |
+      I store the post, author, visibility, revision and publication key together with a durable change event. I partition the source by author and the inbox by reader. A large author can overload one source partition with reads, so I track reads per key. I commit a unique author and request key with the post. A retry with the same input gets the same post ID. An author index ordered by publication key supports both profiles and the shared recent lists. The body lives once per post in the source store before replication. Inboxes carry references. At the 500-entry cap the active readers need 300 GB for one copy or 900 GB for three. Accounts outside that group, indexes and history need separate space.
+
+      For an ordinary post a worker scans follower ranges under a recorded graph version. It creates small tasks keyed by post and range. Workers insert by reader and post ID and checkpoint a range after its writes commit. A crash can repeat a range. A unique reference prevents two copies. I split queues by work class and limit work per author. I measure the oldest incomplete range and the fraction of followers covered by the deadline.
+
+      Large posts update the recent list directly from the committed event. Use a revision for the complete author list. If revision 19 arrives before 18, fetch the full list through 19 or recover the gap. Applying a delta for 19 and ignoring 18 would lose a post. Reject an older refill even if it finishes last. I send refreshes to the caches that serve the author. Each can fetch missing changes from the durable list. A time limit on cached data bounds missed notifications. For example, a 2 s refresh interval leaves 3 s for transport, queueing and repair. I check the observed age of the oldest serving copy.
+
+      When an author becomes large, start the shared list from a snapshot and retain later changes. Catch up through a known commit before publishing the new policy. Continue both paths until every old reader and cursor expires. A cursor with a longer life must switch to both sources or restart. Merge by post ID. Check that the extra writes fit before a planned change. A surprise burst can still miss the 5 s target during this overlap.
+  - title: Merge a page and remove a post
+    text: |
+      I start the inbox and follow list reads together. The follow list takes 25 ms and selects the large authors. Fetching their cached lists in parallel adds 35 ms. The inbox takes 40 ms. The join takes 60 ms, followed by 10 ms to merge, 60 ms for details and checks, and 25 ms for transport. The warm trace totals 155 ms. A 150 ms miss on the list path takes it to 270 ms. These are individual traces. I measure the distribution on complete requests, including readers who follow all 40.
+
+      For each source I read the next range in descending publication order. A heap holds its newest remaining item. Pop the newest overall, advance that source and drop duplicate IDs. Fetch current bodies and check the effective follow, block and deletion state in a batch. If some fail, read more candidates up to a work limit. Return a short page with a continuation if needed. If the inbox cap of 500 cuts off relevant history, continue from the ordinary authors' indexes below the last complete key. I trim by publication key so an old insert cannot evict a newer one. Limit deep reads separately. At peak 20 full bodies per page mean 2.25 GB/s before images. That is 18 Gbit/s before replication or extra candidates. Even a perfect 10 Gbit/s link cannot carry it. Split the traffic across hosts and measure peak bytes per host.
+
+      The first page fixes an upper publication key. Bind the cursor to its reader. A cursor contains that bound, the last examined key of the returned prefix and the feed policy version. Later pages read strictly older keys. I do not advance past unused prefetched candidates. Publication keys stay fixed on edits. A late insert in an already scanned range can wait for refresh. For a strict snapshot I would also need a version of each source or a stored candidate sequence.
+
+      At 12 s the scorer deletes a post. At 13 s a stale list still contains its ID. A read that starts now must consult a current authority for visibility before it returns a body. A delayed event cannot restore an older version over a deletion marker. If I cannot check a candidate's visibility, I omit it and count an impaired page. The same rule covers blocks even when the post itself never changed.
+  - title: Lose a cache during the match
+    text: |
+      At 300,000 lookups/s, a 2 percent miss rate without duplicate suppression means 6,000 source reads/s. The source limit is 5,000. Even a 98 percent hit rate is too low. Without shared refills, misses must stay below 5,000 / 300,000, about 1.67 percent, to leave spare capacity. I permit one refill per author per cache group at a time. For example, with 50 groups and 40 authors, one refresh per pair every 2 s costs 1,000 source reads/s. That leaves 4,000 source reads/s for misses and deeper pages together. I cap their combined rate below that limit. Concurrent requests share one refill or use a recent permitted copy. I spread refresh times and warm likely match participants before kickoff. A stale candidate list still has to pass the current visibility check.
+
+      I replay the match with scheduled arrivals. I publish all four posts together, stop a cache group at second 2 and have one test reader block the scorer at second 4. I use a controlled set of followers with known ordering and a random sample of real traffic. I compare the authoritative list of eligible IDs with what a fresh read can obtain at second 5. I count followers once per post and report each of the four separately. A traffic-weighted sample alone would overcount frequent readers.
+
+      I require at least 7.92 million eligible follower positions per large post within 5 s when none lose access. If I sample, I keep the diagnostic sample of slow partitions separate. With 9,900 successes in a uniform sample of 10,000 followers, the estimated share is 99 percent. Its standard error is about 0.10 percentage points. The lower confidence limit falls below the target. I would need direct counts or stronger evidence to declare a pass. At 75,000 pages/s sustained for a minute, at most 45,000 pages may miss the time target. I also check refusals, missing items and short pages. A blank page can be fast. Any post returned to a blocked reader on a new request stops the rollout. I revert to the previous read policy only while its inputs are still current.
+turns:
+  - ask: The scorer posts 12 times in the first minute. Each list lookup still returns all the relevant posts. What moves?
+    answer: |
+      Direct copying for that author grows to 96 million references, or USD 48. Its 900,000 lookups still cost USD 1.125 before misses. Cache refreshes, list length and details fetched per page can grow. I combine refreshes within the 5 s limit and test that pagination still finds the oldest of the 12. I check the display impact on readers who follow several live reporters.
+  - ask: One percent of individual large-list lookups miss independently. Every miss makes its page late. Is that enough for a reader following four large authors?
+    answer: |
+      Only 0.99 to the fourth power, or about 96.06 percent of those pages, avoid a miss. To reach 99 percent on this cause alone, the per-list miss rate must stay below about 0.251 percent. Other causes need room too. I would replicate the hottest lists closer to readers and test real joint misses. A cache group failure breaks independence.
+  - ask: We now want a ranked feed. A post's score changes after every new reaction. Can we keep the cursor?
+    answer: |
+      A mutable score can move an item from below the cursor to above it or make it appear twice. I would freeze a ranked candidate order for a short session and page by position within it. At 200 IDs of 8 bytes per session, 1 million sessions take 1.6 GB before overhead. I still check permissions at display time. New scores wait for refresh.
+  - ask: We have to cut inbox storage in half. Does a cap of 250 solve it?
+    answer: |
+      The full active-reader estimate falls from 900 to 450 GB for three copies. Sparse inboxes may already be below 250. I inspect the occupancy distribution, reader depth and storage overhead. At 20 items per page a full 250-entry inbox covers 12 complete pages before filtering. I use the author source for deeper history and test the extra reads for heavy readers before I change the cap.
+  - ask: The follow service fails for 20 seconds after the goal. A block must still take effect immediately.
+    answer: |
+      If an independent current block authority remains available, I can use a recent candidate list and check every candidate against it and the other required access rules. If the failure also prevents a current check for blocks or unfollows, I omit affected content or return unavailable. I count these requests as impaired. A 5 s publication target gives no permission to expose a blocked post for 5 s.
+rubric:
+  - id: freshness
+    criterion: Makes post freshness measurable
+    weight: 0.2
+    weak: Times the profile write or the next time a reader happens to open the app.
+    senior: Defines a publication clock and a target for fan-out delay.
+    staff: Distinguishes eligibility from ranking and traffic. Measures coverage per post with known followers and reports sampling uncertainty.
+  - id: rates
+    criterion: Chooses a fan-out policy from the burst
+    weight: 0.25
+    weak: Uses an average follower count for the whole site.
+    senior: Computes the write backlog and suggests a separate path for large authors.
+    staff: Derives the simultaneous cutoff, compares full read demand and costs, and handles a change of policy without a gap.
+  - id: page
+    criterion: Returns ordered pages with current permissions
+    weight: 0.2
+    weak: Sorts by arrival time and trusts cached bodies.
+    senior: Merges lists with a stable cursor and filters deleted posts.
+    staff: Keeps the cursor before unused candidates. Tests a block after a cache fill and refuses to show items if the current check fails.
+  - id: tail
+    criterion: Tests the read path under cache failure
+    weight: 0.2
+    weak: Assumes the cache always hits.
+    senior: Computes the warm and cold path and batches list reads.
+    staff: Shows why 98 percent hits can overload the source. Budgets refreshes and deep reads together. Tests correlated misses on 40-list pages.
+  - id: change
+    criterion: Changes the plan when the workload changes
+    weight: 0.15
+    weak: Keeps a fixed follower threshold for every event.
+    senior: Revises capacity for a higher post rate or a smaller inbox.
+    staff: Prices stable ranking or deeper history. Tests a late list update and an old cursor before retiring the previous path.
+pitfalls:
+  - Counting distinct followers across all four authors when the store writes one reference per post and follower.
+  - Using the whole insertion rate to clear a burst while ordinary posts continue.
+  - Taking the latest 20 candidates and assuming all pass the current visibility check.
+  - Measuring the p99 of one cache lookup as if it were the p99 of a complete page.
+lessons: [search-feed-and-chat, cache-with-a-plan, partition-and-hot-keys, queues-and-streams, objectives-and-alarms]

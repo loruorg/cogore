@@ -1,0 +1,225 @@
+id: data-mixtures
+track: data
+title: Choose a training data mixture
+minutes: 21
+depth: advanced
+summary: Allocate tokens across sources, predict how much distinct text the model will see and test a mixture at a larger scale.
+requires: [probability-and-expectation]
+outcomes:
+  - Turn limits on repeated use into bounds on source weights.
+  - Predict coverage for two sampling rules with the same token budget.
+  - Choose a mixture from validation results and check whether it fits a longer run.
+sections:
+  - title: Give each token one place in the budget
+    text: |
+      Suppose a run has room for 100 billion tokens. The team asks for 20 percent code and 15 percent technical discussion. Some discussion contains code. If 4 billion tokens belong to both sets, the two requests together cover 31 billion distinct positions. A sampler that treats the sets as separate sources can draw the same text twice.
+
+      Give each block one owner for sampling. For example, assign the overlap to code. The three pools now need 20 billion code tokens, 11 billion other discussion tokens and 69 billion other tokens. Keep both tags for reports. Check the intersection again after the draw. If the code sample contains only 2 billion discussion tokens, the discussion total falls to 13 billion. Make the intersection a separate pool if you need an exact quota.
+
+      Count tokens after filtering and truncation with the same tokenizer for all sources. Suppose 3 long records have 600 tokens each and 9 short ones have 200 each. The long records supply 25 percent of the records and half the tokens. Let $w_i$ be the target token share of source $i$ and $l_i$ its mean record length. Choose a source with probability proportional to $w_i/l_i$. Then draw one of its records uniformly. Over many draws, the token shares approach the targets if the means stay fixed.
+
+      A block can consume 1,024 input positions and contribute only 768 prediction targets. A second block contributes all 1,024. Each uses half the input positions. The first supplies $768/1792$, or 42.86 percent, of the targets. A mean over all targets gives the first block that weight. If you average the two block means, its weight rises to 50 percent. Check both counts at the trainer.
+  - title: Find the feasible weights
+    text: |
+      Let $D$ be the total training tokens and $N_i$ the number of token positions available in source $i$ for one pass. Count both in the same units. A weight $w_i$ assigns $D w_i$ tokens. The effective epoch count is $D w_i/N_i$. If the plan permits at most $c_i$ passes, then
+
+      $$0 \le w_i \le c_i N_i/D, \qquad \sum_i w_i=1$$
+
+      The lab divides 100 billion tokens among pools of 80, 10 and 12 billion tokens. Two passes over the third pool permit 24 billion code tokens. The code target requires at least 20 billion. Move the right split between 76 and 80 percent to meet both limits. The two-pass limit for the middle pool permits a gap of at most 20 percentage points. With splits at 60 and 78, the allocations are 60, 18 and 22 billion. These take 0.75, 1.8 and about 1.83 passes.
+
+      Now increase the run to 150 billion tokens. A 20 percent minimum needs 30 billion code tokens. Changing the other weights cannot close the gap. Add at least 3 billion distinct code tokens, permit more passes or lower the target. Check these bounds before you train a model to compare mixtures.
+    lab: data-mixture
+  - title: Separate the choice of source from the choice of block
+    text: |
+      Use blocks with equal token counts. For a 3 percent source, you can assign exactly 30 of every 1,000 slots to that source and shuffle the slots. Independent source draws give the same mean with a standard deviation of $\sqrt{1000(0.03)(0.97)}=5.39$ blocks. In a group of 40 independent draws, the chance of missing the source entirely is $0.97^{40} \approx 0.296$, or 29.6 percent. Use quotas for hard limits. Carry any fractional allocation into the next group.
+
+      Inside the source, shuffle its $N$ blocks and read them without replacement. After $N$ draws every block has appeared once. Start another permutation only if the budget permits it. At 1.2 passes, one fifth of the blocks occur twice and the others once.
+
+      With replacement, every block stays eligible after every draw. A particular block has probability $(1-1/N)^m$ of being absent after $m$ independent uniform draws. Add the probabilities of inclusion over blocks to get the expected distinct count.
+
+      $$E[U]=N\left[1-(1-1/N)^m\right]$$
+
+      With 1,000 blocks and 1,200 draws, expect about 699 distinct blocks. Some blocks can appear three or more times. A quota on total draws limits mean exposure. Use shuffled passes to limit each block.
+
+      Check that each block has probability $1/N$. Suppose one file holds 200 blocks and a second holds 800. If you choose a file with equal odds and then a random block in it, each block in the first file has probability $0.5/200=0.0025$. That is four times the chance in the second. Choose the files with probabilities 0.2 and 0.8 to give each block probability 0.001.
+    code:
+      lang: python
+      text: |
+        blocks = 1000
+        for draws in (500, 1000, 1200, 2000):
+            unseen = (1 - 1 / blocks) ** draws
+            distinct = blocks * (1 - unseen)
+            print(draws, min(draws, blocks), round(distinct, 1))
+      output: |
+        500 500 393.6
+        1000 1000 632.3
+        1200 1000 699.0
+        2000 1000 864.8
+      caption: Each line gives draws, distinct blocks with shuffled passes and expected distinct blocks with replacement.
+  - title: Measure the return on a change of weight
+    text: |
+      Fix a development score before changing the training weights. For example, minimize $J=0.7L_p+0.3L_c$, where the losses on prose and code use fixed validation sets. Reject any proposal that raises prose loss by more than 0.01 nats per token. These weights express the cost of errors. The training weights are the variables you can change.
+
+      Train small models with the same token count. Move 5 percentage points from prose to code. Suppose prose loss rises by 0.006 and code loss falls by 0.030. The change in $J$ is $0.7(0.006)-0.3(0.030)=-0.0048$. The proposal passes the prose limit. If the next 5 points cost another 0.006 on prose and save only 0.008 on code, that step raises $J$ by 0.0018. It also breaks the cumulative prose limit. Keep the first change for a repeat test.
+
+      A loss multiplier can change the objective without changing the data stream. For equal blocks, multiply each block loss by the desired coefficient divided by the draw probability. Then take the ordinary mean of the weighted terms. For example, to give a source drawn at 2 percent a coefficient of 0.10, multiply its losses by 5. Give the rest a multiplier of $0.90/0.98$. This increases the influence of scarce samples and can increase gradient variance. No finite multiplier can restore a missing source.
+  - title: Check the ranking at a larger scale
+    text: |
+      With 8 sources there are 28 possible pairs for a transfer of weight. You can test a set of feasible mixtures and fit a separate prediction of validation loss for each domain. For example, use 24 mixtures to fit a linear model with an intercept and 7 weights. The last weight follows from the sum. Reserve 6 other mixtures to check the predicted order and errors. A linear fit assumes the same return on the first and last percentage point. Test near the proposed optimum for a change in slope.
+
+      Suppose the predicted advantage is 0.003 nats per token and typical errors on reserved mixtures are 0.008. Spend the next runs on the two candidates and the current mix. Compare them at a second model size. Also test the planned number of passes. A trial of 10 billion tokens at 20 percent code uses 2 billion code tokens. This uses only one sixth of a shuffled pool of 12 billion. To test a plan with two passes, compare two passes through a random subset of 1 billion with 2 billion fresh tokens. Repeat with new subsets to check the effect of losing rare topics.
+worked:
+  problem: A run needs 240 billion tokens. The proposed weights for reports, dialogue and code are 50, 30 and 20 percent. The pools hold 180, 24 and 20 billion tokens. Permit two passes at most per block. Cap any excess and divide it among the other sources in proportion to their proposed weights. Find the final allocation and the number of passes.
+  steps:
+    - Multiply 240 by each weight. The requests are 120, 72 and 48 billion tokens.
+    - Two passes permit 360, 48 and 40 billion. Dialogue exceeds its limit by 24 billion and code by 8 billion.
+    - Assign dialogue 48 billion and code 40 billion. Reports are the only source with unused capacity.
+    - Give reports the remaining 240 - 48 - 40 = 152 billion. This is below 360 billion.
+    - Divide by 240. The final shares are about 63.33, 20 and 16.67 percent.
+    - Divide each allocation by its pool size. Reports need 152/180 = 0.844 passes. Both other sources need 2.
+  answer: Allocate 152, 48 and 40 billion tokens. Use shuffled passes within each pool to enforce the limit on individual blocks.
+exercise:
+  prompt: The first 80 billion tokens of a run contain 10 percent code. The last 20 billion contain 40 percent code. A second run uses a constant code share with the same total code tokens. Find that share. Design a comparison that can detect a benefit from the order alone.
+  hint: Match block IDs and their multiplicities across runs. Keep track of when the learning rate falls.
+  solution: |
+    The two phases use 8 and 8 billion code tokens. The constant share is 16/100 = 16 percent. An unweighted average of the two percentages gives 25 percent and assumes equal phase lengths.
+
+    Use the same blocks the same number of times in each run. Shuffle within sources and change only the placement of source slots. Match initialization, step sizes and the learning rate schedule. Compare both domains on fixed validation sets at 80 and 100 billion tokens across seeds. The result applies to that schedule. Repeat with a different decay point to test whether the late concentration depends on the learning rate.
+questions:
+  - id: coverage
+    kind: number
+    prompt: A source has 500 distinct blocks. You draw 750 times independently and uniformly with replacement. How many distinct blocks do you expect to see?
+    answer: 388.6
+    unit: blocks
+    tolerance: 0.001
+    check: 500 * (1 - (499 / 500)^750)
+    difficulty: 2
+    why: A block has about a 22.28 percent chance of being absent. A shuffled pass would cover all 500, but independent draws can repeat early.
+  - id: cap
+    kind: number
+    figure:
+      kind: share
+      step: 0.05
+    prompt: A run uses 320 billion tokens. A source contains 18 billion tokens. The limit is two uses per token position. What is its maximum token share in percent?
+    answer: 11.25
+    unit: percent
+    tolerance: 0
+    check: 100 * 2 * 18 / 320
+    difficulty: 2
+    why: The source can supply 36 billion tokens. Dividing 18 by 320 would impose a single pass.
+  - id: enforce
+    kind: choice
+    prompt: You must use exactly 1,500 blocks from a pool of 1,000. Every block must occur at least once and at most twice. Which rule guarantees both?
+    choices:
+      - Draw 1,500 times with replacement from the full pool
+      - Read a full shuffle and then 500 from a new shuffle
+      - Draw 1,000 with replacement, then 500 without
+      - Shuffle once, then draw 500 times with replacement
+    answer: 1
+    difficulty: 2
+    why: The first permutation covers the pool. The second cannot repeat a block within its first 500 draws. Replacement in that phase could give a block a third use.
+  - id: tags
+    kind: number
+    figure:
+      kind: share
+    prompt: "Of 80 million positions, 26 million have tag A, 18 million have B and 6 million have both. What percent have neither?"
+    answer: 52.5
+    unit: percent
+    tolerance: 0
+    check: 100 * (80 - (26 + 18 - 6)) / 80
+    difficulty: 2
+    why: The union covers 38 million. The other 42 million have neither tag. Subtracting both tag counts in full removes the shared positions twice.
+  - id: objective
+    kind: choice
+    prompt: The score is 80 percent prose loss and 20 percent math loss. Lower is better. Prose may rise by at most 0.005 nats per token. A change raises prose loss by 0.006 and cuts math loss by 0.040. How does it rate?
+    choices:
+      - It passes because the score falls by 0.0032
+      - It fails because the score rises by 0.0032
+      - It passes because the weighted prose rise is 0.0048
+      - It fails the prose limit despite a better score
+    answer: 3
+    difficulty: 3
+    why: The weighted change is 0.0048 - 0.008 = -0.0032. The limit applies to the unweighted prose loss, which rises by 0.006.
+  - id: scale
+    kind: choice
+    prompt: A small trial uses 0.2 passes of a specialist pool. A full run would use 4. Which trial most directly tests the risk from repetition at the small training budget?
+    choices:
+      - Compare four passes on a subset with as many fresh tokens
+      - Increase the share until the whole pool has supplied one full pass
+      - Compare two larger models on the original schedule of 0.2 passes
+      - Repeat validation four times after the original training run
+    answer: 0
+    difficulty: 3
+    why: Use one quarter of the specialist token allocation as the pool size. Four passes then cost as many tokens as one pass over fresh blocks. Check topic coverage too. Increasing the share changes the competition between sources and still misses the fourth pass.
+  - id: loss-weight
+    kind: number
+    prompt: Equal-size blocks come from one source on 4 percent of independent draws. You want a coefficient of 0.14 on this source in the expected loss. You average the weighted block losses over all draws. What multiplier applies to this source?
+    answer: 3.5
+    tolerance: 0
+    check: 0.14 / 0.04
+    difficulty: 2
+    why: Each draw carries 3.5 times its ordinary coefficient. A multiplier of 0.14 would give a coefficient of only 0.0056 after sampling.
+  - id: record-draws
+    kind: number
+    prompt: Each report has 900 tokens. Each comment has 150. Draw whole records with replacement. What percent of draws must select reports for reports to supply 40 percent of tokens in the long run?
+    answer: 10
+    unit: percent
+    tolerance: 0
+    check: 100 * (40 / 900) / (40 / 900 + 60 / 150)
+    difficulty: 2
+    why: One report and nine comments give 900 of 2,250 tokens to reports. Drawing reports 40 percent of the time would give them 80 percent of the tokens.
+  - id: target-drift
+    kind: choice
+    prompt: Two sources keep equal input quotas. One now supplies only a third of the scored targets. Input counts match the plan exactly. What do you inspect first?
+    choices:
+      - The number of distinct blocks in the smaller pool
+      - The order of the two source files before shuffling
+      - The count of excluded labels per source
+      - The random seed that assigns the input quotas
+    answer: 2
+    difficulty: 3
+    why: Excluding half the labels in one source gives a target ratio of 1 to 2. A shuffle changes which blocks occur together while preserving the input quotas.
+cards:
+  - id: limit
+    kind: basic
+    front: How does a cap of $c$ passes through $N$ tokens bound the weight in a run of $D$ tokens?
+    back: The weight cannot exceed $cN/D$.
+  - id: unseen
+    kind: basic
+    front: What is the chance that a specified block in a pool of $N$ stays unseen after $m$ independent uniform draws with replacement?
+    back: $(1-1/N)^m$.
+  - id: sampling
+    kind: basic
+    front: What sampling rule guarantees one use of each block before a repeat?
+    back: Read a permutation of the pool without replacement.
+  - id: quota
+    kind: basic
+    front: How do you remove random variation in a source count over 1,000 slots?
+    back: Set an integer quota for the source and shuffle the slots.
+  - id: weight
+    kind: basic
+    front: What loss multiplier changes a positive draw share $q$ to an objective coefficient $p$ for equal-size examples?
+    back: $p/q$.
+  - id: direction
+    kind: basic
+    front: Why specify which source gives up weight in a mixture experiment?
+    back: Weights sum to one. The result includes the effect of removing those tokens.
+  - id: constraint
+    kind: basic
+    front: Why check the source limits again when you double the training budget?
+    back: Fixed weights require twice as many passes if the pools stay the same size.
+interview:
+  - id: choose-weights
+    level: staff
+    prompt: A small model favors 30 percent specialist data. The full run has room for 600 billion tokens. Only 40 billion distinct specialist tokens exist. Each block can appear at most three times. How do you decide what to run?
+    strong:
+      - Computes the request of 180 billion tokens and 4.5 effective passes.
+      - Checks the overlap with other pools. Under a three-use limit, caps the share at 120/600 = 20 percent and uses shuffled passes.
+      - Compares feasible transfers of weight on fixed validation sets with explicit loss limits.
+      - Tests repeated exposure and the ranking at another model size before committing the full budget.
+    weak:
+      - Copies the winning weight without a count of repeated blocks.
+      - Selects the mixture with the lowest mean training loss across changing sources.
+    followUps:
+      - How would you enforce a limit of three uses per block?
+      - What if half the specialist documents also occur in the general pool?

@@ -1,0 +1,257 @@
+id: expert-replication
+track: inference
+title: Expert replication
+minutes: 19
+depth: frontier
+summary: Give hot experts more copies, place them from a window of measured load, and move weights often enough to help and seldom enough to be cheap.
+requires: [serving-mixture-of-experts]
+outcomes:
+  - Compute the slots per GPU, the redundant copies and their memory price.
+  - Choose copies and a placement from expert loads, and name the lower limit of the imbalance.
+  - Set the load window and the interval between placements from costs.
+sections:
+  - title: Slots per GPU
+    text: |
+      A mixture layer has $E$ experts. Assume $G$ GPUs with the same number of slots per layer. Choose the smallest layout that fits. So the slots per GPU are $\lceil (E+R)/G \rceil$, where $R$ is the number of redundant slots that you ask for. If the engine requires divisibility, request the rounded total explicitly.
+
+      Take 160 experts per layer on 24 GPUs. That is 6.7 experts per GPU, so each GPU needs 7 slots. The group has 168 slots, and 8 of them are redundant before you choose anything. With 8 slots per GPU there are 192 slots and 32 redundant ones.
+
+      A slot costs memory in every layer. With 30 MB per expert and 60 mixture layers, one more slot per GPU takes 1.8 GB. With 70,272 bytes of cache per token this is room for 25,600 tokens of context on each GPU.
+
+      A slot also costs time. Assume a decode step uses every slot once and weight reads do not overlap other work. One more slot adds 30 MB per layer, or 0.32 ms per step over 60 layers at 5.6 TB/s. If the balance saves less than that, the extra slot makes the step longer.
+  - title: Which experts get copies
+    text: |
+      Start with one slot per expert. Then give each free slot to the expert with the largest load per copy, and repeat. An expert with 6 percent of the tokens and 3 copies has 2 percent on each. For equal splits it minimizes the largest load per copy. It can still miss the best total per GPU.
+
+      Sort the copies by load, largest first, and put each one on the GPU with the smallest total that still has a free slot. Keep copies of the same expert on different GPUs. A second copy on the same GPU gives no benefit.
+
+      No placement can beat two limits. The slowest GPU carries at least the mean load, and at least the largest load per copy. In the example the mean GPU carries the load of 6.7 mean experts. An expert with 5.5 times the mean fills 0.83 of a GPU, so one copy still permits a good placement if its neighbors are cold. An expert with 9 times the mean needs a second copy to keep its own load below the GPU mean.
+
+      Then decide who uses which copy. A token can go to the copy on its own GPU, and that saves two transfers. It can also take turns, which gives an even split. An unequal split can reduce the peak by sending less work to copies on busy GPUs. Start with the even split. The worked problem shows what the measured share adds.
+  - title: The window of measured load
+    text: |
+      The placement uses past loads for future steps. So the length of the window has two errors.
+
+      A short window is noisy. In the example 24 GPUs run 128 sequences each. With 8 experts per token, an expert gets on average $24 \times 128 \times 8 / 160 = 154$ tokens per step. In a Poisson approximation, the relative standard deviation is $1/\sqrt{154} = 8$ percent in one step and 0.4 percent in 500 steps. Real tokens are not independent, because nearby tokens can share a topic. So let the window hold many different sequences, not only many tokens.
+
+      A long window can include stale data because topics vary by hour and customer. To simulate a change, the code builds a placement from one load profile and then changes each load by a random factor. The numbers are the slowest GPU over the mean, with 7, 8 and 10 slots per GPU. The first column is the standard deviation of the base-2 log of each multiplier.
+
+      With no change, 7 slots are enough for a ratio of 1.01. At 0.5, one standard deviation gives a factor of about 1.41 in either direction. In this case, 10 slots give 1.24 where 7 give 1.37. Here a stable profile helps more than extra slots. The simulation omits noise within a step.
+
+      Find your window in the logs. Take the expert counts of a day. For each candidate window, build the placement from it and compute the ratio on the steps that follow. Choose the shortest window at the flat bottom of this curve. For decode that can be some hundreds to a few thousand steps. Prefill has thousands of tokens per step from a few prompts, so its hot experts change with each document. Test a window that covers several documents.
+    code:
+      lang: python
+      text: |
+        from random import Random
+
+        def copies(load, slots):
+            many = [1] * len(load)
+            for _ in range(slots - len(load)):
+                many[max(range(len(load)), key=lambda e: load[e] / many[e])] += 1
+            return many
+
+        def place(load, many, gpus, room):
+            parts = sorted(((load[e] / n, e) for e, n in enumerate(many) for _ in range(n)),
+                           reverse=True)
+            total, held = [0.0] * gpus, [[] for _ in range(gpus)]
+            for part, e in parts:
+                g = min((g for g in range(gpus) if len(held[g]) < room),
+                        key=lambda g: (e in held[g], total[g]))
+                total[g] += part
+                held[g].append(e)
+            return held
+
+        def ratio(load, many, held):
+            total = [sum(load[e] / many[e] for e in row) for row in held]
+            return max(total) * len(total) / sum(total)
+
+        past = [1 / (rank + 10) for rank in range(160)]
+        plans = []
+        for room in (7, 8, 10):
+            many = copies(past, 24 * room)
+            plans.append((many, place(past, many, 24, room)))
+        for change in (0.0, 0.2, 0.5):
+            rng, sums = Random(3), [0.0] * len(plans)
+            for _ in range(200):
+                now = [x * 2 ** rng.gauss(0, change) for x in past]
+                for i, plan in enumerate(plans):
+                    sums[i] += ratio(now, *plan) / 200
+            print(change, *(f"{s:.2f}" for s in sums))
+      output: |
+        0.0 1.01 1.00 1.00
+        0.2 1.13 1.11 1.09
+        0.5 1.37 1.29 1.24
+  - title: What a new placement costs
+    text: |
+      A new placement moves weights between GPUs. The group has $24 \times 8 \times 60 = 11{,}520$ slots. If 10 percent change, 1,152 slots need new weights. If all copies cross GPUs, that is 34.6 GB in total and 1.44 GB per GPU on average. Even transfers at 50 GB/s per GPU take about 29 ms.
+
+      If the plan ignores the old placement, almost every slot changes, and each GPU receives 14.4 GB. At 100 GB/s with the engine stopped, users see a gap of 144 ms. So keep an expert where it is when the new plan has equal quality, and move only the difference.
+
+      Compare the price with the gain. Say the part that scales with token count has a mean of 6 ms in a step of 20 ms, and a new placement lowers the ratio from 1.35 to 1.10. Each step saves 1.5 ms. The full stop of 144 ms is paid back after 96 steps, or about 1.9 s at the old step time. With one move every 2,000 steps the moves cost 0.36 percent of the original time. The gross saving is 7.5 percent.
+
+      Moves can also run beside the steps. Copy one layer at a time into a spare buffer, then switch. The switch is the dangerous part. All GPUs must change the map from expert to slot at the same step. If one GPU uses the old map for one more step, its tokens reach a slot that now holds another expert. The result can be wrong without an error signal. Give the map a version number, send it with the step plan, and refuse a step with mixed versions.
+
+      Skip a move when the predicted gain is small, for example below 2 percent of the step. Otherwise the plan jumps between placements of equal quality and pays for each jump.
+  - title: Estimate random variation
+    text: |
+      The measure is the load of the slowest GPU over the mean GPU, for each layer and each step. Average these ratios. Do not average the loads first, because that removes the noise that every step really waits for.
+
+      For a fixed placement, estimate the variation from random routing. In the example a GPU gets $3{,}072 \times 8 / 24 = 1{,}024$ assignments per layer on average. A Poisson approximation gives a relative standard deviation of $1/\sqrt{1{,}024} = 3.1$ percent. The expected maximum of 24 independent normal variables with equal means and variances is about 1.95 standard deviations above the mean. This gives a reference ratio of about 1.06.
+
+      At 4 times the batch size, the relative deviation halves. The reference becomes 1.03. Neither value is a lower bound. Related tokens can increase the ratio. Routing each token to a less busy copy can reduce it.
+
+      At a measured ratio of 1.08, replay the same steps before you buy slots. Check how often the same GPU is slow. Compare the time saved with the extra reads and the cost of moving weights. A ratio of 1.30 could come from an old placement or from a burst that no past window predicts.
+
+      A narrow group usually holds more experts per GPU. A wide group can send more tokens to each expert at a fixed batch per GPU. Test both against the cost of communication.
+
+      As a starting point, try a window of 1,000 steps and a new plan every 3,000 steps. The plan then ignores the first 2,000 steps of each interval. Replay shorter intervals if the mix changes faster than that.
+worked:
+  problem: |
+    A layer has 6 experts with loads A 400, B 200, C 150, D 100, E 100 and F 50 tokens per step. Four GPUs have 2 slots each. Use the two free slots for copies on distinct GPUs. Count mean loads over many steps. Find the ratio of the slowest GPU to the mean with one copy of each expert, then with the best use of the free slots at an even split, then with a free choice of the split.
+  steps:
+    - "The total is 1,000 tokens, so the mean is 250 per GPU."
+    - "Without copies the GPU with A has at least 400 tokens, and the ratio is $400/250 = 1.6$. Place A alone, B with F, C with D and E alone."
+    - "The first free slot goes to A, which then has 200 per copy. Now A and B tie at 200. Try both."
+    - "A second copy of B gives loads 200, 200, 100, 100, 150, 100, 100, 50 in 8 slots. The best pairs with A on two GPUs are 200 + 50, 200 + 100, 150 + 100 and 100 + 100. The slowest has 300, a ratio of 1.2."
+    - "A third copy of A gives about 133.33 per copy. Keep those copies on separate GPUs. Rounded loads are 283 for A + C, 233 for A + D, 233 for A + E and 250 for B + F. The ratio is about 1.13."
+    - "Try a copy of D instead of a third A. Split A into 200 and 200, and D into 50 and 50. Place A with D, A with F, B with D and C with E. Each GPU gets 250. No peak can be below the mean."
+    - "Return to three copies of A and split A by hand: 100 tokens to the copy beside C and 150 to each of the other two. The GPUs get 250, 250, 250 and 250."
+  answer: The best ratios are 1.6, 1.0 and 1.0. With equal splits, copies of A and D reach the mean. The greedy rule misses this pair. An unequal split can rescue the plan with three copies of A.
+exercise:
+  prompt: |
+    A decode group has 48 GPUs with 96 sequences each. A layer has 192 experts and each token uses 6. Each GPU has 4 slots per layer, so there are no copies. The measured ratio of slowest to mean is 1.45. The expert part has a mean of 5 ms per step, of which 2.4 ms are weight reads that do not depend on the tokens. A fifth slot per GPU adds 0.6 ms of weight reads and is expected to lower the ratio to 1.15. The ratio applies only to the part that depends on tokens. Is the fifth slot worth it? Estimate the ratio from random routing alone. Use a Poisson approximation and a maximum 2.2 standard deviations above the mean.
+  hint: Split the expert time into a fixed read and a part per token, and scale only the second.
+  solution: |
+    The part per token has a mean of $5 - 2.4 = 2.6$ ms.
+
+    Today the slowest GPU needs $2.4 + 1.45 \times 2.6 = 6.17$ ms. With the fifth slot it needs $3.0 + 1.15 \times 2.6 = 5.99$ ms. The gain is 0.18 ms, about 3 percent of the expert part and less of the step. The slot also takes memory for one expert per layer from the cache. That is a weak trade.
+
+    Try a change of placement without extra slots first. Include the cost of moving the weights. A placement by load in place of the default order needs no new slot. With 4 experts per GPU, a hot expert can share a GPU with three cold ones. If this alone gives 1.25, the slowest GPU needs $2.4 + 1.25 \times 2.6 = 5.65$ ms, which beats the fifth slot.
+
+    For random routing, assignments per GPU and layer are $48 \times 96 \times 6 / 48 = 576$. The spread is $1/\sqrt{576} = 4.2$ percent, and the reference ratio is about $1 + 2.2 \times 0.042 = 1.09$. A target of 1.05 needs evidence from replay.
+questions:
+  - id: forced-copies
+    kind: number
+    prompt: A layer has 200 experts. The group has 36 GPUs with the smallest equal number of slots that fits, and you ask for at least 10 redundant slots per layer. How many redundant slots does the group really have per layer?
+    answer: 16
+    unit: slots
+    tolerance: 0
+    check: ceil((200 + 10) / 36) * 36 - 200
+    difficulty: 2
+    why: "Each GPU needs $\\lceil 210/36 \\rceil = 6$ slots. The group has 216 slots and 200 experts, so 16 are redundant. The rounding gives 6 more than you asked for."
+  - id: slot-memory
+    kind: number
+    prompt: An expert has 24 MB and the model has 50 mixture layers. You add 2 slots per layer to each GPU. How many GB does this take from each GPU?
+    answer: 2.4
+    unit: GB
+    tolerance: 0.01
+    check: 2 * 50 * 24 / 1000
+    difficulty: 1
+    why: A slot exists in every mixture layer, so 2 slots are 100 experts of 24 MB. This memory comes out of the KV cache.
+  - id: payback
+    kind: number
+    prompt: A new placement stops the engine for 180 ms. Expert time scales with load and has a fixed mean of 5 ms, and the ratio of slowest to mean falls from 1.40 to 1.16. After how many steps is the stop paid back?
+    answer: 150
+    unit: steps
+    tolerance: 0.0001
+    check: 180 / ((1.40 - 1.16) * 5)
+    difficulty: 2
+    why: "Each step saves $0.24 \\times 5 = 1.2$ ms, so $180 / 1.2 = 150$ steps. Using the mean time of 5 ms as the saving would give only 36 steps."
+  - id: noise-floor
+    kind: choice
+    prompt: A group measures a ratio of 1.09 per step and layer. Each GPU gets 500 tokens per layer. Use a Poisson estimate and a maximum 2 standard deviations above the mean. No GPU stays hot. The team wants to add two redundant slots per GPU. What do you say?
+    choices:
+      - Do it, because each copy lowers the load of the hottest expert
+      - Do it, but only after the window is cut to 10 steps for fresher loads
+      - Replay first. The peak is close to the random estimate
+      - Use the ratio of hourly totals to decide the number of slots
+    answer: 2
+    difficulty: 3
+    why: "The spread of 500 independent tokens is 4.5 percent, and two spreads give 1.09. This alone gives little evidence of a persistent fault. Hourly totals hide peaks within a step. New slots cost memory and weight reads. A window of 10 steps would fit the noise."
+  - id: next-slot
+    kind: choice
+    prompt: "Loads in percent of the tokens and copies are: P 12 with 3 copies, Q 9 with 2, R 5 with 1, S 4 with 1. One slot is free. Which expert gets it by the rule of largest load per copy?"
+    choices:
+      - P, because it has the highest load
+      - Q, because it has 4.5 percent per copy
+      - R, because it has 5 percent on its only copy
+      - S, because it has the lowest load and one copy
+    answer: 2
+    difficulty: 2
+    why: "Per copy the loads are 4, 4.5, 5 and 4. R has the largest. P has the highest total, and its load is already spread over three GPUs."
+  - id: mixed-map
+    kind: choice
+    prompt: A service moves experts while it runs. A few times per day, all sequences of one GPU produce some wrong words at the same moment. No error appears, and the events fall on the times of a new placement. What is the most likely cause?
+    choices:
+      - The GPU sent tokens with the old map after the slots had changed
+      - The copied weights were rounded a second time during the move
+      - The window missed a brief peak in expert traffic
+      - The spare buffer took memory from the KV cache, and blocks were lost
+    answer: 0
+    difficulty: 2
+    why: With an old map the tokens of one GPU reach slots that hold other experts. The kernels run and the result is wrong for a step. A second rounding would persist after the move and would touch all GPUs that use the expert.
+  - id: window-choice
+    kind: choice
+    prompt: A replay of decode logs gives these ratios on the steps that follow a placement. A window of 50 steps gives 1.31, 500 gives 1.14, 2,000 gives 1.13 and 50,000 gives 1.27. Topics change over time. Choose the shortest window within 0.02 of the best ratio. Why can 50,000 be worse?
+    choices:
+      - 50,000, because the most data gives the best estimate, and 1.27 is an outlier
+      - 50, because it reacts to new topics before all others
+      - 2,000, because it gives the lowest ratio before old topics interfere
+      - 500, and 50,000 is worse because old topics hide the present ones
+    answer: 3
+    difficulty: 2
+    why: The best ratio is 1.13. Both 500 and 2,000 meet the limit of 1.15. The shorter window reacts sooner. A very long window mixes the loads of other hours into the plan. At 50 steps the few running sequences decide everything.
+  - id: slot-or-batch
+    kind: choice
+    prompt: Decode is limited by memory reads. Each GPU reads all 6 expert slots per layer. Reads take 4 ms and work per token adds 2 ms at the mean. The times add. The ratio of tokens is 1.20. A colleague proposes 8 slots per GPU to reach 1.05. What is the main objection?
+    choices:
+      - Adding slots raises the time per token by one third
+      - The extra reads cost more than the time saved
+      - The router sends every token to both copies
+      - The mean work per expert rises with the slot count
+    answer: 1
+    difficulty: 3
+    why: The old peak is 4 + 1.20 × 2 = 6.40 ms. The new one is 4 × 8/6 + 1.05 × 2 = 7.43 ms. The extra reads cost more than the 0.30 ms saved. Each assignment goes to one copy, so the number of sends need not rise by a third.
+cards:
+  - id: slots-formula
+    kind: cloze
+    front: "Slots per GPU and layer = {{ceil((experts + redundant) / GPUs)}}. Rounding can add spare slots."
+  - id: copy-rule
+    kind: basic
+    front: "How do you give out redundant expert slots?"
+    back: "One at a time, always to the expert with the largest load per copy. Then place copies from the largest to the smallest on the least loaded GPU."
+  - id: two-errors
+    kind: basic
+    front: "What is wrong with a load window that is too short or too long?"
+    back: "Too short: noise and the topics of a few sequences. Too long: old topics hide the present load. Replay logs and take the shortest window at the flat bottom."
+  - id: slot-price
+    kind: basic
+    front: "What does one more expert slot per GPU cost?"
+    back: "Expert size times mixture layers in memory, and the same bytes again if a step reads every slot once."
+  - id: ratio-floor
+    kind: cloze
+    front: "With $m$ independent tokens per GPU, the noise of the load is about {{$1/\\sqrt{m}$}}, and the slowest of some tens of GPUs lies about {{2}} such spreads above the mean."
+  - id: map-version
+    kind: basic
+    front: "Which bug can follow a move of experts and gives no error?"
+    back: "One GPU uses the old map from expert to slot, so its tokens reach the wrong expert. Version the map and refuse mixed versions."
+  - id: move-diff
+    kind: basic
+    front: "How do you keep a new placement cheap?"
+    back: "Move only the slots that must change, copy layer by layer into a spare buffer, and skip the move when the predicted gain is below about 2 percent."
+interview:
+  - id: hot-expert-plan
+    level: staff
+    prompt: One expert per layer gets six times the mean load, and it is another expert each hour. Design the balancing for our decode group.
+    strong:
+      - Defines the measure as slowest over mean per layer and step, and compares it with random variation and measured time.
+      - Computes slots, memory and extra weight reads before asking for copies.
+      - Tests the full GPU loads after placement. Compares extra copies with a change to the split between existing copies.
+      - Chooses window and interval by a replay on logs and compares the cost of a move with its gain.
+      - Handles the switch of the map as a version problem across all GPUs.
+    weak:
+      - Adds copies without measuring the peak or the memory cost.
+      - Measures the balance from averages over minutes.
+    followUps:
+      - Your ratio is 1.08 and the group still waits 15 percent at the all-to-all. Where do you look?
+      - Would you use the same settings for prefill?

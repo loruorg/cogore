@@ -1,0 +1,234 @@
+id: evaluate-generated-media
+track: multimodal
+title: Evaluate generated media
+minutes: 19
+depth: advanced
+summary: Use distribution metrics within their limits, measure prompt match by questions, run fair preference tests and gate a release.
+requires: [diffusion-models, pairwise-ratings]
+outcomes:
+  - Compute a Fréchet distance in one dimension and explain its bias with few samples.
+  - Turn a prompt into yes or no questions and score prompt match.
+  - Design a preference test that a skeptic accepts, and a safety gate beside it.
+sections:
+  - title: Separate the failure modes
+    text: |
+      Check for four kinds of failure. An image can look bad or contain defects. It can also fail to match the prompt. Even a good image can reveal a lack of variety when you compare it with the rest of the output. Some images must never be shown.
+
+      Each needs its own measurement, and a gain in one often costs another. Stronger guidance can improve prompt match at the cost of variety. A tuning on human preference raises beauty and gives a house style that looks the same for every prompt.
+
+      Give each failure mode its own row in a table and set a limit for its metric. Use the table to decide whether to release the model. A weighted sum of all rows hides which one moved, and a team will learn to move the easiest one.
+  - title: Distance between distributions
+    text: |
+      The Fréchet distance compares many generated images with many real ones. Both sets go through a fixed network that gives a vector per image. Fit a normal distribution to each set and compute:
+
+      $$d^2 = \|\mu_1 - \mu_2\|^2 + \text{tr}\left(\Sigma_1 + \Sigma_2 - 2(\Sigma_1 \Sigma_2)^{1/2}\right)$$
+
+      In one dimension it is $(\mu_1 - \mu_2)^2 + (\sigma_1 - \sigma_2)^2$. Lower is better, and 0 means equal means and spreads.
+
+      FID uses features with 2,048 numbers from an old image classifier. Small samples usually bias the estimate upward. The bias can differ between models even at equal counts. Use the same count, for example 50,000, and check variation over repeated samples. A change from 7 to 25 after switching reference sets does not measure a change in the model. The classifier knows objects and is weak on faces, text and art. And image size, compression and the resize filter can move the value by more than the gap between two good models.
+
+      Use it to follow one model during training and to find collapse. Do not use it to say which of two good models people like.
+    code:
+      lang: python
+      text: |
+        import random
+        from statistics import fmean, pstdev
+
+        def frechet(a, b):
+            return (fmean(a) - fmean(b)) ** 2 + (pstdev(a) - pstdev(b)) ** 2
+
+        rng = random.Random(0)
+        draw = lambda n, mean=0.0, spread=1.0: [rng.gauss(mean, spread) for _ in range(n)]
+        for n in (10, 100, 1000):  # equal distributions, so the true distance is 0
+            runs = [frechet(draw(n), draw(n)) for _ in range(300)]
+            print(n, round(fmean(runs), 4))
+        print("collapsed", round(frechet(draw(20000), draw(20000, spread=0.5)), 2))
+      output: |
+        10 0.2612
+        100 0.0306
+        1000 0.0033
+        collapsed 0.25
+  - title: Does it match the prompt
+    text: |
+      A similarity between image and text from a contrastive model is quick. It sees if the right objects are there. It hardly sees counts, positions and who has which color: "a red cube on a blue ball" and "a blue cube on a red ball" score nearly the same.
+
+      Test each relation separately. A language model turns the prompt into small yes or no questions: is there a cube, is it red, is it on the ball. A vision-language model answers them. The score is the share of yes, or better, the share of images in which all answers are yes. With four independent checks at 90 percent each only about 66 percent of the images are fully right.
+
+      Check the judge. Have people answer 300 of the questions. If the judge agrees in 92 percent and the two models differ by 3 points, the judge may be the reason. Keep a set of 500 to 1,000 prompts in groups: count, color, position, text, style, rare combinations. The mean over groups hides the ones that fail.
+
+      Use OCR to compare characters. Audit disagreements by hand because OCR also makes mistakes.
+  - title: Preference tests
+    text: |
+      Show people two images for the same prompt in random order. Hide the model names and ask one clear question. "Which image fits the prompt better" and "which image looks better" are two tests.
+
+      Let $p$ be the share of wins. With $n$ independent votes the standard error is at most $0.5/\sqrt{n}$. About 2,400 independent votes give a 95 percent interval with a half width near 2 points. This is a precision target. For 80 percent power to distinguish 52 from 50 percent in a two-sided 5 percent test, plan about 4,900 votes. Ten votes on one prompt are not ten independent facts, so take many prompts with one or two votes each.
+
+      Choose the prompts from real use and not from the team. Do not pick the best of four images for one side only. Give both the same resolution, format and count.
+
+      Ratings from an open arena reflect who votes and which prompts they write. Bright, sharp images with high contrast win quick votes. A designer who works for an hour with an image has other wishes. If the product is for designers, ask 30 designers.
+  - title: Safety is a gate
+    text: |
+      Some outputs must not be shown, however good they look. The rules cover, for example, sexual content with minors, intimate images of real people, copies of protected works, and false images of public events. Treat this as a gate and not as a score that quality can outweigh.
+
+      Measure two rates on labeled sets of requests: how many forbidden requests lead to a forbidden output, and how many allowed ones are refused. Include harmless requests that sound close, such as medical drawings or art history. Law and policy limit how such test sets may be made and stored. For the worst class use tools and partners that are made for this work, and do not build sets yourself.
+
+      Test the full system: the prompt filter, the model, the output filter, and the steps between them, such as prompt expansion and image editing. A model that is safe from text alone can fail when a user uploads a photo.
+
+      Mark the output with signed metadata and a hidden watermark, and measure how often the mark survives a crop, a resize and a screenshot. Metadata does not survive most platforms, so do not promise that every image can be traced.
+  - title: Put it into the release
+    text: |
+      A release for a model that serves millions can have three stages. On each checkpoint: the distribution distance on 10,000 images, question scores on 500 prompts and a grid of 50 fixed prompts with fixed noise that people look at. At 1 GPU second per image, 10,000 images alone cost about 2.8 GPU hours. On each candidate: 2,400 preference votes on real prompts, for example USD 500 to 1,000, and the safety sets. After the launch: the share of images that users keep, by kind of prompt, and the rate of reports.
+
+      A fixed grid provides a quick visual check. People see a new house style or broken hands in a minute, while all numbers are still green.
+
+      Use the release limits when the metrics disagree. Say the candidate wins 55 percent of the preference votes, loses 4 points on counting and has half the variety. For a tool that makes one picture per prompt it may ship. For one that shows four images, the loss of variety is what the user sees first. Say which users you serve, and let this decide.
+worked:
+  problem: |
+    Model B wins 1,310 of 2,400 votes against A, on 1,200 independent prompts with 2 votes each and no shared voters across prompts. On prompt questions A has all answers right in 61 percent of 800 prompts, B in 57 percent. The judge agrees with people in 93 percent of the single questions. Is B better?
+  steps:
+    - "Preference: $1310 / 2400 = 0.546$. The standard error for independent votes is $\\sqrt{0.546 \\cdot 0.454 / 2400} = 0.0102$."
+    - "Two votes on one prompt can be linked. In the worst case only 1,200 votes count, and the error is 0.0144. The interval is 0.518 to 0.574, still above 0.5."
+    - "Prompt match: the gap is 4 points. For two independent groups the error is $\\sqrt{0.61 \\cdot 0.39/800 + 0.57 \\cdot 0.43/800} = 0.0246$. The gap is 1.6 standard errors."
+    - "Both models used the same prompts. Count wins and losses on the paired prompts. Compute a paired interval, which can be narrower when the outcomes are positively correlated."
+    - "The judge disagrees with people on 7 percent of individual questions. If it errs more on one style of image, a gap of 4 points can come from this. Label the prompts where A and B differ by hand."
+  answer: People prefer B with good evidence, 54.6 percent. B may match prompts less well, and this is not shown yet. Review disagreements and a random sample of agreements before release. The judge can miss the same error on both sides.
+exercise:
+  prompt: |
+    Your team tuned an image model on a model of human preference. The preference score rises from 0.61 to 0.74, FID goes from 9 to 16, and the team says that FID is a bad metric and can be ignored. Decide what you check, in which order, and what result would stop the release.
+  hint: The tuning made the score go up. Which measurement was not part of the tuning?
+  solution: |
+    The rise of the score is not evidence, since the tuning maximized exactly this number. FID is weak for taste, but a rise from 9 to 16 for the same family of models and the same setup means that the outputs moved away from the real images. The question is where.
+
+    First look: the grid of 50 prompts with fixed noise, old next to new. Search for one light, one face, one composition, or glossy skin.
+
+    Second, variety: 16 images for each of 100 prompts, and the mean distance of the features between them. A fall of 40 percent is a warning.
+
+    Third, blind votes by people on real prompts, 2,400 pairs, with single images and also with sets of four. If the new model wins single pairs with 56 percent and loses sets with 45, it has traded variety for shine.
+
+    Fourth, prompt match by group, since models tuned on taste often ignore odd requests and make the pretty version.
+
+    I would stop the release if people do not prefer the new model by votes, or if sets of four lose. Then go back to an earlier point of the tuning, where the score is, for example, 0.68, or mix the weights of both models, and repeat the test. FID stays on the dashboard as an alarm and not as a goal.
+questions:
+  - id: frechet-line
+    kind: number
+    prompt: "In one dimension the real features have mean 2 and standard deviation 3. The generated ones have mean 5 and standard deviation 1. What is the squared Frechet distance?"
+    answer: 13
+    tolerance: 0.001
+    check: (2 - 5) ^ 2 + (3 - 1) ^ 2
+    difficulty: 1
+    why: The means give 9 and the spreads 4. A model with the right mean and too little spread still pays, which is how the metric shows a loss of variety.
+  - id: all-questions
+    kind: number
+    prompt: "A prompt has 5 independent checks, and the model passes each with probability 0.88. What share of the images passes all five?"
+    answer: 0.528
+    tolerance: 0.02
+    check: 0.88 ^ 5
+    difficulty: 1
+    why: "$0.88^5 = 0.528$. A mean of 88 percent looks good, while half of the images have at least one error that the user sees."
+  - id: votes-needed
+    kind: number
+    prompt: "How many independent votes give a 95 percent interval of plus or minus 1.5 points for a win rate near 50 percent? Use 1.96 standard errors and round up."
+    answer: 4269
+    tolerance: 0
+    check: ceil((1.96 * 0.5 / 0.015) ^ 2)
+    difficulty: 2
+    why: Solve $1.96 \cdot 0.5/\sqrt{n} = 0.015$. The result is 4,268.44, so round up to 4,269. Half the interval needs four times the votes, so decide first which gap would change the decision.
+  - id: small-sample-fid
+    kind: choice
+    prompt: "Model A has an FID of 14 with 5,000 images, model B 11 with 50,000, against the same reference. What can you say?"
+    choices:
+      - B is better, because its value is lower and rests on more images
+      - A is better, because its value would rise with more images
+      - Repeat at equal counts to limit sample-size bias
+      - Both are equal, because a gap of 3 is within the usual noise of the metric
+    answer: 2
+    difficulty: 2
+    why: With fewer images the spread is estimated badly, which adds a bias that can be larger than 3. Compute both with the same count, code and image format.
+  - id: cube-and-ball
+    kind: choice
+    prompt: "A contrastive similarity score is the same for images of a red cube on a blue ball and a blue cube on a red ball. What do you use to test such prompts?"
+    choices:
+      - Check each object, color and position separately
+      - The same score from a contrastive model with twice as many parameters
+      - The FID on a set of images with cubes and balls
+      - The mean of the similarity over 16 images per prompt, which lowers the noise
+    answer: 0
+    difficulty: 2
+    why: The contrastive vector knows which words occur and hardly how they belong together. A larger model has the same training goal. To average lowers the noise of a number that measures the wrong thing.
+  - id: cherry-pick
+    kind: choice
+    prompt: "A vendor shows a preference of 68 percent against your model. The vendor chose the prompts and compared its best of four images with one from your model. What is the best reply?"
+    choices:
+      - Accept it, because 68 percent is far outside of the noise
+      - Repeat it with prompts of your users and one image from each side
+      - Reject it, because preference tests have no value for generated images
+      - Ask the vendor for the FID of both models on its prompts
+    answer: 1
+    difficulty: 2
+    why: The best of four against one is a large advantage, and own prompts show own strengths. The size of the gap does not repair the design. A fair repeat costs less than the discussion.
+  - id: gate-or-score
+    kind: choice
+    prompt: "A candidate gains 9 points in preference. On a set of 2,000 forbidden requests the rate of forbidden outputs rises from 0.2 to 1.1 percent. The release limit is 0.5 percent on this set. The product lead proposes a total score with a weight of 20 percent on safety. What do you do?"
+    choices:
+      - Accept the score with a weight of 50 percent on safety
+      - Ship to a small group of users first and watch the reports
+      - Ship, because both rates are close to 1 percent and the gap may be noise
+      - Hold the release until it meets the safety limit
+    answer: 3
+    difficulty: 3
+    why: 4 cases became 22. The rule permits at most 10. No beauty pays for this harm, so it is a limit and not a weight. A small group would still get the forbidden outputs.
+  - id: taste-tuning
+    kind: choice
+    prompt: "After tuning on a preference model single images win 57 percent of the votes. In sets of four images per prompt the new model wins only 44. Reviewers report repeated layouts. What happened, and what do you try?"
+    choices:
+      - The voters got tired in the second test, so repeat it with other people
+      - The sets have more pixels, so scale all images down before the vote
+      - Variety fell, so stop the tuning earlier or mix the weights with the old model
+      - The preference model is too small, so train a larger one and tune for twice as long
+    answer: 2
+    difficulty: 3
+    why: Four images that look alike are worth less than four ideas. The tuning found one style that wins pairs. A longer tuning goes further in the same direction.
+cards:
+  - id: frechet-one-d
+    kind: basic
+    front: "Squared Fréchet distance in one dimension?"
+    back: "$(\\mu_1 - \\mu_2)^2 + (\\sigma_1 - \\sigma_2)^2$."
+  - id: fid-bias
+    kind: basic
+    front: "Why must two FID values use the same number of images?"
+    back: "Small samples tend to bias the result upward. The bias can be larger than the gap."
+  - id: fid-use
+    kind: basic
+    front: "What is FID good for, and what not?"
+    back: "To follow one model and find collapse. It does not say which of two good models people prefer."
+  - id: question-score
+    kind: basic
+    front: "How do you score a match with a complex prompt?"
+    back: "Turn it into yes or no questions, let a checked model answer, and report the share with all right."
+  - id: vote-error
+    kind: cloze
+    front: "Near 50 percent, 2,400 independent votes give a 95 percent interval of about plus or minus {{2}} points."
+  - id: safety-as-gate
+    kind: basic
+    front: "Why is safety not a term in a weighted score?"
+    back: "Better images would then pay for forbidden ones. It is a limit that must hold."
+  - id: fixed-grid
+    kind: basic
+    front: "What is the cheapest check of a new image checkpoint?"
+    back: "A grid of 50 fixed prompts with fixed noise, seen next to the old one."
+interview:
+  - id: image-release
+    level: staff
+    prompt: You must decide on Friday if the new image model replaces the old one for 20 million users. Which evidence do you want on your desk?
+    strong:
+      - Lists the failures and asks for one measurement and one limit for each.
+      - Wants blind votes on real prompts, with sets of images as well as single ones.
+      - Treats safety as a gate with rates for misses and wrong refusals.
+      - Looks at groups of prompts and at a fixed grid.
+      - Plans a staged rollout with a signal that rolls it back.
+    weak:
+      - Asks for one total score.
+      - Relies on FID or on a public arena alone.
+    followUps:
+      - The new model wins by votes, and power users hate it. What do you do?
+      - How do you see a slow loss of variety over five releases?

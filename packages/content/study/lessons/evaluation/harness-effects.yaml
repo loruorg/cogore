@@ -1,0 +1,251 @@
+id: harness-effects
+track: evaluation
+title: How the harness changes a score
+minutes: 17
+depth: advanced
+summary: Find why one model gets two scores, separate model from harness effects and run a fair comparison.
+requires: [agent-evaluation]
+outcomes:
+  - List the settings that move a score and estimate the effect of limits and retries.
+  - Use a small grid of models and harnesses to separate their effects.
+  - Reproduce an outside number in a fixed order of checks.
+sections:
+  - title: The score belongs to the pair
+    text: |
+      The harness is everything around the weights: prompt, chat template, examples, tools, parser, limits, retries, sampling, sandbox and grader. Two teams that use the same weights on the same 500 items can correctly report 61 and 70 percent with different harnesses.
+
+      Typical causes, with the direction of the error:
+
+      | Setting | Fault | Effect |
+      |---|---|---|
+      | Chat template | wrong or missing special tokens | lower, sometimes by tens of points |
+      | Output limit | long reasoning is cut | lower on hard items |
+      | Thinking mode | off in one run and on in the other | large on math and code |
+      | Few-shot examples | none for a base model | lower |
+      | Tool schema | names unlike those seen in training | lower, more invalid calls |
+      | Parser | strict format | lower for one style |
+      | Retries | hidden second attempts | higher |
+
+      Check the template early in a self-hosted run. Print the exact token sequence of one request, and compare it with the reference template, token by token. A doubled start token or a missing newline is invisible in the text view.
+  - title: Limits
+    text: |
+      Suppose the model would solve 72 percent without a limit. A limit of 16,000 output tokens cuts 14 percent of its answers, and a cut answer counts as wrong. If cut items were as easy as the others, the score would be $0.86 \cdot 0.72 = 61.9$ percent. With a limit of 64,000 and 2 percent cut it would be 70.6. If cut items are harder than average, the loss can be smaller. Measure it: run the cut items again with the larger limit.
+
+      The limit affects models differently. A model that thinks in 3,000 tokens never reaches it. A cap of "at most 16,000 tokens" is a valid test of efficiency as long as you report the cap.
+
+      Report three rates next to each score: cut by length, stopped by turns or time, and failed to parse. When any of them differs by more than 2 points between two systems, look there first.
+
+      Turn limits act the same way. A median of 25 turns does not tell you how many runs need more than 30. Measure that fraction. Tell the agent its budget. A model that knows it has 5 turns left can finish with a partial answer.
+  - title: Retries and selection
+    text: |
+      If the harness tries again after a failed attempt, a rate of 50 percent becomes 87.5 percent with three independent attempts. This is right only if the user also has the check that tells a failure. A harness that retries because the hidden test failed leaks the grader.
+
+      Allowed: a retry after a network error or a server fault, logged and counted. Allowed and to be stated: the system runs its own tests and selects one of five attempts. Not allowed: a retry on a wrong answer with the reference in the loop.
+
+      A quieter form is a retry on "invalid output". If the model gets a second chance only when its answer does not parse, a weak model gains more. State the rule and count the retries.
+
+      Selection by people is the same effect. If you try 12 prompts for your model and one for the rival, your number is the best of 12. Give both the same effort, or fix one prompt for both before the first run.
+  - title: Separate model and harness
+    text: |
+      Run two models in two harnesses. Say model A has 48 percent in harness 1 and 60 in harness 2, and model B has 55 and 58.
+
+      The harness effect is the mean gain: $(12 + 3)/2 = 7.5$ points. The model effect is $(7 - 2)/2 = 2.5$ points in favor of B. The interaction is large: B wins in harness 1 by 7 points, and A wins in harness 2 by 2. So "which model is better" has no answer without the harness.
+
+      Choose the comparison that answers your question.
+
+      - Use the same harness to measure all models in a fixed setting. This favors the model the harness was built for.
+      - Give each model its best harness, with an equal tuning budget and a separate tuning set. This compares the best system each side can build, which is what a buyer gets.
+
+      Say which one you ran. For product choices use the second, in your own product harness. For research on training changes use the first, and check for changes in the effect of the harness across checkpoints.
+    code:
+      lang: python
+      text: |
+        score = {("A", 1): 48, ("A", 2): 60, ("B", 1): 55, ("B", 2): 58}
+
+        harness = ((score["A", 2] - score["A", 1]) + (score["B", 2] - score["B", 1])) / 2
+        model = ((score["B", 1] - score["A", 1]) + (score["B", 2] - score["A", 2])) / 2
+        interaction = (score["B", 2] - score["B", 1]) - (score["A", 2] - score["A", 1])
+        print(harness, model, interaction)
+
+        for limit, cut in ((16_000, 0.14), (64_000, 0.02)):
+            print(limit, round(100 * (1 - cut) * 0.72, 1))
+      output: |
+        7.5 2.5 -9
+        16000 61.9
+        64000 70.6
+  - title: Reproduce a number
+    text: |
+      An outside report says 70 and you get 61. Work from cheap to expensive:
+
+      1. Compare the rates of cut, unparsed and errored outputs. Fifteen minutes on stored logs.
+      2. Read 20 failures. Are they wrong answers, or right answers with a wrong grade?
+      3. Compare the exact request: template, system prompt, thinking mode, temperature, limit. Print the tokens.
+      4. Check the version of the data set and the number of items. A cleaned version can differ by several points.
+      5. Compare the serving stack. A quantized model or a wrong rotary setting in the server can cost points. Compare the log probabilities of 100 fixed prompts with a reference implementation. A mean difference above about 0.01 nats per token deserves a look.
+      6. Only then rerun with more seeds. Estimate the noise from paired results before you rule it out.
+
+      Change one thing at a time and keep the item results of each step. The list of items that flip tells you more than the mean.
+
+      Reach parity with one known model before you trust the harness for a new one. If a public model lands within 1 to 2 points of its reported score on three different sets, the harness is probably sound.
+  - title: Keep it fixed, and know the price
+    text: |
+      Freeze the harness by version, and put the version in each result. A change of the harness needs a bridge: run the last two released models on the old and the new version, and show both lines in the chart.
+
+      Plan when to change the harness. Suppose that a better tool layout adds 6 points for all models. If you keep the old one, the evaluation measures a product that you no longer ship. If you change each week, no two numbers compare. A common compromise is a new version each quarter with a bridge run. With 10 sets, 2 models, 2 harness versions and USD 800 per run, the bridge costs USD 32,000. Budget for it, or people will skip it.
+
+      Do not tune the harness on the items you report. Six points gained by 40 changes on the test items can shrink to 2 on new items. Tune on a development set with other repositories.
+
+      When a stronger model arrives, remove parts. A step that forces a plan can help a weak model and hold back a strong one. Test each part by taking it out, at each new model generation.
+worked:
+  problem: |
+    Your run of an open model gives 58 percent on 1,000 items. The published value is 69. In your logs, 9 percent of the outputs hit the limit of 8,192 tokens, and a separate 4 percent have no parsed answer. Both groups scored zero. When you rerun the cut items with 32,768 tokens, 40 percent of them are right. A hand check finds that 75 percent of the unparsed outputs are right. How much of the gap is explained, and what do you check next?
+  steps:
+    - "Cut items: 90 of 1,000. With the larger limit 36 are right, which adds 3.6 points."
+    - "Unparsed items: 40 of 1,000. A better parser finds 30 right answers, which adds 3.0 points."
+    - "The corrected score is $58 + 3.6 + 3.0 = 64.6$ percent, if the two groups do not overlap."
+    - "The single score has a standard error near 1.5 points for 1,000 independent items. The gap needs its own paired interval."
+    - "The next checks are the token sequence of the template, the thinking mode and the version of the data."
+  answer: Limits and parsing explain 6.6 of the 11 points. Check the remaining 4.4 points against paired results. Print the request tokens next, then compare log probabilities with a reference implementation to test the serving stack.
+exercise:
+  prompt: |
+    Your company compares its own agent model with two outside models in the internal harness and wins by 5 points. The harness was tuned for 6 months with your model. A customer runs the same tasks with each vendor's own agent and sees you lose by 3. Explain both results and design a comparison that you can publish.
+  hint: Which question does each comparison answer? What is an equal effort?
+  solution: |
+    The internal result says: in our harness, our model is best. The harness has tool names, prompt style and limits that fit our model, partly because the model was trained in it. The customer's result says: each vendor's complete system, tuned for its model, ranks us below at least one rival. Both can be true, and the customer bought a system, so their number matters more to them.
+
+    A test that I can publish has two tables. Table one uses a simple public harness with a shell and a file editor, one prompt for all, the same token, turn, time and memory limits, and 5 attempts per task. Table two uses each vendor's best agent, at default settings on a fixed date, with the same task images, wall time and money limit.
+
+    Both use tasks that no harness was tuned on, for example 200 new ones from repositories that we never used. I report cost per task, the rates of cut and errored runs, paired intervals, and all versions.
+
+    If we lose table two, I say so. Internally, I run our model in the best outside harness. If it gains 4 points there, test which harness changes help. The gain alone does not explain the full ranking.
+questions:
+  - id: cut-loss
+    kind: number
+    prompt: A model is right on 80 percent of the answers that it finishes. The token limit cuts 15 percent of the answers, which count as wrong. What score do you see, in percent?
+    answer: 68
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * 0.85 * 0.80
+    difficulty: 1
+    why: Only 85 percent of the answers can score. The observed score is 12 points below the completion rate. Without outcomes for the cut items, the loss from truncation could be 0 to 15 points.
+  - id: hidden-retry
+    kind: number
+    prompt: A harness silently repeats a failed task once. The attempts are independent with a success rate of 45 percent. What score does it report, in percent?
+    answer: 69.75
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (1 - 0.55^2)
+    difficulty: 1
+    why: The task fails only if both attempts fail, 0.55 x 0.55 = 30.25 percent. The extra 25 points come from the grader in the loop, not from the model.
+  - id: model-effect
+    kind: number
+    prompt: Model A scores 50 in harness 1 and 64 in harness 2. Model B scores 56 and 62. What is the mean advantage of model B over the two harnesses, in points?
+    answer: 2
+    unit: points
+    tolerance: 0.005
+    check: ((56 - 50) + (62 - 64)) / 2
+    difficulty: 2
+    why: B leads by 6 in harness 1 and trails by 2 in harness 2. The mean of 2 hides that the winner changes, so report the interaction of -8 points as well.
+  - id: first-check
+    kind: choice
+    prompt: You host an open model and get 41 percent on a chat benchmark. The model card says 66. Outputs are fluent but often ignore the instruction. What do you check first?
+    choices:
+      - Run five more seeds, because sampling noise is large on chat sets
+      - Compare the request tokens with the reference template
+      - Raise the output limit, because long answers are cut
+      - Fine-tune the model on the format of the benchmark
+    answer: 1
+    difficulty: 2
+    why: Fluent text that ignores instructions is typical for a wrong chat template, where the model sees plain text to continue. More seeds cannot repair a wrong template. Cut outputs would show in the logs as missing endings.
+  - id: fair-to-whom
+    kind: choice
+    prompt: |
+      You compare two checkpoints of your own model before and after a training change. Your harness has a known fault that costs both about 4 points. You need only the relative gain. A pilot shows no interaction with the fault. You have time for one paired run before the decision. What do you do?
+    choices:
+      - Repair the harness tonight, and compare the new score with last month's score
+      - Cancel the comparison, because a faulty harness gives no information
+      - Add 4 points to both scores in the report, because the fault is known
+      - Compare both in the current harness, note the fault and repair it later
+    answer: 3
+    difficulty: 3
+    why: The fault is common to both, so the gap stays useful for this decision. A new harness for one side and an old score for the other mixes two changes. A constant added by hand hides the fault and may be wrong for one of them.
+  - id: tune-on-test
+    kind: choice
+    prompt: |
+      A team improves its agent harness in 40 small steps and keeps each step that raises the score on the 150 release tasks. The score goes from 52 to 61. What can you predict for 150 fresh tasks of the same kind?
+    choices:
+      - About 61, because the steps change the harness and not the model
+      - Below 52, because tuning always harms general use
+      - No fixed range. Check for bias from repeated selection
+      - Above 61, because fresh tasks are not contaminated
+    answer: 2
+    difficulty: 2
+    why: Each accepted step passed a noisy test on the same tasks (an error of about 4 points), so some gains can come from luck. A new score can even fall outside 52 to 61. A development set with other tasks avoids the problem. The harness is fitted in the same way as weights are.
+  - id: quarter-change
+    kind: choice
+    prompt: |
+      A new product tool layout adds 6 points on average in a pilot. Your dashboard has 9 months of history in the old layout. Which plan do you choose?
+    choices:
+      - Release a new harness version and run the last two models in both
+      - Stay on the old layout for the sake of the history
+      - Switch at once and add 6 points to all old results
+      - Switch at once and delete the old results, since they do not compare
+    answer: 0
+    difficulty: 3
+    why: A bridge run connects the two lines with measured values. Staying means that you measure something you do not ship. The gain of 6 points is a mean and can differ for each model, so a constant added to old results invents data.
+  - id: legit-retries
+    kind: multi
+    prompt: You measure one model attempt per task. You log and retry only external service failures before generation. Which cases qualify?
+    choices:
+      - Repeat after a server outage before generation
+      - Repeat when the hidden tests fail
+      - Repeat when the sandbox image could not be pulled
+      - Repeat when the answer is wrong but the format is right
+      - Repeat when the run used all its tokens
+    answers: [0, 2]
+    difficulty: 2
+    why: Server and image faults have nothing to do with the system under test. A retry on a wrong answer or failed test uses the grader. Running out of tokens is a result of the system under the given limit, so it counts as a failure.
+cards:
+  - id: harness-parts
+    kind: basic
+    front: Name the parts of a harness that change a score.
+    back: Prompt, chat template, examples, tools, parser, limits, retries, sampling, sandbox and grader.
+  - id: three-rates
+    kind: cloze
+    front: "Report next to each score: the rate {{cut by length}}, the rate {{stopped by turns or time}} and the rate {{not parsed}}."
+  - id: template-check
+    kind: basic
+    front: A self-hosted model is fluent but ignores instructions. What do you check?
+    back: The chat template. Print the exact request tokens and compare them with the reference.
+  - id: two-fair-tests
+    kind: basic
+    front: Name the two honest ways to compare models in harnesses.
+    back: One fixed harness for all, or the best harness for each with an equal tuning budget and a separate tuning set.
+  - id: parity-first
+    kind: basic
+    front: How do you test a new harness before you trust it?
+    back: Reproduce a known model within 1 to 2 points on about three sets.
+  - id: bridge-run
+    kind: basic
+    front: The harness changes. How do you keep the history?
+    back: Run the last two models in the old and new version and show both lines.
+  - id: reproduce-order
+    kind: basic
+    front: Your score is 9 points below the published one. What is the order of checks?
+    back: Rates of cut and unparsed outputs, 20 failures by hand, request tokens, data version, serving stack, and only then more seeds.
+interview:
+  - id: two-numbers
+    level: staff
+    prompt: Research reports 74 percent for the new model. The product team measures 63 on the same benchmark. Both are sure. You have one day.
+    strong:
+      - Gets both item-level results and looks at the flipped items first.
+      - Compares limits, thinking mode, template, attempts and data version in a table.
+      - Runs one crossed pair - the research setup with the product server - to split the causes.
+      - Decides which number answers the launch question, which is the product setup.
+      - Ends with one shared harness version and an owner.
+    weak:
+      - Averages the two or trusts the more senior team.
+      - Starts a new full run without a hypothesis.
+    followUps:
+      - The gap is the thinking budget, and the product cannot afford the larger one. What do you report?
+      - How do you stop this from happening each month?

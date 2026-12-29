@@ -1,0 +1,278 @@
+id: synthesize-environments
+track: environments
+title: Synthesize tasks and worlds
+minutes: 22
+depth: frontier
+summary: Let programs and models write tasks and worlds, reject most of them automatically and measure the variety that is left.
+requires: [tasks-and-datasets, write-a-grader, determinism-and-replay]
+outcomes:
+  - Choose between templates, model-written tasks and model-written worlds.
+  - Build a funnel of checks and compute the price per accepted task.
+  - Explain what agreement between two solvers proves and what it hides.
+  - Measure variety with skeletons and effective counts.
+sections:
+  - title: Three levels of synthesis
+    text: |
+      People write good tasks slowly. At 30 to 90 minutes per task with a key, 1,000 tasks take 500 to 1,500 hours. Synthesis trades this time for checks.
+
+      | Level | What is new in each item | Weak point |
+      |---|---|---|
+      | Template with values | Numbers, names, order | Few skills, however many rows |
+      | Task written by a model in a fixed world | Situation, wording, goal | Wrong keys, similar ideas |
+      | World written by a model | Tables, tools, rules, tasks | Bugs in the world itself |
+
+      Begin with templates, because the key comes from code and is right when the code is right. Move to the second level when the pass rate on templates is high but transfer to tasks written by people is poor. Use the third level for agents that must work with unfamiliar tools.
+
+      One experiment used 85 verified environments in 7 domains and reported gains on held-out tool tasks. The training data and method also changed. To test the effect of variety, compare different numbers of worlds with the same token budget and grader.
+  - title: The funnel
+    text: |
+      Let the generator be wrong and make the checks strict. Order the checks by price, the cheapest first.
+
+      | Stage | Test | Pass | Left of 10,000 |
+      |---|---|---|---|
+      | Form | Loads, valid state, limits set | 80 percent | 8,000 |
+      | Reference | A solution with observations only gets reward 1 | 62 percent | 4,960 |
+      | Attack | Null agent, greedy agent and broken end states get 0 | 85 percent | 4,216 |
+      | Band | The current model passes 1 to 7 of 8 attempts | 60 percent | 2,530 |
+      | Variety | At most 60 tasks per skeleton, no near copies | 75 percent | 1,897 |
+
+      These rates are an example. The shape is typical: four of five proposals die, and the reference stage kills the most.
+
+      The price per accepted task is what you compare. Writing 10,000 proposals costs USD 400. The reference runs cost USD 0.01 each, USD 80 in total. Eight attempts on 4,216 tasks at USD 0.02 each cost USD 675. An audit of 200 tasks at 6 minutes and USD 80 per hour costs USD 1,600. The sum is USD 2,755 for 1,897 tasks, USD 1.45 per task. An expert at the same rate and 45 minutes per task costs USD 60. The people in the audit are still the largest item, so do not cut the audit to save money. Cut the proposals that are certain to fail.
+  - title: What agreement proves
+    text: |
+      Suppose one model writes a task and its answer key, and a second model solves the task. How much confidence can you put in the key if the answers agree?
+
+      Assume 8 percent of the keys are wrong. The solver agrees with a right key in 90 percent of the cases. It agrees with a wrong key in 15 percent, because both models share habits of thought. After the filter the share of wrong keys is
+
+      $$\frac{0.08 \cdot 0.15}{0.08 \cdot 0.15 + 0.92 \cdot 0.90} = \frac{0.012}{0.840} = 1.4\ \text{percent}$$
+
+      The filter removes most errors. Now look at what it throws away: 16 percent of the tasks, of which $0.092 / 0.160 = 58$ percent had a right key. These are the tasks that the solver finds hard, the ones you want most.
+
+      A key from execution is stronger than any vote. Let the model write code that builds the start state and code that makes the correct change. Run the change and store the end state as the key. The code can still misread the policy or produce invalid states. Check it against an independent implementation.
+  - title: Break something that works
+    text: |
+      Mutation makes tasks with a known answer. Start from a state that is right and break it. The repair is known, because you made the fault.
+
+      In a repository, change one line in a function that tests cover: another comparison, a missing `await`, two swapped arguments. Keep the mutation if 1 to 5 tests fail. In the help desk, take a solved ticket and change one fact: 6 days become 36, USD 48 becomes USD 480, the order belongs to another customer. The right action flips, and the pair of tasks tests if the agent reads the fact.
+
+      Such pairs are the best tool against shortcuts. An agent that passes both halves of most pairs uses the fact. Report the share of pairs with both halves right. With two actions, a guess gets 50 percent of the tasks and 25 percent of the pairs.
+
+      Mutations of code have a bias: they are small and local. Real faults often come from two files that do not fit together. Mix in tasks from real commits, and compare the pass rates on both kinds. If mutations pass at 85 percent and real ones at 30, the mutations have done their work.
+  - title: Measure variety
+    text: |
+      Rows are not variety. Reduce each task to a skeleton: the list of tool names in the reference solution, or the list of checks in the grader. Count the skeletons, and then the effective number, which is $e^H$ with the entropy $H$ of their shares. It is the number of equally common kinds that would have the same entropy.
+
+      The set in the code has 1,000 tasks and 23 skeletons. The effective number is 3.4, because one skeleton holds 61 percent. A cap of 60 tasks per skeleton leaves 240 tasks and an effective number of 8.5. The smaller set may well train better. Test this: two short runs with the same number of steps, measured on tasks from people.
+
+      Models return to the same ideas. If you ask 10,000 times for "a support ticket", you get broken lamps and late parcels. Ask with constraints that code draws: the product, the clause of the policy, the number of orders, the mood of the customer, one unusual fact. Compare new tasks with the accepted ones by their embeddings, and reject what is too near.
+    code:
+      lang: python
+      text: |
+        from collections import Counter
+        from math import exp, log
+
+        def effective(counts):
+            """exp(entropy): the number of equally used kinds with the same spread."""
+            total = sum(counts)
+            return exp(-sum(n / total * log(n / total) for n in counts if n))
+
+        # The order of tool names that the reference solution calls, for 1,000 written tasks.
+        skeletons = Counter({
+            "read_ticket read_order refund submit": 610,
+            "read_ticket read_order submit": 240,
+            "read_ticket read_order escalate submit": 90,
+        })
+        skeletons.update({f"rare {i}": 3 for i in range(20)})
+
+        print(sum(skeletons.values()), "tasks,", len(skeletons), "skeletons")
+        print("effective skeletons:", round(effective(skeletons.values()), 1))
+        capped = [min(n, 60) for n in skeletons.values()]
+        print("with a cap of 60:", sum(capped), "tasks,", round(effective(capped), 1), "effective")
+      output: |
+        1000 tasks, 23 skeletons
+        effective skeletons: 3.4
+        with a cap of 60: 240 tasks, 8.5 effective
+  - title: Worlds that a model wrote
+    text: |
+      A model can write a small service with tables, tools and rules in minutes. Its bugs then become the physics of your training. Test the world before any task, with properties specified by its contract. For example:
+
+      - A read changes nothing. Compare the state hash before and after.
+      - A failed write changes nothing.
+      - Sums hold: refunds never exceed payments, stock never falls below zero.
+      - Two runs with the same seed and actions are equal.
+      - Each tool can succeed, and each field of the schema has an effect.
+
+      Call the tools 10,000 times with random valid arguments and check the properties after each call. This needs no model and takes minutes.
+
+      To decide whether to use a world in this project, require at least 20 skeletons, tasks in the band for your model, and rules that the agent must look up. As a last test, train for 100 steps on a sample of worlds and measure transfer to a fixed set of other worlds. Choose the generator with the best transfer score.
+worked:
+  problem: |
+    A generator makes 20,000 task proposals for USD 0.03 each. 70 percent load. Of these, 50 percent pass the reference check, which costs USD 0.02 per task. Of these, 90 percent survive the attack check at no cost. The band check runs 8 attempts at USD 0.025 each, and 40 percent of the tasks are in the band. A cap per skeleton keeps 80 percent. The audit costs USD 2,000. Find the number of accepted tasks and the price of each. Then find the price if a better prompt raises the band rate to 60 percent and doubles the price of a proposal.
+  steps:
+    - "Loaded: 14,000. Reference passed: 7,000. Attack passed: 6,300. In the band: 2,520. After the cap: 2,016."
+    - "Cost: proposals USD 600, reference $14{,}000 \\cdot 0.02 =$ USD 280, band $6{,}300 \\cdot 8 \\cdot 0.025 =$ USD 1,260, audit USD 2,000. Sum: USD 4,140."
+    - "Price: $4{,}140 / 2{,}016 =$ USD 2.05 per task."
+    - "Better prompt: in the band 3,780, after the cap 3,024. Cost: USD 1,200 + 280 + 1,260 + 2,000 = USD 4,740."
+    - "New price: $4{,}740 / 3{,}024 =$ USD 1.57."
+  answer: The first plan gives 2,016 tasks at USD 2.05. The better prompt gives 3,024 at USD 1.57. The band rate is worth more than cheap proposals, because the attempts in the band check are the largest cost after the audit.
+exercise:
+  prompt: |
+    You train on 6,000 model-written help desk tasks. The pass rate on held-out tasks from the same generator goes from 40 to 85 percent. On 200 tasks from real tickets it goes from 38 to 44 percent. Plan the diagnosis, with numbers that you compute from the tasks alone, and a plan to change the generator.
+  hint: Compare the two sets with the same reduction to skeletons.
+  solution: |
+    The gap says that the agent learned the world of the generator. I compare the two sets without any model first.
+
+    1. Skeletons. I compute the effective number for both sets and the share of real skeletons that occur in the synthetic set. If the real set has an effective number of 30 and the synthetic one 4, and only 35 percent of the real skeletons are covered, the cause is found.
+    2. Surface. Length of the ticket, number of facts that are missing, number of problems per ticket, share of tasks where the right action is to refuse or to ask. Real tickets are often long, unclear and hold two problems.
+    3. Pass rate of the trained agent on real tasks, split by covered and not covered skeletons. If the covered ones rose from 40 to 80 percent and the others did not move, variety is the problem and style is not.
+
+    Then I change the generator. It draws a skeleton first, from a list that people made from 500 real tickets, with a cap per skeleton. It draws the surface facts from the measured distributions. A model writes the text at the end, and code makes the key.
+
+    I keep the 200 real tasks as a test and never use them as examples for the generator. Otherwise I would measure my own copy.
+questions:
+  - id: price-per-task
+    kind: number
+    prompt: 5,000 proposals cost USD 0.05 each. 60 percent pass the automatic checks, which cost USD 0.03 per proposal. An audit costs USD 800. What is the price per accepted task, in USD?
+    answer: 0.4
+    unit: USD
+    tolerance: 0.01
+    check: (5000 * 0.05 + 5000 * 0.03 + 800) / (5000 * 0.6)
+    difficulty: 2
+    why: USD 1,200 for 3,000 tasks. Dividing by all 5,000 proposals gives USD 0.24 and hides the waste.
+  - id: wrong-after-agree
+    kind: number
+    prompt: Ten percent of the keys are wrong. A solver agrees with a right key in 80 percent and with a wrong key in 20 percent of the cases. You keep the tasks with agreement. What percentage of the kept keys is wrong?
+    answer: 2.7
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 0.1 * 0.2 / (0.1 * 0.2 + 0.9 * 0.8)
+    difficulty: 2
+    why: 0.02 of 0.74. The filter cuts the errors to about a quarter, and it also removes 18 percent of all tasks although their key was right.
+  - id: pairs-by-guess
+    kind: number
+    prompt: "You test with 400 pairs. In each pair one fact flips the right action between refund and refuse. An agent guesses each task with an independent fair coin toss. How many pairs does it get fully right on average?"
+    answer: 100
+    unit: pairs
+    tolerance: 0.01
+    check: 400 * 0.5 * 0.5
+    difficulty: 2
+    why: Both halves must be right, 25 percent. An agent that always refuses gets half of the tasks and not one full pair, so the pair score separates reading from habit.
+  - id: agreement-loss
+    kind: choice
+    prompt: "You keep only tasks where three strong models agree with the key. Accuracy on easy tasks rises, but few hard tasks remain. What bias does the filter introduce?"
+    choices:
+      - "It favors tasks that need more tools"
+      - "It favors tasks the models find easy"
+      - "It keeps more tasks with wrong keys"
+      - "It favors tasks with long outputs"
+    answer: 1
+    difficulty: 2
+    why: "All three models must succeed, so even a correct hard task can be removed. Shared errors can preserve some wrong keys, but agreement does not imply that wrong keys have become more common."
+  - id: many-rows
+    kind: choice
+    prompt: A vendor shows 50,000 tasks. The largest skeleton holds 72 percent of them, and there are 40 skeletons. What is the first thing you do?
+    choices:
+      - Drop the 39 small skeletons as noise
+      - Ask for 50,000 more tasks of the same kind
+      - Cap the tasks per skeleton and compare two short runs
+      - Train on all 50,000, because more data is better than less
+    answer: 2
+    difficulty: 2
+    why: The set repeats one skill 36,000 times. The cap costs nothing and the two runs show if the rest carries the value. The small skeletons are the variety, so they are the last thing to drop.
+  - id: key-source
+    kind: choice
+    prompt: Which source of the key do you trust most for a task in which an agent must move 14 invoices between two accounts under a rule about dates?
+    choices:
+      - A judge model that reads the transcript of a good episode
+      - The majority of five answers from a strong model
+      - The answer of the model that wrote the task, with its full explanation of the rule
+      - Code that applies the rule, checked against a second independent program
+    answer: 3
+    difficulty: 2
+    why: The rule is exact, so two independent programs catch the errors in each other. Five answers of one model repeat a shared misreading. An explanation can defend a wrong answer.
+  - id: world-with-bug
+    kind: choice
+    prompt: "The shop contract says a declined payment cannot change stock. A decline still reduces stock. Which test catches the fault before task generation?"
+    choices:
+      - "Force a decline and compare stock before and after"
+      - "By a second solver that agrees with the keys of all 300 tasks"
+      - "By a stronger grader for each task"
+      - "By reading 20 transcripts per day during training"
+    answer: 0
+    difficulty: 3
+    why: "Test the specified invariant directly. A solver can agree with a key generated by the same faulty transition. A full state hash could also change for a valid audit record."
+  - id: next-investment
+    kind: choice
+    prompt: Your agent passes 90 percent of the tasks in 12 worlds and 35 percent in worlds with unknown tools. You can pay for 10,000 more tasks in the 12 worlds or for 100 new worlds with 40 tasks each. The product adds new tools every month. What do you buy?
+    choices:
+      - Half of each, to spread the risk
+      - Neither, because tools can be described in the prompt
+      - The 100 worlds, after a transfer test with 10 of them
+      - The 10,000 tasks, because they are cheaper per task and their keys are proven
+    answer: 2
+    difficulty: 3
+    why: The gap is between worlds, and the product moves in that direction. The test with 10 worlds costs a tenth and shows if the generator makes useful ones. More tasks in solved worlds add groups in which every attempt passes.
+cards:
+  - id: three-levels
+    kind: basic
+    front: "What are the three levels of synthesis?"
+    back: "Templates with values, model-written tasks in a fixed world, model-written worlds."
+  - id: funnel-order
+    kind: basic
+    front: "In which order do the checks of a task funnel run?"
+    back: "Form, reference, attack, band, variety, then an audit by people. Cheapest first."
+  - id: price-accepted
+    kind: basic
+    front: "Which price compares two task sources?"
+    back: "Total cost, audit included, divided by the accepted tasks."
+  - id: agreement-bias
+    kind: basic
+    front: "What does a filter by solver agreement remove besides wrong keys?"
+    back: "Hard tasks with a right key. In the example they are 58 percent of what is removed."
+  - id: effective-number
+    kind: cloze
+    front: "The effective number of skeletons is {{$e^H$}}, with the entropy of their shares."
+  - id: mutation-pair
+    kind: basic
+    front: "What is a mutation pair?"
+    back: "Two tasks that differ in one fact that flips the right action. An agent that passes both used the fact."
+  - id: world-properties
+    kind: basic
+    front: "Which properties do you test in the deterministic shop example?"
+    back: "Reads and failed writes change nothing, sums hold, replays are equal, each tool can succeed."
+  - id: draw-then-write
+    kind: basic
+    front: "How do you stop a model from writing the same task again and again?"
+    back: "Let code draw the constraints (skeleton, clause, unusual fact), and let the model write only the text."
+interview:
+  - id: synthetic-factory
+    level: staff
+    prompt: You must deliver 500 new training worlds in a quarter with four engineers. How do you organize it, and how do you know that they are good?
+    strong:
+      - Estimates the output needed each week and checks that the generator and reviewers can meet it.
+      - Defines acceptance by properties, reference runs, attacks and variety, with numbers.
+      - Runs a small transfer experiment every two weeks and stops generators that do not help.
+      - Reserves time of people for audits and for the list of skeletons from real work.
+      - Admits that public evidence on the best number of worlds is thin.
+    weak:
+      - Measures success by the count of worlds.
+      - Lets the same model write, solve and approve.
+    followUps:
+      - The transfer test shows no gain after 200 worlds. What do you do with the quarter?
+      - How do you keep benchmark tasks out of the generator?
+  - id: key-errors
+    level: senior
+    prompt: You suspect that 5 percent of the synthetic keys are wrong. How do you find them without reading all 8,000 tasks?
+    strong:
+      - Looks at tasks where strong solvers agree with each other against the key.
+      - Groups suspects by template or skeleton and reads a few per group.
+      - Writes an independent program for the rule and compares.
+      - Estimates the remaining rate from a random audit with an interval.
+    weak:
+      - Deletes all tasks on which any solver disagrees.
+    followUps:
+      - Solvers agree with a wrong key. How would you ever notice?
+related:
+  levels: [agent-22]
+  concepts: [offline-evaluation]

@@ -1,0 +1,84 @@
+{
+  "title": "Chat assistant",
+  "brief": "A chat assistant answers users with a language model. Start with a hosted model and its token bill, stream the answer, self-host on GPUs, add long documents, then survive a viral spike with a router and a fallback.",
+  "focus": "Cost, latency and capacity of LLM serving",
+  "burnIn": "A bigger viral spike: chats rise 3.5 times for 20 s at 5:00. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Pick a tier and cache the prefix",
+      "brief": "5 chats/s reach a hosted model. Each chat has 1,000 input and 350 output tokens, and 80 percent of the input is the same system prompt. Answers must be 65 percent right. Add the model. Keep p99 under 9 s and the bill under 2,400 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The page has no model, so every chat fails. Once you add one, the token bill is the number to watch.",
+        "The large tier costs 30 times the small tier. A prompt cache bills the shared prefix of the input at 10 percent.",
+        "Add a hosted model after the API. Choose the small tier and set the prompt cache to 80 percent."
+      ],
+      "explanation": "The large tier gives 90 percent right answers for 65,330 USD/mo. The small tier gives 70 percent for 3,122 USD/mo, and the target needs 65 percent. A prompt cache bills the shared 80 percent of the input at 10 percent of the price: 2,189 USD/mo.",
+      "concept_card": "Token prices set the bill. Output tokens cost 4 times input tokens, and a large tier costs 30 times a small tier. A prompt cache serves the shared prefix at 10 percent of the input price. Here 5 chats/s cost 3,122 USD/mo on the small tier and 2,189 USD/mo with the cache.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Stream the first token",
+      "brief": "Chats rise to 8/s. Users wait 7.5 s for the first word. Show the first token within 1.5 s (p99). The API holds one worker for each open answer. Keep p99 under 9 s, errors under 0.5 percent and the bill under 3,850 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The first word comes with the whole answer, 7.5 s later. Under load the API also queues requests.",
+        "A stream sends tokens as the model makes them. The model and the first client link must both stream, and each open stream holds a worker.",
+        "Turn on stream on the model, use SSE on the client link, and raise the API worker pool to about 64."
+      ],
+      "explanation": "With no stream the first token comes with the full answer at 7.5 s. With stream on and an SSE link it comes at 0.6 s. Each open answer holds an API worker for about 4 s, so at 8 chats/s the pool of 32 is too small: first token 4.7 s and 0.6 percent errors.",
+      "concept_card": "A stream shows the first token after the model start time, not after the full answer: 0.6 s instead of 7.5 s here. The full answer still takes 7.5 s, and each open stream holds one worker. At 8 chats/s the API needs about 40 workers, so a pool of 32 fails.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Own GPUs for quality and cost",
+      "brief": "Chats rise to 30/s and answers must be 80 percent right. The hosted small tier gives 70 percent and the large tier costs 30 times more. Self-host a tuned model. A GPU costs 1,900 USD/mo. First token under 1.5 s, p99 under 9 s, budget 8,400 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The hosted small tier cannot reach 80 percent. The large tier would cost over 150,000 USD/mo.",
+        "One GPU serves about 8 chats/s when it batches, caches the shared prefix and runs 8-bit weights. Each lever adds capacity.",
+        "Add an LLM server with 4 replicas. Set the prefix cache to 80 percent, the weights to 8 bits and the batch size near 32."
+      ],
+      "explanation": "Four GPUs cost 7,612 USD/mo and give 85 percent right answers. With 16-bit weights they fall behind (27 percent errors). With no prefix cache and 16-bit weights, 70 percent of chats fail. A batch of 64 breaks p99 and a batch of 8 or less cannot keep up.",
+      "concept_card": "A GPU costs the same at any load, so tokens per second per GPU set the bill. Batching shares each pass over many chats, a prefix cache skips the shared input, and 8-bit weights run faster. Four tuned H100 GPUs serve 30 chats/s for 7,612 USD/mo with 85 percent right answers.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Long documents and KV memory",
+      "brief": "A new feature lets readers chat about a 12,000 token document: 3 chats/s on top of 30 chats/s. Answers stay 80 percent right. Open chats fill GPU memory. First token under 4 s for documents. Budget 10,500 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Document chats fail: 58 percent right, and a GPU runs out of memory.",
+        "Each open chat keeps its tokens in GPU memory. The context window sets what the model reads and how much memory it reserves.",
+        "Give documents their own API and GPU server: window 12,288 tokens, batch 16. Cut the window on the chat servers to 2,048."
+      ],
+      "explanation": "A window under 12,000 tokens cuts what the model reads: 58 percent right at 8,192. Memory per open chat grows with the window of the longest class, so one shared fleet needs 6 GPUs (11,412 USD/mo). Separate servers need 5 GPUs (9,524 USD/mo).",
+      "concept_card": "KV memory per open chat grows with the window: 12,000 tokens use about 6 GB on this model. A window below the document cuts quality: 8,192 tokens gives 58 percent right. Serve documents on their own server with a batch of 16, and keep the chat servers on a 2,048 token window.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Router, fallback and a viral spike",
+      "brief": "A post goes viral: chats rise 2.5 times for 20 s, to 75/s. The GPU fleet stays as it is. Keep errors under 0.5 percent, first token under 2 s and quality over 78 percent. Budget 12,000 USD/mo.",
+      "pager": null,
+      "hints": [
+        "In the spike the chat GPUs queue and calls time out. More GPUs would cost over 17,000 USD/mo.",
+        "A router can send the calls that a full GPU server refuses to a hosted model. The GPU queue must be short, or it never refuses.",
+        "Add a router with a hosted model as fallback. Set a small buffer on the chat GPUs. Raise the hosted token quota and the API worker pool."
+      ],
+      "explanation": "A buffer of 8 makes the GPU refuse the extra calls at once, and the router sends them to the hosted model: first token 0.9 s, errors 0.1 percent. A buffer of 50 holds calls too long: first token 2.8 s. A default hosted quota of 1 M tokens/min rejects the overflow.",
+      "concept_card": "A router with a fallback gives overflow a second route. It works only when the first route refuses fast: a buffer of 8 calls sheds at once, a buffer of 50 gives a first token of 2.8 s. Here the hosted tier serves about 6 percent of chats at 70 percent quality for about 700 USD/mo.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

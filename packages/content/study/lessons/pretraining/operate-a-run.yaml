@@ -1,0 +1,207 @@
+id: operate-a-run
+track: pretraining
+title: Operate a pretraining run
+minutes: 22
+depth: advanced
+summary: Monitor useful training progress, set alarms that call for a specific action and recover a run without losing control of its data or checkpoints.
+requires: [run-planning, deterministic-data-loading, loss-spikes-and-divergence]
+outcomes:
+  - Read a training dashboard and estimate the cost of waiting.
+  - Distinguish failures that allow an automatic retry from failures that require a stop.
+  - Record a change and hand over an incident with a test for recovery.
+sections:
+  - title: Track what the next shift can recover
+    text: |
+      Assign a run ID to each launch and a new attempt ID to each restart. A step number alone can point to several different states. Suppose attempt 4 reaches step 31,400 and fails. Attempt 5 starts from 31,000. The two records for 31,200 may describe different batches if you repaired the loader. Keep both records and mark which attempt supplies the current state.
+
+      Track the last batch read, the last successful update and the last complete checkpoint. Prefetch can put the reader ahead of the last update, while an asynchronous save can leave storage behind. Use the data position of the saved update for restart.
+
+      Suppose each update takes 1.5 seconds and the latest confirmed save trails by 400 updates. A failure can cost 10 minutes of replay before you add the time to restore. If the gap grows after each save, compare bytes produced per minute with bytes written. Suppose saves produce 180 GB every 6 minutes on average. A writer at 0.5 GB/s can only keep up. At 0.75 GB/s it can clear a backlog of 180 GB in about $180/(0.75-0.5)=720$ seconds while training continues.
+
+      Show retained tokens per elapsed second beside raw throughput. Over 20 minutes, a job processes 720 million tokens. It discards 120 million of that work during recovery. Its retained rate is 500,000 tokens per second. The raw counter reports 600,000.
+  - title: Connect each alarm to a decision
+    text: |
+      Start with the healthy range for each phase. Suppose ordinary steps take 1.5 seconds and synchronous saves take 45 seconds. A 10 second alarm on all gaps will call the operator on every save. In this example, warn after 10 seconds without an update during training. During a save, watch completed bytes and call the storage owner if nothing advances for 90 seconds.
+
+      Give the on-call engineer one view with update count, time per step, loss by source, unscaled gradient norm before clipping, applied rate and skipped updates. Label each counter. At 8 microbatches per successful update, a save every 800 microbatches spans 100 updates only if none fail. Link each event to rank timings for input, compute and communication. Show the slowest rank beside the median. If 255 ranks wait for a reduction and one is still reading, check the last reader before you attribute the wait to the network.
+
+      Use immediate stops for confirmed invalid writes or inconsistent state across ranks. For a speed change, require a sustained effect. For example, warn if retained throughput stays below 85 percent of the phase baseline for 5 minutes. Test the rule on earlier healthy periods. At 2,000 checks a day a false alarm rate of 0.5 percent produces 10 false alarms on average. Group related rank alarms into one incident.
+  - title: Choose a response from the evidence
+    text: |
+      In the lab you operate 1,024 GPUs. A 15 minute delay costs 256 GPU hours. The six direct repairs take 52 minutes together, about 887 GPU hours. The budget is 1,000. Selecting Wait once costs 1 minute plus 15 minutes before the forced repair. Total time reaches 68 minutes, or about 1,161 GPU hours.
+
+      Move the time control across the event. Check the run log when loss looks ordinary. A repeated shard can lower loss while the loader position stays fixed. Stop and verify the last correct position. If repeated rows already changed weights, restore the matching earlier state. Moving the cursor alone leaves the extra updates in the model.
+
+      If input queues empty across the job, compare storage throughput with demand. At 4 bytes per token, 4 MB/s supplies at most 1 million tokens per second. Use a verified local copy if available. If one node reports memory errors, replace it and identify the earliest suspect update. Normal hardware counters cannot clear a node that repeatedly gives different results on a deterministic check.
+
+      A flat update count can also hide work. In the overflow case, the lab still reports tokens per second while the optimizer rejects the scaled gradient. Check that the forward pass is finite. Here the scaled magnitude is $0.16(2^{19})=83886.08$. Halving the scale brings it below the FP16 limit of 65,504. Verify that successful updates resume.
+
+      A different slowdown occurs when one of four experts gets 75 percent of assignments. That is three times the balanced share. Check routing by layer and source. More buffer space can prevent drops while the busiest expert still limits the step.
+    lab: run-console
+  - title: Bound the restart policy
+    text: |
+      For example, allow one automatic retry for a known transient interruption, such as a lost worker with a clean replacement. Require a verified save and a record of the failed attempt. Stop automatic retries on the same failure at the same batch. Five failed attempts of 12 minutes each can consume an hour. If many workers time out during recovery, compare the transfer rate with link capacity before you replace more workers. Extra copies can delay the remaining workers enough to trigger new timeouts.
+
+      Prevent the old attempt from publishing after the new one starts. For example, give each attempt a generation number. Check the active generation and advance the checkpoint pointer in one atomic operation. Within a generation, reject a save older than the current one. A late write from generation 7 must fail when generation 8 owns the run. Store files under separate attempt IDs so an old writer cannot overwrite a new shard.
+
+      Check the complete set of shard IDs and sizes against the save manifest. Two copies of shard 17 and no shard 18 can still give the expected file count. Verify the contents against the saved checksums. Restore all ranks together. Compare the next data IDs, applied rate and first few updates with the recovery test. Keep the old verified save until a new save passes.
+  - title: Control changes and hand over the run
+    text: |
+      Record the code revision, resolved configuration, data manifest and runtime image for each attempt. Change one item on a copy first. For example, test a new reader for 200 updates on the same batch IDs. Require identical valid target counts and no loss change beyond the reference replay tolerance. Measure the slowest input wait as well as total step time.
+
+      Record the decision in the run log. An example entry reads, "14:05 UTC. Run 23, attempt 8, step 31,600. Reader version 12 active. Rank 42 input wait fell from 900 to 80 ms. Next check at 31,800. If IDs differ, stop and restore version 11 and the last verified state." Keep raw documents and access tokens out of the log.
+
+      Hand over the last verified save, unresolved alarms, excluded devices and remaining reserve. Assign a person to each next check. If the current data buffer holds 72 GB and drains at 18 GB per hour, it lasts 4 hours. A repair that takes 3 hours must start within the next hour. Ask the incoming operator to confirm the deadline and the stop condition before the outgoing operator leaves.
+worked:
+  problem: |
+    A 768 GPU run stops making progress at 03:02 UTC. The alarm fires at 03:06. The operator receives rank logs at 03:13 and restores service at 03:20. The job needs 5 more minutes to recover its prior progress. The incident reserve was 400 GPU hours. Find the time in each phase and the remaining reserve.
+  steps:
+    - Detection takes $6-2=4$ minutes.
+    - The operator waits $13-6=7$ minutes for logs. Diagnosis and restore take $20-13=7$ more.
+    - The job resumes after 18 minutes. Replay ends at 03:25, 23 minutes after the fault.
+    - The cost through recovery is $768(23)/60=294.4$ GPU hours.
+    - Subtract 294.4 from 400.
+  answer: The reserve has 105.6 GPU hours left. Removing the 7 minute log delay would save 89.6 GPU hours if the other phases stayed unchanged.
+exercise:
+  prompt: |
+    A worker times out during a save of 128 shards. The directory has 128 files. The run restarts on the previous save. Two minutes later the old worker finishes and tries to publish its save. Specify the checks that prevent the next restart from using an invalid state.
+  hint: Check ownership and completeness independently.
+  solution: |
+    Give the restarted attempt a new generation. Check the generation and advance the current pointer atomically. Reject an older update even within the active generation. The old worker can finish its own file, but it cannot publish a new current save.
+
+    Check the exact shard ID set, lengths and checksums for one update and one attempt. Verify that the optimizer and loader positions refer to that update. Publish a complete manifest only after these checks. Test the policy with one duplicated shard and a delayed completion from the previous attempt.
+questions:
+  - id: lost-time
+    kind: number
+    prompt: A 640 GPU job waits 9 minutes for a replacement, restores for 4 minutes and replays for 2. How many GPU hours does the event consume?
+    answer: 160
+    unit: GPU hours
+    tolerance: 0
+    check: 640*(9+4+2)/60
+    difficulty: 2
+    why: All 15 minutes delay new work. Counting only the wait omits the time to regain the earlier state.
+  - id: input
+    kind: number
+    figure:
+      kind: blocks
+      max: 20
+      step: 1
+    prompt: "A full 150 GB buffer receives 10 GB/h and feeds the trainer at 40 GB/h. How many hours until it is empty?"
+    answer: 5
+    unit: hours
+    tolerance: 0
+    check: 150/(40-10)
+    difficulty: 2
+    why: The net drain is 30 GB per hour. Dividing by 40 assumes the remaining supply has stopped.
+  - id: lag
+    kind: number
+    figure:
+      kind: blocks
+      max: 30
+      step: 1
+    prompt: "A run stops at step 9,800. The last save was at 9,320. Each step takes 1.25 s. How many minutes must you repeat?"
+    answer: 10
+    unit: minutes
+    tolerance: 0
+    check: (9800-9320)*1.25/60
+    difficulty: 2
+    why: Replay spans 480 updates. A save still in progress cannot reduce this count until it completes.
+  - id: cursor
+    kind: choice
+    prompt: Loss falls and throughput stays high. The optimizer has accepted the same 12 batches twice without a planned repeat. Which action addresses both the data error and its effect on weights?
+    choices:
+      - Increase prefetch and keep the last optimizer state
+      - Repair the reader and restore before the repeats
+      - Move the cursor forward on the current weights
+      - Restart the scheduler at the first repeated batch
+    answer: 1
+    difficulty: 3
+    why: The repeated updates already affected training. A cursor change alone corrects only future input.
+  - id: old-writer
+    kind: choice
+    prompt: Attempt 9 owns the run. Attempt 8 finishes a complete save late. Which rule prevents it from replacing the current checkpoint pointer?
+    choices:
+      - Select the save with the latest completion time
+      - Require exactly one file for each expected shard
+      - Compare the checksum of each shard with its manifest
+      - Check the active generation as the pointer changes
+    answer: 3
+    difficulty: 3
+    why: An old save can pass all integrity checks. Only the ownership check rejects publication by the old attempt.
+  - id: retry
+    kind: choice
+    prompt: A replacement node fails at the same batch and same operation as its predecessor. No hardware errors appear on either node. What should happen next?
+    choices:
+      - Stop retries and replay the failing operation separately
+      - Keep replacing nodes until one finishes the batch successfully
+      - Resume from an earlier save without testing the batch
+      - Double the timeout and repeat with the same data and code
+    answer: 0
+    difficulty: 3
+    why: The repeated location points to a reproducible failure. Another replacement spends time without isolating the input or operation.
+  - id: waiters
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The input queue on one rank ran dry. All ranks finish the collective together. The times include waiting. Which rank entered last?"
+    choices:
+      - "Rank 8 · 132 ms"
+      - "Rank 9 · 138 ms"
+      - "Rank 10 · 129 ms"
+      - "Rank 11 · 14 ms"
+    answer: 3
+    difficulty: 3
+    why: "Subtract each duration from the common finish time. Rank 11 arrived last. The longer calls include time spent waiting for it."
+  - id: alarms
+    kind: number
+    prompt: In a healthy day, 4,000 checks each have a false alarm probability of 0.0015. How many false alarms do you expect before grouping?
+    answer: 6
+    unit: alarms
+    tolerance: 0
+    check: 4000*0.0015
+    difficulty: 2
+    why: Sum the probabilities for the expected count. The chance of at least one alarm is a different quantity.
+cards:
+  - id: identity
+    kind: basic
+    front: What distinguishes repeated step numbers after a restart of one run?
+    back: The attempt ID.
+  - id: recovery
+    kind: basic
+    front: Which input position belongs to a restart?
+    back: The next batch after the update in the restored checkpoint.
+  - id: drain
+    kind: basic
+    front: How long does a buffer last if consumption exceeds supply?
+    back: Divide the available amount by consumption rate minus supply rate.
+  - id: writer
+    kind: basic
+    front: What prevents a late writer from publishing after a restart?
+    back: A conditional publication that requires ownership of the active generation.
+  - id: stop
+    kind: basic
+    front: What failure pattern should stop automatic retries?
+    back: The same operation fails on the same batch after replacement.
+  - id: cost
+    kind: basic
+    front: How do you price a delay of $m$ minutes on $G$ allocated GPUs?
+    back: $mG/60$ GPU hours.
+  - id: handover
+    kind: basic
+    front: What must accompany an open action at shift handover?
+    back: An owner, a deadline and the condition for action.
+interview:
+  - id: lagging-save
+    level: staff
+    prompt: A run uses 768 GPUs. Training and replay have equal rates. The last verified save is 20 minutes old. The next three have no complete manifest. Storage expects a repair in 40 minutes. The replay budget is 640 GPU hours. Decide whether to keep training at the current rate.
+    strong:
+      - Protects the last verified save. Computes 256 GPU hours at risk now and 768 by the estimated repair time if training continues.
+      - Checks storage backlog, local capacity and whether pending saves can finish.
+      - Sets a deadline to pause within 30 minutes if no save completes. Separates the cost of holding idle GPUs from replay cost.
+      - Assigns the next check and records the attempt, owner and restart criteria.
+    weak:
+      - Treats healthy loss as proof that recovery is available.
+      - Restarts from the newest directory based only on its file count.
+    followUps:
+      - What if delayed writers from two attempts can still publish?
+      - What evidence would let you retire the old verified save?

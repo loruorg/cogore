@@ -1,0 +1,194 @@
+id: select-a-model-cascade
+track: agents
+title: "Select a model cascade"
+minutes: 22
+depth: advanced
+summary: "Set a threshold for a second model call using its cost, its gains on the requests it receives and the share of late replies."
+requires: [agent-cost-and-latency]
+outcomes:
+  - "Price a second call on the requests that reach it."
+  - "Count repairs and new errors on the same examples."
+  - "Find a routing threshold that meets a deadline and a cost limit."
+sections:
+  - title: "Pay for the path each request takes"
+    text: |
+      Suppose a parts desk receives 10,000 questions a day. A small model proposes a part code. A check compares its answer with a catalog and gives the answer a risk score. If the score reaches a threshold, a second model reads the original question and the evidence. Its answer replaces the first.
+
+      This is a serial cascade. Every request pays for the first answer and the check. Only escalated requests pay for the second call. Suppose the first two steps together cost 2 cents per request. The second call costs another 10 cents on average for the cases it receives.
+
+      At 1,500 escalations, the day costs 20,000 cents for the first stage and 15,000 for the second. That is USD 350, or 3.5 cents per request. Treating the calls as alternatives would charge only 8,500 first calls and miss USD 30.
+
+      Measure the second price again at each threshold. If the hardest 500 questions include long parts lists, their second calls can cost more than the average across all questions. Include the cost of failed calls and retries in the same group.
+  - title: "Score the replacements"
+    text: |
+      Take a separate test set of 10,000 questions with verified part codes. Run both models on each example under the proposed conditions. Save the score that the first stage can produce before the second call. A rule that examines the second answer to decide whether to pay for it cannot save that call.
+
+      In this example the chosen threshold sends 1,500 questions to the second model. On these questions both models are correct 1,050 times. Only the second is correct 240 times. Only the first is correct 60 times. On the remaining 150 they give the same wrong part code.
+
+      The first model gets 1,110 right and the second gets 1,290 right on this group. Replacing every routed answer repairs 240 and breaks 60. The net gain is 180 correct answers, or 12 percentage points on this group and 1.8 points across 10,000 requests.
+
+      The extra USD 150 buys 180 net correct answers, about 83 cents each. A second model that scores well on easy questions can still lose on the routed group. A check that treats agreement as success would accept 150 wrong answers. Keep the reference labels independent of either model.
+  - title: "Turn a deadline into an escalation limit"
+    text: |
+      The desk promises at least 95 percent of replies within 2 seconds. Count every timeout as late. Suppose 1 percent of requests that stop early are late. Among escalations, 21 percent are late. Time the entire route from arrival through the first call, the check, the second queue and the final answer.
+
+      Let $r$ be the fraction escalated. Weight each late rate by the fraction that takes that path.
+
+      $$P(\text{late}) = 0.01(1-r) + 0.21r$$
+
+      At 15 percent escalation, expect 85 late replies from the first stage and 315 from escalations. Their sum is 400 of 10,000, or 4 percent. The deadline allows 500. If the two rates remain fixed, each extra 100 escalations adds 20 late replies on balance. The remaining 100 late replies allow 500 more escalations.
+
+      Solve the limit directly. The first path uses 1 percentage point of the 5 available at zero escalation. Divide the remaining 4 points by the 20 point difference. At most 20 percent can escalate under these assumptions.
+  - title: "Choose a threshold you can implement"
+    text: |
+      Take a risk score with integer values from 0 to 3. Route every request at or above the threshold. The table gives counts at each exact score. The gain counts repairs minus new errors if the second answer replaces the first.
+
+      | Score | Requests | Net gain |
+      |---|---|---|
+      | 3 | 500 | 100 |
+      | 2 | 1,000 | 80 |
+      | 1 | 1,200 | 24 |
+      | 0 | 7,300 | 0 |
+
+      A threshold of 3 sends 500 questions. At 2 the count rises to 1,500. At 1 it rises to 2,700. No threshold sends exactly 2,000. The deadline excludes 1 under the fixed rates. A daily limit of USD 380 permits only 1,800 second calls at 10 cents each. The best permitted threshold for total correct answers is 2.
+
+      A rule that sends 300 of the score 1 cases needs another selection step. You cannot choose the 300 that the second model will get right by looking at held-out answers. Specify a tie rule available at decision time and measure that rule on fresh cases.
+  - title: "Check the limit under load"
+    text: |
+      An estimate at the limit leaves no room for sampling error. Test the selected threshold on a second batch before you commit to a service target. The late rates can also change with the threshold. A burst of long requests can fill the second queue. Suppose the routed late rate rises from 21 to 31 percent while the early rate stays at 1 percent. At the same 15 percent routing share the late count becomes 85 plus 465 = 550. The release now misses its deadline.
+
+      Replay the arrival times and request lengths of a busy period. Measure elapsed time from arrival to the final usable answer. Do not add the two individual 95th percentiles. They can describe different requests. Check the cost and error count of the fallback when a second call times out.
+
+      Compare with a rule that sends a request directly to the second model when its catalog type is known in advance. That path can save the first call. It loses the evidence from the first answer. Measure the two rules on the same requests and report which errors each one introduces.
+worked:
+  problem: "A service handles 5,000 requests. The first stage costs 3 cents each. A second call costs 8 cents. The budget is USD 230. At most 4 percent may be late. Early exits are late 1 percent of the time and escalations 21 percent. Assume both rates stay fixed. How many escalations fit both limits?"
+  steps:
+    - "The first stage costs 5,000 times 3 cents = USD 150. The remaining USD 80 buys 1,000 calls."
+    - "At zero escalations expect 50 late replies. The limit is 200. That leaves room for 150 more."
+    - "Each escalation adds 0.21 minus 0.01 = 0.20 expected late replies. Divide 150 by 0.20 to get 750."
+  answer: "The deadline limits escalations to 750, or 15 percent. The expected bill is USD 210. This calculation gives no margin for rate changes."
+exercise:
+  prompt: "A threshold of 9 sends 200 requests. Scores 8 and 7 add 300 and 400 respectively. The corresponding net gains at exact scores 9, 8 and 7 are 50, 18 and 9 correct answers. The maximum score is 9. The daily total is 4,000. At most 5 percent may be late. Early and escalated late rates stay at 2 and 22 percent. Select the best of the three thresholds for correctness."
+  hint: "Calculate the allowed routing share and then count complete score groups."
+  solution: |
+    The allowed share is (5 minus 2) / (22 minus 2) = 15 percent, or 600 requests. Threshold 9 sends 200 and gains 50. Threshold 8 sends 500 and gains 68. Threshold 7 sends 900 and gains 77 but exceeds the limit. Choose 8. It gives 70 late replies from the first stage and 110 from escalations, or 4.5 percent overall.
+questions:
+  - id: bill
+    kind: number
+    prompt: "Each of 2,000 requests costs 2 cents for a first call and check. Exactly 300 also cost 12 cents each for a second call. What is the total in USD?"
+    figure:
+      kind: blocks
+      max: 150
+      step: 1
+    answer: 76
+    unit: "USD"
+    tolerance: 0
+    check: "(2000*2+300*12)/100"
+    difficulty: 2
+    why: "The first stage costs USD 40. The second adds USD 36. Charging only 1,700 first calls omits USD 6."
+  - id: gain
+    kind: number
+    prompt: "On 500 routed requests, the second answer repairs 90 errors and replaces 25 correct answers with wrong ones. How many additional correct answers does the cascade deliver?"
+    figure:
+      kind: blocks
+      max: 100
+      step: 1
+    answer: 65
+    unit: "answers"
+    tolerance: 0
+    check: "90-25"
+    difficulty: 2
+    why: "Count 90 gains and 25 losses. Shared successes do not change the difference."
+  - id: limit
+    kind: number
+    prompt: "At most 6 percent may be late. Early exits are late 2 percent of the time and escalations 18 percent. Assume fixed rates. What is the largest allowed escalation percentage?"
+    figure:
+      kind: share
+      step: 1
+    answer: 25
+    unit: "percent"
+    tolerance: 0
+    check: "100*(6-2)/(18-2)"
+    difficulty: 3
+    why: "Four points remain above the early rate. Each routed share adds the difference of 16 points. Dividing by 18 ignores the early exits that it replaces."
+  - id: threshold
+    kind: choice
+    prompt: "The counts show total requests routed at each threshold. The limit is 600. Each extra score group gives a positive net gain. Which permitted threshold gives the most correct answers?"
+    figure:
+      kind: trace
+    choices:
+      - "Score 9 · 200 requests"
+      - "Score 8 · 540 requests"
+      - "Score 7 · 750 requests"
+    answer: 1
+    difficulty: 3
+    why: "Threshold 8 adds useful cases and stays below 600. Threshold 7 cannot send only part of its tied group."
+  - id: hard
+    kind: choice
+    prompt: "The second model wins overall. On the exact routed set it repairs 10 wrong answers and spoils 14 correct ones. What does replacing every routed answer do on this test?"
+    choices:
+      - "Adds 10 correct answers"
+      - "Adds 4 correct answers"
+      - "Loses 4 correct answers"
+    answer: 2
+    difficulty: 3
+    why: "Only replacements can change the result. The overall win may come from requests that never escalate."
+  - id: latency
+    kind: choice
+    prompt: "A request must finish within two seconds of arrival. Timeouts count as late. Which measurement gives the late rate among escalations?"
+    choices:
+      - "Fraction of routed requests over two seconds from arrival to final result, including timeouts as late"
+      - "Fraction of second calls over two seconds from their own start until the last token or timeout"
+      - "Sum of the separate late fractions for the first call, the check and the second call"
+    answer: 0
+    difficulty: 3
+    why: "Two calls can each finish within two seconds and exceed the deadline together. The full path includes waiting."
+  - id: price
+    kind: choice
+    prompt: "The second model charges by length. Only long forms reach it. Which estimate should enter the bill for those calls?"
+    choices:
+      - "The average price across all form lengths"
+      - "The mean second-call bill on routed forms"
+      - "The average price of the first model on long forms"
+    answer: 1
+    difficulty: 2
+    why: "The length distribution changes with routing. A mean over all forms can understate the price of the selected calls."
+cards:
+  - id: bill
+    kind: basic
+    front: "What is the mean cost of a serial two-model cascade?"
+    back: "First stage cost per request plus routing share times mean added cost on routed requests."
+  - id: net
+    kind: basic
+    front: "How do you count the benefit of replacing first answers?"
+    back: "Subtract correct answers lost from wrong answers repaired on the routed set."
+  - id: tail
+    kind: basic
+    front: "How do you combine late rates from two disjoint paths?"
+    back: "Weight each late rate by the share of requests on that path."
+  - id: ties
+    kind: basic
+    front: "Why can a score threshold leave part of a budget unused?"
+    back: "The next group of equal scores may exceed the remaining allowance."
+  - id: clock
+    kind: basic
+    front: "When does the deadline clock start for an escalated request?"
+    back: "At the original arrival, before the first call."
+  - id: drift
+    kind: basic
+    front: "What can invalidate an escalation limit under higher load?"
+    back: "The conditional late rates can rise as queues grow."
+interview:
+  - id: select-a-model-cascade-round
+    level: staff
+    prompt: "A larger model gains 6 points overall. The team wants to send it the hardest 20 percent of requests. Is that a good threshold?"
+    strong:
+      - "Counts both wins and losses on the routed cases."
+      - "Prices the first call on every request and measures the conditional second price."
+      - "Tests end-to-end late counts under load with whole score groups."
+    weak:
+      - "Applies the overall gain to every escalated case."
+      - "Adds two latency percentiles."
+    followUps:
+      - "What if most hard questions have the same score?"
+      - "When could direct routing win?"

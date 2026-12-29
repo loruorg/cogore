@@ -1,0 +1,69 @@
+{
+  "title": "DoorDash: ETA",
+  "brief": "Serve delivery time predictions for a food delivery app. Run the model fast and cheap, keep its features fresh, retrain it when the weather changes, and test a new model on live traffic.",
+  "focus": "ML serving with fresh features",
+  "burnIn": "The events database runs 3 times slower for 15 s while predictions rise x1.3. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Serve in 50 ms",
+      "brief": "Order apps ask for a delivery time 20,000 times/s at dinner, x1.3 for 10 s at 0:20. The model is a neural net that costs 3 ms of CPU per prediction. Keep p99 under 50 ms and errors under 0.1 percent. Budget: 200 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the model CPU. How many vCPU do 26,000 predictions/s need?",
+        "One prediction per call costs 3 ms. A batch shares the cost of a call: 64 predictions take about 1.2 ms each.",
+        "Raise the batch size of the model to 64 or more, and give it about 32 vCPU."
+      ],
+      "explanation": "At 3 ms per prediction, 26,000 predictions/s need 78 vCPU: 312 USD/mo for the model alone. A batch of 64 shares the cost of one call, about 1.2 ms each, so 32 vCPU keep up. A batch fills in about 3 ms at this rate, small against the 50 ms target.",
+      "concept_card": "Batching trades a little waiting for a lot of CPU. A batch of 64 cuts the cost per prediction from 3 ms to 1.2 ms. At 20,000/s the batch fills in 3 ms, so the wait is small.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Fresh features",
+      "brief": "The model host reads 2 features per prediction, kitchen load and traffic: 40,000 lookups/s. Kitchens and couriers write 5,000 updates/s into the events database. A value may be at most 15 s old. Keep lookup p99 under 15 ms. Budget: 380 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Check the events database when the lookups arrive. What limit does it hit?",
+        "The database also takes 5,000 updates/s. A store in memory answers fast, but it must see every new value.",
+        "Put an online store in front of the database, and feed it from the database change stream."
+      ],
+      "explanation": "40,000 lookups/s overload the events database: its connection pool allows about 12,000 requests/s. A memory store answers in about 1 ms. A copy that nobody updates grows old, up to 60 s in this run. With the change stream, each new value reaches the store in about 100 ms.",
+      "concept_card": "An online store needs a feed. 40,000 lookups/s are too many for the source database, but a copy goes stale without its change stream. With the stream, values were about 100 ms old, without it up to 60 s.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Retrain on rain",
+      "brief": "Rain changes delivery times, so the model must be retrained on new data: 50 GB in 400 splits of 128 MB. A trainer reads 125 MB/s. Kitchen updates double to 10,000/s. Finish the retrain within 130 s and keep the earlier targets. Budget: 440 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the retrain job. How long does one trainer need for 50 GB?",
+        "One trainer reads 125 MB/s, so 50 GB takes 400 s. Trainers read different splits at the same time.",
+        "Add trainers that read from the split queue and write to the output store. 4 of them finish in about 103 s."
+      ],
+      "explanation": "One trainer reads about 125 MB/s, so 50 GB takes 400 s. 2 trainers need 206 s, too slow. 4 trainers need 103 s. The retrain runs beside the serving path, so the serving targets hold as long as the trainers are parts of their own.",
+      "concept_card": "Parallel readers cut a data job until something shared limits it. 50 GB at 125 MB/s per trainer takes 400 s on 1 trainer and 103 s on 4.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Shadow a new model",
+      "brief": "A new model must score a copy of every request before it goes live. Its host is fixed. At 0:40 it fails for 10 s. Users must never see its failures: errors under 0.1 percent, copies at most 30 s behind. Traffic stops at 3:20. Budget: 760 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the user errors when the new model fails. Which path do they take?",
+        "If the copy is sent to the new model directly, its failure reaches the users. A queue accepts a copy and returns at once.",
+        "Send the second copy of the splitter to a queue or a log, and let the new model read from it."
+      ],
+      "explanation": "When the splitter calls the new model directly, its crash reaches the users: 2.5 percent errors. A queue accepts a copy in under a millisecond, and the new model reads at its own pace. While it is down, copies wait: at most 16 s behind. Users get answers only from the live model.",
+      "concept_card": "A shadow copy must be asynchronous. A direct call sent the new model's 10 s failure to users as 2.5 percent errors. A queue held 16 s of copies and users saw none.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

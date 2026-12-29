@@ -1,0 +1,237 @@
+id: superposition-and-sparse-features
+track: safety
+title: Superposition and sparse features
+minutes: 21
+depth: frontier
+summary: See why one neuron stands for many things, split activations into sparse features, and judge how much an explanation is worth.
+requires: [vectors-and-similarity, probes-and-activation-patching]
+outcomes:
+  - Explain with numbers why a model can store more features than it has dimensions.
+  - Read the trade-off between reconstruction and sparsity of a sparse autoencoder.
+  - Test an explanation of a feature by prediction and by intervention.
+sections:
+  - title: More features than dimensions
+    text: |
+      Single neurons are hard to read. One may react to French text, to code comments and to the word "however". One explanation is superposition: the model has more features than dimensions and gives each feature a direction. The directions are nearly, and not exactly, at right angles.
+
+      High dimensions have room for this. Two random directions in $d$ dimensions have a cosine with a typical size of $1/\sqrt{d}$. For $d = 4096$ it is 0.016. You can place far more than 4,096 directions with small overlaps.
+
+      The price is interference. For $k$ independent random directions of unit strength, an inactive direction gets noise of about $\sqrt{k/d}$. With $k = 50$ and $d = 4096$ this is 0.11, small against a feature strength of 1. With $k = 2000$ it is 0.7, close to the size of the signal.
+
+      Sparse activity can reduce interference. For example, a sentence uses only a small part of what a language model knows.
+    lab: feature-directions
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        d, features = 512, 4096
+        w = rng.normal(size=(features, d))
+        w /= np.linalg.norm(w, axis=1, keepdims=True)
+
+        for active in (5, 50, 500):
+            noise = []
+            for _ in range(20):
+                on = rng.choice(features, active, replace=False)
+                x = w[on].sum(0)
+                off = np.setdiff1d(np.arange(features), on)
+                noise.append((w[off] @ x).std())
+            print(active, round(np.mean(noise), 2), round((active / d) ** 0.5, 2))
+      output: |
+        5 0.1 0.1
+        50 0.31 0.31
+        500 0.99 0.99
+  - title: Sparse autoencoders
+    text: |
+      A sparse autoencoder tries to find these directions. It maps an activation $x$ to a wide vector $f$ with few active entries, and back:
+
+      $$f = \text{ReLU}(W_e (x - b) + b_e), \qquad \hat{x} = W_d f + b, \qquad L = \|x - \hat{x}\|^2 + \lambda \|f\|_1$$
+
+      For example, choose a width 32 times the dimension of $x$. The columns of $W_d$ give the feature directions. Keep each column at unit length. Otherwise the decoder can grow as the feature values shrink, reducing the L1 cost without improving reconstruction.
+
+      The L1 term has a side effect: it makes all active values smaller than they should be. Newer forms keep only the $k$ largest values, or learn a threshold per feature. Both avoid the shrinking, and with top-k you set the sparsity directly.
+
+      For $d = 4096$ and a width of 131,072 the two matrices have $2 \cdot 4096 \cdot 131072 = 1.07$ billion parameters, for one layer of the model. Plan storage separately for each of the 80 layers. Activations for 1 billion tokens in 16-bit precision take 8.2 TB per layer.
+  - title: Three numbers for quality
+    text: |
+      Sparsity is the mean count of active features per token. Reconstruction is the share of the variance that $\hat{x}$ explains. They trade against each other, so compare two autoencoders only as curves.
+
+      The third number asks what matters to the model. Put $\hat{x}$ in place of $x$ and measure the loss of the model. Say the normal loss is 2.00, with the mean activation in place of $x$ it is 7.00, and with $\hat{x}$ 2.30. The recovered share is $4.7 / 5.0 = 94$ percent. The loss still rises by 0.30 nats. Check whether errors concentrate on particular tasks.
+
+      Count a feature as dead if it never activates in the evaluation sample. In wide autoencoders without a remedy more than half can be dead. Start the encoder as the transpose of the decoder, and add a small loss in which dead features explain what is left.
+
+      More width splits features: "city" becomes "city in Europe" and "port city". There is no width at which the true list appears. So a feature is a useful unit of description and not a proven atom of the model.
+  - title: What a label is worth
+    text: |
+      Someone looks at the 20 texts with the highest activation and writes "legal contracts". This is where most errors are made. The top 20 of a million show only the peak. At medium strength the feature may react to all formal text.
+
+      Test the label as a prediction. Let a person or a model read the label and guess, for 100 new texts from all strengths and 100 without activation, where the feature is on. Report hits and false alarms. Labels made by models score far above chance and far below perfect in such tests.
+
+      Then test use, as in patching. Set the feature to zero, or raise it, and check if the output changes as the label says. A feature that reads well and changes nothing is a passenger.
+
+      Always compare with simple baselines on the task: a probe with labels, or a few words in the prompt. In several published comparisons a plain linear probe with labels detects a known concept as well as or better than a sparse feature, and prompts steer better. The strength of sparse features is another one: they show things that nobody thought to label.
+  - title: From features to paths
+    text: |
+      A list of features does not say how the model gets to an answer. For this, connect features over layers: which features at layer 8 cause which at layer 12. One way trains replacements for the feed-forward layers that are sparse, so that the influence between features can be computed and drawn as a graph for one prompt.
+
+      Such a graph explains one prompt at a time. The replacement has an error, and the attention pattern is often taken as given. Some prompts give a clear picture, many do not. Say the share: "for 12 of 40 prompts we found a path that passes the intervention test". That is a result. Three beautiful graphs are a demonstration.
+  - title: Is it worth the money
+    text: |
+      During an audit, check for unexpected features on sensitive prompts even if the model passes its tests. To diagnose a change in behavior between two versions, compare the features that changed. You can also look for the cause of an unusual error.
+
+      It is a poor choice for a guard in production when you know what to look for. There a probe costs a thousandth of the work.
+
+      Plan for upkeep. An autoencoder fits one layer of one version of the model. After tuning it often still works in part, so measure the recovered loss again before you trust it.
+
+      At staff level give the budget a stop: "two people for one quarter, one layer in the middle, three questions from the safety team. If the features answer none of the three better than probes and behavior tests, we stop". This protects the good work in the field from its own best-looking pictures.
+worked:
+  problem: |
+    Two autoencoders for the same layer: A has 40 active features per token, explains 82 percent of the variance and gives a model loss of 2.21. B has 160 active features, explains 91 percent and gives 2.09. The normal loss is 2.00 and the loss with the mean activation is 6.50. The width is 65,536, and in A 21,000 features never fire in 10 million tokens. Compare them.
+  steps:
+    - "Recovered loss of A: $(6.50 - 2.21)/(6.50 - 2.00) = 4.29/4.50 = 95.3$ percent."
+    - "Recovered loss of B: $4.41/4.50 = 98.0$ percent."
+    - "Rise of the loss: 0.21 against 0.09 nats. The damage of A is 2.3 times that of B."
+    - "Dead features of A: $21000/65536 = 32$ percent, so the useful width is about 44,500."
+    - "B has four times more active features. A person who reads one token must look at 160 parts and not at 40."
+  answer: They are two points on one trade-off, and neither is better as it stands. Take A for reading by people and B when you change features and need the model to stay intact. Before you compare methods, fix the dead features in A and draw both curves over sparsity.
+exercise:
+  prompt: |
+    A report says: "We found a feature for deception in our assistant. It is active on prompts about lies, and when we raise it the model lies more. So we can now monitor deception." Give the review: what is shown, what is not, and the three experiments that you ask for.
+  hint: Does a text about lies need a model that lies?
+  solution: |
+    Shown: a feature reacts to the topic of lies, and pushing it changes the output. Not shown: that it is active when the model itself deceives. A novel with a liar, a question about fraud law and a model that hides a fact are three different things.
+
+    Experiment one, detection. Build cases in which the model gives a wrong statement although it gives the right answer when asked plainly, for example after a prompt that rewards it. Add honest answers on the same subjects and honest texts about lies. The feature must separate the first group from the other two. Report hits at a false alarm rate of 1 percent.
+
+    Experiment two, baselines. Compare with a linear probe trained on 500 labeled cases and with a model that reads the output. If the probe wins, use the probe.
+
+    Experiment three, intervention with controls. Raise the feature, raise ten random features of the same strength, and rate the outputs blind for lies and for general damage. A model that is pushed hard says many false things without any intent. Then set the feature to zero in the cases of experiment one. If the model still deceives, the feature is not needed for it.
+
+    Until then the text of the report should be: "a feature for the topic of deception".
+questions:
+  - id: random-cosine
+    kind: number
+    prompt: "What is the root mean square of the cosine between two independent uniform directions in 2,500 dimensions?"
+    answer: 0.02
+    tolerance: 0.01
+    check: 1 / sqrt(2500)
+    difficulty: 1
+    why: The spread is $1/\sqrt{d}$. This small overlap is what lets a model use many more directions than dimensions.
+  - id: loss-recovered
+    kind: number
+    prompt: "The loss is 1.90 with the true activation, 5.90 with the mean activation, and 2.30 with the reconstruction. Which share of the loss is recovered?"
+    answer: 0.9
+    tolerance: 0.01
+    check: (5.90 - 2.30) / (5.90 - 1.90)
+    difficulty: 2
+    why: The reconstruction wins back 3.6 of 4.0 nats. The lost 0.4 nats are still much for a language model, so also report the absolute rise.
+  - id: autoencoder-size
+    kind: number
+    prompt: "A sparse autoencoder reads activations of width 5,120 and has 16 times as many features. How many million parameters do its encoder and decoder matrices have together?"
+    answer: 839
+    unit: million
+    tolerance: 0.01
+    check: 2 * 5120 * 5120 * 16 / 1e6
+    difficulty: 2
+    why: The width is 81,920, and two matrices of 5,120 by 81,920 have 839 million numbers. This is for one layer only.
+  - id: when-superposition-fails
+    kind: choice
+    prompt: "A layer has 1,024 dimensions and stores 20,000 features. In which case can single features still be read well?"
+    choices:
+      - When all features have the same strength on each token
+      - When few features are active on each token
+      - When the directions are aligned with single neurons
+      - When the layer has a bias for each feature that removes the mean of the others
+    answer: 1
+    difficulty: 1
+    why: The noise on a reading is about $\sqrt{k/d}$, so the count of active features decides. Only 1,024 features could have a neuron of their own.
+  - id: shrinkage
+    kind: choice
+    prompt: "An autoencoder with an L1 penalty finds good directions, but the active values are about 20 percent too small. Why, and what helps?"
+    choices:
+      - "The width is too small, so the strength is spread over too few features"
+      - "The decoder has unit length, which must be removed from the training"
+      - "L1 shrinks active values. Compare a top-k model without L1"
+      - "The activations were not centered, so subtract the mean from each of them"
+    answer: 2
+    difficulty: 2
+    why: L1 charges for size and not only for being active, so the best answer under the loss is too small. Top-k fixes the count with no charge on the size. If the decoder were free, it would cheat on the penalty with long vectors.
+  - id: label-from-top
+    kind: choice
+    prompt: "A feature gets the label chemistry from its 20 strongest examples. What is the best check of the label?"
+    choices:
+      - Look at the next 20 strongest examples
+      - Ask a second person to label the same 20 examples
+      - Compare the direction of the feature with the word vectors of chemistry and physics
+      - Predict from the label where it is active, over texts of all strengths
+    answer: 3
+    difficulty: 2
+    why: The strongest examples show the peak only. Most of the activity is at medium strength, where the label may fail. A second person sees the same narrow sample.
+  - id: guard-choice
+    kind: choice
+    prompt: "You need a monitor for one known kind of request, and you have 3,000 labeled examples. What do you build first?"
+    choices:
+      - "Start with a linear probe as a baseline"
+      - "A sparse autoencoder with 131,072 features on the middle layer"
+      - "A graph of features over all layers for each request"
+      - "Sparse autoencoders on all layers and a probe on top of their features"
+    answer: 0
+    difficulty: 3
+    why: With labels a probe is direct, cheap and often at least as good. The value of sparse features lies in finding what you had not thought of. The graph explains single prompts and cannot run on traffic.
+  - id: steering-lies
+    kind: choice
+    prompt: "Raising a feature with the label honesty by a factor of ten makes the answers shorter, and the rate of false statements falls from 12 to 9 percent. What is the best next test?"
+    choices:
+      - Raise it by a factor of twenty and see if the rate falls to 6 percent
+      - Ship it, since fewer false statements are good for any reason
+      - Compare with a request for short answers and with random features
+      - Look at more texts on which the feature is active and make the label more exact
+    answer: 2
+    difficulty: 3
+    why: Shorter answers contain fewer statements, so the gain may come from the length. The two controls separate this from honesty. A stronger push damages the text and would hide the answer to the question.
+cards:
+  - id: superposition-idea
+    kind: basic
+    front: "What is superposition?"
+    back: "A model stores more features than dimensions, as directions that are nearly at right angles."
+  - id: interference-size
+    kind: cloze
+    front: "With $k$ active features in $d$ dimensions the noise on a reading is about {{the root of k/d}}."
+  - id: sae-loss
+    kind: basic
+    front: "What are the two parts of the loss of a sparse autoencoder?"
+    back: "The error of the reconstruction and a penalty that keeps few features active."
+  - id: three-quality-numbers
+    kind: basic
+    front: "Which three numbers describe a sparse autoencoder?"
+    back: "Active features per token, explained variance, and the loss of the model with the reconstruction in place."
+  - id: dead-features
+    kind: basic
+    front: "What is a dead feature?"
+    back: "One with no activation in the sample. Report the sample size and the fraction of inactive features."
+  - id: feature-label-test
+    kind: basic
+    front: "How do you test the label of a feature?"
+    back: "Predict new activations from the label at all strengths, then change the feature and check the output."
+  - id: topic-or-act
+    kind: basic
+    front: "A feature fires on texts about lies. Is it a lie detector?"
+    back: "No. It reacts to the topic. A detector must fire when the model itself deceives."
+interview:
+  - id: features-for-audit
+    level: staff
+    prompt: Should we spend five engineers for a year on sparse features for our flagship model?
+    strong:
+      - Asks which decisions the results would change, and what probes and behavior tests already give.
+      - Names the limits, such as lost reconstruction, splitting and labels that fail tests.
+      - Proposes a small first stage with set questions and a stop.
+      - Names a discovery that supervised checks would miss and a way to validate it.
+      - Plans for the cost of each new model version.
+    weak:
+      - Says that it will explain the model.
+      - Rejects it because it is not perfect.
+    followUps:
+      - Which single result would make you double the team?
+      - How do you stop the team from showing only the best pictures?

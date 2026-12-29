@@ -1,0 +1,247 @@
+id: feature-pipelines
+track: ml
+title: Feature pipelines
+minutes: 17
+depth: core
+summary: Join features as they were known at prediction time, prevent skew between training and serving, and decide when to retrain.
+requires: [splits-and-leakage, metrics-and-calibration]
+outcomes:
+  - Build training rows with a point-in-time join that respects the arrival time of data.
+  - Find training-serving skew with logged features and a match rate.
+  - Set a retraining interval from the decay rate and the cost of a retrain.
+sections:
+  - title: Two clocks for each value
+    text: |
+      A feature value has an event time (when it became true) and an arrival time (when your system could read it). A purchase at 10:00 may reach the feature table at 13:00. A model that scores at 11:00 cannot use it. If the training join uses event time, the model learns from data it will not have.
+
+      The rule for a training row at time $t$: keep only records with event and arrival times at or before $t$. Apply the same update rule as the service. For snapshots that replace the prior value, take the last arrival. For raw events, order eligible events by event time. This is a point-in-time or as-of join. A join on the key alone takes the newest value, which may describe the future.
+
+      A daily job that starts at midnight and ends at 03:00 serves values that are between 3 and 27 hours old, 15 on average with steady traffic. Train with the same ages. If the training data is computed fresh to the second, the model relies on a freshness that production does not deliver.
+
+      Keep the history. A table that overwrites its rows cannot be joined to the past. Store each change with both times, or log the features at the moment of prediction.
+    code:
+      lang: python
+      text: |
+        from bisect import bisect_right
+
+        # (arrival hour, event hour, purchases so far)
+        history = [(3, 0, 1), (13, 10, 2), (30, 24, 7)]
+
+        def as_of(hour):
+            place = bisect_right([row[0] for row in history], hour)
+            return history[place - 1][2] if place else None
+
+        def by_event_time(hour):
+            return max((r for r in history if r[1] <= hour), key=lambda r: r[1])[2]
+
+        for hour in (1, 11, 14, 26):
+            print(hour, as_of(hour), by_event_time(hour))
+      output: |
+        1 None 1
+        11 1 2
+        14 2 2
+        26 2 7
+  - title: Skew between training and serving
+    text: |
+      Skew means that the same entity at the same time gets one feature value in training and another in serving. The usual causes are two code paths (SQL offline, a service online), different defaults for missing values, different time zones, and a cache that is older than expected.
+
+      Measure it. Log the served feature vector with a request ID for a sample of the traffic. Later, compute the same rows with the offline path and compare them one by one. Report the match rate per feature within a tolerance. For 200 features with independent errors and 99.9 percent match each, only $0.999^{200} = 82$ percent of the rows match in full.
+
+      Two designs prevent it. Use one definition that produces both the offline table and the online store. Or train only on logged features, so there is nothing to reproduce. The second is the safest and has a price: a new feature needs weeks of logs before you can train with it. Many teams backfill the new feature for the first model and use logs after that.
+
+      The log is affordable. At 1,000 predictions per second, 200 features of 4 bytes give 800 KB/s, or 69 GB per day before compression. A 5 percent sample gives 50 rows per second. Check coverage in rare segments.
+  - title: The online store and its budget
+    text: |
+      Values that change slowly are computed in batch and copied to a key-value store. For 50 million users with 200 features of 4 bytes that is 40 GB, plus keys and overhead, so it fits in memory on a few machines. Values from the last minutes come from a stream. Values from the request itself are computed in the service.
+
+      Freshness has a price at each step. For example, a daily batch job may cost USD 20 per day, an hourly one 24 times that when it recomputes everything, and a stream needs a team that can be on call for it. Before you pay, test the value of freshness offline: train and score with the feature delayed by 1 minute, 1 hour and 1 day. If AUC is 0.842, 0.841 and 0.839, check the cost of the lost decisions before paying for a stream. For fraud the same test often shows several points, because an attack lasts for minutes.
+
+      Fetch all features in one or two parallel batch reads. If one prediction makes 10 parallel independent reads and each has a 1 percent chance to take more than 20 ms, then 9.6 percent of the predictions wait more than 20 ms. Set a deadline and a default for each feature, and train with these defaults present.
+  - title: How drift affects predictions
+    text: |
+      A launch in a new country changes the input distribution $P(x)$. The base rate $P(y)$ varies by season, and the relation $P(y \mid x)$ changes when attackers adapt. Any of these can change cost. A conditional change can even make prediction easier. Check errors on recent labels.
+
+      A common monitor is the population stability index over bins, with reference share $a_i$ and live share $b_i$:
+
+      $$PSI = \sum_i (b_i - a_i) \ln \frac{b_i}{a_i}$$
+
+      By convention, values under 0.1 are small and values over 0.25 are large. Check the effect on decisions. With 10 million rows even a small, low-cost change can be significant. Smooth empty bins before taking logs.
+
+      Rank the monitors by how close they are to money:
+
+      1. The outcome metric on labeled data. It is best, and late. If fraud labels take 45 days, it tells you about last month.
+      2. The ratio of predicted to observed positives, on cohorts with the same label delay. Early labels alone can bias this ratio.
+      3. The distribution of the scores.
+      4. The rate of missing and default values per feature. This finds broken pipelines, which are more common than real drift.
+      5. The PSI of the 10 most important features.
+
+      With 200 features and a 1 percent false alarm rate per day, expect 2 false alarms per day if no feature changed. People stop reading them. Page only for levels 1 to 4, and put level 5 on a dashboard.
+  - title: When to retrain
+    text: |
+      A fixed schedule is simple and testable. A trigger on drift saves compute, and it often fires for a broken feature, so it trains on bad data. Use a schedule as the base, let alarms start an investigation, and let a person or a gate start an early retrain.
+
+      Choose the interval from decay. Replay history: train at month 0 and score months 1, 2 and 3. If value is lost at a rate of $v$ per week for each week of age, and one retrain costs $C$, the mean cost per week at an interval of $T$ weeks is $vT/2 + C/T$. It is lowest at
+
+      $$T = \sqrt{2C/v}$$
+
+      The curve is flat near the optimum. Twice the best interval costs only 25 percent more, so round to a period that people can operate.
+
+      Every retrain is a release. The new model must beat the live one on the newest labeled data, keep its calibration, and pass the segment checks. Keep the last three versions with their feature definitions, so that a rollback restores model and features together.
+
+      Watch the feedback loop. A fraud model blocks payments, so their true labels never arrive, and the next model learns only from what passed. Under an approved loss limit, randomly allow a small share of eligible low-value cases. Log selection probabilities. This estimates outcomes in that group only. Use independent review elsewhere.
+worked:
+  problem: |
+    A ranking model loses value as it ages: after one week it earns USD 6,000 per week less than a fresh one, after two weeks USD 12,000 less, and so on in a straight line. One retrain with checks costs USD 5,000. Find the best interval, the weekly cost at that interval, at one week and at four weeks. A platform project would cut the retrain cost to USD 1,250. What is it worth per year?
+  steps:
+    - "The loss at age $a$ weeks is $6000a$ per week. Over an interval $T$ the mean age is $T/2$, so the mean loss is $3000T$ per week."
+    - "The retrain cost per week is $5000/T$."
+    - "The best interval is $T = \\sqrt{5000/3000} = 1.29$ weeks. The cost is $3000 \\cdot 1.29 + 5000/1.29 = 7{,}746$ USD per week."
+    - "At one week it is $3000 + 5000 = 8{,}000$ USD. At four weeks it is $12{,}000 + 1{,}250 = 13{,}250$ USD."
+    - "With a retrain cost of 1,250 the best interval is $\\sqrt{1250/3000} = 0.65$ weeks and the cost is $2\\sqrt{3000 \\cdot 1250} = 3{,}873$ USD per week."
+    - "The saving against the old optimum is $3{,}873$ USD per week, so about USD 201,000 per year."
+  answer: Retrain each week. It costs 3 percent more than the optimum and is simple to operate. The platform project is worth about USD 200,000 per year, if the shorter interval can pass the release checks without extra staff.
+exercise:
+  prompt: |
+    A feature "number of logins in the last 7 days" has a match rate of 71 percent between the logs of the service and the offline table. The mean is 4.1 offline and 3.6 online. List the likely causes in the order you test them, and say how each one shows in the data.
+  hint: A lower online mean can indicate missing events or different time windows. Look at the mismatches by hour of the day.
+  solution: |
+    1. Freshness. The online value comes from a job that is hours old, and the offline value counts events up to the exact time. The mismatch then grows with the time since the last job run. Plot the match rate by hour. A repeating pattern suggests it. Replay with recorded arrival times to check. Fix the training join, so that it uses the arrival time.
+
+    2. Window borders. One path uses 7 calendar days in UTC and the other uses 168 hours. The mismatch depends on the time zone of the user and jumps at midnight UTC.
+
+    3. Filters. One path removes bots or failed logins. The differences then sit in a few users with large counts. Compare the 20 largest differences by hand.
+
+    4. Defaults. The online path returns 0 when the read times out. Then you see pairs such as 6 and 0, in proportion to the timeout rate.
+
+    Do not correct the feature by a factor of 4.1/3.6. The error is not a constant, and the factor hides the fault. Until the fix is live, train on the logged values, because these are the ones that the model will see.
+questions:
+  - id: which-value
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "At noon, predict with the newest event already available. Bars show hours of delay from event to arrival. Which event can you use?"
+    choices:
+      - "11:00 · 2 h"
+      - "09:00 · 2 h"
+      - "08:00 · 1 h"
+      - "10:00 · 4 h"
+    answer: 1
+    difficulty: 1
+    why: "The 09:00 event arrived at 11:00. The 08:00 event was available earlier but is older. The other two arrive after noon."
+  - id: row-match
+    kind: number
+    prompt: A model has 120 features. Each one matches between training and serving in 99.5 percent of the rows, independently. In what percentage of the rows do all features match?
+    answer: 54.8
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * 0.995^120
+    difficulty: 2
+    why: $0.995^{120} = 0.548$. A match rate per feature that looks excellent still leaves almost half of the rows with at least one wrong input.
+  - id: retrain-interval
+    kind: number
+    prompt: A model loses USD 800 per day of value for each day of age. A retrain costs USD 10,000. Use $T = \sqrt{2C/v}$. What is the best interval in days?
+    answer: 5
+    unit: days
+    tolerance: 0.01
+    check: sqrt(2 * 10000 / 800)
+    difficulty: 2
+    why: $\sqrt{25} = 5$ days. A weekly schedule costs only about 6 percent more than the optimum, so the calendar can win. The common error is to leave out the factor 2, which gives 3.5 days.
+  - id: psi-two-bins
+    kind: number
+    prompt: A feature has two bins with reference shares 0.8 and 0.2 and live shares 0.7 and 0.3. What is the PSI?
+    answer: 0.0539
+    tolerance: 0.02
+    check: (0.7 - 0.8) * ln(0.7 / 0.8) + (0.3 - 0.2) * ln(0.3 / 0.2)
+    difficulty: 2
+    why: The terms are 0.0134 and 0.0405. The sum is below the usual limit of 0.1, although the share of the second bin grew by half. Judge the effect on the metric and not the index alone.
+  - id: delayed-feature
+    kind: choice
+    prompt: |
+      A team proposes a streaming pipeline that needs two engineers for a quarter. You have one day to test if it is worth it. What do you do?
+    choices:
+      - Compare feature importance of the fresh and the daily version
+      - Build a small stream for one feature and run an A/B test
+      - Train and score offline with features of different ages
+      - Ask how old the features are in products of other companies
+    answer: 2
+    difficulty: 3
+    why: The delay test gives the value of freshness as a change of the metric, from data you already have. Importance shows that a feature is used, not that its age matters. The A/B test is the final proof, but it does not fit in one day.
+  - id: drift-trigger
+    kind: choice
+    prompt: |
+      At 02:00 the PSI of a top feature goes from 0.02 to 0.9. An automatic job retrains the model on the last 7 days and deploys it. At 09:00 the metric is much worse. What was the main design error?
+    choices:
+      - The PSI limit was too low, so it fired on noise
+      - Drift started a deployment with no check for a broken feature
+      - The job used 7 days of data, which is too few for a stable retrain
+      - The job should start on a p-value, which is more exact
+    answer: 1
+    difficulty: 3
+    why: A sudden jump can indicate a unit change or default values. The index alone cannot distinguish a broken source from real drift. An alarm must start a check of missing rates and sources first, and each new model must pass a release gate.
+  - id: blocked-labels
+    kind: choice
+    prompt: |
+      Each quarter your fraud model looks better offline, but losses grow. The model blocks what it scores above 0.9, and blocked payments count as fraud in the training data. All cases here have low amounts and an approved loss budget. What breaks the loop best?
+    choices:
+      - Remove all blocked payments from the training data
+      - Raise the threshold to 0.95, so that fewer payments are blocked and more labels arrive
+      - Give blocked payments a lower weight in the loss
+      - Randomly allow a small sample under the loss cap
+    answer: 3
+    difficulty: 3
+    why: The model confirms its own decisions, so offline scores rise with no new truth. A random sample of passed cases gives real labels in the blocked region. If you remove those cases, the next model still lacks true labels where it makes decisions, even after a change in weight or threshold.
+  - id: tail-of-reads
+    kind: number
+    figure:
+      kind: share
+    prompt: One prediction waits for 8 parallel feature reads. Each read takes more than 30 ms in 2 percent of the cases, independently. In what percentage of predictions does at least one read take more than 30 ms?
+    answer: 14.9
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (1 - 0.98^8)
+    difficulty: 2
+    why: $1 - 0.98^8 = 14.9$ percent. Batch the keys into one or two reads, and use a deadline with a default that the model has seen in training.
+cards:
+  - id: as-of-rule
+    kind: basic
+    front: Which feature value belongs in a training row at time t?
+    back: Replay the service update rule with only events that happened and arrived by t.
+  - id: batch-age
+    kind: cloze
+    front: "A daily job that finishes 3 hours after its cutoff serves values between {{3}} and {{27}} hours old."
+  - id: skew-test
+    kind: basic
+    front: How do you measure training-serving skew?
+    back: Log served feature vectors, recompute the same rows offline and report the match rate per feature.
+  - id: best-interval
+    kind: basic
+    front: "Value is lost at rate v per unit of age and a retrain costs C. What is the best interval?"
+    back: "$\\sqrt{2C/v}$. Twice that interval costs 25 percent more."
+  - id: psi-formula
+    kind: basic
+    front: What is the formula of the population stability index?
+    back: "$\\sum (b_i - a_i)\\ln(b_i/a_i)$ over bins, with reference shares a and live shares b."
+  - id: alarm-first-check
+    kind: basic
+    front: A drift alarm fires suddenly. What do you check first?
+    back: Missing and default rates and the source of the feature. Rule out a broken pipeline before retraining.
+  - id: exploration-share
+    kind: basic
+    front: Why let a small random share of blocked cases pass?
+    back: It gives true labels in the region where the model acts, so the next model does not learn from its own decisions.
+interview:
+  - id: feature-store-or-not
+    level: staff
+    prompt: Four teams each built their own feature code. Leadership asks you if the company should buy or build a feature store. How do you decide?
+    strong:
+      - Counts incidents and delays caused by skew, wrong joins and repeated work before any tool is chosen.
+      - Separates the needs - definitions, history with two clocks, an online store, monitoring - and solves the costly one first.
+      - Starts with logged features and a shared as-of join, which need no platform.
+      - Names the cost of migration and the owner of each shared feature.
+      - Sets a measure of success, such as the time to add a feature or the match rate.
+    weak:
+      - Compares vendor feature lists without measuring cost or skew.
+      - Assumes that a store removes leakage by itself.
+    followUps:
+      - Two teams want different definitions of "active user". What do you do?
+      - What would make you stop the project after three months?

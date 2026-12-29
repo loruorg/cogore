@@ -1,0 +1,222 @@
+id: latent-diffusion
+track: multimodal
+title: Latent diffusion
+minutes: 21
+depth: advanced
+summary: Compress images with an autoencoder, denoise the latents with a transformer, condition on text, and budget the training run.
+requires: [diffusion-models, images-to-tokens]
+outcomes:
+  - Compute the latent size, the token count and the FLOP of one pass.
+  - Choose the compression and channel count of the autoencoder with its two opposite errors in mind.
+  - Estimate GPU hours and cost of a training run and name what you would cut.
+sections:
+  - title: Why a latent space
+    text: |
+      An image of 1,024 x 1,024 has 3.1 million numbers. Most of them describe texture that the eye hardly sees. An autoencoder first maps the image to a small grid of vectors, and the diffusion model works there.
+
+      A common setting divides each side by 8 and keeps 16 channels. The latent is $128 \times 128 \times 16$ = 262,144 numbers, 12 times fewer than the pixels. The transformer then takes patches of 2 x 2 latents, so it sees $64 \times 64 = 4096$ tokens. On pixels with patches of 2 it would see 262,144.
+
+      Attention grows with the square of the tokens, so this step decides if the model can be trained at all. The autoencoder can limit detail. Test how well it reconstructs small text before you train the denoiser.
+  - title: Balance reconstruction quality and generation quality
+    text: |
+      The training loss has four parts: the pixel error, a perceptual error that compares features of a fixed network, a critic that asks for sharp texture, and a very small penalty that keeps the latents near a normal distribution. Without the critic the output is soft. With too much of it the texture is invented.
+
+      Increasing the channel count from 4 to 16 at a factor of 8 can improve the peak signal-to-noise ratio. Measure the change on held-out images. But a latent with more channels is harder for the diffusion model, because it holds more fine detail with little structure. So the best autoencoder by reconstruction is often not the best one for generation. Choose it with a small diffusion model trained on top, for example 200 million parameters for two days, and compare the images.
+
+      A second lever gives structure to the latents: during training ask that they agree with the features of a strong vision encoder. Several groups report much faster training of the denoiser this way.
+
+      Compute the mean and the standard deviation of the latents per channel on 10,000 images, and scale them to variance 1. Check that the sampler reverses this scaling before decoding.
+  - title: The transformer
+    text: |
+      The denoiser is a transformer without a causal mask. It needs two inputs besides the latents: the time and the text.
+
+      The time enters through adaptive normalization. A small network maps $t$ to a shift, a scale and a gate for each block. If the gates start at zero, each block starts as the identity, and the training is calmer.
+
+      Text enters in one of two ways. Cross-attention reads the text vectors in every block. Or text and image tokens join in one sequence, each with its own weights in the first blocks, and attend to each other. The second form follows long prompts better and costs more, since the text states are updated too.
+
+      The text encoder sets a limit on what can be understood. A contrastive encoder with 77 tokens knows styles and objects, and is weak on "the red cube left of the blue one". A language model with 2 to 10 billion parameters as an encoder handles relations and spelling. Its vectors can be computed ahead: 300 tokens at a width of 4,096 in 16-bit are 2.5 MB per caption, so 100 million captions take 246 TB. Compare this storage and read cost with the cost of running the encoder during training.
+  - title: Captions decide what it can follow
+    text: |
+      Web captions describe little. Train on captions that a vision-language model writes, with objects, positions, colors, text and style, and mix in 5 to 20 percent of original ones, so that short and odd prompts still work.
+
+      At use time people write five words, and the model has learned from eighty. A small language model expands the prompt first. Compare with the original prompts and check for changes to user intent.
+
+      Filter the images by resolution, watermarks, blur and near copies. A picture that occurs 100 times in the data can be reproduced nearly exactly, which is a legal and privacy problem. Remove copies by embedding, not only by hash.
+  - title: Budget
+    text: |
+      One pass of a 12B model over 4,096 tokens needs about $2 \cdot 12 \cdot 10^9 \cdot 4096 = 98$ TFLOP, for the weights alone. Ignore attention, the encoders and fixed costs in this estimate. At an assumed 400 TFLOP/s of useful speed it takes 0.25 s. With 28 steps and two passes for guidance an image takes 14 s on one GPU. That is why such models are distilled before they are served.
+
+      Use three times the forward work for training per sample, 295 TFLOP. For 1 billion samples, for example 100 million images seen 10 times, this is $2.9 \cdot 10^{23}$ FLOP, or 205,000 GPU hours. At USD 3 per GPU hour it is about USD 0.6 million.
+
+      Do not spend all of it at full resolution. At 256 pixels a sample has 256 tokens and costs a sixteenth. A usual plan learns content at 256, then 512, and only the last 10 to 20 percent of the samples at 1,024.
+    code:
+      lang: python
+      text: |
+        def tokens(side, down=8, patch=2):
+            return (side // (down * patch)) ** 2
+
+        def gpu_hours(plan, params, useful=400e12):
+            flop = sum(6 * params * tokens(side) * samples for side, samples in plan)
+            return round(flop / useful / 3600)
+
+        print([tokens(s) for s in (256, 512, 1024)])
+        print(gpu_hours([(1024, 1e9)], 12e9))
+        print(gpu_hours([(256, 0.6e9), (512, 0.3e9), (1024, 0.1e9)], 12e9))
+      output: |
+        [256, 1024, 4096]
+        204800
+        43520
+  - title: Decisions that last
+    text: |
+      The autoencoder stays in use for years because all latents, denoisers and distilled versions depend on it. Spend a month on it. Test it on faces of 40 pixels, on small text, on thin lines and on night scenes. A mean score over photos hides all four.
+
+      The next choice is the latent grid. A factor of 16 or 32 in place of 8 cuts the tokens by 4 or 16 at the same patch size. Test 32 to 128 channels and measure detail. A pass gets much cheaper, and the denoiser needs more help to learn such dense latents. For a service that sells speed this is a good trade. For one that sells posters with text it is a risk.
+
+      Store the images with the latents so you can change autoencoders without downloading the data again. 100 million images at 300 KB are 30 TB, which is cheap against the training.
+worked:
+  problem: |
+    You compare two designs for images of 2,048 x 2,048 with a denoiser of 8B parameters. Design A: factor 8, 16 channels, patch 2. Design B: factor 32, 64 channels, patch 1. Find the tokens, the TFLOP of a pass, the attention term with 32 layers and a width of 3,072, and the compression of the pixels.
+  steps:
+    - "Tokens in A: $2048 / 16 = 128$ per side, 16,384. Tokens in B: $2048 / 32 = 64$ per side, 4,096."
+    - "Weights: A needs $2 \\cdot 8 \\cdot 10^9 \\cdot 16384 = 262$ TFLOP, B needs 66."
+    - "Attention scores and mixing cost about $4 T^2 d$ per layer. A: $4 \\cdot 16384^2 \\cdot 3072 \\cdot 32 = 106$ TFLOP. B: 6.6 TFLOP."
+    - "A pass costs 368 against 72 TFLOP, a factor of 5.1."
+    - "Pixels: 12.6 million numbers. A has $256^2 \\cdot 16 = 1.05$ million, a compression of 12. B has $64^2 \\cdot 64 = 262144$, a compression of 48."
+  answer: B is five times cheaper per pass and keeps a quarter of the numbers. The attention term is 29 percent of the cost in A and 9 percent in B. Take B only if its reconstruction of small text and faces passes your test, because the denoiser cannot repair it.
+exercise:
+  prompt: |
+    A team trains a new denoiser on an autoencoder from another project. The loss falls as expected, but the samples look like colored noise with faint shapes. Sampling code and schedule were tested with an older model. List the three most likely faults in the order in which you test them, with a test of less than ten minutes for each.
+  hint: What differs between the old and the new model on the way from an image to the numbers that the network sees?
+  solution: |
+    First, the scale of the latents. The old autoencoder had, for example, a factor of 0.18 in its config, the new one needs 0.36 and a shift. Test: encode 1,000 images and print the mean and standard deviation per channel after the scaling. Compare with the training configuration. For unit variance, a standard deviation of 0.3 means that the noise is far too strong at each step.
+
+    Second, the way back. Test: encode an image and decode it with exactly the code of the sampler. If the picture is wrong, the factor is applied in the wrong direction or twice.
+
+    Third, the meaning of the prediction or of time. The new trainer may predict velocity while the sampler reads noise. Test: take a real latent, add noise at $t = 0.3$, run one pass and convert to the data estimate. First pass the known training target through the sampler conversion. It must recover the clean latent to numerical precision. One prediction from a real model can have error even with the correct conversion.
+
+    A falling loss proves only that input and target fit each other in the trainer. It says nothing about the sampler. Keep separate tests for scaling, decoding and prediction conversion.
+questions:
+  - id: latent-tokens
+    kind: number
+    prompt: "An image of 1,536 x 1,024 goes through an autoencoder with factor 8 and a transformer with patch 2. How many image tokens does the transformer see?"
+    answer: 6144
+    unit: tokens
+    tolerance: 0
+    check: (1536 / 16) * (1024 / 16)
+    difficulty: 1
+    why: One token covers 16 x 16 pixels, so there are $96 \cdot 64$. Without the patch there would be 24,576 tokens. Full attention would form 16 times as many token pairs.
+  - id: compression-ratio
+    kind: number
+    prompt: "An autoencoder has factor 16 and 32 channels. By what factor does it reduce the count of numbers of an RGB image?"
+    answer: 24
+    tolerance: 0.001
+    check: 16 ^ 2 * 3 / 32
+    difficulty: 2
+    why: A cell of 16 x 16 pixels has 768 numbers and becomes 32. The factor of 16 per side alone suggests 256 and ignores the channels.
+  - id: training-hours
+    kind: number
+    prompt: "A denoiser of 5B parameters sees 400 million samples of 1,024 tokens. Use 6 FLOP per parameter and token and 400 TFLOP/s of useful speed. How many GPU hours is that?"
+    answer: 8533
+    unit: GPU hours
+    tolerance: 0.02
+    check: 6 * 5e9 * 1024 * 400e6 / 400e12 / 3600
+    difficulty: 2
+    why: The work is $1.23 \cdot 10^{22}$ FLOP. At 4,096 tokens per sample this estimate rises by a factor of four. It omits the extra work for attention.
+  - id: best-autoencoder
+    kind: choice
+    prompt: "Autoencoder X has 4 channels and a reconstruction of 27 dB. Y has 32 channels and 35 dB, at the same factor. How do you choose for a generator?"
+    choices:
+      - Y, because the generator can never be better than the reconstruction
+      - X, because fewer channels always train faster
+      - Train a small denoiser on each and compare the generated images
+      - Average both latents, so that the denoiser can use the better channels of each one
+    answer: 2
+    difficulty: 2
+    why: Y reconstructs better on this metric and may be harder to learn, so either can win at your budget. The reconstruction limits the best case and does not predict the result.
+  - id: sixteenfold
+    kind: choice
+    prompt: "Why do teams train most samples at 256 pixels before they go to 1,024?"
+    choices:
+      - Large images do not fit in memory at the start of the training
+      - Content is learned at a sixteenth of the cost per sample
+      - The autoencoder works only at low resolution
+      - Small images have less noise, so the learning rate can be higher from the first step
+    answer: 1
+    difficulty: 1
+    why: 256 tokens against 4,096. Objects, styles and the link to text are visible at low resolution, and the last stage adds detail and layout for large images.
+  - id: spatial-prompts
+    kind: choice
+    prompt: "A model draws all objects of a prompt and mixes up left and right and the colors. The captions omit positions, and a probe shows that swapping object order hardly changes the text features. Which change addresses both problems?"
+    choices:
+      - A language model as the text encoder and captions that state positions and colors
+      - A higher guidance weight, so that the prompt counts more
+      - An autoencoder with more channels, so that colors are exact
+      - More training images with two objects and the same short captions as before
+    answer: 0
+    difficulty: 2
+    why: The probe shows that this encoder loses order information. Captions without positions gave no signal to learn them. Guidance makes a vague condition stronger and not clearer.
+  - id: smeared-text
+    kind: choice
+    prompt: "Generated posters have smeared letters below 20 pixels. You encode and decode a real poster with the autoencoder, and its small letters are smeared as well. What do you do?"
+    choices:
+      - Train the denoiser longer on images with a lot of text
+      - Raise the number of sampling steps for posters
+      - Add the exact text to the prompt in quotes, so that the text encoder can spell it
+      - Improve the autoencoder or generate at a higher resolution
+    answer: 3
+    difficulty: 3
+    why: The failure also occurs without the denoiser. Check the autoencoder and resolution first. The test takes a minute and should come before each change of the denoiser. Better spelling helps large letters only.
+  - id: coarse-grid
+    kind: choice
+    prompt: "You plan a product that shows previews in under 1 s and sells no prints. You must keep 1,024-pixel output, one GPU and four passes. The current grid is factor 8 with patch 2, and a pass takes 0.25 s. Distillation gives 4 steps. What is the strongest further change?"
+    choices:
+      - Keep the grid and distill to 1 step, whatever the loss of quality is
+      - Use twice as many GPUs for each image and split every layer between them
+      - Test factor 32 with patch 1 and more channels
+      - Lower the output to 512 pixels and scale it up with a simple filter
+    answer: 2
+    difficulty: 3
+    why: At the same model size, 1,024 in place of 4,096 tokens cut the weight cost to a quarter, so 4 steps take about 0.25 s in all. Previews tolerate small losses of detail. A simple filter gives soft images, and two GPUs rarely double the speed of one small pass.
+cards:
+  - id: latent-shape
+    kind: cloze
+    front: "1,024 x 1,024 pixels at factor 8 with patch 2 give {{4,096}} tokens."
+  - id: channels-trade
+    kind: basic
+    front: "What do more latent channels do?"
+    back: "Better reconstruction and a harder task for the denoiser. Test with a small denoiser."
+  - id: latent-scale
+    kind: basic
+    front: "What must be true of latents before noise is added?"
+    back: "Mean near 0 and variance near 1 per channel. A wrong scale makes the noise schedule wrong."
+  - id: zero-gate
+    kind: basic
+    front: "Why start the gates of adaptive normalization at zero?"
+    back: "Each block starts as the identity, so early training is stable."
+  - id: autoencoder-ceiling
+    kind: basic
+    front: "How do you test if the autoencoder is the limit?"
+    back: "Encode and decode real images of the hard kind, such as small text and faces. Poor reconstruction points to a limit worth testing before training a larger denoiser."
+  - id: caption-gap
+    kind: basic
+    front: "Users write short prompts and the model learned long captions. What do you do?"
+    back: "Expand the prompt with a small language model, and keep some short captions in training."
+  - id: low-resolution-first
+    kind: cloze
+    front: "With fixed compression and patch size, the dense layers at 256 pixels cost {{1/16}} of one at 1,024."
+interview:
+  - id: image-model-budget
+    level: staff
+    prompt: You have 200,000 H100 hours and six months to build a text-to-image model for design work with a lot of text in the images. Plan it.
+    strong:
+      - Starts with the autoencoder, because small text is the product, and tests it apart.
+      - Splits the hours over autoencoder, small tests, low and high resolution, and distillation.
+      - Invests in captions with the exact text in the image, and checks the output with OCR.
+      - Computes tokens and FLOP for the chosen grid.
+      - Keeps a reserve and names the milestone at which the plan changes.
+    weak:
+      - Spends all hours on one run at full resolution.
+      - Judges progress by a distribution metric only.
+    followUps:
+      - After two months the images are beautiful and the text is wrong. What are the possible causes?
+      - Would you train from scratch at all?

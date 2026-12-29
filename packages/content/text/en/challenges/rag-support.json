@@ -1,0 +1,84 @@
+{
+  "title": "RAG support bot",
+  "brief": "Answer support questions from 10,000 help articles with a language model. Make retrieval find the right text, keep cached answers fresh when articles change, test releases without hurting users, and fit it all on two GPUs.",
+  "focus": "Retrieval quality and latency",
+  "burnIn": "Editors flood the docs: edits x6 for 30 s at 0:40, so cached answers drop fast. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Retrieve before you answer",
+      "brief": "Customers ask 3 questions/s about 10,000 help articles, about 200,000 chunks. One GPU runs the model. The model must see the right chunks: find the answer for 70 percent of questions and answer 60 percent correctly. p99 under 8 s. Budget: 2,100 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Recall is 0 percent. The model answers from nothing.",
+        "A retrieval step finds the chunks that hold the answer, then the model reads them. It must sit on the path before the model.",
+        "Add a vector index between the API and the model. 200,000 chunks of 768 numbers need about 1 GB of RAM."
+      ],
+      "explanation": "With no index the model got no chunks, so recall was 0 percent. A vector index finds 95 percent of paraphrased questions but only 38 percent of exact terms such as error codes: 78 percent in all. The right part is on top in 90 percent of cases, so 70 percent of answers are correct.",
+      "concept_card": "RAG answers from retrieved text, so retrieval limits the answer. A vector index finds the right chunk for about 95 percent of paraphrased questions, but for only 38 percent of exact terms. With 30 percent exact questions that is 78 percent found, and 70 percent correct when the right part sits first in 90 percent of cases.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Hybrid search and a reranker",
+      "brief": "Customers paste error codes and the bot finds nothing. Other answers cite the wrong part of the right article. Reach 93 percent found and 90 percent correct, p99 under 8 s. Budget: 2,100 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Exact error codes are missed, and some answers use the wrong part of the right article. Two different faults.",
+        "Vector search matches meaning, not exact words. A keyword leg matches exact terms. A reranker puts the best chunk first.",
+        "On the index, turn on the keyword leg (hybrid search) and the reranker. Both cost CPU on the index."
+      ],
+      "explanation": "Vector search alone finds 38 percent of exact terms. Adding a keyword leg lifts them to 94 percent and the total to 97 percent found. Hybrid search alone still gives 87 percent correct, because the model sees the right part in 90 percent of cases. A reranker lifts that to 100 percent: 97 percent correct.",
+      "concept_card": "Hybrid search joins a vector leg and a keyword leg. The vector leg finds 95 percent of paraphrases, the keyword leg 90 percent of exact terms. A reranker reads the top chunks and puts the right one first. On this bot hybrid search lifts found answers from 78 to 97 percent, and the reranker lifts correct answers from 87 to 97 percent.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Fresh answers when docs change",
+      "brief": "Questions rise to 6/s, more than one GPU answers. Cache answers, but editors change articles 2 times/s and no cached answer may be older than 20 s. Keep a 35 percent hit ratio, 90 percent correct, p99 under 8 s. Budget: 2,200 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The GPU saturates at 6 questions/s. A cache helps, but answers can then be older than the article.",
+        "A cache entry stays until its TTL ends. A short TTL cuts hits to 11 percent. The docs database can tell the cache what changed.",
+        "Cache answers after the API. Send the changes of the docs database through a change feed to the cache."
+      ],
+      "explanation": "A cache with a 1 h TTL answers 85 percent of questions, but an edited article stayed stale: the oldest answer was 120 s old at the end. A change feed from the docs database tells the cache what to drop: staleness 0.1 s and hit ratio 85 percent. A TTL of 20 s without the feed cuts hits to 11 percent and the GPU saturates.",
+      "concept_card": "A cache saves GPU time, but it can serve answers for old articles. A TTL trades freshness for hits: a 20 s TTL gives 11 percent hits, a 1 h TTL 85 percent. A change feed removes the trade: each edit drops the cached answers within 0.1 s, so a 1 h TTL stays fresh and keeps 85 percent hits.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Run evals off the live path",
+      "brief": "Each release needs a gate: 400 eval questions, 3 s each. They must finish within 250 s, live p99 stays under 8 s, errors under 0.1 percent. CI cannot send them yet. Budget: 2,250 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The evals have no way to reach the bot. Sent all at once, they would take the GPU from customers.",
+        "A queue lets CI send questions at a pace you set. The pace is the number of questions in flight.",
+        "Put a queue between CI and the API. About 10 to 14 questions in flight fit both limits."
+      ],
+      "explanation": "8 questions in flight finish the evals in 263 s: too slow. 12 finish in 178 s and the live p99 stays near 4 s. 24 finish in 108 s but the GPU saturates: live p99 10 s and 3 percent errors. A queue turns a burst into a steady load that uses the spare GPU time.",
+      "concept_card": "A test run is traffic. Sent at once it competes with customers for the same GPU. A queue sets the pace: 12 questions in flight take 178 s and keep live p99 near 4 s, while 24 take 108 s and push live p99 to 10 s. Pick the pace that fits the deadline and leaves the GPU to users.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Only two GPUs",
+      "brief": "Questions rise to 36/s, and 50/s for 10 s at 0:20. The fleet is fixed at two GPUs. Keep p99 under 8 s, errors under 0.1 percent, and every earlier target. Budget: 4,100 USD/mo.",
+      "pager": null,
+      "hints": [
+        "One GPU saturates: p99 10 s and 1 percent errors. A second GPU sits idle.",
+        "The second GPU only helps if requests reach it. Something must spread the load over both.",
+        "Put a balancer after the index, with both GPU servers behind it."
+      ],
+      "explanation": "At 36 questions/s the cache answers 94 percent, so the GPUs see about 2 questions/s plus the evals. At the spike one GPU saturates: p99 10 s, 1 percent errors. A balancer over both GPUs keeps p99 near 3.1 s. The cache still matters: without it 36 questions/s need 10 GPUs.",
+      "concept_card": "A fixed fleet has a fixed capacity: one GPU answers about 3.9 questions/s, two answer 7.7. The cache turns 36 questions/s into about 2 for the GPUs, and a balancer spreads them. Without the cache you would need 10 GPUs; with it, 2. Check each GPU, because a locked server that gets no traffic is wasted money.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

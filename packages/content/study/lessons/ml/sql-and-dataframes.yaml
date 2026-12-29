@@ -1,0 +1,315 @@
+id: sql-and-dataframes
+track: ml
+title: SQL and dataframes
+minutes: 19
+depth: core
+summary: Join without double counts, write window queries from memory, read a query plan and avoid the silent pandas errors.
+requires: []
+outcomes:
+  - State the grain of each table and predict the row count of a join.
+  - Write a latest-row, a running total and a session query with window functions.
+  - Find the slow step in a query plan and the silent error in a pandas script.
+sections:
+  - title: What each row represents
+    text: |
+      The grain of a table says what one row is: one order, one order item, one user per day. Say it aloud before you write a join. A key is a set of columns that identifies one row.
+
+      A join repeats rows when the key is not unique on the other side. Take one order of USD 100 with 3 items. If you join orders to items and sum the order amount, the query reports USD 300 in revenue without a warning.
+
+      Three defenses:
+
+      - Aggregate the many-side to the grain of the one-side first, then join.
+      - Count rows before and after. A left join that adds one summary to `orders` must return exactly the number of orders.
+      - Test the key: `SELECT key FROM t GROUP BY key HAVING COUNT(*) > 1 LIMIT 5` must return nothing.
+
+      For an inner equality join, if a non-null key appears $a$ times on the left and $b$ times on the right, the result has $a \cdot b$ rows for it. One bad key such as an empty string with 100,000 rows on each side makes 10 billion rows. This is the usual reason why a job that ran in 2 minutes yesterday does not finish today.
+    code:
+      lang: python
+      text: |
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE orders(id, amount)")
+        db.execute("CREATE TABLE items(order_id, sku)")
+        db.executemany("INSERT INTO orders VALUES (?, ?)",
+                       [(1, 100), (2, 40), (3, 25)])
+        db.executemany("INSERT INTO items VALUES (?, ?)",
+                       [(1, "a"), (1, "b"), (1, "c"), (2, "a")])
+        print(db.execute("""
+          SELECT SUM(amount) FROM orders JOIN items ON id = order_id
+        """).fetchone())
+        print(db.execute("""
+          SELECT SUM(amount), SUM(n) FROM orders LEFT JOIN
+            (SELECT order_id, COUNT(*) AS n FROM items GROUP BY order_id)
+          ON id = order_id
+        """).fetchone())
+      output: |
+        (340,)
+        (165, 4)
+  - title: NULL and the outer join
+    text: |
+      A comparison with NULL gives unknown, and `WHERE` keeps only true. Four errors come from this:
+
+      - `WHERE status <> 'paid'` drops rows with a NULL status. Write `status IS DISTINCT FROM 'paid'` where the database supports it.
+      - `x NOT IN (SELECT y ...)` returns nothing if one `y` is NULL. Use `NOT EXISTS`.
+      - `COUNT(col)` skips NULL and `COUNT(*)` does not. `AVG(col)` divides by the rows that have a value.
+      - A filter that rejects NULL on the right table in `WHERE` turns a `LEFT JOIN` into an inner join, because the unmatched rows have NULL there. Put the filter in the `ON` clause.
+
+      The last one is a favorite in interviews. "Show all users with their number of orders in May" needs the month in `ON` and `COUNT(orders.id)`. With `COUNT(*)` a user with no orders shows 1.
+
+      A rate over groups needs the same care. The mean of daily conversion rates weighs a quiet Sunday like a busy Friday. Divide the sums: `SUM(orders) * 1.0 / SUM(visits)`. The `1.0` matters in databases where integer division cuts the fraction.
+  - title: Window functions
+    text: |
+      A window function computes over related rows and keeps each row. `PARTITION BY` sets the group, `ORDER BY` the order, and the frame sets which rows count. Three patterns cover most tasks.
+
+      Latest row per user:
+
+      ```sql
+      SELECT * FROM (
+        SELECT e.*, ROW_NUMBER() OVER (
+          PARTITION BY user_id ORDER BY ts DESC, id DESC) AS rn
+        FROM events e) t
+      WHERE rn = 1
+      ```
+
+      Without a second sort key, the choice between rows with equal timestamps is unspecified and can differ across runs.
+
+      Running total: `SUM(x) OVER (PARTITION BY u ORDER BY ts)`. In SQLite and PostgreSQL the default frame here is `RANGE`, which includes all rows with the same `ts`. Two events in one second both show the total of both. Write `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` and add a unique sort key after the time for a stable row-by-row total.
+
+      Sessions (a new session after more than 30 minutes without an event): mark a start with `LAG`, then sum the marks. The example uses distinct integer minutes per user.
+
+      Filters on a window result need an outer query, because `WHERE` runs before the window. Some engines offer `QUALIFY` for it.
+    code:
+      lang: python
+      text: |
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE e(u, t)")
+        db.executemany("INSERT INTO e VALUES (?, ?)",
+                       [("a", 0), ("a", 10), ("a", 50), ("a", 55), ("b", 5)])
+        rows = db.execute("""
+          WITH marked AS (
+            SELECT u, t, CASE WHEN t - LAG(t) OVER w <= 30 THEN 0 ELSE 1 END AS start
+            FROM e WINDOW w AS (PARTITION BY u ORDER BY t)),
+          numbered AS (
+            SELECT u, t, SUM(start) OVER (PARTITION BY u ORDER BY t) AS s FROM marked)
+          SELECT u, s, COUNT(*), MAX(t) - MIN(t) FROM numbered GROUP BY u, s ORDER BY u, s
+        """).fetchall()
+        print(*rows, sep="\n")
+      output: |
+        ('a', 1, 2, 10)
+        ('a', 2, 2, 5)
+        ('b', 1, 1, 0)
+  - title: Duplicates
+    text: |
+      Decide what a duplicate is. A retry of the same event has the same event ID. Two real clicks in one second do not. `SELECT DISTINCT` on all columns keeps both copies when an ingest time differs, and it hides a wrong join when you add it to "fix" the count.
+
+      Good practice: a unique event ID from the producer, `ROW_NUMBER` over that ID with a clear order, and keep row 1. If there is no ID, build one from the columns that define the event, and write down the rate of removed rows per day. A normal rate of 0.2 percent that jumps to 5 percent is an incident upstream.
+
+      `COUNT(DISTINCT user_id)` cannot be added across days: the sum of 7 daily counts is not the weekly count. It can also be expensive, because the engine may need to sort or store many keys. An approximate count (HyperLogLog) needs a few kilobytes per group with an error of about 1 to 2 percent, and its sketches can be merged across days. Use it for dashboards and the exact count for invoices.
+  - title: Read the plan
+    text: |
+      `EXPLAIN` shows the steps, and `EXPLAIN ANALYZE` also runs them and shows real rows and times. Check how much data the engine reads, how it joins tables and where its estimates differ from the actual counts.
+
+      Bytes read. A warehouse table with 2 TB in 400 daily partitions reads 5 GB for one day if the filter uses the partition column directly. A filter such as `DATE(ts) = '2026-05-01'` can hide the partition from the planner in some engines and read all of it. In a column store, 5 of 100 equal columns cost 5 percent of the bytes, so `SELECT *` costs 20 times more.
+
+      Join method. An in-memory hash join builds a table on one side, usually the smaller one, then probes it with the other. A nested loop without an index compares all pairs: 1 million by 1 million is $10^{12}$ comparisons. With an index and few outer rows a nested loop is the fastest plan. A sort-merge join fits two large sorted inputs. In a cluster, a small table that fits the broadcast budget can be sent to every worker, so the large one does not move.
+
+      Wrong estimates. If the plan expects 10 rows and gets 5 million, the planner chose the join on bad statistics. Update the statistics or split the query with a temporary table.
+
+      Then look for skew: 199 tasks finish in 20 seconds and one runs for 40 minutes. One key holds a large part of the rows. Handle this key on its own, or drop it if it is an empty value.
+  - title: Pandas without silent errors
+    text: |
+      | Trap | What happens | Defense |
+      |---|---|---|
+      | `merge` on a key with repeats | rows multiply | `validate="many_to_one"` |
+      | Missing keys in `merge` | NaN matches NaN, unlike SQL | exclude missing right keys for a left join |
+      | `groupby` on a missing key | the rows vanish | `dropna=False` |
+      | Adding two series | values align by index, gaps give NaN | check the index or `reset_index` |
+      | Integer column with a gap | can become float and round IDs above $2^{53}$ | dtype `Int64` or text |
+      | `df[mask]["x"] = 1` | writes to a copy | `df.loc[mask, "x"] = 1` |
+
+      Since pandas 3.0 (January 2026), copy-on-write is the only mode, so chained assignment never changes the original. Text columns get a string type by default, so code that tests for `object` breaks.
+
+      Cost: `df.apply(f, axis=1)` calls Python once per row, by default. At an example cost of 10 microseconds per row, 10 million rows take 100 seconds. Benchmark a vector operation on the same columns. Memory is the harder limit. Many operations hold 2 to 3 copies, so plan for a table of at most a third of the RAM. Beyond that, use Polars or DuckDB on Parquet files, which read only the needed columns and can work in parts larger than memory.
+worked:
+  problem: |
+    Table `users` has 1,000,000 rows (one per user). Table `payments` has 5,000,000 rows for 400,000 users. Table `tickets` has 600,000 rows for 200,000 users, of whom 100,000 also paid. An analyst joins users to payments and to tickets with two left joins on the user ID and sums the payments. In this data, payers with tickets have 10 payments and 3 tickets each. How many rows does the join have, and by how much is the revenue of these users inflated?
+  steps:
+    - "Payers with tickets: 100,000 users, each with $10 \\cdot 3 = 30$ rows, so 3,000,000 rows."
+    - "They hold 1,000,000 payments. The other 300,000 payers hold 4,000,000 payments and have no tickets, so 4,000,000 rows."
+    - "Users with tickets and no payment: 100,000 users with $600{,}000 - 300{,}000 = 300{,}000$ tickets, so 300,000 rows."
+    - "Users with neither: $1{,}000{,}000 - 400{,}000 - 100{,}000 = 500{,}000$ rows."
+    - "The total is $3.0 + 4.0 + 0.3 + 0.5 = 7.8$ million rows."
+    - "Each payment of a payer with tickets counts 3 times. Their revenue is 200 percent too high."
+  answer: The join has 7.8 million rows. The revenue of payers with tickets is counted three times. Aggregate payments and tickets to one row per user first. The join then has exactly 1,000,000 rows.
+exercise:
+  prompt: |
+    In this example day is an integer day number. Table `logins(user_id, day)` can hold several rows per user and day. Write a query that returns each user's longest streak of consecutive days. Explain why it works.
+  hint: Number the distinct days of a user in order. What is constant inside a streak when you subtract the number from the day?
+  solution: |
+    Remove duplicates first, because two logins on one day would break the numbering. Then number the days. In a streak the day and the row number both rise by 1, so their difference is constant. Each gap changes the difference. Group by it and count.
+
+    Skipping `DISTINCT` can inflate counts even with `RANK`. After deduplication there are no ties, so `RANK` and `ROW_NUMBER` agree. In other engines the subtraction needs date arithmetic, for example `day - rn * INTERVAL '1 day'`.
+  code:
+    lang: python
+    text: |
+      import sqlite3
+
+      db = sqlite3.connect(":memory:")
+      db.execute("CREATE TABLE logins(user_id, day)")
+      db.executemany("INSERT INTO logins VALUES (?, ?)",
+                     [(1, 3), (1, 4), (1, 4), (1, 5), (1, 9), (2, 7), (2, 9)])
+      print(db.execute("""
+        WITH days AS (SELECT DISTINCT user_id, day FROM logins),
+        runs AS (
+          SELECT user_id, day - ROW_NUMBER() OVER (
+            PARTITION BY user_id ORDER BY day) AS run
+          FROM days),
+        streaks AS (
+          SELECT user_id, run, COUNT(*) AS n FROM runs GROUP BY user_id, run)
+        SELECT user_id, MAX(n) FROM streaks GROUP BY user_id ORDER BY user_id
+      """).fetchall())
+    output: |
+      [(1, 3), (2, 1)]
+questions:
+  - id: join-rows
+    kind: number
+    prompt: The left table has 4 rows with key A and 2 with key B. The right table has 3 rows with key A and 5 with key C. How many rows does a LEFT JOIN on the key return?
+    answer: 14
+    unit: rows
+    tolerance: 0.001
+    check: 4 * 3 + 2
+    difficulty: 2
+    why: Key A gives 4 x 3 = 12 rows. The 2 rows with key B have no match and stay with NULL. Key C is only on the right side, so it does not appear.
+  - id: left-join-filter
+    kind: choice
+    prompt: |
+      `SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE o.month = 5 GROUP BY u.id` should list all users. Users with no order in May are missing. What is the fix?
+    choices:
+      - Replace `COUNT(o.id)` with `COUNT(*)`
+      - Move `o.month = 5` into the ON clause
+      - Use a RIGHT JOIN in place of the LEFT JOIN
+      - Add `OR o.month IS NULL` to the WHERE clause
+    answer: 1
+    difficulty: 2
+    why: The filter removes the rows with NULL that the left join added. In the ON clause it only limits which orders match. The version with `OR o.month IS NULL` keeps users with no orders at all, but still drops users who ordered only in other months.
+  - id: not-in-null
+    kind: choice
+    prompt: "`SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM blocked)` returns zero rows, although only 3 of 1,000 users are blocked. What is the likely cause?"
+    choices:
+      - The two columns have different types, so nothing matches
+      - The table `blocked` has duplicate rows
+      - NOT IN needs an index on `user_id`
+      - The table `blocked` has a row with a NULL user_id
+    answer: 3
+    difficulty: 2
+    why: With a NULL in the list, `NOT IN` is never true, only false or unknown. `NOT EXISTS` gives the expected result. Incompatible types may cause an error. Duplicate keys do not change membership.
+  - id: scan-cost
+    kind: number
+    prompt: A column-store table has 3 TB in 300 equal daily partitions and 60 columns of equal size. A query reads 2 columns for 7 days with a correct partition filter. How many GB does it read? Use 1 TB = 1,000 GB.
+    answer: 2.33
+    unit: GB
+    tolerance: 0.01
+    check: 3000 / 300 * 7 * 2 / 60
+    difficulty: 2
+    why: One day is 10 GB, 7 days are 70 GB, and 2 of 60 columns are 2.33 GB. With `SELECT *` and no partition filter the same question reads 3,000 GB.
+  - id: tie-breaker
+    kind: choice
+    prompt: |
+      A daily job keeps the latest profile per user with ROW_NUMBER ordered by `updated_at DESC`. On the same input, two runs give different rows for 0.3 percent of the users. What is the smallest correct fix?
+    choices:
+      - Add a unique column as a second sort key
+      - Use RANK in place of ROW_NUMBER
+      - Add SELECT DISTINCT to the outer query
+      - Run the job on one worker only, so that the order is fixed
+    answer: 0
+    difficulty: 2
+    why: Equal timestamps leave the order open, so the engine may pick any of the tied rows. A unique second key makes it stable. RANK returns all tied rows, which creates duplicates. One worker hides the problem and does not guarantee an order.
+  - id: stuck-task
+    kind: multi
+    prompt: "A join hashes 2 billion events across 500 tasks by user ID. Of these events, 15% have an empty ID. No user has that ID. One task takes 3 hours. Which claims are correct?"
+    choices:
+      - "Doubling the task count splits the empty key evenly."
+      - "One task receives all 300 million empty IDs."
+      - "An inner join can drop empty IDs before the shuffle."
+      - "Sorting by user ID splits the empty key across tasks."
+    answers: [1, 2]
+    difficulty: 3
+    why: "Equal keys hash to the same task. Empty IDs match no user. Remove them before an inner join. For a left join, keep unmatched rows separately."
+  - id: pandas-ids
+    kind: choice
+    prompt: |
+      After a pandas `merge` with `how="left"`, some account IDs with 18 digits differ from the source in the last digits. The IDs came from the right table as NumPy int64. Some rows had no match. What happened?
+    choices:
+      - The merge sorted the rows, so IDs moved to other rows
+      - The text parser rounded the IDs on reading
+      - The merge matched several rows and kept the last one
+      - Unmatched rows turned the column into float64
+    answer: 3
+    difficulty: 3
+    why: A left merge adds missing values, and int64 has no missing value, so the column becomes float64. Some integers above $2^{53}$ (about 9.0e15) lose their last digits. Use the nullable `Int64` type or text for IDs.
+  - id: distinct-patch
+    kind: choice
+    prompt: |
+      A revenue query selects only day and payment amount. It returns too many rows after a new join. A teammate adds SELECT DISTINCT and the row count looks right again. Why do you reject the change?
+    choices:
+      - DISTINCT is too slow for a daily report
+      - It can merge two real payments that are equal
+      - DISTINCT does not work together with a join
+      - It changes the order of the rows in the report
+    answer: 1
+    difficulty: 3
+    why: The join has the wrong grain, and DISTINCT removes rows by value and not by identity. Two real payments of the same amount on one day can collapse into one. Aggregate the new table to the right grain before the join. Speed is a smaller concern than a wrong total.
+cards:
+  - id: grain-first
+    kind: basic
+    front: What do you state before you write any join?
+    back: The grain of each table - what one row is - and which columns form its unique key.
+  - id: fan-out
+    kind: cloze
+    front: "A key with a rows on the left and b rows on the right gives {{a times b}} rows in an inner join."
+  - id: not-exists
+    kind: basic
+    front: Why use NOT EXISTS and not NOT IN?
+    back: One NULL in the subquery makes NOT IN return no rows.
+  - id: count-difference
+    kind: basic
+    front: What is the difference between COUNT(*) and COUNT(col)?
+    back: COUNT(*) counts rows. COUNT(col) counts rows where col is not NULL.
+  - id: sessions-recipe
+    kind: basic
+    front: How do you build sessions in SQL?
+    back: Subtract the previous time from the current time with LAG. Mark a start when it is NULL or above the limit. A running SUM of the marks is the session number.
+  - id: streak-recipe
+    kind: basic
+    front: How do you find streaks of consecutive days?
+    back: Take distinct days, subtract ROW_NUMBER from the day, and group by the result. It is constant inside a streak.
+  - id: default-frame
+    kind: basic
+    front: In SQLite, what is the default frame of SUM() OVER (ORDER BY ts)?
+    back: RANGE from the start to the current row, with all ties included. Write ROWS for a row-by-row total.
+  - id: merge-validate
+    kind: basic
+    front: Which pandas merge argument stops a silent multiplication of rows?
+    back: validate, for example validate="many_to_one".
+  - id: skewed-join
+    kind: basic
+    front: One join task runs 100 times longer than the others. What do you check first?
+    back: One key holds a large part of the rows. Handle it apart, or drop it if it is an empty value.
+interview:
+  - id: numbers-disagree
+    level: senior
+    prompt: Two dashboards show different weekly active users, 1.24 million and 1.31 million. How do you find out which one is right?
+    strong:
+      - Asks for the definition of "active", the time zone, the week limits and the filters for bots and staff.
+      - Compares by day and by segment to see where the gap sits, then compares user IDs for one small slice.
+      - Checks late data, duplicates and a sum of daily distinct counts.
+      - Ends with one owned definition and a test, not only with a corrected query.
+    weak:
+      - Rewrites one query and declares it correct.
+      - Averages or picks the larger number.
+    followUps:
+      - Both are right for their own definition. Who decides?
+      - How do you stop this from happening for the next metric?

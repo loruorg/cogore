@@ -1,0 +1,236 @@
+id: benchmark-contamination
+track: evaluation
+title: Benchmark contamination
+minutes: 17
+depth: advanced
+summary: Estimate how much of a score is memory, test for exposure and keep a private set private.
+requires: [sample-size-and-power]
+outcomes:
+  - Compute the inflation of a score from the share of items the model has seen.
+  - Choose between overlap search, completion tests, rewritten items and date splits.
+  - Set access, refresh and reporting rules for a private set.
+sections:
+  - title: What contamination does to a score
+    text: |
+      A model has seen an item when the question, the answer or both were in its training data. Say it solves a share $a$ of unseen items and a share $m$ of seen ones, and a share $c$ of the set is seen. The score is
+
+      $$s = (1-c)\,a + c\,m$$
+
+      With $a = 0.55$, $m = 0.95$ and $c = 0.20$ the score is 63 percent. If both groups would score 55 percent without exposure, memory adds 8 points. A rival with a true 58 percent and clean data loses the comparison.
+
+      Measure exposure to the question alone, to a discussion and to the exact solution separately. Each can affect the score differently. Training on a close copy of the format, with other items, is not contamination in the strict sense. It can still raise the score with no gain in the ability.
+
+      Agents add a new path: contact during the test. A web search can find the solution, and a repository copy can hold the future fix in its git history. This leak has nothing to do with training. Close the network or log and review every fetch, and strip the history after the task date.
+  - title: Four tests and what they prove
+    text: |
+      | Test | Needs | Shows | Misses |
+      |---|---|---|---|
+      | Overlap search (n-grams of 8 to 50 tokens, or embeddings) | the training data | the text was there | paraphrases, translations |
+      | Completion | sampling access | the model can recite | knowledge without recital |
+      | Rewritten items | new variants | the score depends on the wording | nothing if rewrites are easier |
+      | Date split | dated items and a data cutoff | a drop after the cutoff | drift of difficulty |
+
+      Completion test: give the first half of an item and compare the continuation with the real second half. A match of 40 exact tokens on a unique text is strong evidence of exposure if the ending is hard to predict. No match proves nothing.
+
+      Loss-based tests, such as "is the loss of this item unusually low", are weak for text that was seen once in pretraining. Their hit rate is often close to chance. Use these tests to assess a set. They give too little evidence to flag an individual item.
+
+      A canary string is a unique ID in each file of a benchmark. An exact match on a long random suffix suggests exposure. Rule out retrieval first. Its absence shows little, because copies on forums do not carry the string.
+  - title: Subtract the difficulty
+    text: |
+      Rewritten and newer items can be harder for an honest reason. Use a control: a model that cannot have seen the originals, for example one with an earlier data cutoff.
+
+      Say the suspect falls from 84 to 71 percent on rewritten items, and the control from 62 to 60. The rewrite costs an honest model 2 points. The excess is $13 - 2 = 11$ points. This is a difference in differences.
+
+      The noise is larger than people expect. With 300 items per version, unpaired, each score has a standard error of 2 to 3 points and the excess about 5. Pair each original with its rewrite. Estimate the error from the paired differences across items.
+
+      The method assumes that both models lose equally from harder items. Near 0 percent there is little room to fall. Near 100 percent both versions may be too easy to show a change. Choose a control with a score between 30 and 80 percent.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        def excess(suspect, control, n):
+            """Scores as (original, rewritten). Unpaired error of the double gap."""
+            gap = (suspect[0] - suspect[1]) - (control[0] - control[1])
+            se = sqrt(sum(p * (1 - p) / n for p in suspect + control))
+            return round(100 * gap, 1), round(100 * se, 1)
+
+        print(excess((0.84, 0.71), (0.62, 0.60), 300))
+        print(excess((0.84, 0.71), (0.62, 0.60), 1200))
+      output: |
+        (11.0, 5.2)
+        (11.0, 2.6)
+  - title: Keep a private set private
+    text: |
+      Even a private set can leak if an external service logs prompts. Check its retention and training rules before you send any items. Reserve part of the set for models you run yourself. You can send the rest to external APIs, but retire that part after some months.
+
+      If 40 engineers read failures each day, the training data they write starts to resemble the items. The set loses its value even if nobody copies the text. Keep a development set where everyone may read everything, and a release set where only a score leaves the system. Count the reads of the release set, for example at most 4 per month.
+
+      Refresh on a schedule. For example, replace the oldest 25 percent each quarter. This limits the age to one year. Keep the other 75 percent and score old models on both versions, so that the history stays comparable. Compare a new score only with scores on the same version.
+
+      For example, at 2 to 8 hours per task, 400 tasks need 800 to 3,200 hours of expert work. That is why reuse is tempting, and why a leaked set is expensive.
+  - title: Report it, and decide
+    text: |
+      A careful report has the overlap rule and its threshold, the share of items flagged, the score with and without them, and the date of the last training data next to the date of the items. "63 percent, and 56 on the 80 percent of items without a match" says more than any statement of good faith.
+
+      Do not remove flagged items in silence. Flagged items are often the popular ones, which can be easier, so the drop overstates the memory. Report the same subset for the other models.
+
+      What to do depends on the use. For an internal comparison of two checkpoints from the same data, check whether gains on flagged and unflagged items agree. Exposure can change during a run. Exposure invalidates a comparison with another lab because you do not know its training data. For a claim about ability, use items written after the cutoff.
+
+      In February 2026 a large lab stopped reporting a popular set of 500 repository tasks. It said that every frontier model it tested could recite the original fix or details for some tasks. Check for exposure as use grows. There is no fixed lifetime.
+worked:
+  problem: |
+    A model scores 63 percent on 1,000 public items. A search finds 200 items in the training data. On these 200 the model has 90 percent. A control model with clean data has 58 percent on all items and 66 percent on the same 200. Estimate the clean score of the model on the full set.
+  steps:
+    - "The model passes 630 items in total and $0.90 \\cdot 200 = 180$ of the flagged ones. On the 800 clean items it passes 450, which is 56.25 percent."
+    - "The control passes $580 - 132 = 448$ of the 800 clean items, which is 56.0 percent. The gap on these items is 0.25 points."
+    - "The flagged items are easier: the control has 66 percent there against 56."
+    - "If the difficulty effect is the same for both models, the model without memory would have about $56.25 + 10 = 66.25$ percent on the flagged items."
+    - "The clean estimate for the full set is $(450 + 0.6625 \\cdot 200)/1000 = 58.25$ percent."
+    - "The memory effect is $63 - 58.25 = 4.75$ points. The simple subtraction $63 - 56.25$ says 6.75 and is too large."
+  answer: Under this assumption the clean estimate is 58.25 percent, close to the 58 percent control. Of the apparent lead of 5 points almost nothing remains.
+exercise:
+  prompt: |
+    A vendor claims 88 percent on a public math set. You may send prompts to its API, and you have two days and USD 2,000. You also have an older open model with a data cutoff before the set was published, which scores 52 percent. Plan the test and say which result would make you reject the claim.
+  hint: You cannot search the data. Which tests need only sampling access, and which control do you have?
+  solution: |
+    Day one, recital. Take 100 items, send the first half of each question and ask for the rest at temperature 0. Count exact matches of 30 tokens or more. Do the same for 100 items that you write in the same style, as a control for guessable text. Ten matches against zero would suggest exposure. First rule out retrieval.
+
+    Day one and two, variants. Take 300 items and change numbers and names, so that the answer changes but the steps stay the same. Compute the new answers with code and check 50 by hand. Run original and variant with 3 attempts on the vendor model and the open model.
+
+    Estimate an interval for the excess. Resample original items with their variants and all attempts. If the vendor falls by 15 points and the open model by 2, the excess is 13 points and the claim of 88 is not a measure of ability. I reject it as evidence for the purchase, not the model itself: 73 percent on fresh variants may still be the best offer.
+
+    A small excess does not exclude exposure. Test on your own tasks before you buy. Allow 300 x 2 x 3 = 1,800 calls per model and 200 completion calls. At USD 0.50 per call, 3,800 calls cost USD 1,900. Check prices and staff time first.
+questions:
+  - id: inflated-score
+    kind: number
+    prompt: A model solves 40 percent of unseen items and 92 percent of seen ones. 15 percent of the set was seen. What score does it report, in percent?
+    answer: 47.8
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (0.85 * 0.40 + 0.15 * 0.92)
+    difficulty: 1
+    why: The score is 0.34 + 0.138 = 47.8 percent, or 7.8 points above the unseen rate. This difference is the seen share times the gap between seen and unseen, 0.15 x 52 points.
+  - id: excess-drop
+    kind: number
+    prompt: On rewritten items a suspect model falls from 79 to 64 percent. A control model that cannot have seen the set falls from 58 to 53. What is the excess drop in points?
+    answer: 10
+    unit: points
+    tolerance: 0.005
+    check: (79 - 64) - (58 - 53)
+    difficulty: 2
+    why: The control shows that the rewrite costs 5 points for an honest model. The other 10 points are the estimate of memory. The full drop of 15 blames the model for harder wording.
+  - id: clean-subset
+    kind: number
+    prompt: A model passes 700 of 1,000 items. 100 items were found in its training data and it passes 95 of them. What is its score on the other items, in percent?
+    answer: 67.2
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (700 - 95) / (1000 - 100)
+    difficulty: 1
+    why: It passes 605 of 900 items. Report this next to the 70.0 percent, and give the same subset for the other models, because the flagged items may be easier.
+  - id: no-recital
+    kind: choice
+    prompt: A vendor shows that its model cannot complete any benchmark item from the first half and concludes that the set is clean. What is wrong?
+    choices:
+      - Nothing, because recital is the standard test
+      - The test must use a higher temperature to show memory
+      - Failure to recite does not exclude exposure to the items
+      - The test proves the opposite, since a clean model would guess some endings
+    answer: 2
+    difficulty: 2
+    why: A long, unusual match suggests exposure, but its absence proves little. A model can learn the answer of a question without word-for-word recall. Rewritten items or a date split test the effect on the score.
+  - id: control-choice
+    kind: choice
+    prompt: |
+      You test a suspect model at 86 percent with rewritten items. Which control gives the most useful comparison?
+    choices:
+      - A small model with a cutoff before the set, at 4 percent on both of the versions
+      - A strong model with a cutoff before the set, at 61 percent on the originals
+      - The next version of the suspect, at 90 percent on the originals
+      - Ten people without time limits, at 99 percent on both versions
+    answer: 1
+    difficulty: 3
+    why: The control must be clean and must have room to fall. At 4 percent the drop cannot exceed 4 points. Both versions may be easy for people, who also differ from models. The next version of the suspect probably saw the same data.
+  - id: agent-leak
+    kind: choice
+    prompt: |
+      A coding agent scores 71 percent on repository tasks. The test forbids access to later fixes. In 9 percent of the passed runs the log shows `git log --all` or a fetch of the project page before the fix. What do you do first?
+    choices:
+      - Remove these runs from the numerator and the denominator, and report the rest
+      - Accept it, because a real engineer would use the same tools
+      - Rewrite the task texts so that the agent cannot search for them
+      - Strip later history, block the network and run all tasks again
+    answer: 3
+    difficulty: 3
+    why: The environment holds the answer, so fix the environment and repeat for all models. Removing only the caught runs keeps leaks that the log did not show and biases the score. Real engineers do not have the future fix for their bug.
+  - id: same-data-checkpoints
+    kind: choice
+    prompt: |
+      You find that 12 percent of a benchmark is in your pretraining data. You use the set each day to compare checkpoints of one run. What is the right call?
+    choices:
+      - Track flagged and clean items separately. Check gains on fresh tasks
+      - Stop at once, because a contaminated set has no information
+      - Continue and quote it outside, because the effect is equal for all models
+      - Remove the items from the data and restart the run
+    answer: 0
+    difficulty: 3
+    why: The effect can grow as the model learns the items. A split report can show that change. Other labs have other data, so outside claims are not valid. A restart costs far more than a new set.
+  - id: private-api
+    kind: multi
+    prompt: Which actions reduce the value of a private evaluation set for future comparisons?
+    choices:
+      - Sending all items to an service that saves prompts for training
+      - Showing full failure logs to the team that writes training data
+      - Storing the set encrypted with one owner
+      - Choosing the best of 60 checkpoints by the score on the set
+      - Replacing a quarter of the items each quarter with an overlap for calibration
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: External calls expose the text, failure logs shape the training data, and selection over 60 checkpoints fits the set without copying a word. Encryption and a planned refresh with overlap protect the value.
+cards:
+  - id: score-mix
+    kind: cloze
+    front: "Score with a seen share c: {{(1 - c) times the unseen rate + c times the seen rate}}."
+  - id: recital-reading
+    kind: basic
+    front: What does a completion test prove?
+    back: A long, unusual match suggests exposure. Failure to match does not exclude it.
+  - id: double-difference
+    kind: basic
+    front: How do you separate memory from harder wording?
+    back: Subtract the drop of a clean control model from the drop of the suspect on the same rewritten items.
+  - id: good-control
+    kind: basic
+    front: What makes a good control model for a contamination test?
+    back: A data cutoff before the set was published and a score between about 30 and 80 percent.
+  - id: canary-meaning
+    kind: basic
+    front: What does a canary string show?
+    back: An exact random continuation suggests exposure to the string. If not, copies without the string may still have been there.
+  - id: agent-contact
+    kind: basic
+    front: How can an agent meet the answer during the test?
+    back: Web search, package pages and future commits in the git history. Close the network and strip the history.
+  - id: flagged-easier
+    kind: basic
+    front: Why can the drop after removing flagged items overstate memory?
+    back: Flagged items are often popular and easier. Compare with a clean model on the same subset.
+interview:
+  - id: too-high-score
+    level: staff
+    prompt: Your new model gains 9 points on a public benchmark and 1 point on your private set of the same skill. The launch post is due on Friday. What do you do?
+    strong:
+      - Treats the mismatch as a warning and runs an overlap search on the new data sources first.
+      - Runs rewritten items on the old and the new model, with a clean control.
+      - Checks that the private set had the power to show the gain.
+      - Decides what the post may say on Friday, for example the number with the overlap, or no number.
+      - Fixes the process, so that each new data source passes the filter before training.
+    weak:
+      - Publishes and promises an analysis later.
+      - Declares the private set too hard or too small without a check.
+    followUps:
+      - The search finds nothing, and the rewrites still show an excess of 6 points. What now?
+      - Who decides, you or the launch team?
+related:
+  concepts: [offline-evaluation]

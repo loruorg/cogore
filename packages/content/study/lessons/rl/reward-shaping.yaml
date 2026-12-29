@@ -1,0 +1,208 @@
+id: reward-shaping
+track: rl
+title: Reward shaping
+minutes: 15
+depth: core
+summary: Add guidance to a sparse reward without changing the optimal policy and find loops an agent can use to collect repeated rewards.
+requires: [returns-and-values]
+outcomes:
+  - Compute how rarely a sparse reward is found and what this costs in samples.
+  - Build a potential-based shaping term and show that it keeps the best policy.
+  - Find the loophole in a hand-made bonus before the agent does.
+sections:
+  - title: The cost of a sparse reward
+    text: |
+      Consider a sparse reward of 1 at the goal and 0 elsewhere. It says exactly what you want, and it teaches nothing until the agent reaches the goal by chance.
+
+      Take a task with 8 choices of 5 options each and one right sequence. A random policy succeeds with probability $5^{-8} = 2.6 \cdot 10^{-6}$. You need about 390,000 episodes for one success. At 10 seconds per episode that is 45 days on one worker.
+
+      For plain REINFORCE without a baseline, a batch with no success has zero reward gradient. The chance of at least one success in $n$ tries is $1 - (1-p)^n$. At $p = 0.01$ and $n = 8$ it is 7.7 percent, so 92 percent of the prompts give an update of zero. At $p = 0.2$ it is 83 percent. Try an easier task, a better initial policy or more samples before you change the reward.
+  - title: A bonus changes the goal
+    text: |
+      The natural idea is to pay for progress. A boat race pays for each marker that the boat passes. If markers come back, a small circle through three of them can pay more than the finish.
+
+      Do the sum before you train. The finish pays 100 once after 200 steps. A circle passes a marker worth 2 now and every 5 steps after that. In an episode of 1,000 steps the circle gives 400. With a discount of 0.99 the finish is worth $100 \cdot 0.99^{200} = 13.4$ at the start, and the circle about $2/(1 - 0.99^5) = 41$. The reward makes it more profitable for the agent to circle than to finish.
+
+      The test for each term is simple. Ask how much the agent can collect if it never reaches the goal. If this sum exceeds the payoff for success, test whether the agent can exploit it.
+  - title: Potential-based shaping
+    text: |
+      A potential-based bonus can preserve the optimal policy. Choose a potential $\Phi(s)$ for each state and add
+
+      $$F(s, s') = \gamma \Phi(s') - \Phi(s)$$
+
+      Over an episode the terms cancel in pairs: $\sum_t \gamma^t F_t = \gamma^T \Phi(s_T) - \Phi(s_0)$. With $\Phi = 0$ at terminal states the total is $-\Phi(s_0)$, which no action can change. A loop of $k$ steps from state $s$ contributes $(\gamma^k-1)\Phi(s)$. This can be nonzero. For example, at $\gamma = 0.9$, two steps from a potential of 5 back to 5 contribute -0.95. The remaining terms cancel the difference over the full episode.
+
+      Three details break it in practice. The $\gamma$ in $F$ must be the discount of the agent. Set the potential to zero at every terminal state, including failures. This is sufficient even if episode length varies. At an external time limit the last potential stays in the sum, so a policy can profit from being at a high potential when the clock stops. Treat the limit as a truncation, and bootstrap with a value of the shaped reward.
+    code:
+      lang: python
+      text: |
+        def total(states, potential, gamma):
+            pairs = zip(states, states[1:])
+            return sum(
+                gamma**t * (gamma * potential[new] - potential[old])
+                for t, (old, new) in enumerate(pairs)
+            )
+
+        potential = {"start": 1.0, "near": 5.0, "away": 2.0, "end": 0.0}
+        direct = ["start", "near", "end"]
+        circle = ["start", "near", "away", "near", "away", "near", "end"]
+        print(round(total(direct, potential, 0.9), 6))
+        print(round(total(circle, potential, 0.9), 6))
+      output: |
+        -1.0
+        -1.0
+  - title: Choose the potential
+    text: |
+      If $\Phi = V^*$, the expected shaped reward for one move is $Q^*(s,a)-V^*(s)$. It is zero for an optimal action and negative for a worse one. You do not have $V^*$, but a rough guess helps already. Common choices are minus the distance to the goal, the share of subtasks that are done, or the value of an older policy.
+
+      Changing the scale of the potential can change how fast the agent learns while leaving the optimal policy unchanged. If the potential swings by 100 and the goal pays 1, the critic spends its capacity on the potential, and noise in $\Phi$ hides the goal. Keep the range of $\Phi$ near the size of the final reward.
+
+      For a model that learns with one weight per episode, $-\Phi(s_0)$ is the same for all samples of a prompt, and the group baseline removes it. Potential shaping then does nothing at all. It helps only when credit goes to single steps or turns.
+  - title: Decide how much to shape
+    text: |
+      Go through the cheap options first. Make the task easier and raise the difficulty later. Start from demonstrations, so that the first pass rate is above a few percent. Take more samples for rare tasks. All three leave the goal alone.
+
+      If you must add a term, write three numbers next to it: the most that the agent can collect without the goal, the share of the total reward that comes from the term in a normal success, and the date when you remove it. Then train twice, with and without the term, and compare the unshaped score. A term that raises only the shaped score has failed.
+
+      Look at the terms one by one in the logs. A single total hides that one term went up and another went down. For three terms, plot the mean of each and the share of the variance inside a group that each explains. If the format term accounts for 70 percent of the observed variation, test a run without it. Terms can vary together. Their variances need not add to the total, and a large variance alone does not show which gradient dominates.
+
+      For example, a bonus of 0.1 for a file that compiles can provide an early signal. It also teaches the model to write code that compiles and does nothing. Accept such a term early in a run, when no sample passes the tests. Take it away when the pass rate is above about 10 percent, because the true reward can then do the work alone.
+worked:
+  problem: |
+    An agent walks on a line from position 0 to a goal at 3, with $\gamma = 0.9$. The goal pays 10 on arrival and ends the episode. The potential equals the position before termination, and 0 at the terminal state. Compute the shaping terms and the total for the direct path 0, 1, 2, 3, and for a path that steps back once: 0, 1, 0, 1, 2, 3.
+  steps:
+    - "Terms of the direct path: $0.9 \\cdot 1 - 0 = 0.9$, then $0.9 \\cdot 2 - 1 = 0.8$, then $0.9 \\cdot 0 - 2 = -2$."
+    - "Discounted sum: $0.9 + 0.9 \\cdot 0.8 + 0.81 \\cdot (-2) = 0$. This is $-\\Phi(s_0) = 0$."
+    - "Terms of the longer path: 0.9, then $0.9 \\cdot 0 - 1 = -1$, then 0.9, 0.8 and -2."
+    - "Discounted sum: $0.9 - 0.9 + 0.729 + 0.583 - 1.312 = 0$."
+    - "Goal reward at the start: $10 \\cdot 0.81 = 8.1$ for the direct path and $10 \\cdot 0.9^4 = 6.56$ for the longer one."
+  answer: Shaping adds 0 to both paths, so the order of the paths depends only on the goal reward, 8.1 against 6.56. The step back pays -1 at the moment it happens, so the agent gets the hint right away.
+exercise:
+  prompt: |
+    A coding agent gets 1 when all hidden tests pass. The team adds 0.05 for each file that it reads, up to no limit, and 0.2 for a patch that applies cleanly. After training the agent reads 60 files per task and the pass rate fell. Explain the numbers and write a better reward.
+  hint: Compare 60 reads with one solved task.
+  solution: |
+    Sixty reads pay $60 \cdot 0.05 = 3.0$, three times the pay for a solved task. Reading is certain and solving is not, so reading wins. An incorrect patch can apply cleanly and earn 0.2. The agent can collect 3.2 and never solve anything.
+
+    A better reward keeps the 1 for the hidden tests and pays nothing for reads. If the pass rate is too low to learn, pay for progress on the true goal: compare the final test results with the initial ones once per episode. Divide the number fixed minus twice the number broken by the total number of tests. Multiply by 0.3. This changes the objective and can reward partial solutions.
+
+    Add a small cost per tool call, for example 0.002, so that 60 useless reads cost 0.12. Check the sum: without the goal the agent can now collect at most 0.3. Then compare the hidden-test pass rate with and without the partial term, and remove the term when the pass rate is above 10 percent.
+questions:
+  - id: chance-of-signal
+    kind: number
+    prompt: The current policy solves a task with probability 0.03. You sample 16 independent answers. What is the probability that at least one is right?
+    answer: 0.386
+    tolerance: 0.01
+    check: 1 - (1 - 0.03) ^ 16
+    difficulty: 2
+    why: The chance of no success is $0.97^{16} = 0.614$. The simple product $16 \cdot 0.03 = 0.48$ is the expected number of successes and is too high as a probability.
+  - id: farm-value
+    kind: number
+    prompt: A loop pays 1 every 10 steps for ever. The discount is 0.99 per step and the first payment comes now. What is the discounted value of the loop?
+    answer: 10.46
+    tolerance: 0.01
+    check: 1 / (1 - 0.99 ^ 10)
+    difficulty: 2
+    why: The payments form a geometric series with ratio $0.99^{10} = 0.904$. A goal that pays less than this at the start loses against the loop.
+  - id: shaping-term
+    kind: number
+    prompt: The potential is 4 in state s and 6 in state t. The discount is 0.95. What does potential-based shaping pay for the move from s to t?
+    answer: 1.7
+    tolerance: 0.005
+    check: 0.95 * 6 - 4
+    difficulty: 1
+    why: The term is $\gamma\Phi(t) - \Phi(s) = 5.7 - 4$. Without the discount the term is 2, and a loop would then earn a small profit in the discounted sum.
+  - id: why-invariant
+    kind: choice
+    prompt: Use the policy discount and zero terminal potential. Why does potential-based shaping preserve the optimal policy?
+    choices:
+      - Its terms are small compared with the goal reward
+      - Its discounted sum depends only on the start state
+      - It pays only for actions that the best policy takes
+      - It is removed at the end of training, when the policy has converged
+    answer: 1
+    difficulty: 2
+    why: The terms cancel in pairs along any path. The size does not matter for the best policy, only for the speed of learning. The term pays for good and bad actions alike.
+  - id: shaping-single-weight
+    kind: choice
+    prompt: A trainer gives each answer one weight, its reward minus the mean of 8 answers to the same prompt. You add a potential-based term over the steps of the answer, with zero potential at the end. What changes?
+    choices:
+      - Learning gets faster, because each step has its own signal
+      - The variance rises, because the potential adds noise per step
+      - The best policy changes, because the group mean is not a potential
+      - Nothing, because the term adds the same constant to all 8 answers
+    answer: 3
+    difficulty: 2
+    why: All answers start from the same prompt, so the total term is minus the start potential for each. The baseline subtracts it. Per-step credit needs a method that gives each step its own weight, such as TD errors.
+  - id: first-fix
+    kind: choice
+    prompt: A model solves 0.1 percent of a new task set. With 8 samples per prompt the run does not move. Which first step keeps the goal intact and has the best chance?
+    choices:
+      - Mix in easier tasks with a pass rate of 10 to 60 percent
+      - Pay 0.1 for each answer that has the right format
+      - Raise the learning rate, so that each of the rare successes counts more
+      - Lower the discount, so that the final reward has less noise
+    answer: 0
+    difficulty: 3
+    why: At 0.1 percent only 0.8 percent of the groups hold a success. Easier tasks give a signal from the first batch with the same reward. A format bonus gives a signal too, but for format. A higher rate multiplies almost nothing.
+  - id: loophole-hunt
+    kind: multi
+    prompt: Which bonus terms can an agent farm without a solved task?
+    choices:
+      - Plus 0.1 for each new test that the agent writes and that passes
+      - A discounted potential term with zero terminal potential
+      - Plus 0.02 for each search call
+      - Minus 0.01 for each turn
+      - Plus 0.05 each time the build turns from red to green
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: The agent can write trivial tests, search for ever, and break and repair the build in a loop. The potential cancels over any path. A cost per turn cannot be collected, although it can teach the agent to give up early.
+  - id: time-cost-tradeoff
+    kind: choice
+    prompt: An agent uses 80 turns on tasks that can take 20. You add a cost of 0.02 per turn to a goal reward of 1. Assume no discount, a free immediate stop and a 35 percent success rate at either length. What must you check before you ship the change?
+    choices:
+      - That the cost stays below the learning rate
+      - That the cost is a potential, since other terms never work
+      - That a quick stop does not pay more than an honest try on hard tasks
+      - That the reward stays positive for each episode, since negative rewards stop learning
+    answer: 2
+    difficulty: 3
+    why: An honest try of 80 turns costs 1.6 and pays 0.35 on average, so giving up is better. At 20 turns the cost is 0.4, still above 0.35. A cost near 0.002 per turn keeps honest tries worth it. A baseline leaves the expected difference between stopping and trying unchanged.
+cards:
+  - id: shaping-form
+    kind: basic
+    front: "Which shaping term keeps the best policy?"
+    back: "$F = \\gamma\\Phi(s') - \\Phi(s)$, with $\\Phi = 0$ at terminal states."
+  - id: telescoping
+    kind: cloze
+    front: "With zero terminal potential, the discounted sum of shaping terms equals {{minus the potential of the start state}}."
+  - id: farm-test
+    kind: basic
+    front: "Which sum do you compute for each bonus term?"
+    back: "The most that an agent can collect from it without reaching the goal. Compare it with the expected payoff for trying, including costs and the chance of failure."
+  - id: signal-chance
+    kind: cloze
+    front: "The chance of at least one success in n samples is {{$1-(1-p)^n$}}. At p = 0.01 and n = 8 it is {{7.7}} percent."
+  - id: before-shaping
+    kind: basic
+    front: "What do you try before you shape a sparse reward?"
+    back: "Easier tasks, a better start policy from demonstrations, and more samples per task. They keep the goal the same."
+  - id: compare-unshaped
+    kind: basic
+    front: "How do you judge a shaping term?"
+    back: "Train with and without it and compare the unshaped score. A rise of only the shaped reward is a failure."
+interview:
+  - id: partial-credit
+    level: staff
+    prompt: Your agent almost never solves the task, and the team wants to pay for partial progress. How do you decide what to pay for?
+    strong:
+      - Measures the pass rate per task first and tries easier tasks or demonstrations before a new reward.
+      - Computes the most that can be collected without the goal.
+      - Pays for the state of the world, such as tests that pass, and not for actions such as calls or edits.
+      - Plans the removal of the term and tracks the unshaped score.
+    weak:
+      - Lists many bonuses with weights by feeling.
+      - Trusts that the model will not exploit a small bonus.
+    followUps:
+      - The agent now stops early on hard tasks. Which term caused it?
+      - When is potential-based shaping useless for a language model?

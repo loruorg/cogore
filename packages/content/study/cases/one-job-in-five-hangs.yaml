@@ -1,0 +1,172 @@
+id: one-job-in-five-hangs
+title: One job in five hangs
+area: infrastructure
+kind: debugging
+minutes: 45
+summary: Training jobs on 128 nodes stop with no error in 20 percent of the runs. Find the cause with the cheapest tests, fix it and keep it from coming back.
+prompt: |
+  A cluster has 640 nodes with 8 GPUs each, under 40 leaf switches with 16 nodes each. For three weeks, about one in five training jobs of 128 nodes stops making progress. There is no error and no crash. The GPUs show 100 percent use, the loss stops being logged, and after 30 minutes a watchdog kills the job. Smaller jobs seem fine.
+
+  Researchers blame the network. The network team says that its dashboards are green. You are the engineer on call for the platform. Find out what is wrong.
+clarify:
+  - ask: What changed three weeks ago?
+    answer: "A driver update on all nodes, a new version of the training framework for one team, and two leaf switches that were replaced after a power fault. The scheduler was also changed to place jobs on whole leaves."
+  - ask: How many jobs of 128 nodes ran, and how many hung?
+    answer: 60 ran, 12 hung. Jobs of 16 nodes or less hang in fewer than 1 in 100.
+  - ask: Do the hung jobs come from one team or one framework version?
+    answer: From four teams and both framework versions.
+  - ask: Do we log the collectives?
+    answer: The framework has a flight recorder for collectives. It is off by default. The scheduler logs the node list of each job.
+  - ask: When do the hangs start?
+    answer: Between 20 minutes and 9 hours after the start. No pattern in the step number.
+plan:
+  - phase: Facts
+    minutes: 7
+    aim: Learn what changed, how often and what a hang looks like.
+    cue: "What does a hang look like? When did this start?"
+  - phase: Hypothesis tree
+    minutes: 8
+    aim: List the causes in groups and say what each predicts.
+    cue: "Give me a few possible causes. What would you expect to see for each one?"
+  - phase: Cheap tests
+    minutes: 15
+    aim: Use the data that exists before you run anything new.
+    cue: "What can you rule out from the logs we have?"
+  - phase: Proof and fix
+    minutes: 8
+    aim: Reproduce, fix and check that the rate falls.
+    cue: "Can you make it happen again? How will you check that the fix works?"
+  - phase: Prevention
+    minutes: 7
+    aim: Make the next hang take an hour to explain, not three weeks.
+    cue: "Next time, I'd like an answer within an hour. What would you put in place?"
+numbers:
+  - label: Hang rate of large jobs
+    value: 20
+    unit: percent
+    check: 100 * 12 / 60
+  - label: Leaves used by one job of 128 nodes
+    value: 8
+    unit: leaves
+    check: 128 / 16
+  - label: Chance of one given leaf under uniform placement
+    value: 20
+    unit: percent
+    check: 100 * 8 / 40
+  - label: Chance that a 16-node job sits on one given leaf
+    value: 2.5
+    unit: percent
+    check: 100 * 1 / 40
+    note: Assume uniform placement and local routing for the collective. Storage traffic can still leave the leaf.
+  - label: Upper bound on the chance that 12 hung jobs share a leaf
+    value: 0.000000164
+    unit: probability
+    check: 40 * 0.2^12
+    note: Sum over 40 leaves under independent uniform placement. For repeated placements, use the actual scheduler logs and compare jobs of similar length.
+  - label: Collectives per hour of a job at 3 all-reduce calls per 2-second step
+    value: 5400
+    unit: collectives
+    check: 3 * 3600 / 2
+walkthrough:
+  - title: What a hang tells us
+    text: |
+      A hang with full GPU use and no error is a typical sign of ranks that wait for each other inside a collective. The GPU kernel spins while it waits, so the use looks high. Somewhere one rank or one link does not deliver.
+
+      The numbers point somewhere already. 12 of 60 large jobs hung, but fewer than 1 in 100 small ones. For equal running times, if each node had a small, independent and equal risk, a job of 128 nodes would hang about 8 times as often as one of 16. Here the ratio to all small jobs is above 20. I check actual sizes and durations before I compare rates. Larger jobs may also use links that small jobs avoid.
+
+      The scheduler now places jobs on whole leaves. A job of 128 nodes uses 8 of the 40 leaves. Under uniform placement the chance that it includes one given leaf is $8 / 40 = 20$ percent. That is exactly the hang rate. A job of 16 nodes fits in one leaf, with a chance of 2.5 percent to be on a given one. Small jobs hang less than that, so the story is not complete yet. Perhaps the problem shows only on traffic that leaves the leaf, and a job inside one leaf makes none.
+  - title: The tree of causes
+    text: |
+      I write the causes with what each one predicts.
+
+      - A bad node, such as a GPU or a network card. The hung jobs share a node.
+      - A bad link or switch. The hung jobs share a leaf or a spine path, and the switch counters show errors.
+      - The driver update. A general fault should appear across locations. A fault that depends on a device or path may cluster.
+      - The framework. Both versions hang, which rules out a fault specific to the new version. Shared code remains a possible cause.
+      - A code path that differs between ranks, so one rank calls a different collective. This would depend on data, not on location, and the flight recorder would show different calls.
+      - Storage or the data loader. One rank waits for a file. The stack of that rank would sit in a read call.
+
+      Three weeks ago two leaf switches were replaced, and the placement changed. Both fit the location story. The driver update is the strongest other candidate.
+  - title: First use the data that exists
+    text: |
+      The scheduler has the node list of each job. I compute, for each leaf, how many hung and how many good jobs used it. This takes ten minutes.
+
+      Suppose the answer is: all 12 hung jobs used leaf 23, one of the two replaced switches. Of the 48 good jobs, 2 used leaf 23. Under independent uniform placement with no link between placement and hangs, the chance that all 12 share any single leaf would be below $10^{-6}$. This is a finding.
+
+      Before I tell anybody, I check the other side. If leaf 23 is bad, why did 2 jobs on it succeed? I look at their length. Both ended in under 40 minutes. Hangs came after 20 minutes to 9 hours. So short jobs on leaf 23 can finish by luck, which fits a fault that strikes at random times.
+
+      I also check the driver theory. Hung jobs on leaf 23 cannot tell me about the driver, but large jobs that avoided leaf 23 can. There are 46 of them, and none hung. If the driver caused hangs in 20 percent of all large jobs, 46 clean jobs would happen by chance about 3 times in 100,000. This weakens a uniform driver explanation. I still test for an interaction with that link.
+  - title: Find the fault in the leaf
+    text: |
+      I drain leaf 23 from the scheduler at once. This costs 16 nodes, 2.5 percent of the cluster, and stops the damage while I look. I tell the researchers what I did and why.
+
+      Then I look at the switch. The network dashboards show the average use and the up or down state of each port. A link that flaps for a few milliseconds or that corrects many errors stays green there. I read the counters of each port: symbol errors, corrected errors, link down events and retransmits. On a port from leaf 23 to one spine I find a link that went down and up 30 times in three weeks, each time for about a second.
+
+      A link drop may stall progress if retries fail or the transport fails to report a fault. I check transport errors and timeouts at both ends. A short flap alone does not explain a permanent hang.
+
+      To test the hypothesis, I run a test job of 8 leaves including 23, with the flight recorder on and collectives in a loop for several hours. When it hangs, the recorder shows the last collective of each rank. The ranks on leaf 23 are behind on the same call. The time of the hang matches a link down event on that port.
+
+      I compare with a healthy path and isolate one component at a time. After the network team replaces the suspect optic I repeat the load for twelve hours, check errors and return the leaf to service in stages.
+    lab: fabric-paths
+  - title: Check the fix with numbers
+    text: |
+      One clean test is not proof. I watch the next large jobs. With a former rate of 20 percent, the chance of 15 jobs without a hang is $0.8^{15} = 3.5$ percent. This assumes independent jobs with the same placement mix and duration as before. Even 15 clean jobs give a one-sided 95 percent upper bound near 18 percent. I keep tracking hangs and link errors by hours on leaf 23.
+
+      I also ask the question that remains: why did the job wait 30 minutes and then die, instead of failing in seconds with a clear message? The framework timeout for collectives was set to 30 minutes. With the flight recorder on and a timeout of 5 to 10 minutes, the next hang ends sooner and points at the ranks that were late.
+  - title: Make the next one easy
+    text: |
+      The problem took three weeks because each piece of evidence was in a different place. I change four things.
+
+      - The flight recorder runs in every job. It costs little memory, and it dumps the last collectives of every rank when the watchdog fires.
+      - The watchdog collects one stack of each rank before it kills the job.
+      - Port error counters and link down events go into the same store as job events, and an alert fires on flaps, not only on down links.
+      - A weekly report crosses hung and failed jobs with leaves, nodes and versions. The ten-minute query of today runs by itself.
+
+      Replaced hardware now has a burn-in: a 6-hour collective test across the new switch before it takes jobs. The two replaced switches were put into service with only a link test.
+turns:
+  - ask: The leaf query shows no shared leaf. The 12 hung jobs are spread over 30 leaves.
+    answer: |
+      Then I check shared spine paths and move the driver update up the list, together with a rank that diverges. I turn on the flight recorder for all large jobs at once, because the next hang is my best data. If it shows all ranks in the same collective with the same size, I suspect the transport, and I run a set of large jobs on the old driver on half of the nodes. If it shows one rank in a different call, the problem is in the code, and I read what that rank did before the call.
+  - ask: The network team says that a link flap of one second cannot hang a job, because the transport retries.
+    answer: |
+      They may be right about one flap. I would not argue with words. I ask them to join the test: we reproduce a one-second drop on an isolated test path during a loop of collectives and see what happens. One successful retry does not rule out the link. I compare repeated runs with a control and check transport logs.
+  - ask: Leaders ask you to put the 16 nodes back while you look, because a deadline is close.
+    answer: |
+      I offer to put them back for small jobs that stay inside the leaf, only if the team confirms the route and I check off-leaf storage traffic. Large jobs stay off the leaf. This gives back most of the value of the nodes and keeps the risk away from the jobs that suffer. If leaders still want full use, I show the cost: one hang in five large jobs, each losing up to 30 minutes plus the time since the last checkpoint.
+rubric:
+  - id: framing
+    criterion: Reads the symptoms and the rates
+    weight: 0.2
+    weak: Restarts jobs and waits for a pattern.
+    senior: Sees a collective that waits and notes that large jobs hang more.
+    staff: Compares exposure by size and duration, computes the 20 percent leaf share and states the placement assumption.
+  - id: hypotheses
+    criterion: Builds a tree of causes with predictions
+    weight: 0.2
+    weak: Blames the network or the driver from the start.
+    senior: Lists hardware, software and data causes.
+    staff: States what each cause predicts in the data that exists, and rules out a fault limited to the new framework version.
+  - id: tests
+    criterion: Tests in order of cost
+    weight: 0.25
+    weak: Runs new long experiments first.
+    senior: Uses the node lists and the switch counters.
+    staff: Crosses jobs with leaves, checks the exceptions (the 2 good jobs and the jobs that avoided the leaf), drains the leaf at once, and designs a test to reproduce.
+  - id: proof
+    criterion: Tests the cause and measures the remaining risk
+    weight: 0.2
+    weak: Declares victory after the cable change.
+    senior: Runs a long test after the fix.
+    staff: Quantifies the limit of a clean run, checks exposure to the suspect path and proposes an isolated test with a control.
+  - id: prevention
+    criterion: Makes the next hang fast to explain
+    weight: 0.15
+    weak: Writes a postmortem with no change.
+    senior: Adds alerts on switch errors.
+    staff: Turns on the flight recorder by default, shortens the timeout, crosses failures with location each week, and adds burn-in for replaced hardware.
+pitfalls:
+  - Trusting green dashboards. Averages and up or down states hide a link that flaps for one second.
+  - Debugging one hung job in depth while the scheduler log could answer the question for all 12.
+  - Reverting the driver on all nodes because it changed at the same time. It costs a day and tests the wrong idea.
+  - Keeping the bad leaf in service while you look.
+lessons: [cluster-observability, rdma-and-congestion, cluster-network-fabrics, node-health-and-burn-in, collectives, stragglers-and-synchronization, debugging-round, topology-aware-placement]

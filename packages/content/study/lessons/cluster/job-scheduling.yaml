@@ -1,0 +1,211 @@
+id: job-scheduling
+track: cluster
+title: Job scheduling
+minutes: 20
+depth: core
+summary: Start large jobs whole, fill the gaps with small ones and price a preemption before you allow it.
+requires: [data-parallelism, distributed-checkpoints]
+outcomes:
+  - Explain why a training job needs gang scheduling and show the deadlock without it.
+  - Build a backfill schedule by hand and say when it delays the large job.
+  - Compute the GPU-hours that a preemption costs and set a policy from it.
+sections:
+  - title: All or nothing
+    text: |
+      A fixed-size synchronous job on 512 GPUs does no work with 511. The scheduler must give it all of its GPUs or none. This is gang scheduling.
+
+      A scheduler that places one process at a time can deadlock. Say 1,000 GPUs are free and two jobs of 600 arrive. Each gets 500, both wait for 100 more, and 1,000 GPUs stay idle until somebody kills a job. With gang scheduling, one job runs and one waits.
+
+      With a timeout, both jobs may still give up and retry at the same time. The scheduler must reserve the whole set in one decision, and that set must include the network cards, the local disks and the topology that the job asks for.
+  - title: Queue order and backfill
+    text: |
+      A queue sorts jobs by priority. Common inputs are the class of the job, the recent use of the team (fair share) and the waiting time. Aging raises the priority of jobs that wait.
+
+      Strict order wastes GPUs. If the first job needs 80 nodes and 40 are free, the 40 stand idle. Backfill gives them to a later job, if this does not delay the first one. The scheduler computes the start time of the first job from the time limits of the running jobs. A later job may start if it ends before that time, or if it uses nodes that the first job does not need.
+
+      Backfill is only as good as the time limits. If all users write 7 days for a job of 5 hours, the computed start is days away. The scheduler then admits long jobs in front of the first one, and it cannot find short jobs for short gaps. Show users their real run time against the limit, and give short limits a better chance to start. Check that users still allow enough time to save.
+  - title: Drain cost of a large job
+    text: |
+      To start a job on 512 GPUs, the scheduler must collect them. If the jobs that hold them end at times spread evenly over the next 12 hours, a GPU waits 6 hours on average. The drain costs $512 \cdot 6 = 3{,}072$ GPU-hours when nothing fills the gaps.
+
+      Backfill puts idle nodes to work during the gaps, and preemption shortens the gaps. A fixed calendar puts large jobs at known times, so that users plan for them. A dedicated partition removes the drain and wastes the nodes when the large job is absent.
+
+      A job that ends with an error at 02:00 gives back 512 GPUs, and the same user resubmits at 09:00. Let a job hold its nodes for a short time after a failure, for example 10 minutes, so that an automatic restart does not go back to the queue. After that time the nodes must go, or failed jobs become a hidden reservation.
+
+      Watch the largest jobs. A cluster can report 95 percent allocation while a job of half the cluster has waited for 9 days, because small jobs refill each hole. Reserve nodes for the first job once it has waited longer than a limit that you publish.
+  - title: Price a preemption
+    text: |
+      A job with a checkpoint every $T$ hours loses $T/2$ on average when it stops at a uniform random time in a save interval, plus a restart time $R$. For $G$ GPUs the loss is
+
+      $$G \left(\frac{T}{2} + R\right)$$
+
+      A job of 1,024 GPUs with $T = 30$ minutes and $R = 10$ minutes loses 427 GPU-hours. If the scheduler sends a signal and the job needs 1 minute to save, the loss is $1024 \cdot 11/60 = 188$.
+
+      The grace period must be longer than the save. The default Kubernetes pod termination grace period is 30 seconds. Shutdown hooks use part of it. A 60 second save at shutdown needs more time. Set the period from the measured save time under load, and test it by a real preemption each month.
+
+      Within each priority class, compare the total cost of the jobs you must stop to free enough nodes. A large job with a fresh save can cost less than many small jobs with old saves. Limit the number of preemptions for each job per day, or a low class job may repeat the same hour forever.
+  - title: Quotas and borrowing
+    text: |
+      A hard quota protects teams and strands GPUs. If a team owns 1,000 GPUs and uses 600, the other 400 should run something. Use a guaranteed share plus borrowing: a team may use idle GPUs of others, and these jobs can be preempted when the owner returns.
+
+      The rule needs three numbers that you publish: the guaranteed share of each team, the notice before borrowed GPUs go back, and the longest wait of an owner. For example, an owner gets its share within 15 minutes. Without a promised time, teams keep their GPUs busy with junk jobs so that nobody takes them.
+  - title: Slurm and Kubernetes
+    text: |
+      Slurm was built for batch jobs and can allocate a fixed job as a unit. It supports backfill, fair share, time limits and reservations. Users can request whole nodes. Slurm also uses the term gang scheduling for time sharing between jobs.
+
+      Kubernetes was built for services. Its scheduler normally places one pod at a time. In version 1.37, native gang scheduling is beta and off by default. If enabled, set the minimum group size to the full rank count for a fixed job. Check batch queue and quota needs separately.
+
+      Both run large training jobs today. Choose Slurm if most work is batch and your users know it. Choose Kubernetes if training, evaluation, data jobs and serving must share one pool and you have people who can run it. Two pools with separate schedulers are simple, but each pool then needs its own spare capacity.
+worked:
+  problem: |
+    A cluster has 100 nodes. Job A holds 60 nodes for 4 more hours. The queue is, in order: B (80 nodes, 6 h), C (40 nodes, 3 h), D (30 nodes, 8 h). All limits are exact. Build the schedule with strict order and with backfill. Compare the use of the first 4 hours.
+  steps:
+    - "At hour 0, 40 nodes are free. B needs 80, so its earliest start is hour 4, when A ends."
+    - "Strict order: C and D wait behind B. B runs from hour 4 to 10. It leaves 20 nodes, too few for C or D, so both start at hour 10. Use in hours 0 to 4 is 60 percent."
+    - "Backfill, job C: it needs 40 nodes and ends at hour 3, before B starts. It starts at hour 0."
+    - "Backfill, job D: at hour 3 it could take 30 nodes but would run until hour 11. B would then find 70 nodes at hour 4. D must wait. B leaves 20 nodes, so D starts at hour 10."
+    - "Use in hours 0 to 4: $(60 \\cdot 4 + 40 \\cdot 3) / 400 = 90$ percent."
+  answer: Backfill starts C ten hours earlier, does not move B, and raises the use of the first 4 hours from 60 to 90 percent. D gains nothing, because its 8 hours do not fit in front of B.
+exercise:
+  prompt: |
+    A shared cluster of 4,096 GPUs shows 96 percent allocation. The median wait is 4 minutes. The research lead says that it is impossible to get work done: a job of 2,048 GPUs has waited for 6 days. Name the measurements you take and a policy with numbers.
+  hint: Split the wait by job size. Then ask what the first job in the queue is promised.
+  solution: |
+    Split the wait time by job size and class. Many small jobs can hide the wait for a large job. For large jobs show the wait at the 90th percentile and the largest gang that could start now. Then look at time limits against real run times, and at the number of small jobs that started while the large job was first in the queue.
+
+    The likely cause is that small jobs refill every gap. Either the large job has no reservation, or false time limits place its start far in the future.
+
+    A policy: once a job is first in its class for 12 hours, the scheduler reserves nodes for it and backfills only jobs that end before its start. Jobs on borrowed GPUs can be preempted with 5 minutes notice, and they must save within 3. Jobs over 24 hours without a checkpoint do not run on shared nodes. Large jobs get two start windows per week, so that the drain falls into a known period.
+
+    The price is a lower allocation, for example 92 percent in place of 96. That is 164 GPUs. Say this openly, and compare it with 2,048 GPUs of the most important work that wait for 6 days.
+questions:
+  - id: hold-and-wait
+    kind: choice
+    prompt: Two fixed jobs of 300 GPUs each enter a queue with 400 free GPUs. The scheduler alternates grants of one GPU per job. What happens if neither releases a grant?
+    choices:
+      - One job runs with 300 GPUs and the other with 100 at a third of the speed
+      - Each holds a part of its GPUs, neither can start, and all 400 stay idle
+      - Both run at two thirds of the speed
+      - The first job takes 300 GPUs and the second waits with 100
+    answer: 1
+    difficulty: 2
+    why: Each job can hold 200 and wait for 100 more. A fixed-size job cannot start without all of its ranks. Gang scheduling reserves all or none.
+  - id: preemption-loss
+    kind: number
+    prompt: A job uses 2,048 GPUs, saves every 40 minutes and needs 12 minutes to restart. It is killed without warning at a random time. What is the expected loss in GPU-hours?
+    answer: 1092
+    unit: GPU-hours
+    tolerance: 0.01
+    check: 2048 * (40 / 2 + 12) / 60
+    difficulty: 2
+    why: On average half an interval (20 minutes) is lost, plus 12 minutes of restart. 32 minutes on 2,048 GPUs is 1,092 GPU-hours. With the full interval you get 1,775, which is the worst case plus the restart.
+  - id: drain-cost
+    kind: number
+    prompt: A scheduler collects 1,024 GPUs for a large job. They become free at times spread evenly over 8 hours, and nothing fills the gaps. How many GPU-hours stand idle?
+    answer: 4096
+    unit: GPU-hours
+    tolerance: 0.01
+    check: 1024 * 8 / 2
+    difficulty: 2
+    why: A GPU waits 4 hours on average. The answer 8,192 would be right only if all GPUs became free at once and then waited 8 hours.
+  - id: backfill-allowed
+    kind: multi
+    prompt: 100 nodes, 50 are free now. The other 50 become free in 5 hours. The first job in the queue needs 70 nodes. Consider each option separately. Which can start now without delaying the first job? Assume exact times and no cleanup delay.
+    choices:
+      - 50 nodes for 4 hours
+      - 30 nodes for 20 hours
+      - 40 nodes for 6 hours
+      - 50 nodes for 5 hours
+      - 20 nodes for 7 hours together with 15 nodes for 7 hours
+    answers: [0, 1, 3]
+    difficulty: 3
+    why: At hour 5 the first job needs 70 of 100 nodes, so 30 nodes may stay busy past hour 5. Jobs that end by hour 5 fit at any size up to 50. 40 nodes for 6 hours leave only 60, and 35 nodes for 7 hours leave only 65.
+  - id: bad-time-limits
+    kind: choice
+    prompt: Most users set the maximum time limit of 7 days, but the median job runs for 4 hours. What is the main harm to the scheduler?
+    choices:
+      - Jobs keep their nodes for 7 days even when they end early
+      - The fair share of these users falls to zero
+      - It cannot see which jobs fit into a gap
+      - Preemption stops working for these jobs
+    answer: 2
+    difficulty: 2
+    why: The scheduler uses the declared time limit. A 4-hour job that requests 7 days cannot use a 6-hour gap. The nodes become available when the job finishes, even if the 7 days have not passed.
+  - id: grace-period
+    kind: choice
+    prompt: Borrowed jobs on Kubernetes save a checkpoint when they receive the stop signal. The save takes 70 seconds at the median and 160 seconds at the 99th percentile when many jobs stop together. The grace period is the default. Allow time for at least 99 percent of saves. The owner can wait 5 minutes. Shutdown hooks use less than 20 seconds. What do you change first?
+    choices:
+      - Save more often, so that the stop signal is not needed
+      - Set the grace period to 240 seconds and test it
+      - Set the grace period to 75 seconds, a little above the median
+      - Remove the save, because the pod is killed anyway
+    answer: 1
+    difficulty: 3
+    why: The default 30 seconds is below the median. Even 75 seconds is below the 99th percentile. A 240 second limit leaves 80 seconds for other shutdown work. More frequent saves cost time in every hour and still lose half an interval.
+  - id: allocation-versus-use
+    kind: choice
+    prompt: A cluster reports 97 percent allocation. The board asks if it needs more GPUs. Which second number do you show first?
+    choices:
+      - The mean wait time of all jobs in the last month
+      - The number of jobs that start and end per day in each team
+      - The priority of the jobs in the queue
+      - The share of allocated GPU time that does useful work
+    answer: 3
+    difficulty: 3
+    why: Allocation counts a GPU that sits in an idle notebook or a hung job. If half of the allocated time is idle, better use is cheaper than a purchase. The mean wait mixes many small jobs with a few large ones and hides both.
+  - id: choose-scheduler
+    kind: choice
+    prompt: A lab runs 90 percent batch training by users from research computing, on whole nodes, with 3 platform engineers. It has no serving. Which base is the better default?
+    choices:
+      - Slurm, because batch queues, backfill and whole-node jobs are built in
+      - Kubernetes with its default scheduler, because it places pods quickly and scales well
+      - Two clusters, one with each system, so that users can choose
+      - A new scheduler written for the lab
+    answer: 0
+    difficulty: 2
+    why: The work and the users match what Slurm does without additions. Gang admission alone does not supply batch backfill. Two systems add work for a team of three.
+cards:
+  - id: gang-definition
+    kind: basic
+    front: "What is gang scheduling, and what does it prevent?"
+    back: "The scheduler admits all required ranks as a group. It prevents two jobs that each hold half of their GPUs from waiting forever."
+  - id: backfill-rule
+    kind: basic
+    front: "When may a job pass the first job in the queue?"
+    back: "If it ends before the reserved start of the first job, or uses nodes that the first job does not need."
+  - id: preemption-formula
+    kind: cloze
+    front: "A kill without notice costs on average {{$G (T/2 + R)$}} GPU-hours for $G$ GPUs, save interval $T$ and restart time $R$."
+  - id: grace-default
+    kind: cloze
+    front: "The default pod termination grace period in Kubernetes is {{30}} seconds. It includes shutdown hooks."
+  - id: borrowing
+    kind: basic
+    front: "How do you give guaranteed shares and still avoid idle GPUs?"
+    back: "Teams borrow idle GPUs, and borrowed jobs are preempted within a published time when the owner returns."
+  - id: wait-by-size
+    kind: basic
+    front: "Why is the median queue wait a bad metric?"
+    back: "Small jobs dominate it. Show the wait by job size, with a high percentile."
+  - id: kubernetes-gang-state
+    kind: basic
+    front: "What is the state of native gang scheduling in Kubernetes 1.37?"
+    back: "Beta and off by default. Check the feature gate and the required group size."
+interview:
+  - id: scheduler-policy
+    level: staff
+    prompt: Five teams share 10,000 GPUs. One flagship run needs 6,000 for three months. Write the scheduling policy.
+    strong:
+      - Treats the flagship as a reservation with its own spares and does not leave it in the queue.
+      - Gives the other teams guaranteed shares of the rest with borrowing and a promised return time.
+      - Prices preemption from checkpoint interval and restart time and sets the grace period from measured saves.
+      - Reports wait time by job size and useful GPU time, and names the target for each.
+      - Says who may break the rules, and how that is recorded.
+    weak:
+      - Sets static quotas for all teams and stops.
+      - Uses allocation as the only measure of success.
+    followUps:
+      - The flagship loses 40 nodes in one day. Where do the spares come from?
+      - A team keeps its share busy with useless jobs. How do you see it and what do you do?
+related:
+  concepts: [priority-with-fairness, queueing]

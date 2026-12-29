@@ -1,0 +1,223 @@
+id: latent-attention
+track: architecture
+title: Multi-head latent attention
+minutes: 22
+depth: advanced
+summary: Move two projections out of the attention loop, keep rotary features separate and calculate when a compressed cache saves memory.
+requires: [multi-head-variants, rotary-positions, matrices-as-maps]
+outcomes:
+  - Derive the score and value products for a shared latent vector.
+  - Explain why a separate rotary key permits the change in product order.
+  - Compare cache sizes with grouped-query attention and count the extra FLOPs from absorption.
+sections:
+  - title: Compress keys and values together
+    text: |
+      Multi-head latent attention (MLA) stores a short vector $c_j$ for token $j$. It holds the information that all heads use to form their content keys and values. For a row $x_j$ of width $D$, a learned down projection of shape $[D,r]$ produces the latent row of width $r$. If the model normalizes that row, let $c_j$ denote the result after normalization.
+
+      Each head has its own two linear maps. For one head, write $k_j=c_j U_K$ and $v_j=c_j U_V$. With $r=384$, key width 96 and value width 128, these matrices have shapes $[384,96]$ and $[384,128]$. Two heads can produce different keys and values from the same latent. In grouped-query attention, queries in a group read identical keys and values.
+
+      Across 32 heads the expanded content row has $32(96+128)=7168$ entries. Stack the maps side by side. The combined linear map has rank at most 384. All 7,168 entries must vary within that limit. Training can learn which directions to keep. Replacing an arbitrary trained full set of projections with this factorization can lose information. Compare retrieval and validation loss at several latent widths.
+  - title: Move the key map to the query
+    text: |
+      To generate one token after 16,384 earlier tokens, a direct implementation could expand 16,384 content keys per head. Instead, change the order of multiplication. For a content query $q$ of width 96 the raw score is
+
+      $$q(c_j U_K)^\top=(qU_K^\top)c_j^\top.$$
+
+      Compute $qU_K^\top$ once per new query and head. It has width 384. Each cached row now supplies a dot product without a key expansion. This change in product order, often called absorption, is exact in real arithmetic for this learned map. The earlier compression already set the rank limit.
+
+      For example, take $c_j=(2,-1)$ and let the two rows of $U_K$ be $(1,3)$ and $(4,0)$. The expanded key is $(-2,6)$. Query $(2,1)$ gives a dot product of 2. In the other order the query becomes $(5,8)$, which gives $10-8=2$ against the latent. Try unequal widths in a second test. Square maps can hide a transpose error until you inspect the numbers.
+  - title: Keep rotation out of the content map
+    text: |
+      Suppose you rotate the expanded key at position $j$. Write the query as a row and the key as a column. The score then contains $qR_j U_K^\top c_j^\top$, where $R_j$ acts on the expanded key column and $q$ already includes its own rotation. The product to the left of $c_j^\top$ now depends on $j$. A single transformed query cannot in general account for every key rotation.
+
+      Decoupled RoPE gives each token one extra rotary key $k_j^R$ shared across heads. Each head has a rotary query $q_i^R$. Rotate these parts at their own positions. For content width $d$ and rotary width $p$, one score convention is
+
+      $$s_{ij}=\frac{(q_i U_K^\top)c_j^\top+q_i^R(k_j^R)^\top}{\sqrt{d+p}}.$$
+
+      Add both terms before the one softmax over visible positions. With $d=96$ and $p=48$, the divisor is 12. If the two raw contributions are 18 and $-6$, the scaled score is 1. Changing the product order leaves the trained scale intact. A divisor of $\sqrt{384+48}$ would shrink the score to about 0.577. Keep any extra score multiplier that the checkpoint specifies.
+  - title: Expand the result after the sum
+    text: |
+      Let $a_j$ be the attention weights for one query and head. Every value uses the same $U_V$ in that head. Factor it out of the sum.
+
+      $$\sum_j a_j(c_j U_V)=\left(\sum_j a_j c_j\right)U_V.$$
+
+      First accumulate one vector of width 384. Apply the value map once to get the 128 output coordinates. Each head still needs its own weighted sum because the queries differ. Applying a nonlinear activation to each expanded value before mixing would invalidate this identity. For equal weights and scalar values 2 and $-2$, applying ReLU before averaging gives 1. Applying it after gives 0.
+
+      Compare both orders on two positions. Use unequal attention weights and rotary terms of opposite signs. With one visible position the value check can pass even if every score is wrong. To test a real cache, compare scores before softmax and each head before the output projection. Then split a prompt at several offsets and repeat with the saved latent and rotated key.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        rows = [(2, 1, -1), (1, -1, 2)]
+        key = [(1, 2), (0, 1), (-1, 0)]
+        val = [(1, 0), (2, 1), (0, 3)]
+        q = (2, -1)
+        pos = (-1, 2)
+
+        def dot(a, b):
+            return sum(x*y for x, y in zip(a, b))
+
+        def project(x, matrix):
+            return [dot(x, col) for col in zip(*matrix)]
+
+        direct = [dot(q, project(c, key)) for c in rows]
+        lifted = [dot(q, row) for row in key]
+        assert direct == [dot(lifted, c) for c in rows]
+        mass = [exp((s+b)/2) for s, b in zip(direct, pos)]
+        weights = [m/sum(mass) for m in mass]
+        a = project(weights, [project(c, val) for c in rows])
+        b = project(project(weights, rows), val)
+        print(direct, max(abs(x-y) for x, y in zip(a, b)) < 1e-12)
+      output: |
+        [1, -3] True
+      caption: Two content and two rotary coordinates give a divisor of 2. The rotary dot products are given.
+  - title: Compare bytes and arithmetic separately
+    text: |
+      For $L$ layers, $T$ cached tokens and $b$ bytes per number, the payload is $LT(r+p)b$. Count the latent once for both keys and values. Count one rotated key per token and layer. Query compression can reduce projection parameters, but future tokens do not need old queries.
+
+      With 40 layers, 32,768 tokens and two bytes per number, $r=384$ and $p=48$ give 1,080 MiB. A conventional KV head with both widths 128 takes 256 numbers per layer and token. The latent record costs as much as $432/256=1.6875$ such heads. It saves space against two of them and costs more than one. This ratio describes storage only.
+
+      Work backward from a 1 GiB cache limit for the same request. Each position in each layer can use at most $\lfloor2^{30}/(40\times32768\times2)\rfloor=409$ numbers. Reserve 48 for the rotated key. The latent width must be at most 361. If the kernel requires a multiple of 64 for the latent width, try 320 when training a new model. At width 320 each record takes $368\times2=736$ bytes and the whole cache takes 920 MiB. Check whether the remaining 104 MiB covers unused slots and metadata. Cutting 64 coordinates from a trained model can change its scores.
+
+      Compare pair work within the same MLA model. Expanded keys and values need about $2(96+48+128)=544$ FLOPs per visible pair per head. The absorbed form needs $2(384+48+384)=1632$. These estimates omit projections and softmax. With separate projections, the two maps for each new query and head cost $2(384)(96+128)=172{,}032$ FLOPs together. Expanding one cached row per head costs the same. A prompt can reuse that expansion across many queries. During generation, one new query may need thousands of old rows. Time both paths with the same cache format.
+
+      Check the storage that remains between calls separately from temporary arrays. If a kernel keeps expanded rows alongside the latent between calls, the extra cache can cost more than the storage you set out to save.
+worked:
+  problem: |
+    A request has 24,576 tokens across 48 identical layers. Each layer stores 320 latent numbers and 64 shared rotary numbers per token. A second design has four KV heads of width 96 for both keys and values. All numbers take two bytes. Compare payloads and the number of complete requests in 9 GiB, with no overhead.
+  steps:
+    - Each latent record takes $(320+64)\times 2=768$ bytes per layer.
+    - Across layers this gives $48\times768=36{,}864$ bytes or 36 KiB per token.
+    - Multiply by 24,576 tokens and divide by 1,024 KiB per MiB to get 864 MiB.
+    - The four KV heads need $4\times2\times96\times2=1536$ bytes per layer, twice as much. They use 1,728 MiB per request.
+    - The budget is $9\times1024=9216$ MiB. The two quotients are about 10.67 and 5.33.
+  answer: The latent design fits 10 requests at 864 MiB each. Four KV heads fit 5 at 1,728 MiB each. Round down to complete requests.
+exercise:
+  prompt: |
+    A new absorbed kernel matches a reference with one key. With two keys it gives smaller score gaps. Content width is 80, rotary width is 20 and latent width is 380. The raw combined gap is 20 on both paths. The reference gives a scaled gap of 2 and the new path gives 1. Give a likely cause, a check for it and a test for the value map after the fix.
+  hint: Recover each divisor from the two gaps. Force unequal weights for the value test.
+  solution: |
+    The reference divides by $\sqrt{80+20}=10$. The new gap implies a divisor of 20. That matches $\sqrt{380+20}$, so the kernel may use the latent width. Hold the original widths fixed and vary the latent width on synthetic inputs. Check the scale passed to the kernel. It must stay at $1/10$.
+
+    Set the corrected gap to $\ln 3$ in favor of the first key. Choose latent rows with first coordinates 2 and 6. Use a value column that doubles only the first coordinate. The expanded result is $0.75(4)+0.25(12)=6$. The latent sum has first coordinate 3 and must also give 6 after projection. Repeat with a different column in another head.
+questions:
+  - id: cache-total
+    kind: number
+    prompt: Store one latent of width 448 and one shared rotary key of width 64 at each of 16,384 positions in 36 layers. Each number takes two bytes. How many MiB does the payload need?
+    answer: 576
+    tolerance: 0
+    check: (448+64)*16384*36*2/2^20
+    difficulty: 2
+    why: Each record takes 1 KiB. The latent supplies both content maps. Doubling it for separate values counts the same data twice.
+  - id: query-map
+    kind: choice
+    prompt: With row vectors, a 256 by 64 matrix U expands the key from latent c. Which query can score c directly for content query q of width 64?
+    choices: ["$qU$", "$qU^\\top$", "$cU$", "$qU^\\top U$"]
+    answer: 1
+    difficulty: 2
+    why: The transpose maps the 64 query coordinates into 256. The product $cU$ would expand the key at every position.
+  - id: divisor
+    kind: number
+    prompt: Content and rotary dot products are 38 and minus 6. The original widths are 192 and 64. Absorption changes the content width to 512. With the original square root scale and no extra multiplier, what is the score?
+    answer: 2
+    tolerance: 0.001
+    check: (38-6)/sqrt(192+64)
+    difficulty: 2
+    why: Add both terms and divide by 16. The 512 latent coordinates change the implementation cost and leave the trained scale fixed.
+  - id: rotation-obstacle
+    kind: choice
+    prompt: A team rotates every expanded content key. Why can a single query projection generally no longer absorb the key map?
+    choices:
+      - Rotations make the width of each key depend on its position
+      - Rotation makes all values depend on the current query
+      - The query and key must now share one projection matrix
+      - The required product depends on the key position
+    answer: 3
+    difficulty: 2
+    why: A different rotation sits next to the expansion for each key. The width stays fixed, so a shape check alone misses the problem.
+  - id: storage-ratio
+    kind: number
+    prompt: One latent record has 288 content and 32 position entries. How many conventional KV heads of key and value width 80 cost the same number of bytes at equal precision?
+    answer: 2
+    tolerance: 0
+    check: (288+32)/(2*80)
+    difficulty: 2
+    why: Each conventional head stores two vectors of width 80. Dividing by 80 alone counts only keys.
+  - id: order-break
+    kind: choice
+    prompt: Which change can invalidate moving the value map after a weighted sum for fixed attention weights?
+    choices:
+      - Apply a nonlinear function to each expanded value
+      - Use a separate linear value map for each query head
+      - Include a rotary term when computing the attention weights
+      - Change the output width of the common linear value map
+    answer: 0
+    difficulty: 2
+    why: A nonlinear function need not distribute over a sum. Different head maps still work because the sum is separate for each head.
+  - id: memory-trace
+    kind: choice
+    prompt: One layer stores 400 latent and rotary numbers per position. Its persistent allocation grows by another 4,096 numbers per position. Which check most directly tests a failure to keep the compact format?
+    choices:
+      - Count the registers used during each attention call
+      - Compare the trained ranks of the query projections
+      - Inspect live key and value arrays between calls
+      - Measure temporary logits at the largest prompt length
+    answer: 2
+    difficulty: 3
+    why: Expanded cache arrays can survive between calls. Temporary logits can raise peak memory without explaining persistent growth by position.
+  - id: prefill
+    kind: choice
+    prompt: Absorption saves decode time but slows a long prompt. Pair products now use three times the FLOPs. Which comparison tests a remedy while keeping the small persistent cache?
+    choices:
+      - Save expanded values for all future decode steps
+      - Share temporary expanded tiles across prompt queries
+      - Expand the entire history again for each separate prompt query
+      - Cache expanded keys for the whole request and compress only the values
+    answer: 1
+    difficulty: 3
+    why: Prompt queries can reuse a tile of expanded keys and values. Keeping it for all later steps would spend the persistent memory again.
+cards:
+  - id: stored-row
+    kind: basic
+    front: What does a compact MLA cache store for each token and layer?
+    back: One joint content latent and one shared rotated key.
+  - id: key-identity
+    kind: basic
+    front: How do you absorb the map in $q(cU_K)^\top$?
+    back: Compute $qU_K^\top$ once and take its dot product with c.
+  - id: value-identity
+    kind: basic
+    front: When can you expand values after mixing the latent rows?
+    back: When the same linear value map acts on every row of that head.
+  - id: original-scale
+    kind: basic
+    front: Which score scale do you keep after absorption?
+    back: The original model scale, including any trained or configured multiplier.
+  - id: rank-bound
+    kind: basic
+    front: What limits the rank of the joint linear expansion of keys and values?
+    back: The latent width is an upper bound.
+  - id: cache-size
+    kind: basic
+    front: How many bytes does one MLA token need across L layers at widths r and p and b bytes per entry?
+    back: $L(r+p)b$ before extra copies and allocation overhead.
+  - id: one-key
+    kind: basic
+    front: Why does a one-key test miss a score error?
+    back: The only finite visible score gets weight 1.
+interview:
+  - id: cache-budget
+    level: staff
+    prompt: A team wants to replace grouped-query attention with latent attention for long prompts. How do you choose a rank and verify the decoder?
+    strong:
+      - Budgets for the rotary key, copies on each device and cache padding before choosing a latent width.
+      - Separates the learned rank constraint from exact changes in product order.
+      - Compares expanded and absorbed scores before softmax at the trained scale. Checks weighted values and cached runs.
+      - Measures retrieval quality, prompt time, decode time and persistent bytes across candidate ranks.
+    weak:
+      - Assumes the byte ratio predicts speed in both phases.
+      - Rotates expanded keys and moves the same map to every query without checking position dependence.
+    followUps:
+      - Why might a single KV head need less memory?
+      - Which operations can block value absorption?

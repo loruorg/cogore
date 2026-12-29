@@ -1,0 +1,237 @@
+id: asynchronous-rl
+track: post-training
+title: Asynchronous RL
+minutes: 18
+depth: frontier
+summary: Let sampling and training overlap, bound the age of the samples, correct for it, and test whether throughput improves learning.
+requires: [rl-training-systems, off-policy-corrections]
+outcomes:
+  - Compute the gain in throughput and the age of samples when steps overlap.
+  - Handle samples that are old or that span several weight versions.
+  - Compare an asynchronous run with a synchronous one by score per hour and not by tokens per second.
+sections:
+  - title: Do not wait for the last answer
+    text: |
+      In a synchronous step the engines wait for the longest answer, then for the trainer, then for the new weights. If all slots start together with one answer each, a mean of 4,000 tokens and a longest answer of 16,000 at 60 tokens per second, the last answer needs 267 s and the mean one 67 s. About three quarters of the available slot time is idle.
+
+      An asynchronous run cuts the three waits. Each slot starts a new answer as soon as the old one ends. The trainer takes a batch when enough samples are ready. The new weights go to the engines while they work.
+
+      Ignoring sync cost, with 1,024 slots and a batch of 1,024, a new batch is ready about every 67 s. If a training step takes 60 s, both sides are busy, and a step takes about 67 s in place of $267 + 60 = 327$ s. That is almost five times more steps per hour. The gain comes from the ratio of the longest to the mean length, so it is small for short answers of equal length and large for reasoning and agents.
+  - title: The age of a sample
+    text: |
+      Samples come from older weights. The age of a sample is the number of updates between the start of a sample and its use. For a steady update rate, add the generation and buffer times in seconds. Divide that total by seconds per update to estimate the age in versions.
+
+      In the simulation below the last batch has a mean age of 1.9 versions and the largest is 5. A 267 s answer spans about four update intervals of 67 s. Waiting for the batch or trainer can add another interval.
+
+      Look also at the first batch. Its mean length is about half of the true mean, because short answers finish first. If short answers are more often correct, the first batch can overstate the pass rate. Check this after each restart. A synchronous first batch avoids this selection effect.
+    code:
+      lang: python
+      text: |
+        import heapq
+        import random
+
+        def simulate(slots=1024, batch=1024, step=60, rate=60, steps=8):
+            rng = random.Random(0)
+            length = lambda: min(16_000, rng.lognormvariate(8, 0.8))
+            work, updates, free = [], [], 0.0
+            for _ in range(slots):
+                tokens = length()
+                heapq.heappush(work, (tokens / rate, 0.0, tokens))
+            for number in range(steps):
+                done = []
+                for _ in range(batch):
+                    end, start, tokens = heapq.heappop(work)
+                    done.append((start, tokens))
+                    new = length()
+                    heapq.heappush(work, (end + new / rate, end, new))
+                ages = [number - sum(t <= start for t in updates) for start, _ in done]
+                mean_length = sum(tokens for _, tokens in done) / batch
+                if number in (0, 1, steps - 1):
+                    print(number, round(mean_length, -2), round(sum(ages) / batch, 1), max(ages))
+                free = max(free, end) + step
+                updates.append(free)
+
+        simulate()
+      output: |
+        0 2200.0 0.0 0
+        1 3300.0 1.0 1
+        7 4100.0 1.9 5
+      caption: Batch number, mean length in tokens, mean age and largest age in versions.
+  - title: Correct, cap or drop
+    text: |
+      Each sample stores the log probability of its tokens at the time of sampling. Compare with the true sampling distribution, including temperature and filters. A ratio per token corrects a conditional probability at the observed prefix. It does not correct the distribution of earlier prefixes. Clipping adds bias. Test three controls.
+
+      A cap on the weight. Truncated weights such as $\min(\rho, c)$ with $c$ between 1 and 5 keep one odd token from ruling the step.
+
+      A limit on age. For example, compare caps of 4 and 8 versions. If the cap removes 10 percent of samples, measure the lengths, tool times and task mix of discarded samples.
+
+      A limit on the lead. Stop new samples when the engines are more than a fixed number of versions behind, for example when the sync hangs. Without it a broken sync goes unnoticed, and the run trains on one old policy for hours.
+
+      What counts is how much the policy moves per version and not the number of versions. At a small learning rate 8 versions can be nearer than 1 version at a large one. For each age band, compute the relative effective sample size for $N$ token weights $w_i$ as $(\sum_i w_i)^2/(N\sum_i w_i^2)$. A value near 1 means little variation in these weights. It cannot rule out missing prefixes, correlated tokens or bias from discarded samples.
+  - title: New weights in the middle of an answer
+    text: |
+      An answer of 16,000 tokens or an agent episode of 20 minutes outlives several updates. You have three options when new weights arrive.
+
+      Finish with the old weights. The sample is consistent, but the engine must hold two versions, or it waits until all running answers are done, which brings the tail back.
+
+      Stopping and restarting gives you a consistent sample but discards the work so far. For example, restarting after 4,000 tokens and then producing 8,000 tokens wastes one third of the 12,000 tokens generated.
+
+      Swap in place. Pause and load the weights. The old cache can disagree with a fresh pass. To recover the exact new policy, rebuild the cache from the prefix. Halfway through a 16,000-token answer this adds 8,000 answer tokens of prefill plus the prompt. Measure the cost.
+
+      With a swap the tokens of one answer belong to different policies. The ratio per token is still right, because each token stored its own probability at the time. Store the version per token or per segment, not one per answer. With agents, swap at a tool call: the engine is idle for that episode, and the prefix is often read again anyway.
+  - title: Throughput is not learning
+    text: |
+      For example, throughput can rise by a factor of 4 while the rate of score improvement rises by a factor of 1.5. Older samples and delayed updates can reduce the gain. Test a lower rate if the loss oscillates. The best rate depends on both delay and the size of each policy change.
+
+      Compare held-out scores over wall time at equal GPU counts. Tune the rate for each mode. Try age limits of 1, 2 and 4 versions. Pick the smallest delay that gives the required throughput.
+
+      Test partial overlap first. Start the next batch while the trainer updates the policy. Let unfinished answers continue with an age limit of 1 or 2 versions. Measure the time saved and the number of samples lost.
+
+      Even synchronous runs need fixed seeds, order and deterministic kernels for exact replay. In an asynchronous one the order of the samples depends on timing, so a failure may not come back. Save the trainer state, random seeds, batch order and exact samples with their versions. Replay the trainer without the sampler. Keep the synchronous mode in the code as a switch. When a run fails, first check whether it also fails at age 0. A team that can answer that question in an hour saves days of debugging.
+worked:
+  problem: |
+    A synchronous run has a sampling phase of 240 s and a training phase of 60 s, and each sample is worth 1. An asynchronous version finishes a batch every 75 s. Its samples have a mean effective worth of 0.92 because of their age, and the learning rate must fall by 30 percent. Say that progress per step is proportional to the learning rate times the worth. How much faster is it?
+  steps:
+    - "Synchronous: a step every 300 s, so 12 steps per hour with progress 1 each."
+    - "Asynchronous: a step every 75 s, so 48 steps per hour."
+    - "Progress per step: $0.92 \\cdot 0.7 = 0.644$."
+    - "Per hour: $48 \\cdot 0.644 = 30.9$ against 12."
+  answer: It is 2.6 times faster and not 4 times. The model is rough, since progress is rarely proportional to the learning rate. It shows where to look, because the smaller rate costs more here than the age of the samples.
+exercise:
+  prompt: |
+    An asynchronous agent run has an age limit of 4 versions. Over two weeks the mean episode length falls from 30 to 14 turns, and the held-out score on long tasks falls from 38 to 24 percent. Short tasks improve. 18 percent of the samples are dropped by the age limit. Explain the link and design the change and its test.
+  hint: Which episodes are older than 4 versions when they end?
+  solution: |
+    A step takes, say, 3 minutes, so 4 versions are 12 minutes. Long episodes may cross that limit more often. Losing successful long episodes can reduce the signal for that skill. The overall drop rate alone cannot establish this.
+
+    First confirm it: plot the drop rate against the length and the task family. Compare sampled and retained episodes within each family.
+
+    Test a higher age limit for long tasks, with a held-out score and a safety limit on policy drift. Inspect token ratios by age and length. Another option is to swap weights at tool calls, rebuild the prefix cache and keep a version per segment. Check the share of each task family in completed batches.
+
+    Test with two runs from the checkpoint before the fall, one with the old rule and one with the new, for the same hours. The result to watch is the score on long tasks, next to the share of long tasks in each batch.
+questions:
+  - id: async-speedup
+    kind: number
+    prompt: A synchronous step has 200 s of sampling and 50 s of training. After the change to overlap, a batch is ready every 55 s and the trainer needs 50 s. How many times more steps per hour do you get?
+    answer: 4.55
+    unit: times
+    tolerance: 0.01
+    check: (200 + 50) / max(55, 50)
+    difficulty: 2
+    why: The slower of the two sides sets the pace, 55 s. The gain in learning is lower, because the samples are older and the learning rate may have to fall.
+  - id: versions-old
+    kind: number
+    prompt: An answer of 12,000 tokens runs at 50 tokens per second. The trainer makes an update every 40 s. Generation starts just after an update. How many updates finish by the end of generation?
+    answer: 6
+    unit: updates
+    tolerance: 0.001
+    check: 12000 / 50 / 40
+    difficulty: 2
+    why: 240 s of generation over 40 s per update. An age limit of 4 would drop it, and all answers as long as this one.
+  - id: half-rate
+    kind: number
+    prompt: An asynchronous run makes 3.5 times more steps per hour. Samples are worth 0.9 of fresh ones, and the learning rate falls to 0.6 of its old value. With progress proportional to both, what is the speedup in learning?
+    answer: 1.89
+    unit: times
+    tolerance: 0.01
+    check: 3.5 * 0.9 * 0.6
+    difficulty: 2
+    why: The three factors multiply. The report of tokens per second would show 3.5 and hide half of the story.
+  - id: first-batch-bias
+    kind: choice
+    prompt: In the first ten minutes of an asynchronous run the mean answer length in the batches is half of the usual one, and the pass rate is high. What is happening?
+    choices:
+      - The start policy is stronger on this task mix than it was in the offline test
+      - Short answers finish first, so the first batches hold too many of them
+      - The engines cut long answers until the first weight sync is complete
+      - The trainer prefers short answers, because they fit into its rows better
+    answer: 1
+    difficulty: 2
+    why: It is a selection by time and no property of the policy. If you train on these batches, the policy moves toward short answers. Throw the first batches away or start with synchronous steps.
+  - id: swap-mid-answer
+    kind: choice
+    prompt: The engine swaps weights in the middle of answers. The sample record has one version number and the log probability of each token at the time of sampling. What is still correct, and what is lost?
+    choices:
+      - All is correct, because one version per answer is enough for the ratio
+      - Nothing is correct, because an answer must come from one policy
+      - Token ratios remain available. Segment ages are lost
+      - The rewards are wrong, because two policies share one answer
+    answer: 2
+    difficulty: 3
+    why: "Each stored probability describes the actual draw. Dividing the current probability by that value gives a conditional token ratio. One version label cannot show the age of each segment. Rebuild the prefix cache to avoid a separate mismatch."
+  - id: age-or-drift
+    kind: choice
+    prompt: "At age 6, relative effective sample size over token weights is 0.985. A limit of 4 drops 12 percent of samples, mostly long ones. Which trial measures whether relaxing the limit helps?"
+    choices:
+      - "Retain the limit of 4 and compare only training rewards"
+      - "Lower the limit to 2 and measure tokens per second"
+      - "Retain the limit and give long samples more weight"
+      - "Test 6 against 4 on long tasks at equal GPU hours"
+    answer: 3
+    difficulty: 3
+    why: "A ratio of 0.985 describes weight variation. It does not mean that each old sample retains 98.5 percent of its value. Reweighting retained samples cannot recover missing trajectories. Compare long-task quality and stability."
+  - id: collapse-after-async
+    kind: choice
+    prompt: A stable synchronous run was moved to asynchronous mode with a mean age of 3 and all settings the same. The reward now swings up and down and collapses after 900 steps. Which experiment isolates whether the rate is too high for this delay?
+    choices:
+      - A learning rate at half of its value, with the age unchanged
+      - A higher clip range, so that old samples are not cut off
+      - Larger groups per prompt, so that the baseline has less noise
+      - More rollout engines, so that the samples arrive in shorter time
+    answer: 0
+    difficulty: 3
+    why: A delayed signal with an unchanged step is the classic way to an oscillation, and the test is one run. More engines fill the buffer faster and can raise the age. A wider clip gives old samples more power. Noise in the baseline would have hurt the synchronous run too.
+  - id: fair-comparison
+    kind: choice
+    prompt: A report says that asynchronous training is better because it uses 94 percent of the GPUs in place of 31. Which comparison do you ask for before you switch?
+    choices:
+      - Held-out score at equal GPU hours with each rate tuned
+      - Held-out score per training step, with equal settings in both modes
+      - Tokens per second per GPU for both modes, over a longer time
+      - Training reward per million sampled tokens, with the same seed in both
+    answer: 0
+    difficulty: 3
+    why: Use of the GPUs is a means, and the score per hour is the goal. A comparison per step hides the speed and favors the synchronous mode. Equal settings are unfair, because the best rate depends on the age.
+cards:
+  - id: async-gain
+    kind: basic
+    front: "Where does the speedup of asynchronous RL come from?"
+    back: "From the ratio of the longest to the mean answer time, and from the overlap of sampling and training."
+  - id: sample-age
+    kind: cloze
+    front: "Add {{generation time}} and buffer time. Divide by the {{time per update}} to estimate age in versions."
+  - id: startup-bias
+    kind: basic
+    front: "Which bias does the start of an asynchronous run have?"
+    back: "Short answers finish first, so the first batches hold too many short ones. Drop them or start synchronous."
+  - id: age-limit-bias
+    kind: basic
+    front: "What does an age limit do to long answers?"
+    back: "It drops them first, right or wrong, so the policy moves toward short ones."
+  - id: per-token-version
+    kind: basic
+    front: "What do you store when weights are swapped in the middle of an answer?"
+    back: "The sampling log probability of each token, and the weight version per token or segment."
+  - id: lr-with-age
+    kind: cloze
+    front: "If a longer delay causes oscillations, test whether a {{lower learning rate}} helps."
+  - id: fair-unit
+    kind: basic
+    front: "Fair unit for synchronous against asynchronous?"
+    back: "Held-out score per wall-clock hour at equal GPUs, with the learning rate tuned for both."
+interview:
+  - id: go-async
+    level: staff
+    prompt: Your synchronous RL run uses 25 percent of its rollout GPUs. The team wants to go fully asynchronous. How do you decide?
+    strong:
+      - Splits the idle time into tail, training wait, sync and tools before choosing a design.
+      - Tests limited overlap before scaling and measures idle time and update delay.
+      - Plans records per token, weight caps, age by drift and an alarm for a hanging sync.
+      - Names the bias against long samples, at the start and through age limits.
+      - Judges by score per hour and keeps a synchronous switch for debugging.
+    weak:
+      - Quotes GPU use as the result.
+      - Keeps the learning rate and blames the reward when the run becomes unstable.
+    followUps:
+      - Episodes last from 1 to 90 minutes. What breaks first?
+      - How do you reproduce a collapse that happened once?

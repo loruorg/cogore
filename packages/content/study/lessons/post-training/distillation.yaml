@@ -1,0 +1,221 @@
+id: distillation
+track: post-training
+title: Distillation
+minutes: 17
+depth: advanced
+summary: Move the behavior of a strong model into a small one with its texts, its probabilities or its corrections on the student's own samples.
+requires: [entropy-and-kl, supervised-fine-tuning]
+outcomes:
+  - Choose between text, soft targets and on-policy distillation from cost and access.
+  - Predict what forward and reverse KL do to a student that is too small.
+  - Handle teachers with another tokenizer, and say which skills will not transfer.
+sections:
+  - title: Three kinds of signal
+    text: |
+      A teacher can give its student three things.
+
+      For supervised fine-tuning, filter the teacher's answers and train the student on the text. This works through any API and with any tokenizer. The student gets one token per position.
+
+      With access to probabilities, the student matches the teacher's full distribution at each position. If the teacher gives 0.55 to one token and 0.30 to another, the student learns that both are fine. It gets far more information per position, so it needs fewer examples. You need the weights of the teacher or its log probabilities.
+
+      In on-policy distillation, the student writes the text and the teacher scores each token. The student sees its own mistakes and gets a target at each position.
+
+      With a vocabulary of 128,000 in 16 bits one position needs 256 KB, so 1 billion tokens need 256 TB. The top 32 tokens with 4-byte IDs and 2-byte scores need 192 bytes per position, or 192 GB. If they hold 80 percent of the mass, renormalizing multiplies their probabilities by 1.25 and discards the remaining 20 percent. This changes the target. For a forward loss, one alternative is to group the remaining tokens into a single category in both distributions. Compare this approximation with full teacher scores on a sample.
+  - title: Forward and reverse KL
+    text: |
+      The forward KL averages under the teacher, $\sum_v p_T \ln (p_T/p_S)$. A token that the teacher uses and the student does not is very expensive. This can favor coverage of multiple modes. If it is too small to copy two different ways to answer, it spreads over both and puts mass between them.
+
+      The reverse KL averages under the student, $\sum_v p_S \ln (p_S/p_T)$. A token that the student uses and the teacher does not is expensive. A teacher mode that the student ignores costs little. A restricted student may concentrate on one mode. An unrestricted student can match the teacher in either direction.
+
+      Supervised training on teacher texts is the forward direction with samples. For a chat or reasoning student the reverse direction is often the better one, because one clean solution is better than a mix of two. The price is variety: the student gives less diverse answers. If you need samples with variety later, for example for reinforcement learning, watch the entropy.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        teacher = [0.01, 0.48, 0.02, 0.48, 0.01]  # two good ways, a gap between them
+
+        def student(center, width):  # it can form one hump only
+            hump = [exp(-((i - center) ** 2) / 2 / width**2) for i in range(5)]
+            return [value / sum(hump) for value in hump]
+
+        def kl(p, q):
+            return sum(a * log(a / b) for a, b in zip(p, q))
+
+        options = [(c / 10, w / 10) for c in range(41) for w in range(3, 31)]
+        forward = min(options, key=lambda o: kl(teacher, student(*o)))
+        reverse = min(options, key=lambda o: kl(student(*o), teacher))
+        print("forward", [round(p, 2) for p in student(*forward)])
+        print("reverse", [round(p, 2) for p in student(*reverse)])
+      output: |
+        forward [0.07, 0.24, 0.37, 0.24, 0.07]
+        reverse [0.04, 0.92, 0.04, 0.0, 0.0]
+  - title: On-policy distillation
+    text: |
+      A student trained on teacher texts sees teacher prefixes. During generation it continues its own prefix. If each token has an independent error probability of 0.1 percent, only $0.999^{1000}$, about 37 percent, of 1,000-token answers have no errors. New prefixes can fall outside the training data.
+
+      On-policy distillation trains there. The student samples an answer, the teacher runs one forward pass over it, and one choice of loss is the reverse KL at each prefix. For 1,000 known tokens the teacher can run one parallel pass. Generating the same length would need 1,000 sequential decoding steps. The speed difference depends on batch size and hardware.
+
+      A final reward gives one number per answer. The teacher can provide a target at every prefix. These targets can reduce the number of samples, but a teacher pass has a cost. Compare total GPU hours at the same held-out score. Include student sampling, teacher scoring and updates. Matching teacher probabilities does not directly optimize task success. The teacher score is no hard ceiling on a separate test.
+
+      Early in training the student writes text that the teacher finds strange, and the scores there are not reliable. Compare an initial phase on teacher texts with an immediate start on student samples.
+  - title: Temperature, tokenizers and access
+    text: |
+      A temperature $T$ above 1 makes both distributions softer: $p \propto e^{z/T}$. It shows the student the order of the unlikely tokens. At high temperature the gradient of the soft-target cross-entropy shrinks by about $1/T^2$, so multiply the loss by $T^2$ when you mix it with a normal loss. For example, compare $T=1$ and $T=2$ at fixed training cost.
+
+      Probabilities need the same vocabulary on both sides. If the tokenizers differ, you have three ways. Use texts only, which always works. Align at positions where both tokenizers have a boundary, and compare the probability of the same piece of text between two such points. Or give the student the tokenizer of the teacher and train new embeddings, which costs a phase of continued pretraining. Start with texts, and move on only if the gap is still large.
+
+      Check the rights before the data. Verify that the terms permit the intended use. Record for each example which teacher, version and prompt made it. Without this record you cannot remove a source later.
+  - title: What moves over and what does not
+    text: |
+      Measure style, tool syntax, reasoning and factual recall separately. A smaller model can copy a confident tone even when its factual accuracy falls. Check calibration before and after training.
+
+      The student can also learn the teacher's errors. Where checks are available, keep only chains with a right final result, and one to four different chains per problem. Remove problems that the student already solves in all of 8 samples.
+
+      Then decide how the money is split. For example, suppose 1 million requests cost USD 2,000 per day on the teacher and USD 200 on the student. A project that costs USD 50,000 pays back in about 28 days if quality holds and all requests move. Include the cost of any requests routed back to the teacher.
+worked:
+  problem: |
+    You want a student for 200,000 prompts with answers of 800 tokens. The teacher generates at USD 4 per million output tokens and scores existing text at USD 0.40 per million input tokens. The student generates at USD 0.20 per million. Ignore prompt, storage and training costs. Compare the data cost of teacher texts with 4 samples per prompt, and of on-policy distillation with 5 rounds of one sample per prompt.
+  steps:
+    - "Tokens for one sample per prompt: $200000 \\cdot 800 = 160$ million."
+    - "Teacher texts: $4 \\cdot 160 = 640$ million tokens at USD 4 are USD 2,560."
+    - "On-policy, student samples: $5 \\cdot 160 = 800$ million at USD 0.20 are USD 160."
+    - "On-policy, teacher scores: 800 million at USD 0.40 are USD 320."
+    - "Total on-policy: USD 480."
+  answer: On-policy data costs USD 480 against USD 2,560, a fifth, and it covers the student's own prefixes. It needs the log probabilities of the teacher and a loop that alternates sampling and training.
+exercise:
+  prompt: |
+    A 7B student learned from 500,000 chains of a large teacher. Math went from 48 to 71 percent. On questions about facts it went from 39 to 35 percent, and its wrong answers sound more certain. The product needs both. Explain and give a plan.
+  hint: What did the chains contain that the student could not know?
+  solution: |
+    The chains may teach a useful method and a confident style. The results alone do not separate missing knowledge from forgetting or a change in calibration.
+
+    First measure how often the student says that it does not know, before and after. Then split the data. For math keep the chains with a checked result. For factual questions, test recall over 8 samples. Review failures against verified references. A miss in 8 attempts does not prove that the student cannot learn the fact.
+
+    Add examples in which the student searches or says that it is not sure, about 5 to 10 percent of the mix. Give the product a retrieval step for facts, and measure its effect separately. Accept the result if math stays above 69 and facts return to 39 or better, with fewer sure wrong answers.
+questions:
+  - id: logit-storage
+    kind: number
+    prompt: You store the top 20 teacher tokens per position, with 4 bytes for the ID and 2 bytes for the log probability. How many GB do 500 million positions need?
+    answer: 60
+    unit: GB
+    tolerance: 0.01
+    check: 20 * 6 * 500e6 / 1e9
+    difficulty: 2
+    why: 120 bytes per position. The full distribution over 128,000 tokens at 2 bytes would need 128 TB. Measure how much probability the top 20 retain.
+  - id: error-free
+    kind: number
+    prompt: A student makes an error with probability 0.2 percent per token, independently at each position. What share of its 500-token answers has no error?
+    answer: 0.368
+    tolerance: 0.01
+    check: (1 - 0.002) ^ 500
+    difficulty: 1
+    why: $0.998^{500} = 0.37$. A linear estimate would count some answers more than once when they have several errors.
+  - id: small-student-kl
+    kind: choice
+    prompt: A teacher solves a task in two very different styles, each half of the time. A small student cannot hold both and writes answers that mix them and fail. Which change helps most directly?
+    choices:
+      - Train with the reverse KL on the student's own samples
+      - Raise the temperature of the teacher, so that both styles look softer
+      - Train for more epochs with the forward KL on the same teacher texts
+      - Give the student more examples of both styles in equal numbers
+    answer: 0
+    difficulty: 2
+    why: The reverse KL punishes text that the teacher would not write, such as a mix, and lets the student drop one style. The forward KL demands both. Another cure is to filter the texts to one style.
+  - id: api-only-teacher
+    kind: choice
+    prompt: The teacher is behind an API that returns text only and uses another tokenizer. What can you do?
+    choices:
+      - On-policy distillation with the reverse KL per token
+      - Soft targets, after a table that maps the teacher's token IDs to yours
+      - Train on filtered teacher texts, or use the teacher as a judge
+      - Nothing, because distillation needs the probabilities of the teacher
+    answer: 2
+    difficulty: 2
+    why: Texts and judgments pass through any API. A loss per token needs log probabilities. A table of IDs fails because one token in one vocabulary is several in the other, with other boundaries. Check the terms of the provider as well.
+  - id: beat-teacher
+    kind: choice
+    prompt: After on-policy distillation the student reaches 68 percent on code tasks, and the teacher has 70. The product needs 78. Reliable training tests are available. Which change optimizes pass rate directly?
+    choices:
+      - "Double the teacher samples per prompt"
+      - "Use a mixture of forward and reverse KL"
+      - "Average targets from two similar teachers"
+      - "Run RL with test results as rewards"
+    answer: 3
+    difficulty: 3
+    why: "Tests give new information about correctness. More samples from the same teacher can improve imitation but give no direct feedback on passing tests."
+  - id: facts-fall
+    kind: choice
+    prompt: "A distilled model improves on math but gives more confident false answers on questions with missing evidence. You need to keep math gains and reduce guesses. What data change tests that goal?"
+    choices:
+      - "Add more answers from the same teacher without filtering"
+      - "Mix verified answers with examples of justified uncertainty"
+      - "Repeat only the math chains with the highest teacher scores"
+      - "Increase the length of all answers about facts"
+    answer: 1
+    difficulty: 3
+    why: "Retain checked math data and teach when the evidence is insufficient. More unfiltered teacher answers may repeat the confident errors. Measure correct answers and needless refusals too."
+  - id: teacher-pass-cost
+    kind: choice
+    prompt: Why can scoring a student answer take less time than letting the teacher write the answers?
+    choices:
+      - "It scores only the incorrect tokens"
+      - "It uses lower precision for all scores"
+      - "It reuses the student attention cache"
+      - "It can score known tokens in parallel"
+    answer: 3
+    difficulty: 2
+    why: "Known inputs let the teacher process positions in parallel. Generation depends on earlier samples. The teacher scores all target tokens and generally cannot reuse the cache of another model."
+  - id: router-share
+    kind: number
+    prompt: A teacher costs USD 5,000 per day for all traffic. A student costs one eighth per request. A router sends 15 percent of the requests to the teacher and the rest to the student. How many USD do you save per day?
+    answer: 3719
+    unit: USD per day
+    tolerance: 0.01
+    check: 5000 - (0.15 * 5000 + 0.85 * 5000 / 8)
+    difficulty: 2
+    why: The teacher part costs 750 and the student part 531. If the router first tries the student on every request, the hard 15 percent pay for both, and the saving falls to about 3,625.
+cards:
+  - id: three-signals
+    kind: basic
+    front: "Three kinds of distillation signal?"
+    back: "Teacher texts, teacher probabilities per position, and teacher scores on the student's own samples."
+  - id: forward-reverse
+    kind: basic
+    front: "What do forward and reverse KL do to a small student?"
+    back: "Forward KL can favor coverage. Reverse KL can favor one mode if the student cannot represent both."
+  - id: on-policy-gain
+    kind: basic
+    front: "What does on-policy distillation fix?"
+    back: "The gap between teacher prefixes in training and the student's own prefixes in use."
+  - id: teacher-ceiling
+    kind: cloze
+    front: "Distillation targets the {{teacher}}. To optimize test success directly, use {{a reward}} based on tests."
+  - id: temperature-square
+    kind: basic
+    front: "Why multiply a soft-target loss by $T^2$?"
+    back: "Its gradient shrinks by about $1/T^2$, so the factor keeps its weight against the normal loss."
+  - id: transfer
+    kind: basic
+    front: "What transfers well to a small student, and what does not?"
+    back: "A student can copy style without matching factual accuracy. Test reasoning, tool use and factual recall separately."
+  - id: other-tokenizer
+    kind: basic
+    front: "The teacher has another tokenizer. Simplest option?"
+    back: "Train on its texts. Losses per token need aligned text boundaries or a shared vocabulary."
+interview:
+  - id: shrink-the-bill
+    level: staff
+    prompt: Your 70B assistant costs USD 3 million a year to serve. Can a small distilled model take over?
+    strong:
+      - Splits the traffic by task and measures where a small model is already good enough.
+      - Chooses the signal by access to the teacher and by the student's failure type.
+      - Plans a router and gives the share of traffic at which the project stops paying.
+      - Tests facts, rare requests and safety apart from the mean score.
+      - Checks the rights to use the teacher's outputs.
+    weak:
+      - Promises equal quality at a tenth of the size.
+      - Compares only a benchmark mean.
+    followUps:
+      - The student matches the mean score but users complain. Where do you look?
+      - When would you quantize the teacher and not distill?

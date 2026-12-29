@@ -1,0 +1,225 @@
+id: gradient-descent-dynamics
+track: networks
+title: Dynamics of gradient descent
+minutes: 19
+depth: advanced
+summary: Predict speed, instability and noise of SGD and momentum from curvature, and read what the edge of stability means.
+requires: [backpropagation]
+outcomes:
+  - Compute the stable step and the time to converge for gradient descent with and without momentum.
+  - Explain why training often runs at the limit of stability and does not diverge.
+  - Decide from a loss curve whether the learning rate, the noise or the curvature is the limit.
+sections:
+  - title: Curvature sets the convergence rate
+    text: |
+      Near a point the loss looks like a quadratic. On a positive definite quadratic, along an eigenvector with curvature $\lambda$, one step of gradient descent multiplies the signed displacement to the minimum by $1 - \eta\lambda$:
+
+      - $\eta\lambda < 1$: a smooth approach.
+      - $1 < \eta\lambda < 2$: the sign flips on every step, and the distance still shrinks.
+      - $\eta\lambda > 2$: the distance grows on every step.
+
+      For small positive $\eta\lambda$, the time for a direction to shrink by $e$ is about $1/(\eta\lambda)$ steps. With $\eta = 0.01$, a curvature of 100 is finished in one step and a curvature of 0.01 needs 10,000. A rapid decrease followed by slow progress can come from the spread in curvature alone.
+
+      The condition number $\kappa = \lambda_{\max}/\lambda_{\min}$ sets the worst-case convergence rate for this quadratic.
+  - title: Momentum
+    text: |
+      Momentum keeps a running sum of gradients: $v \leftarrow \beta v + g$ and $w \leftarrow w - \eta v$. In a direction where the gradient stays constant, the sum reaches $g/(1-\beta)$. The effective learning rate is
+
+      $$\eta_{\text{eff}} = \frac{\eta}{1 - \beta}$$
+
+      With $\beta = 0.9$ that is 10 times $\eta$. In a direction where the gradient flips its sign, the terms cancel. So momentum speeds up the flat directions and calms the steep ones.
+
+      For a quadratic with known curvatures, the best momentum needs a number of steps in proportion to $\sqrt{\kappa}$ and not to $\kappa$. For curvatures 100 and 1, start with unit error in each direction and zero velocity. With rate $2/101$, plain descent reduces both errors below 0.001 in 346 steps. With rate $4/121$ and $\beta = (9/11)^2$, momentum takes 58 steps.
+
+      The other form of momentum uses $v \leftarrow \beta v + (1-\beta)g$. The effective rate is then $\eta$ itself. If you move a learning rate from one form to the other without the factor $1 - \beta$, at $\beta=0.9$ the rates differ by a factor of 10. If you change $\beta$ in the first form, hold $\eta/(1-\beta)$ constant. Going from 0.9 to 0.99 otherwise multiplies the effective rate by 10.
+  - title: The edge of stability
+    text: |
+      On a fixed quadratic, a rate above $2/\lambda_{\max}$ diverges. In a network the curvature changes while you train. In some full-batch runs without momentum the largest curvature rises until it reaches about $2/\eta$. It then stays near this value. The loss goes up and down over a few steps, and it still falls over a long time.
+
+      One possible mechanism is feedback. When the curvature passes the limit, the weights start to oscillate along the steep direction. The oscillation moves the weights to a place with less curvature, and it dies out. The code shows this with two weights and the loss $\frac{1}{2}(uv - 1)^2$. Every point with $uv = 1$ is a minimum, and the curvature there is $u^2 + v^2$. The start is beside a sharp minimum with a curvature of 12.3. For the three small rates the limit is above that value, and training stays. For $\eta = 0.2$ the limit is 10. The weights leave this minimum and settle at one with a curvature of 6.9.
+
+      So the learning rate also selects the kind of solution, and does more than set the speed. With momentum the limit is $2(1+\beta)/\eta$ in the first form. For averaged momentum, divide that limit by $1-\beta$. At $\beta=0.9$ this gives $38/\eta$ for the limiting curvature. For Adam this estimate assumes a fixed preconditioner and uses the curvature after rescaling. It can fail when the moments change fast.
+    code:
+      lang: python
+      text: |
+        for rate in (0.05, 0.10, 0.15, 0.20):
+            u, v, peak = 3.5, 0.3, 0.0
+            for _ in range(2000):
+                error = u * v - 1
+                peak = max(peak, error ** 2 / 2)
+                u, v = u - rate * error * v, v - rate * error * u
+            print(f"rate {rate:.2f} limit {2 / rate:.0f} "
+                  f"curvature {u * u + v * v:.1f} peak loss {peak:.3f}")
+      output: |
+        rate 0.05 limit 40 curvature 12.3 peak loss 0.001
+        rate 0.10 limit 20 curvature 12.3 peak loss 0.001
+        rate 0.15 limit 13 curvature 12.3 peak loss 0.001
+        rate 0.20 limit 10 curvature 6.9 peak loss 1.944
+  - title: Noise puts a floor under the loss
+    text: |
+      Assume plain SGD on a stable quadratic. In one direction the curvature is $\lambda$. Each step adds independent zero-mean gradient noise with variance $s^2$. At equilibrium the weight variance is
+
+      $$\text{Var}(w) = \frac{\eta s^2}{\lambda(2 - \eta\lambda)} \approx \frac{\eta s^2}{2\lambda}$$
+
+      The extra loss is $\frac{\lambda}{2}\text{Var}(w) \approx \eta s^2/4$. Only the small-step approximation removes the curvature. The noise variance falls with the batch size $B$, so the floor depends on $\eta/B$.
+
+      A lower rate can reduce this extra loss quickly. A tenfold rate cut also slows progress in flat directions by about ten times. Compare with a control before you infer that the old rate was too high.
+  - title: Read the curve and act
+    text: |
+      Test these hypotheses on the same data.
+
+      On a noisy plateau, compare copies of the model for 1,000 steps. Divide the learning rate by 3 in one run and triple the batch in another. If both beat the unchanged run at the same step, estimate the cost of noise. Compare compute costs too.
+
+      For slow, smooth progress, test a higher rate. A larger batch may cost more with little gain.
+
+      If weights alternate around the minimum, check curvature and the gradient direction. Lower the rate if the peaks grow.
+
+      After a jump, check for a data change before you restore a checkpoint.
+
+      If a run may continue, test a decay on a copy. For example, a branch of 5,000 steps after 100,000 steps costs 5 percent extra at equal cost per step. This estimates current quality after decay.
+worked:
+  problem: |
+    A model has curvatures from 0.5 to 200. You use plain gradient descent, then momentum with $\beta = 0.9$ in the summed form. Start with unit displacement and zero velocity. Find each stability boundary. At half that rate, when does the absolute displacement in the flattest direction first fall below 0.01?
+  steps:
+    - "Plain: the limit is $2/200 = 0.01$. Half of it is $\\eta = 0.005$."
+    - "The flattest direction shrinks by $1 - 0.005 \\cdot 0.5 = 0.9975$ on each step. The first step below 0.01 is $\\lceil \\ln(0.01)/\\ln(0.9975) \\rceil = 1{,}840$."
+    - "Momentum: the limit is $2(1 + 0.9)/200 = 0.019$. Half of it is $\\eta = 0.0095$."
+    - "Set $x_0 = 1$ and $v_0 = 0$. Repeat $v_{t+1}=0.9v_t+0.5x_t$ and $x_{t+1}=x_t-0.0095v_{t+1}$."
+    - "The first crossing is between $x_{48}=0.01386$ and $x_{49}=0.00795$. The displacement changes sign later. At step 88 it is still $-0.01387$."
+  answer: The rates must stay below 0.010 and 0.019. Plain descent takes 1,840 steps. Momentum first meets the target at step 49. It can leave the target range again.
+exercise:
+  prompt: |
+    A run uses SGD with momentum 0.9 in the summed form, a rate of 0.1 and a batch of 256. To save communication, the team wants a batch of 1,024 and momentum 0.95. Choose the new rate from the rule that keeps the noise and the speed per example the same, and name two reasons why the result can still be worse.
+  hint: The effective rate is the rate divided by one minus beta. For small steps and independent noise, the ratio of effective rate to batch size decides.
+  solution: |
+    The old effective rate is $0.1/0.1 = 1.0$. The batch grows by 4 times, so for equal progress per example and an equal ratio of effective rate to batch size the new effective rate is 4.0. With $\beta = 0.95$ the rate is $4.0 \cdot 0.05 = 0.2$.
+
+    First reason: stability. For summed momentum the limit is $2(1+\beta)/\lambda_{\max}$. It rises by only 2.6 percent here. Doubling the rate crosses the new limit if the old rate was above about 51.3 percent of the old limit. Check the peak rate before extending warmup.
+
+    Second reason: the linear rule holds only while the noise is large compared with the gradient. Above the critical batch, extra examples in one step repeat the same information, and 4 times fewer steps cannot make the same progress. Test it: run both settings for the same number of examples in the first 10 percent of training and compare the loss.
+questions:
+  - id: effective-rate-momentum
+    kind: number
+    prompt: Momentum in the summed form uses a rate of 0.02 and beta 0.95. What is the effective learning rate for a constant gradient?
+    answer: 0.4
+    tolerance: 0.01
+    check: 0.02 / (1 - 0.95)
+    difficulty: 1
+    why: The running sum reaches $g/(1-\beta) = 20g$. In the averaged form, with the factor $1-\beta$ on the gradient, the effective rate would be 0.02.
+  - id: time-of-flat-direction
+    kind: number
+    prompt: Plain gradient descent uses a rate of 0.02. A direction has curvature 0.1. About how many steps does it need to shrink by 10 times?
+    answer: 1151
+    unit: steps
+    tolerance: 0.02
+    check: ln(10) / (0.02 * 0.1)
+    difficulty: 2
+    why: Each step removes a share of $\eta\lambda = 0.002$, so the time is $\ln 10/0.002$. The number $1/0.002 = 500$ is the time for a factor of $e$.
+  - id: noise-floor
+    kind: number
+    prompt: "A direction has curvature 4 and gradient noise with variance 0.5. The rate is 0.1. Use $\\text{Var}(w) = \\eta s^2 / (\\lambda(2 - \\eta\\lambda))$ to find the extra loss $\\frac{\\lambda}{2}\\text{Var}(w)$."
+    answer: 0.015625
+    tolerance: 0.01
+    check: 4/2 * 0.1 * 0.5 / (4 * (2 - 0.1*4))
+    difficulty: 2
+    why: The variance is $0.05/6.4 = 0.0078$, and half of the curvature times it is 0.0156. The short form $\eta s^2/4$ gives 0.0125, which is too low here because $\eta\lambda = 0.4$ is not small.
+  - id: drop-after-decay
+    kind: choice
+    prompt: The learning rate falls by 10 times at step 80,000, and the loss drops by 0.12 within 500 steps. A colleague concludes that the rate was too high from the start and wants to begin the next run with the low rate. What is your reply?
+    choices:
+      - Agree, because the drop proves that the low rate learns faster
+      - Disagree, because the drop is a data effect at that step
+      - Agree, but only with a batch that is 10 times larger
+      - Disagree, because less noise can explain the drop
+    answer: 3
+    difficulty: 3
+    why: "Less gradient noise can lower the loss near a minimum. This does not prove faster learning. At the low rate from the start, the flat directions would need 10 times more steps to get to the same place. A larger batch lowers the noise as well, and it does not speed up the flat directions."
+  - id: period-two
+    kind: choice
+    prompt: Full-batch gradient descent without momentum shows a loss that alternates up and down on every step. The average over 20 steps still falls. The largest curvature is 2.02 divided by the learning rate. What is happening?
+    choices:
+      - The weights oscillate at the limit of stability
+      - The data loader alternates between an easy and a hard batch
+      - The momentum is too low to pass a local minimum
+      - The run has diverged, and the falling average is an artifact
+    answer: 0
+    difficulty: 2
+    why: At $\eta\lambda$ just above 2 the factor $1 - \eta\lambda$ is just below $-1$, so the sign flips on each step. In a network this oscillation lowers the curvature again. The batch is the full data set, so the loader cannot cause it.
+  - id: change-beta
+    kind: choice
+    prompt: A stable run uses summed momentum with a rate of 0.1 and beta 0.9. Someone sets beta to 0.99 and keeps the rate. Which change follows for a constant gradient?
+    choices:
+      - "The stability limit falls by a factor of 10"
+      - "The effective rate falls from 1 to 0.1"
+      - "The effective rate rises from 1 to 10"
+      - "The effective rate stays fixed at 0.1"
+    answer: 2
+    difficulty: 2
+    why: The effective rate is $\eta/(1-\beta)$. To keep it, the rate must fall to 0.01. A beta of 0.99 is usable at that rate. The averaging gets longer with a larger beta, from about 10 to 100 steps.
+  - id: which-limit
+    kind: choice
+    prompt: Two copies of a run continue from one checkpoint. Copy A uses a rate 3 times lower, and its loss falls by 0.002. Copy B uses the old rate with a batch 4 times larger, and its loss also falls by 0.002. These are steady gains relative to a control. The main run loses 0.05 for each 10,000 steps. What do you conclude?
+    choices:
+      - "Decay now to remove the dominant noise cost"
+      - "Keep the rate while progress exceeds the noise gain"
+      - "Increase momentum to stop a curvature oscillation"
+      - "Increase the batch to accelerate the flat directions"
+    answer: 1
+    difficulty: 3
+    why: "The two controls gain only 0.002 while the run gains 0.05 in 10,000 steps. Lowering the rate can slow progress in flat directions. Increasing the batch costs more and did little in this trial."
+  - id: extend-or-decay
+    kind: choice
+    prompt: A run is at 60 percent of its token budget at a constant rate. Leadership asks how good the current weights are after decay, and may double the budget. How do you answer at the lowest risk?
+    choices:
+      - Start the final decay in the main run and report the loss after it
+      - Extrapolate the current loss of the main run to the end of the budget
+      - Decay in a branch and keep the main run at its rate
+      - Stop the run until the decision about the budget is made
+    answer: 2
+    difficulty: 3
+    why: "The branch shows what the current weights are worth after a decay, and the main run stays ready for a longer budget. A decay in the main run spends its speed. The current loss contains the noise floor, so an extrapolation from it underestimates the final quality."
+cards:
+  - id: step-factor
+    kind: cloze
+    front: "One step of gradient descent multiplies the signed displacement along curvature $\\lambda$ by {{$1 - \\eta\\lambda$}}."
+  - id: momentum-rate
+    kind: cloze
+    front: "Summed momentum has an effective rate of {{$\\eta/(1-\\beta)$}}, which is {{10}} times $\\eta$ for 0.9."
+  - id: momentum-limit
+    kind: basic
+    front: "What is the stable limit of the rate with summed momentum?"
+    back: "$2(1+\\beta)/\\lambda_{\\max}$. It is less than 2 times the limit of plain gradient descent."
+  - id: edge
+    kind: basic
+    front: "What is the edge of stability?"
+    back: "In full-batch training the largest curvature rises to about $2/\\eta$ and stays there. The loss oscillates and still falls over time."
+  - id: noise-floor-formula
+    kind: basic
+    front: "How does the extra loss from gradient noise depend on rate and batch size?"
+    back: "It is about proportional to $\\eta / B$."
+  - id: decay-drop
+    kind: basic
+    front: "Why does the loss drop when the learning rate decays?"
+    back: "The cloud of weights around the minimum shrinks. This can explain a drop even when later progress slows."
+  - id: noise-test
+    kind: basic
+    front: "How do you test whether noise limits a run?"
+    back: "Continue a copy for about 1,000 steps with a rate 3 times lower. Compare with a control and a larger batch. A fast drop alone is inconclusive."
+  - id: kappa-momentum
+    kind: cloze
+    front: "Plain gradient descent needs steps in proportion to {{$\\kappa$}}, the best momentum in proportion to {{$\\sqrt\\kappa$}}."
+interview:
+  - id: rate-too-high
+    level: staff
+    prompt: How do you know whether the learning rate of a large run is too high, too low or right? You may use at most 2 percent of the run's compute.
+    strong:
+      - Uses short branches from one checkpoint with a higher and a lower rate, and compares them after an equal decay.
+      - Separates a gain from less noise from a gain in real progress.
+      - Watches the relative update size, the gradient norm and the frequency of spikes as early signs.
+      - Says that the best rate depends on the remaining length of the run.
+    weak:
+      - Picks the rate with the lowest loss after a few hundred steps with no decay.
+      - Says that the loss would explode if the rate were too high.
+    followUps:
+      - The branch with the lower rate is better after 2,000 steps. Do you switch the main run?
+      - What changes when the batch is doubled in the middle of the run?

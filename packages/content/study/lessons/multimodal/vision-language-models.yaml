@@ -1,0 +1,234 @@
+id: vision-language-models
+track: multimodal
+title: Vision-language models
+minutes: 20
+depth: advanced
+summary: Connect a vision encoder to a language model, choose what to freeze and mix data to improve vision while preserving text skills.
+requires: [images-to-tokens, supervised-fine-tuning]
+outcomes:
+  - Compare a projector, a resampler and cross-attention by tokens, parameters and lost detail.
+  - Plan the stages of training and the learning rate of each part.
+  - Detect a model that answers from text alone.
+sections:
+  - title: Three ways to connect
+    text: |
+      A projector maps each image vector to the width of the language model with a small network of two layers. The image tokens then stand in the sequence like words. For an encoder width of 1,152, a 2 x 2 merge and a model width of 4,096, the two layers have $4608 \cdot 4096 + 4096 \cdot 4096 = 36$ million parameters. It is simple, keeps a token for each merged group, and pays with the full token count.
+
+      A resampler uses a fixed number of learned queries, such as 64, that read the image by cross-attention. The language model sees 64 tokens for any image. This is cheap for video and can lose small details. Test reading accuracy on dense pages.
+
+      Cross-attention layers inside the language model read the image from the side. Each adds parameters, for example one such layer for every four blocks. The text sequence stays short, and the image is not in the KV cache of the self-attention but has a cache of its own.
+
+      A projector can use the existing self-attention stack. Check that the serving engine accepts image embeddings.
+  - title: What the loss sees
+    text: |
+      The model trains on next-token loss, and image tokens are input only. Mask them, as you mask a prompt. An image of 1,000 tokens with a caption of 20 words has about 27 targets. So a batch with 1 million tokens may hold only 30,000 that teach.
+
+      Use target and image counts to balance the data. Token counts alone can mislead. Average the loss over valid targets across all ranks to give batches with long image sequences the correct weight.
+
+      The attention mask can stay causal, and this is the common choice. Some models let the image tokens of one image see each other in both directions, which fits images better and needs special handling in the cache. The encoder may already mix all patches. Measure the gain before adding a special mask.
+  - title: What to freeze, and when
+    text: |
+      A usual plan has three stages. First train only the projector on 0.5 to 5 million image and caption pairs with the rest frozen. At the start the projector gives noise, and its gradients would damage both large models. This stage is short.
+
+      Then train everything, or all but the encoder, on a broad mix. Give the parts their own learning rates, for example $10^{-3}$ for the projector in stage one, $10^{-5}$ for the language model, and a tenth of that for the encoder. Then tune on instructions and preferences.
+
+      A frozen encoder saves memory and keeps features that work. It also sets a ceiling: details that it dropped never come back. Documents, screens and charts usually need the encoder to be trained further at high resolution.
+
+      A frozen language model keeps its text skill and limits how it can use the image. When you update it, test for loss of text skills.
+  - title: Data mix
+    text: |
+      Alt text from the web is short and noisy: "IMG_2041", "buy now". Long captions written by a model describe more and copy the errors of that model. They also teach it to mention things that are likely but not visible.
+
+      Interleaved pages, where text and images follow each other as in the source, teach the use of several images and examples in the context. Documents with their true text teach reading. Code can generate charts and screens with exact labels. Vary the layouts to avoid training on a few templates.
+
+      Keep plain text at, for example, 20 to 50 percent of the targets. Watch a text benchmark at each checkpoint. Compare with a run that omits plain text. Measure the change on fixed tasks.
+
+      Models trained from the start on mixed text and images avoid the step of joining. Each experiment then requires pretraining. If you have a strong language model and need vision in three months, connect it to a vision encoder. If you plan the next large run with a year of lead time, mix from the start.
+    code:
+      lang: python
+      text: |
+        mix = {  # share of samples, image tokens, target tokens
+            "captions": (0.40, 700, 60),
+            "documents": (0.20, 2400, 900),
+            "questions": (0.25, 900, 40),
+            "text only": (0.15, 0, 1200),
+        }
+        tokens = sum(s * (i + t) for s, i, t in mix.values())
+        targets = sum(s * t for s, _, t in mix.values())
+        print(f"targets are {targets / tokens:.0%} of all tokens")
+        for name, (share, image, target) in mix.items():
+            print(f"{name:10} samples {share:.0%}  tokens {share * (image + target) / tokens:.0%}"
+                  f"  targets {share * target / targets:.0%}")
+      output: |
+        targets are 29% of all tokens
+        captions   samples 40%  tokens 22%  targets 6%
+        documents  samples 20%  tokens 48%  targets 46%
+        questions  samples 25%  tokens 17%  targets 3%
+        text only  samples 15%  tokens 13%  targets 46%
+  - title: The model that does not look
+    text: |
+      A language model can guess. "What color is the banana" has a good answer without an image. For example, if the model scores 50 percent without images and 60 percent with them, check which answers actually changed.
+
+      Test the question without an image, then with an image from another question. For the third control, use a pair of images that differ in one detail that changes the answer. If the score with a wrong image is close to the score with the right one, the score gives little evidence of image use. Compare changes on individual pairs.
+
+      Invented objects have the same root: the text prior wins over the pixels. Measure it with yes or no questions on objects that are absent but likely, such as a fork beside a plate. A model that always says yes gets 50 percent on a balanced set.
+
+      Remedies are training pairs with "no" as the right answer, preference training against invented objects, and more resolution when the object is small.
+  - title: Serve it
+    text: |
+      The encoder is a second model with another load. It works on images of many sizes, needs no cache and runs best in batches. In a service with 20 percent image requests it can share the GPU with the language model. Its work then delays the decode of others: 12 TFLOP are 30 ms at 400 TFLOP/s, which one user after another sees as a stall. Large services run encoders as their own pool.
+
+      Include the image hash, preprocessing settings and encoder version in the cache key. For projected vectors, include the projector version too. In a chat with 10 turns the same image comes back 10 times. The output for 1,500 tokens at width 4,096 in 16-bit is 12 MB.
+
+      Give the scheduler a token count or an upper bound before encoding. Decide also what a change of the encoder means. After an encoder change, test the existing projector. You may need to retrain it or adapt the language model. The encoder is therefore the part with the longest life, and it deserves the most careful choice.
+worked:
+  problem: |
+    You train on 50 million image and text samples. The mean sample has 1,100 image tokens and 90 target tokens. A second plan uses a resampler with 128 tokens per image. The training speed is 15 million tokens per second for the cluster. Compare the time of one epoch and the number of targets per second, and say when you would take the resampler.
+  steps:
+    - "Projector: 1,190 tokens per sample, $5.95 \\cdot 10^{10}$ tokens per epoch, 3,967 s at full speed, 66 minutes."
+    - "Resampler: 218 tokens per sample, $1.09 \\cdot 10^{10}$ tokens, 727 s, 12 minutes."
+    - "The targets are the same, $4.5 \\cdot 10^9$. The rate is 1.13 against 6.2 million targets per second."
+    - "The encoder adds the same work to both, so the true gain is smaller than 5.5 times."
+    - "A page of text has about 700 words. 128 vectors must carry it, more than 5 words per vector, and they are fixed before the question is known."
+  answer: At the assumed training rate, the language model processes this epoch about 5.5 times faster with the resampler. Measure serving cost separately. Take it for video and for coarse questions, with many frames and few details. Take the projector for documents and screens.
+exercise:
+  prompt: |
+    After you add images to a strong language model, the benchmark for images is good, but the coding score fell from 71 to 66 and the model answers "The image shows" to questions without an image. Give the causes, the changes to the training plan, and the gate for the next release.
+  hint: What share of the targets in your mix was code, or text without an image?
+  solution: |
+    Causes. Check the actual share of plain text and code targets. A low share can cause drift. Check the serving template for a stray image marker before retraining.
+
+    Changes. Add 30 percent of the targets as text without images, with code, math and dialogue from the earlier tuning data. Add samples in which the user speaks of an image that is not there, with the right answer that no image is attached. Lower the learning rate of the language model, for example from $5 \cdot 10^{-5}$ to $10^{-5}$. Compare this with a lower number of steps, since both limit the drift.
+
+    If the fall stays, average the weights of the new and the old language model, for example at 0.7 and 0.3, and test both skills. This often keeps most of the sight and brings back part of the text skill.
+
+    Gate: require the lower one-sided 95 percent bound of each text score change to exceed -1 point. The rate of image phrases without an image is below 0.1 percent on 5,000 text requests. The scores with images are reported next to the score with no image.
+questions:
+  - id: target-share
+    kind: number
+    prompt: "A batch has 200 samples with 1,000 image tokens, 30 prompt tokens and 70 answer tokens each. Only answers count in the loss. What share of all tokens are targets, in percent?"
+    answer: 6.36
+    unit: percent
+    tolerance: 0.02
+    check: 70 / (1000 + 30 + 70) * 100
+    difficulty: 1
+    why: Only 70 of 1,100 tokens teach. The time of a step follows the 1,100, so the cost per target is 16 times that of plain text.
+  - id: encoder-cache
+    kind: number
+    prompt: "The output of an encoder is 2,000 tokens with a width of 5,120 in 16-bit floats. How many MB does one cached image take? Use 1 MB = 1e6 bytes."
+    answer: 20.5
+    unit: MB
+    tolerance: 0.02
+    check: 2000 * 5120 * 2 / 1e6
+    difficulty: 1
+    why: 10.24 million numbers of 2 bytes. A store of 100 GB holds about 4,900 images, enough for the active chats of a small service.
+  - id: blind-score
+    kind: multi
+    prompt: "A model scores 68% with the correct image, 55% without an image and 58% with the wrong one. Which claims follow from these scores?"
+    choices:
+      - "The model needs higher resolution."
+      - "The gain over text alone is 13 percentage points."
+      - "The wrong image cuts the score by 10 points."
+      - "The model used the image on every correct answer."
+    answers: [1, 2]
+    difficulty: 2
+    why: "Subtract 55 and 58 from 68. Neither difference identifies the images that changed an answer. To test that, change one visual fact at a time."
+  - id: train-projector-first
+    kind: choice
+    prompt: "Why does training often start with only the new projector, while both large models are frozen?"
+    choices:
+      - The large models do not fit in memory together with their gradients
+      - The projector has the most parameters of the three parts and needs by far the most steps
+      - Align the new projector before updating pretrained weights
+      - The encoder must first learn the vocabulary of the language model from captions
+    answer: 2
+    difficulty: 1
+    why: The language model would try to adapt to random inputs. A short first stage gives useful vectors. Memory can be a side benefit, but later stages train the whole anyway.
+  - id: reads-badly
+    kind: choice
+    prompt: "A model with a frozen encoder trained on photos reduces each document to 336 pixels high. Letters occupy 2 to 3 pixels and strokes disappear. More document data did not help. What is the next step?"
+    choices:
+      - Add still more document data, up to ten times the amount
+      - Raise the learning rate of the projector and train longer
+      - Train a larger language model on the same image vectors
+      - Raise the input resolution and train the encoder on documents
+    answer: 3
+    difficulty: 3
+    why: The input has lost strokes before encoding. Test higher resolution first, then compare a frozen and an adapted encoder. No later part can restore it, and more data only shows the model unreadable pages.
+  - id: resampler-choice
+    kind: choice
+    prompt: "You build a model that finds the moment of an event in videos of one hour, at one frame per second. The budget is 120,000 image tokens. Events are visible at low resolution and can last one second. Which connector fits best?"
+    choices:
+      - A resampler or strong pooling with about 32 tokens per frame
+      - A projector with 1,024 tokens per frame
+      - A projector with the full resolution for every tenth frame
+      - One pooled vector for the whole video
+    answer: 0
+    difficulty: 3
+    why: 3,600 frames at 32 tokens are 115,000 tokens, which fits. At 1,024 they are 3.7 million. Every tenth frame can miss a short event, and one vector has no time in it. After the moment is found, look at it again in high resolution.
+  - id: invented-fork
+    kind: choice
+    prompt: "A model names a fork in 30 percent of the images with a plate and no fork. Which training data helps most directly?"
+    choices:
+      - More images with forks from many angles, so that the model learns their shape and place
+      - Longer captions written by the same model
+      - Images with plates only
+      - Pairs of similar images with and without the object, with the correct yes or no labels
+    answer: 3
+    difficulty: 2
+    why: The error is a prior from text, and the pairs make sight the only way to be right. Longer captions of the same model repeat its invented objects. Images with plates only teach nothing if the text never says that the fork is absent.
+  - id: join-or-mix
+    kind: choice
+    prompt: "Your lab has a strong 70B text model and must show document reading in four months. A new mixed pretraining run would take eight months. A colleague wants to start with that run. What do you decide?"
+    choices:
+      - Pretrain, because models with mixed data are always better in the end
+      - Connect an encoder now, and add images to the plan for the next pretraining run
+      - Connect an encoder now and stop all work on mixed pretraining for good
+      - Pretrain a small mixed model first and use it as the image encoder of the 70B model
+    answer: 1
+    difficulty: 3
+    why: The new run takes eight months, and the goal is in four months. The work on data and resolution serves the next run as well. To stop the mixed plan gives up the longer-term gain for no benefit now.
+cards:
+  - id: connector-kinds
+    kind: basic
+    front: "Name three connectors between image and language models."
+    back: "A projector (all tokens), a resampler (fixed number of queries), and cross-attention layers."
+  - id: image-loss-mask
+    kind: basic
+    front: "Which tokens of a vision-language sample count in the loss?"
+    back: "For answer-only tuning, mask the prompt and image targets. In caption training, count the caption tokens."
+  - id: three-controls
+    kind: basic
+    front: "Which three controls show if a model looks at the image?"
+    back: "No image, a wrong image, and image pairs that differ in one detail."
+  - id: keep-text
+    kind: cloze
+    front: "One starting mix to test uses plain text for {{20 to 50}} percent of the targets. Measure text quality."
+  - id: frozen-encoder
+    kind: basic
+    front: "What is the limit of a frozen encoder?"
+    back: "Details that it drops never come back. Documents and screens need more training at high resolution."
+  - id: projector-stage
+    kind: basic
+    front: "Why train the projector alone first?"
+    back: "A short alignment stage limits the effect of random projector outputs on pretrained weights."
+  - id: balance-by-targets
+    kind: basic
+    front: "By which unit do you balance a multimodal data mix?"
+    back: "By target tokens and by images, not by all tokens."
+interview:
+  - id: add-vision
+    level: staff
+    prompt: You own a text model with 100 million users. Add image input. Give me the plan, the risks and the first number that you want to see.
+    strong:
+      - Asks which images users bring, such as screens, documents or photos, and derives the resolution.
+      - Chooses a connector and says what it loses.
+      - Protects text skill with data and a release gate.
+      - Uses controls without images in each evaluation.
+      - Plans the serving of the encoder and the token price per image.
+    weak:
+      - Starts with the largest encoder on a leaderboard.
+      - Reports only visual benchmarks.
+    followUps:
+      - Text quality falls by 2 points and vision is excellent. Do you ship?
+      - What would you do differently if you started pretraining tomorrow?

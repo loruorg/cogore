@@ -1,0 +1,188 @@
+id: refresh-a-search-index
+track: agents
+title: "Refresh a search index during live edits"
+minutes: 23
+depth: advanced
+summary: "Replace an embedding model while documents change, then check that readers see the right revision after a switch or rollback."
+requires: [vector-search]
+outcomes:
+  - "Match a query encoder to the index it searches."
+  - "Keep a late copy from restoring a deleted document."
+  - "Prove that a new index can serve recent edits before switching readers."
+sections:
+  - title: "Two indexes with the same width"
+    text: |
+      A search service uses model A to index workshop manuals. In this example each passage becomes a vector of 768 numbers. Model B also produces 768 numbers. The team wants to switch to B because it found more of the right repair steps on a test set.
+
+      Vector length tells you that the dot product will run. It says nothing about the directions that the numbers represent. In two dimensions, suppose A represents a matching query and passage as (1, 0). B represents both as (0, 1). Each matched pair scores 1. The B query against the A passage scores 0.
+
+      Build a separate index for B. Give each version a record that names its query encoder, document encoder and passage rules. A request selects this record once. Use it for both encoding and search, even if the default changes while the request waits in a queue.
+
+      Keep the source document ID and revision with each result. Search can find a relevant old passage. Check that the revision is current and the reader still has access before you use a passage in the answer.
+  - title: "Start the copy at a known change"
+    text: |
+      Assume the document store supplies a consistent snapshot and a matching position in an ordered change log. The snapshot includes every change through position 800. Retain the log from 801 while workers build B. Index A continues to serve requests and consume changes.
+
+      Suppose the snapshot has 120,000 passages. At 200 passages per second, the initial copy takes 600 seconds. If changes arrive at 5 passages per second, 3,000 passage updates can accumulate during the copy. A worker that then handles 20 per second reduces that backlog by 15 per second. Catching up takes another 200 seconds under steady load.
+
+      Keep log entries until the new index has applied them. If the source discards changes after 10 minutes, the first entries can expire before the copy catches up. Extend retention or keep a durable copy of the needed changes while building.
+
+      A document edit can replace many passages. A rate of 5 documents per second is not enough to use this estimate. Measure the passage work per edit, including the removal of obsolete entries.
+  - title: "Make an older write harmless"
+    text: |
+      The copy reads manual M at revision 4 with 6 passages. At position 801 an editor shortens it to 2 passages in revision 5. At 802 the editor deletes M at revision 6. A slow worker finishes embedding revision 4 after both events.
+
+      If workers overwrite passage numbers 1 and 2, four old passages can survive the edit. If deletion only removes the visible vectors, a late write can create them again. Keep a record of the highest source revision for M, even when that revision says the document is gone. This deletion record is a tombstone.
+
+      Write each revision into its own set of passage IDs. Publish the complete set by changing one reference for M only if the incoming revision is newer. Check the revision and change the reference in one atomic operation. A delete publishes an empty set under the new revision. A retry of the same revision must have the same contents. Stop and inspect conflicting copies with equal revision numbers.
+
+      Readers must enforce that reference when they select results. A late revision 4 can occupy storage without becoming visible. Remove obsolete sets after no reader or writer needs them. Keep the deletion record until no delayed copy, retry or restored queue can publish an older revision.
+  - title: "Check for holes before moving readers"
+    text: |
+      In a test, B reports position 920. The event at 914 failed and sits in a retry queue. If all events through 913 succeeded, the last continuous position is 913. Seeing 920 proves only that some later work finished. Track completed positions until every earlier gap closes.
+
+      Choose a source position for comparison. For a test at 920, use the source view through 920 and the corresponding index view. Compare every expected document revision and its passage IDs. One missing passage and one stale passage can leave total counts equal. With separate logs per partition, check a position in each partition.
+
+      Test the actual reader as well. Insert a manual with a unique test phrase, change that phrase and then delete the manual. Check when each change becomes visible through a normal query and through a cached query. A missing search hit alone cannot prove deletion. Inspect the active passage set directly and test a lookup by the old ID.
+
+      Set a freshness limit of 30 seconds. A change made at 12:00:00 that first appears at 12:00:42 misses the limit by 12 seconds. A complete index at midnight cannot prove it met the limit during the day.
+  - title: "Keep the return path current"
+    text: |
+      Run the same sample of queries through A and B with their own encoders. Compare which current passages support each answer. Suppose B finds support on 94 of 100 requests and A on 90. If the service forbids stale results, one confirmed return of a deleted passage blocks the switch.
+
+      Move a small share of readers first. Include the index version and the document revision in cache checks. A cached answer can outlive a vector deletion. Validate its source references before use. Track recent edits while the copy workers stop and normal traffic takes over.
+
+      Keep A on the change stream during the rollback period. If A stopped at position 950 and the source has reached 1,010, account for the next 60 positions before returning readers to A. Check the missing changes and the live delay again. Route to a current source lookup or withhold the answer if neither index satisfies the rule.
+worked:
+  problem: "A snapshot contains 90,000 passages. A worker copies 150 per second. During the copy and catch-up, edits add 6 passage updates per second. After the copy a worker applies 24 updates per second. No changes are applied during the copy. Estimate the time to catch up."
+  steps:
+    - "The copy takes 90,000 / 150 = 600 seconds."
+    - "During that time 600 times 6 = 3,600 updates arrive."
+    - "The net drain is 24 minus 6 = 18 updates per second. The queue takes 3,600 / 18 = 200 seconds to clear."
+  answer: "Allow 800 seconds, or 13 minutes and 20 seconds, before verification. The estimate assumes steady rates and no retries."
+exercise:
+  prompt: "A team will switch when the new index reaches 5,000 rows. It has 5,000 rows now. A manual shrank from 5 passages to 2, one deletion is pending at position 41 and the worker reported position 44. The old index stopped receiving edits. Repair the plan."
+  hint: "Check the active revision set, the earliest gap and the route back."
+  solution: |
+    Keep readers on a verified current route. Publish only the 2 current passages and exclude the 3 obsolete ones. Apply the deletion with its revision and replay a delayed old write to test it. If all earlier positions succeeded, the continuous position was only 40. Verify every position through the chosen comparison point.
+
+    Resume updates to the old index and verify that it has caught up. Compare the active sets with the source and time a fresh edit and delete through both readers. Switch the encoder and index together only when the new route meets the freshness rule.
+questions:
+  - id: pair
+    kind: choice
+    prompt: "Two embedding versions have the same width. A query starts under A and the default changes to B before search. Which pair preserves the selected representation?"
+    choices:
+      - "The A query and the A index"
+      - "The A query and the new B index"
+      - "A new B query and the previous A index"
+    answer: 0
+    difficulty: 2
+    why: "The same width allows a dot product. It does not establish that the two encoders use matching directions."
+  - id: shorten
+    kind: number
+    prompt: "An editor cuts a document from 11 passages to 4. A worker overwrites only passage numbers 1 through 4. How many obsolete passages remain?"
+    figure:
+      kind: blocks
+      max: 15
+      step: 1
+    answer: 7
+    unit: "passages"
+    tolerance: 0
+    check: "11-4"
+    difficulty: 2
+    why: "Passages 5 through 11 have no replacement. An overwrite of the first four leaves them intact."
+  - id: tombstone
+    kind: choice
+    prompt: "A delete at revision 9 completes before a copy of revision 7. Which condition stops the copy from restoring the document?"
+    choices:
+      - "Insert revision 7 if the vector store has no matching rows"
+      - "Keep revision 9 as deleted and reject older revisions"
+      - "Accept the last completed write for each passage number"
+    answer: 1
+    difficulty: 3
+    why: "A delete leaves no visible rows. Without the saved revision, an absence check would allow the old copy."
+  - id: lag
+    kind: number
+    prompt: "A queue holds 1,800 passage updates. Workers apply 25 per second and edits add 10 per second. How many seconds until the queue empties at steady rates?"
+    figure:
+      kind: blocks
+      max: 240
+      step: 1
+    answer: 120
+    unit: "seconds"
+    tolerance: 0
+    check: "1800/(25-10)"
+    difficulty: 2
+    why: "The queue shrinks by 15 per second. Dividing by 25 assumes no new edits."
+  - id: gap
+    kind: number
+    prompt: "Every event through 71 is complete. Events 73 to 80 are complete. Event 72 is waiting for a retry. What is the last continuous position?"
+    figure:
+      kind: blocks
+      max: 100
+      step: 1
+    answer: 71
+    unit: "position"
+    tolerance: 0
+    check: "72-1"
+    difficulty: 3
+    why: "A later completion cannot close the gap at 72. The highest position seen is 80."
+  - id: test
+    kind: choice
+    prompt: "A passage disappears from the first 10 results in a large index. Which check can prove that the passage is no longer active?"
+    choices:
+      - "Repeat the search with a limit of 20 results"
+      - "Compare average similarity before and after deletion"
+      - "Inspect the active passage IDs for the document"
+    answer: 2
+    difficulty: 3
+    why: "A passage can rank below any finite limit smaller than the index. The active set establishes whether the reader still permits that passage."
+  - id: switch
+    kind: choice
+    prompt: "B meets its target but A missed 2 hours of source edits. A must support immediate rollback. What must happen before the switch?"
+    choices:
+      - "Catch up A and verify its current view"
+      - "Save the last successful query results from A"
+      - "Compare both indexes on the original snapshot"
+    answer: 0
+    difficulty: 3
+    why: "A rollback must serve current edits and deletes. An old snapshot can agree with a stale index."
+cards:
+  - id: pair
+    kind: basic
+    front: "Why can two vectors of equal width be incompatible for search?"
+    back: "Their encoders can assign different meanings to the same directions."
+  - id: start
+    kind: basic
+    front: "Which log event follows a snapshot complete through position N?"
+    back: "The first event after N in the same log."
+  - id: delete
+    kind: basic
+    front: "What does a tombstone preserve after a document disappears?"
+    back: "The revision of the deletion, so an older write cannot restore the document."
+  - id: drain
+    kind: basic
+    front: "What is the net rate at which an update backlog shrinks?"
+    back: "Applied updates per second minus incoming updates per second."
+  - id: hole
+    kind: basic
+    front: "Why track a continuous log position?"
+    back: "A completed later event can hide a failed earlier one."
+  - id: return
+    kind: basic
+    front: "What keeps an old index ready for a rollback?"
+    back: "Apply current changes and verify freshness on the old read path."
+interview:
+  - id: refresh-a-search-index-round
+    level: staff
+    prompt: "The replacement index has the right row count and better search scores. An editor found a deleted page. How do you decide when to switch?"
+    strong:
+      - "Traces source revisions through delayed copy jobs and deletes."
+      - "Checks continuous log progress and the visible passage sets."
+      - "Tests cached reads and a return to an updated old index."
+    weak:
+      - "Uses equal vector width as proof of compatibility."
+      - "Accepts a missed search hit as proof of removal."
+    followUps:
+      - "What if one partition stops reporting progress?"
+      - "How long must deletion records survive?"

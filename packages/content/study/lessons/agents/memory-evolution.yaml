@@ -1,0 +1,226 @@
+id: memory-evolution
+track: agents
+title: Memory that learns from experience
+minutes: 19
+depth: frontier
+summary: Turn past runs into short lessons, keep only those that help on later runs and test whether they work with another model.
+requires: [agent-memory, planning-loops, sample-size-and-power]
+outcomes:
+  - Describe the cycle of run, distill, gate, retrieve and retire.
+  - Estimate how many runs can show that a stored lesson helps.
+  - Say what a gate without labels can and cannot see.
+sections:
+  - title: Learning without new weights
+    text: |
+      An agent that runs the same kind of task 1,000 times per day should get better at it. Training new weights is one way. The other is to store what worked as text and to put the right text into later runs. The weights stay the same, the change is live in minutes, and a person can read it and take it back.
+
+      The unit is a lesson: a situation, an action and a reason. "When the migration tool reports a lock, check for a running backup first. A forced unlock corrupted the index on 4 May." A good one is 30 to 100 tokens.
+
+      The cycle has five steps: run the task, distill lessons from the trace, gate them, retrieve them for later tasks, and retire those that stop helping.
+
+      Test similar tasks and new task families separately. A gain on repeated tasks can come from overlap with stored answers. It need not transfer to a new family.
+  - title: From a trace to a lesson
+    text: |
+      A trace of 40 turns has perhaps 60,000 tokens. Most of it says nothing new. Compare pairs: a failed and a successful run of the same task, and ask a model for the first decision in which they differ and what a future run could check. A single success gives weak lessons, because every step in it looks useful.
+
+      Write the lesson at the right height. "Set timeout to 340 in job 17" is too low and never applies again. "Be careful with timeouts" is too high and changes nothing. "Jobs that read the archive need about 6 minutes, and the default limit is 2" applies to a class of tasks and can be tested.
+
+      Keep the link to the source runs and the conditions: tool version, model, date. Without them nobody can say later why the lesson exists.
+  - title: The gate
+    text: |
+      A bad lesson is worse than none, because it is applied to all later tasks that look alike. If 20 percent of the candidates are wrong and you admit all, a store of 100 lessons holds 20 errors that pull at every run.
+
+      With labels, use a paired test when you can run the same tasks with and without the lesson. Estimate its size from the disagreement rate. For separate groups use the calculation below. The number of runs is the problem. If the base success is 0.6 and the lesson adds 0.05, two independent groups need about 1,500 runs each for 80 percent power. You cannot do this per lesson. So test large effects only on the tasks that a lesson claims to help, where a gain of 0.25 needs about 50 runs per group, and test the store as a whole for the small sum.
+
+      Without labels, check whether five runs with the lesson agree more often. Do the results pass the tests or meet the schema? For the same check results, does the agent need fewer turns? Check for conflicts with lessons you have already admitted.
+    code:
+      lang: python
+      text: |
+        from math import ceil, sqrt
+
+        def runs_per_group(base, gain, z_alpha=1.96, z_power=0.84):
+            other = base + gain
+            mean = (base + other) / 2
+            a = z_alpha * sqrt(2 * mean * (1 - mean))
+            b = z_power * sqrt(base * (1 - base) + other * (1 - other))
+            return ceil(((a + b) / gain) ** 2)
+
+        for gain in (0.05, 0.10, 0.25):
+            print(gain, runs_per_group(0.6, gain))
+      output: |
+        0.05 1469
+        0.1 356
+        0.25 49
+  - title: What a gate without labels misses
+    text: |
+      Agreement is not truth. If the model is wrong in the same way each time, a lesson that makes it more certain raises agreement and lowers accuracy. A loop that admits what the model already believes then feeds on itself: after several rounds the store is full of confident habits.
+
+      Three controls limit this. Keep a small labeled set of 100 to 300 tasks that never enters the distillation, and run it every week. Give preference to lessons with outside evidence, such as a tool error or a test result, over those supported only by the model's opinion. Keep a share of the traffic, for example 5 percent, with an empty store. Assign tasks at random. If the groups have similar scores, check whether the interval still permits a useful gain.
+
+      Budget for any lost successes in the control group. Without it nobody can tell a better store from easier tasks or from a new model.
+  - title: Retrieve and retire
+    text: |
+      More lessons do not mean better runs. Put 3 to 10 into a run, chosen by the similarity of the situation and by past benefit. 200 lessons at 60 tokens are 12,000 tokens in every turn, and many will not apply.
+
+      Count for each lesson how often it was shown and how the runs ended. Compare with similar runs that did not see it. The counts are small and biased, because lessons are shown on hard tasks more often. These counts can help you choose lessons to test, but they cannot prove a lesson works.
+
+      Retire a lesson if the tool version changes, if the system has not shown it for 90 days or if a newer lesson contradicts it. Tie lessons to the version of the tool when they describe a fault of that tool. A lesson that works around a bug keeps the agent on the detour long after the bug is fixed.
+  - title: Move lessons to another model
+    text: |
+      A new model arrives every few months, so ask what survives. Facts about the world move well: "the archive needs 6 minutes" is true for every model. Lessons that correct a habit of one model may do harm in the next: "always print the file before you edit it" costs turns if the new model does not need it.
+
+      Mark each lesson as a fact or a habit. When the model changes, keep the facts, start with no habits, and let the gate admit habits again.
+
+      Lessons from a strong model can also help a small one. The strong model solves 200 tasks once, and the small one runs 1 million tasks with the lessons. If the run cost falls from USD 0.40 to 0.05 and quality holds, the gross saving is USD 350,000. Subtract the cost of collecting and testing the lessons. It is a form of teaching through the context, so check the license terms of the strong model first.
+
+      If a lesson appears in more than half of all runs, test moving it to the prompt, the tool or the code. The best end of a lesson about a bad error message is a better error message.
+worked:
+  problem: |
+    An agent does 2,000 tasks per day at a success of 0.70. The full store of lessons adds 60 lessons of 70 tokens to each turn, and a run has 15 turns. Cached input costs USD 0.20 per million. Assign independent tasks at random. Keep 5 percent without the store. Assume all lesson tokens are cached. After 10 days the groups show 0.735 with the store and 0.70 without. Is the gain real, and does it pay if a success is worth USD 2?
+  steps:
+    - "The groups have $2000 \\cdot 10 \\cdot 0.95 = 19000$ and $1000$ runs."
+    - "The standard error of the difference is $\\sqrt{0.735 \\cdot 0.265/19000 + 0.7 \\cdot 0.3/1000} = \\sqrt{0.0000103 + 0.00021} = 0.0148$."
+    - "The gain is 0.035, or $2.36$ standard errors. The 95 percent interval is 0.006 to 0.064."
+    - "Tokens of the store per run: $60 \\cdot 70 \\cdot 15 = 63000$, which cost USD 0.0126 when all are cached."
+    - "The value per run is $0.035 \\cdot 2$, which is USD 0.07 at the mean and 0.012 at the low end of the interval."
+  answer: The gain is probably real, and the estimated value is 5.6 times the token cost. At the low end the value is slightly below cost. The small group without the store sets the noise, so raise it to 15 percent for two weeks before you grow the store.
+exercise:
+  prompt: |
+    After three months the store of a support agent holds 900 lessons. Success rose from 0.71 to 0.78 in this time, and the team credits the store. In the same period the model was updated twice and an old product was removed. Design the test that tells how much of the gain is due to the store, and the plan for the 900 lessons.
+  hint: Which runs share the new model and the new mix of tasks, and differ only in the store?
+  solution: |
+    The rise over time mixes three causes. You need runs at the same time: split new tasks at random into no store, the current store, and only the 50 lessons that were shown most. Choose one primary comparison before the test. For 0.75 against 0.78, a two-sided 5 percent test at 80 percent power needs about 3,131 independent runs per group. Treat the third group as exploratory. At 1,500 tasks per day this takes a week.
+
+    If the concurrent groups score 0.78 and 0.77, the estimated effect today is one point. Give its interval. This test cannot assign the historical gain to the store.
+
+    For the 900 lessons: count shows and success for each. Drop those that were never shown in 60 days and those about the removed product. Group near copies and merge them. Mark facts and habits, and drop habits that were written for the older models. Move lessons that are shown in more than half of the runs into the prompt or the tools. Test the smaller store on fresh tasks.
+
+    Then add what was missing: a permanent group of 5 to 10 percent without the store, a link from each lesson to its runs, and a date for its next test.
+questions:
+  - id: trial-share
+    kind: number
+    prompt: "A store adds 40 lessons of 80 tokens to each of 12 turns per run, at USD 0.30 per million cached tokens. What does it cost for 100,000 runs in USD?"
+    answer: 1152
+    unit: USD
+    tolerance: 0
+    check: 40 * 80 * 12 * 100000 * 0.3 / 1e6
+    difficulty: 1
+    why: Each run reads 38,400 tokens of lessons, and 3.84 billion tokens cost USD 1,152. The first write per session costs a little more, which is left out.
+  - id: difference-error
+    kind: number
+    prompt: "Two groups have independent runs. Group A has 400 runs with a success of 0.70, group B 400 runs with 0.76. What is the standard error of the difference?"
+    answer: 0.0313
+    tolerance: 0.02
+    check: sqrt(0.7 * 0.3 / 400 + 0.76 * 0.24 / 400)
+    difficulty: 2
+    why: The variances add. The gain of 0.06 is 1.9 standard errors, so it is not clear at the usual level. To halve the error you need four times the runs.
+  - id: agreement-trap
+    kind: choice
+    prompt: "A gate admits lessons that raise the agreement between five runs. After a month agreement went from 70 to 88 percent, and accuracy on a labeled set from 74 to 69. What happened?"
+    choices:
+      - The labeled set is too easy
+      - The store is still too small, and accuracy will follow agreement later
+      - The gate rewards certainty, also when the shared answer is wrong
+      - Five runs are too few to measure agreement
+    answer: 2
+    difficulty: 2
+    why: A lesson that strengthens a shared mistake raises agreement. Only a signal from outside the model can show it. More runs measure agreement better and do not make it truth.
+  - id: lesson-height
+    kind: choice
+    prompt: "Which text is the most useful lesson for later runs?"
+    choices:
+      - Imports above 50,000 rows fail in the web form, so use the batch endpoint
+      - Always check the size of the data first and be careful with every kind of import
+      - On 7 May the import of customer 4411 failed at row 50,001
+      - The import tool is unreliable and should be avoided
+    answer: 0
+    difficulty: 1
+    why: You can test this lesson because it specifies when to act, what to do and why. The event of 7 May supplies the evidence for it. The general advice changes no action.
+  - id: per-lesson-test
+    kind: choice
+    prompt: "You have 400 test runs per week and 30 new lessons per week, each worth one or two points of success. How do you gate them?"
+    choices:
+      - Give each lesson 13 runs and keep those with a higher success
+      - Screen them cheaply, then test the whole batch at once
+      - Admit all, because the effects are small in any case
+      - Ask a strong model for a grade and keep the best half
+    answer: 1
+    difficulty: 3
+    why: 13 runs cannot see one or two points, so the choice would be noise. Use all 400 runs to test the combined effect. It may still be too small to detect. A grade from a model is a fair screen and no proof.
+  - id: new-model-store
+    kind: choice
+    prompt: "You switch to a new model. With the old store it reaches 0.80, with an empty store 0.82. What do you do?"
+    choices:
+      - Keep the store, because it took months to build
+      - Return to the old model
+      - Add more lessons from runs of the new model until the store helps again
+      - Keep the facts, drop the ones that correct old habits, and test
+    answer: 3
+    difficulty: 3
+    why: Old corrections may waste turns or mislead the new model. Verify that the facts are still current. A two-point gap alone cannot identify the cause. The empty store at 0.82 is the value to beat.
+  - id: common-lesson
+    kind: choice
+    prompt: "One lesson is shown in 70 percent of all runs: the search tool returns nothing if the query has quotes. What is the best end for it?"
+    choices:
+      - Keep it at the top of the store
+      - Fix the tool or its error message
+      - Move it into the user profile
+      - Show it twice, so that the agent follows it
+    answer: 1
+    difficulty: 2
+    why: A lesson that nearly every run needs describes a fault of the tool. Fixing the tool removes the failure at its source. A profile entry still depends on the model following it.
+  - id: cycle-order
+    kind: order
+    prompt: Put the cycle of a learning memory in order.
+    items:
+      - Run tasks and keep the traces with their outcomes
+      - Distill candidate lessons from pairs of runs
+      - Gate the candidates against evidence
+      - Retrieve a few lessons for a similar new task
+      - Retire lessons that no longer help
+    difficulty: 1
+    why: The gate stands between distillation and use, because one wrong lesson reaches many runs. Retirement needs data from use, so it comes last.
+cards:
+  - id: lesson-parts
+    kind: basic
+    front: "What are the three parts of a stored lesson?"
+    back: "A situation, an action and a reason, with a link to the runs it came from."
+  - id: five-point-test
+    kind: cloze
+    front: "For 80 percent power at a two-sided 5 percent level with independent groups, to detect a gain from 0.60 to 0.65 you need about {{1,500}} runs per group. A gain of 0.25 needs about {{50}}."
+  - id: gate-reason
+    kind: basic
+    front: "Why gate lessons before use?"
+    back: "One wrong lesson is applied to every later task that looks alike."
+  - id: agreement-not-truth
+    kind: basic
+    front: "What is the flaw of agreement as a gate?"
+    back: "A shared mistake also agrees. The store then strengthens what the model already believes."
+  - id: empty-store-group
+    kind: basic
+    front: "Which control shows if a memory store still helps?"
+    back: "A permanent share of traffic, about 5 percent, with an empty store."
+  - id: fact-or-habit
+    kind: basic
+    front: "Which lessons move to a new model?"
+    back: "Facts about the world and the tools. Corrections of a habit must pass the gate again."
+  - id: lesson-to-code
+    kind: basic
+    front: "What do you do with a lesson that most runs need?"
+    back: "Move it into the tool, the prompt or the code."
+interview:
+  - id: self-improving-agent
+    level: staff
+    prompt: A team shows an agent that learns from its own runs. Success went from 62 to 74 percent in six weeks. What do you ask before you fund it?
+    strong:
+      - Asks for a group at the same time without the store, and for the interval of the gain.
+      - Asks what else changed, such as the model, the tools and the mix of tasks.
+      - Checks how lessons are admitted, and if any signal comes from outside the model.
+      - Asks for the gain on kinds of tasks that the store has not seen.
+      - Compares with simple steps, such as moving the ten most used lessons into the prompt.
+    weak:
+      - Accepts the curve over time as proof.
+      - Asks only how many lessons the store holds.
+    followUps:
+      - How could a user poison this store, and how would you see it?
+      - When would you train on these runs in place of storing lessons?

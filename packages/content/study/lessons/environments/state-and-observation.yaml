@@ -1,0 +1,270 @@
+id: state-and-observation
+track: environments
+title: State and observation
+minutes: 19
+depth: core
+summary: Decide what the world knows and what the agent can see, count the tokens each observation costs and find leaks that reveal the answer.
+requires: [what-an-environment-is, partial-observability]
+outcomes:
+  - List the full state of a world, including the parts that nobody drew on the diagram.
+  - Budget the size of an observation and compute the tokens of an episode.
+  - Find a leak with blind policies that never read the task.
+  - Prove that each fact the grader needs can be reached with the tools.
+sections:
+  - title: The state decides the future
+    text: |
+      The state is everything that decides what happens next. If you copy it to another host and send the same actions, you must get the same results. Whatever is missing from the copy was part of the state too.
+
+      For the help desk the rows of the database are the easy part. The hard part is the rest:
+
+      - The clock, because the policy counts days.
+      - The random generators, with their position.
+      - Effects that wait: a refund that settles after 2 hours, a mail in a queue.
+      - The hidden goal and mood of the simulated customer.
+      - Files, processes and environment variables when the agent has a shell.
+
+      Put all of it in one object that you can serialize. For the help desk this is 5 KB to 2 MB. For a coding world it is a disk and a process tree of gigabytes, and then a snapshot of the machine does the job.
+
+      The observation is the text that the agent gets. It is a function of the state and the last action. The two must stay separate types in your code. A function that renders the state object directly will sooner or later print a field that somebody added for the grader.
+  - title: Observations cost tokens
+    text: |
+      Raw JSON of one ticket with its history, internal fields and empty values can take 1,900 tokens. A rendered text with the six fields that matter takes 350. The agent reads each observation again in all later turns, so the difference adds up.
+
+      Take a prompt of $P$ tokens, $T$ turns, $g$ sampled tokens and $o$ observation tokens per turn. Without a prefix cache the engine processes this many prompt tokens:
+
+      $$\sum_{i=0}^{T-1} \big(P + i\,(g+o)\big) = T P + \frac{T(T-1)}{2}\,(g+o)$$
+
+      With the profile of this track ($P = 1500$, $T = 10$, $g = 250$, $o = 400$) this is $15{,}000 + 45 \cdot 650 = 44{,}250$ tokens. With observations of 1,900 tokens it is $15{,}000 + 45 \cdot 2{,}150 = 111{,}750$, which is 2.5 times as much. A prefix cache removes most of this compute, but the KV memory of the context stays, and the attention still has to find the useful line.
+
+      Set a budget per observation, for example 1,000 tokens. Cut long results at a fixed place and say so in the text: `showing 1 to 20 of 340 orders, use page=2`. A silent cut is a bug in the world: the agent concludes that order 21 does not exist, and the grader fails it for a fact it could not know.
+  - title: Leaks
+    text: |
+      A leak is a path from the answer to the agent that the real system does not have. The policy finds it, because a leak pays more than the real skill.
+
+      | Leak | How it arises |
+      |---|---|
+      | Position | The generator adds the target order last |
+      | Identifiers | Target orders get IDs from another range |
+      | Time | The rows of the task are newer than the background rows |
+      | Names | A folder is called `task_refund_partial` |
+      | Error text | "Refund must be 4800" |
+      | Files | Tests, expected output or later commits stay on the disk |
+      | Tool list | The `escalate` tool exists only in tasks that need it |
+
+      Blind policies find most of them for the price of CPU time. A blind policy acts without reading the content: always the first order, always the last, always the cheapest, always refuse. If the correct order is uniform among four, a fixed position succeeds 25 percent of the time. Compare a constant refusal with the actual refusal rate. In the code the generator with a leak gives one of them 100 percent.
+
+      A small classifier is the next step. Train a boosted tree on features the agent should not need, such as row index, ID digits, timestamp and text length, and predict the wanted action. If it beats the majority class by more than the error of the test, read its top feature.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def make_orders(rng, leaky):
+            orders = [{"cents": rng.randrange(1000, 9000, 100), "age_days": rng.randint(31, 200)}
+                      for _ in range(4)]
+            target = 3 if leaky else rng.randrange(4)
+            orders[target]["age_days"] = rng.randint(1, 30)
+            return orders, target
+
+        blind = {
+            "first": lambda orders: 0,
+            "last": lambda orders: len(orders) - 1,
+            "cheapest": lambda orders: min(range(4), key=lambda i: orders[i]["cents"]),
+        }
+
+        for leaky in (True, False):
+            rng = random.Random(7)
+            tasks = [make_orders(rng, leaky) for _ in range(4000)]
+            for name, pick in blind.items():
+                rate = sum(pick(orders) == target for orders, target in tasks) / len(tasks)
+                print("leaky" if leaky else "fixed", name, round(rate, 2))
+      output: |
+        leaky first 0.0
+        leaky last 1.0
+        leaky cheapest 0.23
+        fixed first 0.25
+        fixed last 0.25
+        fixed cheapest 0.26
+      caption: Pass rates of three policies that never read the age of an order.
+  - title: Every needed fact must be reachable
+    text: |
+      The opposite fault is a task that cannot be solved from the observations. The grader wants the refund on order O2. The ticket says "the lamp I bought last week". If no tool searches orders by customer, only a guess can find O2.
+
+      List the facts each task requires to reach the target state, such as the order, its price and age, and the policy limit. Starting from the first observation, trace the calls that reveal each fact. A reference solution does this automatically if it follows one rule: it may use only values that appeared in an observation. A reference that reads the state object proves nothing about the agent.
+
+      When the information is there but the guess is close, the pass rate has a floor. With 2 open orders of the same item a coin flip passes 50 percent. Then the agent needs a way to ask, and the grader must accept a question to the customer.
+  - title: How much to reveal
+    text: |
+      You choose how much the first observation holds. Put the order rows in the prompt and the task becomes a reading test of 1 turn. Hide them behind tools and it becomes a search of 5 to 10 turns.
+
+      Hidden information costs money. Each extra lookup adds a turn of 7 s and 650 tokens in this profile. For 512 episodes per step, 3 extra turns are 3 hours of generation streams. Long episodes also spread one reward over more actions, so learning is slower.
+
+      Keep information hidden if the real job hides it or the agent must learn to find it. Supply details such as the current ticket ID when a lookup would cost turns without teaching the agent anything. If you are not sure, run both versions on 50 tasks. Say that the pass rate is 90 percent with all facts in the prompt and 35 with tools. Then the skill you train is search, and your tasks should vary in what must be found. When both are 35 percent, test the policy rules directly. Equal means can hide different failures.
+worked:
+  problem: |
+    A search tool returns 50 orders as JSON with 90 tokens per order. An agent calls it in 3 of its 12 turns. The other 9 turns return 200 tokens. The prompt has 1,800 tokens and the agent samples 220 tokens per turn. The team wants to cut the search result to 10 orders with 40 tokens each and a 20-token line with the total. Find the final context length before and after, and the saving per step of 512 episodes in stored context tokens. Count the result of the last turn as part of the context.
+  steps:
+    - "Search result before: $50 \\cdot 90 = 4{,}500$ tokens. After: $10 \\cdot 40 = 400$ tokens, plus about 20 for the line with the total."
+    - "Context before: $1{,}800 + 12 \\cdot 220 + 3 \\cdot 4{,}500 + 9 \\cdot 200 = 19{,}740$ tokens."
+    - "Context after: $1{,}800 + 2{,}640 + 3 \\cdot 420 + 1{,}800 = 7{,}500$ tokens."
+    - "Saving per episode: 12,240 tokens, 62 percent. For 512 episodes it is 6.3 million tokens per step."
+    - "The risk is a target order that is not in the first 10. Count how often the reference needs page 2. If the rate is above a few percent, sort by relevance or let the agent filter by customer."
+  answer: The context falls from 19,740 to 7,500 tokens, and one step saves 6.3 million context tokens. The text must say how many orders exist, so that the agent can ask for more.
+exercise:
+  prompt: |
+    After 100 steps the pass rate on training tasks is 88 percent. On 200 tasks that a person wrote by hand it is 41 percent, the same as before training. Transcripts of passes show that the agent often refunds an order without reading its age. Give the most likely cause, two tests that prove it, and the repair.
+  hint: What else could tell the agent that an order is recent?
+  solution: |
+    The agent learned a sign that goes with the right answer in generated tasks and is absent in the tasks from a person. The age itself is not read, so something else marks the right order: its position, its ID range or its timestamp.
+
+    Test 1: run blind policies on the training tasks. If "last order" or "highest ID" passes far above chance, you have the leak. Test 2: take 200 training tasks and shuffle one property at a time, for example the row order and then the IDs, and measure the trained policy again. The property whose shuffle drops the pass rate is the one it uses.
+
+    The repair is in the generator. Create background rows and target rows with the same function, sample the position evenly, and draw IDs from one range. Then add the blind policies to the release test with a limit near chance. The 100 steps of training are lost, because the policy now holds a habit that is wrong. Go back to the checkpoint from before.
+questions:
+  - id: prompt-tokens
+    kind: number
+    prompt: An agent has a prompt of 2,000 tokens and takes 8 turns. Each turn adds 200 sampled tokens and 300 observation tokens. There is no prefix cache. How many prompt tokens does the engine process over the episode?
+    answer: 30000
+    unit: tokens
+    tolerance: 0.005
+    check: 8 * 2000 + 8 * 7 / 2 * (200 + 300)
+    difficulty: 2
+    why: The prompt is read 8 times and the turns add $28 \cdot 500 = 14{,}000$. The final context has only about 6,000 tokens, which is what you process when the cache holds the prefix.
+  - id: chance-floor
+    kind: number
+    prompt: "Each ticket shows 5 orders and the correct order is equally likely in each position. A blind policy that always takes the third order runs on 2,000 tasks. What pass rate do you expect without a leak, in percent?"
+    answer: 20
+    unit: percent
+    tolerance: 0.01
+    check: 100 / 5
+    difficulty: 1
+    why: With an even position each order is right in one fifth of the tasks. The standard error with 2,000 tasks is 0.9 points, so 24 percent would already point to a leak.
+  - id: silent-cut
+    kind: choice
+    prompt: A list tool returns only the first 20 rows. No other call can reveal or select later rows. The target is in row 27 in 8 percent of the tasks. What happens in training?
+    choices:
+      - The agent gets reward 0 for tasks it cannot solve, and learns nothing useful from them
+      - The grader passes these tasks, because the agent did all it could
+      - Nothing, because 8 percent is below the noise of the reward
+      - The agent learns to ask for more rows, because failures teach it to explore
+    answer: 0
+    difficulty: 2
+    why: No observation tells the agent that row 27 exists, so all attempts fail alike and the group has no signal. In mixed tasks the agent can also learn to report that the order does not exist.
+  - id: find-the-leak
+    kind: choice
+    prompt: An independent check confirms that the policy "always choose the highest order ID" picks the correct order in 61 percent of tasks with 4 orders. What do you conclude?
+    choices:
+      - The grader accepts wrong orders
+      - The generator gives target orders higher IDs than the other rows
+      - Customers complain about recent orders in real life too, so this is fine
+      - The tasks are easy and need more orders
+    answer: 1
+    difficulty: 2
+    why: Chance is 25 percent. A property that holds no meaning for the policy predicts the answer. Real customers may also complain more about recent orders, but the agent must still read the age, and here it does not have to.
+  - id: hidden-or-given
+    kind: choice
+    prompt: With all facts in the prompt the model passes 38 percent. With facts behind tools it passes 36 percent and needs 8 turns more. You want the agent to apply a complex refund policy. Which version do you train on first?
+    choices:
+      - The version with tools and a higher turn limit
+      - The version with tools, because it is closer to what production needs
+      - A mix with a random half of the facts missing
+      - The version with all facts in the prompt, then the version with tools
+    answer: 3
+    difficulty: 3
+    why: The lookups cost only 2 points, so the policy text is the hard part. Eight extra turns add about 56 s and 5,000 tokens per episode in the profile of this track, and give the same signal. Move to tools later to keep the search skill, because production needs both.
+  - id: reference-reads-state
+    kind: choice
+    prompt: The reference solution passes 100 percent of the tasks, and the best model with 64 attempts passes 0 on 9 percent of them. You find that the reference reads `world.db` directly. What does this tell you?
+    choices:
+      - The grader is too strict on these tasks
+      - The model needs a longer context
+      - The 9 percent may need facts that no tool shows
+      - The 9 percent are hard but valid tasks and belong in the training mix
+    answer: 2
+    difficulty: 3
+    why: A reference with access to the state proves that the end state is legal. It does not prove that an agent can find it. Rewrite the reference to use observations only, and review the tasks it fails for missing facts or a fault in the reference.
+  - id: what-is-state
+    kind: multi
+    prompt: You copy a running help desk to another host and replay the same next actions. Which missing items make the copy give other results?
+    choices:
+      - The position of the random generator of the customer
+      - The clock of the world
+      - The log level of the service
+      - A refund that is accepted and not yet settled
+      - The name of the host
+    answers: [0, 1, 3]
+    difficulty: 1
+    why: Each of the three changes a later result. The log level and the host name do not, unless a tool prints them, and that would be a leak of its own.
+  - id: context-with-big-results
+    kind: number
+    prompt: A prompt has 1,500 tokens. Over 10 turns the agent samples 250 tokens per turn and gets 9 results of 1,900 tokens. How long is the context at the end?
+    answer: 21100
+    unit: tokens
+    tolerance: 0.005
+    check: 1500 + 10 * 250 + 9 * 1900
+    difficulty: 1
+    why: The results are 17,100 tokens, 81 percent of the context. With results of 400 tokens the same episode ends at 7,600.
+cards:
+  - id: state-test
+    kind: basic
+    front: "How do you test that you have the full state?"
+    back: "Copy it to another host and send the same actions. Any difference shows a part that is missing."
+  - id: hidden-state-list
+    kind: basic
+    front: "Which parts of the state do people forget?"
+    back: "The clock, the position of the random generators, effects that wait, and the hidden goal of the simulated customer."
+  - id: prompt-sum
+    kind: basic
+    front: "How many prompt tokens does an episode of $T$ turns process without a prefix cache?"
+    back: "$TP + (g+o) \\cdot T(T-1)/2$, with prompt $P$, sampled tokens $g$ and observation $o$ per turn."
+  - id: blind-policies
+    kind: basic
+    front: "What is a blind policy and what does it find?"
+    back: "It acts without reading the content, for example always the last order. A rate well above chance suggests a shortcut. Check the task mix."
+  - id: cut-with-note
+    kind: basic
+    front: "What must a shortened tool result say?"
+    back: "How many rows exist and how to get the next ones."
+  - id: reference-rule
+    kind: basic
+    front: "Which rule makes a reference solution prove that a task is solvable?"
+    back: "It may use only values that appeared in an observation."
+  - id: leak-places
+    kind: basic
+    front: "Name five places where an answer leaks."
+    back: "Row position, ID range, timestamps, file or folder names, error texts. In code worlds also tests and later commits on the disk."
+  - id: prompt-or-tools
+    kind: cloze
+    front: "If the pass rate is the same with all facts in the prompt, the lookups {{only cost turns}}. If it is much higher, the skill you train is {{search}}."
+interview:
+  - id: leak-hunt
+    level: staff
+    prompt: Training reward rose from 0.3 to 0.9 in 80 steps. The product team sees no gain. How do you find out what the model learned?
+    strong:
+      - Tests the trained policy on tasks from another source at once, and compares with the start checkpoint.
+      - Runs blind policies and a small classifier on the generated tasks to find a shortcut.
+      - Shuffles one property at a time and watches which one drops the pass rate.
+      - Reads passes, not only fails, and looks for skipped lookups.
+      - Goes back to an older checkpoint after the repair and says why.
+    weak:
+      - Calls it overfitting and adds more tasks from the same generator.
+      - Looks only at failed episodes.
+    followUps:
+      - The leak is a timestamp that also exists in production. Is it still a leak?
+      - How would you keep this from coming back in the next generator?
+  - id: observation-budget
+    level: senior
+    prompt: A tool returns 8,000 tokens of JSON. Engineers say that the model can handle it. Do you change the tool?
+    strong:
+      - Computes the context over the episode and its effect on KV memory and on the number of parallel episodes.
+      - Proposes fewer fields, pages with a total, and a filter, and keeps a way to get the full record.
+      - Tests the pass rate on the same tasks with both forms before a decision.
+      - Keeps the training tool equal to the production tool, or changes both.
+    weak:
+      - Summarizes the result with another model without a check of what gets lost.
+      - Relies on a larger context window.
+    followUps:
+      - Production will keep the 8,000 tokens. What now?
+related:
+  levels: [agent-04]
+  concepts: [prefix-cache, response-shaping]

@@ -1,0 +1,267 @@
+id: estimation-out-loud
+track: craft
+title: Estimation out loud
+minutes: 22
+depth: core
+summary: Know twenty anchors by heart, estimate a run or a service in two minutes and check the result a second way.
+requires: [logs-and-exponents, gpu-memory-hierarchy]
+outcomes:
+  - Recite the anchors for GPUs, links, storage, time and model size.
+  - Estimate training time, cost, serving limits and memory within a factor of 1.5.
+  - Catch your own slips with a second path or a unit check.
+sections:
+  - title: Anchors to know by heart
+    text: |
+      An estimate is a chain of factors that you already know. Learn these. Rates are per GPU, dense, and published peaks.
+
+      | Part | Memory | Memory bandwidth | BF16 | All links to other GPUs |
+      |---|---|---|---|---|
+      | H100 SXM | 80 GB | 3.35 TB/s | 1 PFLOP/s | 0.9 TB/s |
+      | HGX B200 | 180 GB | 8 TB/s | 2.25 PFLOP/s | 1.8 TB/s |
+      | Rubin | 288 GB | 22 TB/s | 4 PFLOP/s | 3.6 TB/s |
+
+      Check the exact board. A server can limit per-GPU rates. Links are counted in both directions, so halve them for one way.
+
+      - Network card: 400 Gb/s is 50 GB/s one way. PCIe 5 x16: 64 GB/s one way.
+      - One NVMe disk: 7 to 14 GB/s of reads.
+      - A day has 86,400 s, about $10^5$. A year has $3.15 \cdot 10^7$ s.
+      - Training: $6ND$ FLOP for $N$ parameters and $D$ tokens. Inference: $2N$ FLOP per token.
+      - Adam training state: about 12 to 16 bytes per parameter.
+      - English: about 4 characters or 0.75 words per token.
+      - Useful share of peak: 35 to 50 percent in a good training run.
+      - Price: for example USD 3 per H100 hour. Use the actual contract price for a budget.
+  - title: Say the chain, then the digits
+    text: |
+      Say the formula first, then the inputs, then the result. The listener can correct an input before you spend time on arithmetic.
+
+      Take a 70B dense model on 15 trillion tokens. "Work is six times parameters times tokens. Six times seventy billion is $4.2 \cdot 10^{11}$. Times $1.5 \cdot 10^{13}$ is $6.3 \cdot 10^{24}$ FLOP. On 16,000 H100s at 40 percent I get $1.6 \cdot 10^4 \cdot 10^{15} \cdot 0.4 = 6.4 \cdot 10^{18}$ per second. So $10^6$ seconds, 11 to 12 days. At 3 USD that is 16,000 times 275 hours times 3, about 13 million USD."
+
+      Keep one or two digits and carry the powers of ten apart. Round one factor up and the next one down, so that errors cancel. Five independent factors with relative standard deviations of 20 percent give a first-order relative standard deviation of about $20 \cdot \sqrt{5} = 45$ percent. This is often enough to choose between 1,000 and 16,000 GPUs.
+
+      Add the overhead that a formula hides. Failures, restarts and evaluations take 5 to 20 percent of the time of a large run. Failed attempts and small experiments before it can cost as much as the run itself.
+  - title: Ten practice estimates
+    text: |
+      Cover the right column and do each one aloud in under 90 seconds. All use a 70B dense model with 80 layers and 8 key-value heads of width 128, on H100 parts.
+
+      | Estimate | Result |
+      |---|---|
+      | FLOP to train on 15T tokens | $6.3 \cdot 10^{24}$ |
+      | Days on 16,384 GPUs at 40 percent | 11 |
+      | GPU cost at USD 3 per hour | USD 13 million |
+      | Training state at 12 bytes per parameter | 840 GB |
+      | KV cache per token in 16-bit | 328 KB |
+      | KV cache of a 131,072 token context | 43 GB |
+      | Decode limit for one stream, FP8, 8 GPUs | 380 tokens/s |
+      | Time to write the state at 100 GB/s | 8.4 s |
+      | Loader rate for the run, 4 bytes per token | 62 MB/s |
+      | Site power at 1.4 kW per GPU, all included | 23 MW |
+
+      The whole run reads tokenized text at the speed of one slow disk. For text, the loader usually has to handle ordering and restarts. Bandwidth is seldom a problem. Images and video change that by a factor of 1,000 or more.
+    code:
+      lang: python
+      text: |
+        n, tokens, gpus = 70e9, 15e12, 16384
+        work = 6 * n * tokens
+        rate = gpus * 1e15 * 0.4
+        hours = work / rate / 3600
+        kv = 2 * 80 * 8 * 128 * 2
+        print(f"{work:.1e} FLOP, {hours / 24:.1f} days, USD {gpus * hours * 3 / 1e6:.0f} million")
+        print(f"state {n * 12 / 1e9:.0f} GB, KV {kv / 1e3:.0f} KB/token, {kv * 131072 / 1e9:.0f} GB")
+        print(f"decode {8 * 3.35e12 / n:.0f} tokens/s, write {n * 12 / 100e9:.1f} s")
+        print(f"loader {rate / (6 * n) * 4 / 1e6:.0f} MB/s, power {gpus * 1.4 / 1e3:.0f} MW")
+      output: |
+        6.3e+24 FLOP, 11.1 days, USD 13 million
+        state 840 GB, KV 328 KB/token, 43 GB
+        decode 383 tokens/s, write 8.4 s
+        loader 62 MB/s, power 23 MW
+  - title: Check it a second way
+    text: |
+      A slip of 1,000 is more common than a slip of 2, and a second path finds it. There are three cheap checks.
+
+      Units. Write them and cancel them. Gigabits against gigabytes is a factor of 8. A capacity in GB divided by a rate in TB/s gives milliseconds.
+
+      A known case. If a public 405B model took about $4 \cdot 10^{25}$ FLOP, then a 70B run on the same tokens takes 70/405 of that, about $7 \cdot 10^{24}$. The result above fits.
+
+      The other end. Turn the answer into a rate or a price that you know. A cost of USD 13 million for 15 trillion tokens is USD 0.87 per million training tokens. The rate is about 950 tokens per second per GPU. For a 70B model at $4.2 \cdot 10^{11}$ FLOP per token this uses 400 TFLOP/s, which is the 40 percent that you put in.
+
+      Say the check aloud. An interviewer trusts a rough number with a check more than a precise one without it.
+  - title: When the rule breaks
+    text: |
+      Each anchor has a range, and staff candidates name its edge without a prompt.
+
+      - $6ND$ counts the matrix products with the weights. Attention between tokens adds a term that grows with length. For a 70B model with a width of 8,192 with 80 layers and a causal kernel that skips the upper triangle, the ratio is about $80 \cdot 8192 \cdot T / (70 \cdot 10^9)$. That adds 8 percent at 8,192 tokens and 123 percent at 131,072. For a mixture of experts use the active parameters for compute and all parameters for memory.
+      - The decode limit of bandwidth over weights holds for one stream. At batch 64 the same read of the weights serves 64 tokens, and then the KV cache reads and compute take over.
+      - Peak FLOP/s assume large matrix products. A step with many small messages can fall below 20 percent.
+      - Mean load hides the peak. Interactive products often peak at 2 to 4 times the daily mean.
+
+      Decide how much precision the choice needs. If the answers are 100 and 3,000 GPUs, stop at one digit. If two layouts differ by 15 percent, an estimate cannot decide it. Say so and name the measurement.
+worked:
+  problem: |
+    The interviewer asks: how many B200 GPUs do we need to serve a 200B dense model to 50,000 users who chat at the same time? Give a number in two minutes and check it.
+  steps:
+    - "Turn users into tokens. Say that 1 of 5 waits for an answer at any moment and wants 30 tokens per second. That is $50000 \\cdot 0.2 \\cdot 30 = 300000$ tokens per second."
+    - "Size one group of 8 GPUs. Weights in FP8 take 200 GB, spread over 8 parts with $8 \\cdot 8 = 64$ TB/s."
+    - "At 30 tokens per second for each stream a step may take 33 ms. In 33 ms the group reads 2.1 TB. The weights take 0.2 TB of that."
+    - "The rest is for KV reads. At 4,000 tokens of context and 0.3 MB per token one stream reads 1.2 GB per step. At 60 percent efficiency that leaves $2.1 \\cdot 0.6 - 0.2 = 1.06$ TB, about 880 streams."
+    - "Check the memory. 880 streams at 1.2 GB are 1.06 TB. The group has 1.44 TB minus 0.2 TB, so it fits."
+    - "Check compute. $880 \\cdot 30 = 26400$ tokens per second times 400 GFLOP is 10.6 PFLOP/s, against 18 in dense BF16. That is about 59 percent of the peak, too close for comfort, so plan for 600 streams."
+    - "$10000 / 600 = 17$ groups, or 136 GPUs. With prefill and spare capacity, double it."
+  answer: About 270 GPUs, between 150 and 500. The weakest inputs are the share of active users and the context length, so ask for these two first.
+exercise:
+  prompt: |
+    Do this aloud with a timer of three minutes. How long does it take to load a 400 GB checkpoint into 64 nodes of 8 GPUs, from an object store that gives 200 GB/s in total, if each node needs the full file? Then find a design that is ten times faster.
+  hint: Count the bytes that leave the store. Then ask how many times each byte must leave it.
+  solution: |
+    Naive: 64 nodes times 400 GB are 25.6 TB. At 200 GB/s this takes 128 s. The share per node is 3.1 GB/s, far below a network card with 50 GB/s, so the store is the bound.
+
+    Better: each byte leaves the store once. 400 GB at 200 GB/s take 2 s. Each node fetches 1/64 of the file, 6.25 GB, and then all nodes exchange their parts. Each node must receive 394 GB from the others. With eight cards of 50 GB/s it takes 1 s, and with one card 8 s.
+
+    The total is 3 to 10 s against 128 s. Check the last hop: 400 GB over eight PCIe 5 links of 64 GB/s take 0.8 s, so it is not the bound. If each GPU keeps only 1/8 of the weights, it is the same 400 GB per node.
+
+    State the edge. With 4 nodes the naive way takes 8 s, and the exchange is not worth the code.
+questions:
+  - id: train-flop
+    kind: number
+    prompt: "How many days does it take to train a 30B dense model on 10 trillion tokens with 4,096 GPUs of 1 PFLOP/s peak at 40 percent use? Use 6ND."
+    answer: 12.7
+    unit: days
+    tolerance: 0.05
+    check: 6 * 30e9 * 10e12 / (4096 * 1e15 * 0.4) / 86400
+    difficulty: 2
+    why: The work is $1.8 \cdot 10^{24}$ FLOP and the rate $1.64 \cdot 10^{18}$ per second, so $1.1 \cdot 10^6$ s. Without the 40 percent you get 5 days, the most common slip.
+  - id: gigabits
+    kind: number
+    figure:
+      kind: blocks
+      max: 10
+      step: 0.1
+    prompt: "A node sends 1 decimal TB over 8 cards at 400 Gb/s each. How many seconds does the transfer take at full rate?"
+    answer: 2.5
+    unit: s
+    tolerance: 0.02
+    check: 1e12 / (8 * 400e9 / 8)
+    difficulty: 2
+    why: Each card moves 50 GB/s, so the node moves 400 GB/s. If you read gigabits as gigabytes you get 0.31 s.
+  - id: kv-per-token
+    kind: number
+    prompt: "A model has 60 layers and 8 key-value heads of width 128 per layer. How many KB of KV cache does one token need in 16-bit? Use 1 KB = 1,000 bytes."
+    answer: 246
+    unit: KB
+    tolerance: 0.02
+    check: 2 * 60 * 8 * 128 * 2 / 1000
+    difficulty: 2
+    why: Two tensors, 60 layers, 1,024 numbers and 2 bytes give 245,760 bytes. The factor 2 for keys and values is the part that people forget.
+  - id: decode-bound
+    kind: number
+    prompt: "What is the upper limit in tokens per second for one stream of a dense 100B model in FP8 on 4 GPUs with 8 TB/s each? Count one full weight read per token and ignore other costs."
+    answer: 320
+    unit: tokens/s
+    tolerance: 0.02
+    check: 4 * 8e12 / 100e9
+    difficulty: 2
+    why: Each token reads all 100 GB of weights once, and the group reads 32 TB/s. Compute would allow far more, so bandwidth is the bound for one stream.
+  - id: error-of-chain
+    kind: choice
+    prompt: "Four independent inputs each have a relative standard deviation of 30 percent. What is the first-order estimate for the relative standard deviation of their product?"
+    choices:
+      - "30 percent, the error of one factor"
+      - "60 percent, from adding the variances"
+      - "120 percent, from adding the deviations"
+      - "15 percent, from averaging the factors"
+    answer: 1
+    difficulty: 2
+    why: "The first-order relative variance is 4 times 0.30 squared. Its square root is 0.60. Adding deviations assumes fully correlated errors. This estimate gives no guaranteed range."
+  - id: sanity-loader
+    kind: choice
+    prompt: "A text run uses 16,000 GPUs. It sustains 6e18 FLOP/s and needs 4e11 FLOP per token. Each token takes 4 bytes. A colleague asks for 2 TB/s of input reads. How do you assess that request?"
+    choices:
+      - Correct, because each GPU has a memory bandwidth of several TB/s and must be fed
+      - Too low, because each GPU needs at least 1 GB/s
+      - Correct if the data is compressed
+      - The run reads some tens of MB/s of tokens, so size the storage for checkpoints
+    answer: 3
+    difficulty: 3
+    why: At $6 \cdot 10^{18}$ FLOP/s and $4 \cdot 10^{11}$ FLOP per token the run reads 15 million tokens per second, about 60 MB/s. Checkpoints write hundreds of GB in a burst. Rates inside the GPU say nothing about the input of tokens.
+  - id: when-to-measure
+    kind: choice
+    prompt: "Your estimate says that layout A needs 410 ms per step and layout B 460 ms. The inputs are good to about 25 percent each. A change of layout later costs two weeks. What do you do?"
+    choices:
+      - Choose A, because 50 ms over a long run is a large sum
+      - Choose B, because the safer option is the slower one
+      - Refine the estimate on paper until every input is good to about 5 percent
+      - Run both on a small slice of the cluster for an hour before you choose
+    answer: 3
+    difficulty: 3
+    why: "The difference of 11 percent is inside the error, so the estimate cannot decide. One hour on a slice is cheap against two weeks. Overlap and message size effects are hard to refine on paper."
+  - id: moe-anchor
+    kind: choice
+    prompt: "A mixture model has 1,000B total and 40B active parameters. Which pair do you use for the FLOP per generated token and for the weight memory in FP8?"
+    choices:
+      - 80 GFLOP and 1,000 GB
+      - 2,000 GFLOP and 1,000 GB
+      - 80 GFLOP and 40 GB
+      - 2,000 GFLOP and 40 GB
+    answer: 0
+    difficulty: 2
+    why: Compute follows the active parameters, $2 \cdot 40 \cdot 10^9$. Memory must hold every expert, because any token can ask for it.
+  - id: estimate-order
+    kind: order
+    prompt: Put the steps of a spoken estimate in order.
+    items:
+      - Say which decision the number must support
+      - Say the formula in words
+      - State the inputs and mark the weak ones
+      - Compute with one or two digits
+      - Check with units or a known case
+      - Give the result with a range
+    difficulty: 1
+    why: The decision determines how much precision you need. Give the formula before the numbers so the listener can correct you early. State the range after you check the result.
+cards:
+  - id: h100-anchor
+    kind: cloze
+    front: "H100: {{80}} GB, {{3.35}} TB/s, about {{1}} PFLOP/s dense in BF16."
+  - id: b200-anchor
+    kind: cloze
+    front: "HGX B200: {{180}} GB, {{8}} TB/s, about {{2.25}} PFLOP/s dense in BF16."
+  - id: nic-anchor
+    kind: cloze
+    front: "A 400 Gb/s network card moves {{50}} GB/s one way."
+  - id: training-work
+    kind: basic
+    front: "FLOP to train a dense model, and FLOP to generate one token?"
+    back: "$6ND$ for $N$ parameters and $D$ tokens. $2N$ per token for inference."
+  - id: adam-state
+    kind: basic
+    front: "How many bytes per parameter does Adam training state need?"
+    back: "About 12 to 16. A 70B model needs 0.84 to 1.1 TB, without gradients in some layouts and without activations."
+  - id: stream-limit
+    kind: basic
+    front: "Upper limit of decode speed for one stream?"
+    back: "Total memory bandwidth divided by the bytes of the weights that each token reads."
+  - id: chain-error
+    kind: basic
+    front: "Five independent factors each have a relative standard deviation of 20 percent. Estimate the relative standard deviation of the product to first order."
+    back: "About $20 \\cdot \\sqrt{5} = 45$ percent."
+  - id: loader-rate
+    kind: basic
+    front: "How much text data does a 16k GPU run on a 70B model read per second?"
+    back: "About 15 million tokens, 60 MB/s. Order and restart are the hard part, not bandwidth."
+  - id: day-anchor
+    kind: cloze
+    front: "A day has {{86,400}} seconds, a year about {{$3.15 \\cdot 10^7$}}."
+interview:
+  - id: price-a-run
+    level: staff
+    prompt: We have 20,000 current GPUs for 90 days. What is the largest dense model you would pretrain, on how many tokens? Think aloud.
+    strong:
+      - Turns GPUs and days into FLOP with a stated use of 35 to 45 percent and a share for failures.
+      - Keeps part of the 90 days for derisking, post-training and a restart, and says how much.
+      - Splits the FLOP between parameters and tokens from the cost of serving and the amount of good data, not only from a scaling rule.
+      - Checks the result against a known run or a token rate per GPU.
+      - Names the input that would move the answer most.
+    weak:
+      - Uses peak FLOP/s for all 90 days.
+      - Gives one number with three digits and no range.
+    followUps:
+      - The model must serve on one node of 8 GPUs. Does this change the size?
+      - You lose 15 percent of the time to failures. Do you make the model smaller or the token count lower?

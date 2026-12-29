@@ -1,0 +1,296 @@
+id: tracking-by-detection
+track: vision
+title: Tracking by detection
+minutes: 20
+depth: core
+summary: Link detections across occlusions, count crossings, measure time in a zone and choose a metric that detects broken tracks.
+requires: [detector-evaluation]
+outcomes:
+  - Compute the lowest frame rate at which overlap can still link an object.
+  - Repair short gaps with weak boxes, and set the life of a track in seconds.
+  - Count crossings and dwell time without double counts, and pick the metric that shows the error.
+sections:
+  - title: Overlap links frames until objects move too far
+    text: |
+      A detector does not know that the worker in frame 10 is the worker in frame 11. A tracker keeps a list of tracks, each with an ID and a last box, and links each new frame to them. The simplest link is IoU between the last box and the new one.
+
+      This works while an object moves only a small part of its width between frames. In the middle of the yard the view has 110 pixels per meter. A worker moves sideways at 1.5 meters per second, so the box moves 165 pixels per second. At 15 frames per second that is 11 pixels. With a box of 70 pixels the IoU is $59/81 = 0.73$. At 3 frames per second the shift is 55 pixels and the IoU is $15/125 = 0.12$.
+
+      With a link limit $t$, the largest shift is $w(1-t)/(1+t)$. For $t = 0.3$ and $w = 70$ it is 37.7 pixels, so this worker needs at least 4.4 frames per second. A forklift at 3 meters per second with a 300 pixel box moves 330 pixels per second. It may shift by about 161.5 pixels per frame. Narrow and fast objects set the frame rate.
+  - title: Predict, then assign
+    text: |
+      A motion model can reduce the required rate. For example, at 3 frames per second predict a sideways shift of 55 pixels. A 5 pixel error on a 70 pixel box gives IoU of 65/75, about 0.87. A constant velocity Kalman filter can estimate position, velocity and their uncertainty.
+
+      Use the capture time since the last observation. If a frame is missing, a prediction of only one step falls short. Reject repeated or reversed times in one stream. After a clock reset, start a new stream and keep its IDs separate.
+
+      Choose pairs at or above the IoU limit. Greedy assignment takes the highest IoU first. For two tracks, suppose the IoUs with two detections are (0.8, 0.7) and (0.6, 0.2). At a limit of 0.3, greedy takes 0.8 and loses a match. A maximum weight assignment can take 0.7 and 0.6. Use the Hungarian method with invalid pairs excluded and an option to leave tracks unmatched.
+
+      Appearance features can help after occlusion. Compare the cost per box and the rate of ID switches. Similar uniforms can reduce the benefit. Limit who can read the features and how long you store them.
+  - title: Use the weak boxes for old tracks only
+    text: |
+      A worker stops behind a pallet. The score falls from 0.9 to 0.3 for five frames. A pipeline with a cutoff of 0.5 loses the worker. The predicted position keeps moving, so the link fails when the worker reappears.
+
+      First link the strong boxes to all tracks. Then link the boxes between a low floor, for example 0.1, and the threshold, but only to tracks that are still free. A weak box may continue a track and may never start one. A match with a predicted position gives more evidence. Check whether weak matches add false tracks or ID switches. The cost is one more assignment, and the detector must be allowed to output weak boxes.
+
+      For example, publish a track only after 3 consecutive hits. Keep a lost track for a limited time. At 15 frames per second, 30 frame periods take 2 seconds, but at 5 they take 6 seconds. A longer limit can transfer an ID to a different person.
+
+      The code shows matches for one class, including new IDs before confirmation. It uses seconds and horizontal speed. The lab starts with two tracks, uses frame steps and tests scores at 0.60 and 0.20. Its IoU limit is 0.15.
+    code:
+      lang: python
+      text: |
+        def iou(a, b):
+            w = min(a[2], b[2]) - max(a[0], b[0])
+            h = min(a[3], b[3]) - max(a[1], b[1])
+            if w <= 0 or h <= 0:
+                return 0.0
+            area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+            return w * h / (area(a) + area(b) - w * h)
+
+        def track(frames, second_pass, high=0.5, low=0.1, limit=0.3, keep=2):
+            tracks, next_id, history = {}, 1, []
+            last = None
+            for now, found in frames:
+                if last is not None and now <= last:
+                    raise ValueError("capture times must increase")
+                last = now
+                tracks = {k: t for k, t in tracks.items() if now - t[0] <= keep}
+                free = {}
+                for k, (at, box, vx) in tracks.items():
+                    dx = vx * (now - at)
+                    x, y, r, b = box
+                    free[k] = (x + dx, y, r + dx, b)
+
+                strong = [box for score, box in found if score >= high]
+                weak = [box for score, box in found if low <= score < high]
+                new = set(range(len(strong)))
+                for boxes in ([strong, weak] if second_pass else [strong]):
+                    # For equal IoU use the lower ID, then input order.
+                    pairs = sorted((-iou(p, b), k, n) for k, p in free.items()
+                                   for n, b in enumerate(boxes))
+                    used = set()
+                    for neg, k, n in pairs:
+                        if -neg < limit or k not in free or n in used:
+                            continue
+                        at, old, _ = tracks[k]
+                        vx = (boxes[n][0] - old[0]) / (now - at)
+                        tracks[k] = (now, boxes[n], vx)
+                        del free[k]
+                        used.add(n)
+                    if boxes is strong:
+                        new -= used
+                for n in sorted(new):
+                    tracks[next_id] = (now, strong[n], 0)
+                    next_id += 1
+                history.append([k for k, t in tracks.items() if t[0] == now])
+            return history
+
+        # A worker walks 12 px per frame, then stops behind a pallet (weak scores).
+        scores = [0.9, 0.9, 0.8, 0.8, 0.3, 0.2, 0.2, 0.3, 0.3, 0.8, 0.9, 0.9]
+        frames = []
+        for i, score in enumerate(scores):
+            x = 100 + 12 * min(i, 3)
+            frames.append((i / 15, [(score, (x, 300, x + 70, 500))]))
+        for second in (False, True):
+            print(second, track(frames, second))
+      output: |
+        False [[1], [1], [1], [1], [], [], [], [], [], [2], [2], [2]]
+        True [[1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1]]
+      caption: After five weak frames, the prediction misses the stopped worker. Weak matches keep the ID and correct the speed.
+    lab: track-gap
+  - title: Lines and zones
+    text: |
+      Use the middle of the bottom edge when the box reaches the floor. If it covers only the visible body, hidden legs move that point up. Hold the last reliable side until the feet are visible again. Mark long gaps as unknown.
+
+      A point near a line jitters by a few pixels. With one line, a small movement can give several crossings. Use two lines with a gap wider than the jitter, and count only when a track goes from one side to the other. A change of ID between the lines loses a count, so place the lines where objects are seen well, away from pillars.
+
+      At 15 frames per second, two hours give 108,000 frames. An ID break halfway can turn one truck visit into two. Link records at the same dock across short gaps, for example up to 60 seconds, only with evidence that the truck stayed. Check for a departure or a different truck. Use capture times for duration.
+    code:
+      lang: python
+      text: |
+        def crossings(points, inside, outside):
+            """points: (track, seconds, y of the feet). Two lines reduce jitter."""
+            if inside <= outside:
+                raise ValueError("line order")
+            side, events, last = {}, [], {}
+            for tid, at, y in points:
+                if tid in last and at <= last[tid]:
+                    raise ValueError("time order")
+                last[tid] = at
+                now = "in" if y >= inside else "out" if y <= outside else None
+                if now is None:
+                    continue
+                if side.get(tid, now) != now:
+                    events.append((at, tid, now))
+                side[tid] = now
+            return events
+
+        feet = [596, 603, 598, 604, 599, 607, 618, 633, 641, 636]
+        points = [(7, round(i / 15, 2), y) for i, y in enumerate(feet)]
+        print("one line ", len(crossings(points, 600, 599.9)))
+        print("two lines", crossings(points, 630, 600))
+      output: |
+        one line  5
+        two lines [(0.47, 7, 'in')]
+      caption: One worker who waits at the line gives five events with one line and one event with two.
+  - title: How to measure breaks in a track
+    text: |
+      MOTA subtracts the number of misses, false positives and ID switches per labeled box from 1.
+
+      $$\text{MOTA} = 1 - \frac{FN + FP + \text{ID switches}}{\text{true boxes}}$$
+
+      Take one truck with 100 frames, perfect boxes, and an ID that changes after frame 50. There is one switch, so MOTA is 0.99. If each ID starts a visit, each reported duration is about half the true visit.
+
+      IDF1 maps each true track to at most one predicted track and scores the frames that agree. Here 50 frames agree, 50 are missed and 50 are false, so $\text{IDF1} = 2 \cdot 50 / (2 \cdot 50 + 50 + 50) = 0.5$. HOTA is the geometric mean of a detection part and an association part. Each matched box belongs to a 50 frame fragment of a 100 frame track. Association accuracy is 50/100. At one IoU threshold HOTA is $\sqrt{1 \cdot 0.5} = 0.71$. The published number is a mean over many thresholds.
+
+      MOTA can hide broken tracks. Use IDF1 or HOTA to compare associations. Label crossings and visits directly. Report missed and extra visits as well as hourly count errors. Match visits one to one. Count a missed visit as a failure in the share within one minute.
+
+      Replay labeled boxes with the same frame times and counting rule. If the count improves, test missed detections, false boxes and position noise separately. A fragile tracker can fail on small detector errors. If the error remains, check association and counting.
+worked:
+  problem: |
+    A fast worker (2.5 m/s) moves sideways across a zone where the camera has 120 pixels per meter. The fixed box is 80 pixels wide. The tracker links at IoU 0.3 or more. The pipeline can run at 12 frames per second, or at 6 if you add tiles for helmets. Can you link by the last box alone at both rates? What changes with a constant-speed prediction that is wrong by 20 percent?
+  steps:
+    - "The speed in the image is $2.5 \\cdot 120 = 300$ pixels per second."
+    - "The largest shift is $80 \\cdot 0.7/1.3 = 43.1$ pixels."
+    - "At 12 frames per second the shift is 25 pixels, with an IoU of $55/105 = 0.52$. The link works. When one frame is lost the shift is 50, the IoU is $30/130 = 0.23$, and the link fails."
+    - "At 6 frames per second the shift is 50 pixels, so the link fails in each frame."
+    - "With a 20 percent speed error, the residual shift at 6 frames per second is 10 pixels. The IoU is $70/90 = 0.78$. One lost frame makes it 20 pixels and $60/100 = 0.6$."
+  answer: The last box alone works at 12 frames per second and breaks with one lost frame. With the prediction, 6 frames per second is enough for steady walking. The weak point is then the start of a track, where no speed is known yet, so the first link needs a wider search or a lower limit.
+exercise:
+  prompt: |
+    The system counts workers who enter the forklift lane. It reports 412 entries for a day. Two people watched the recording and found 268. Per frame, the detector has a recall of 0.94 and a precision of 0.97 for workers. Give three causes that make a count too high, a test for each, and the order in which you check them.
+  hint: Look for repeated crossings by the same worker.
+  solution: |
+    First check for jitter at the line. The reported foot point can cross many times. List the entries by track ID. Inspect repeated entries for a real return across the line. Repair with two lines or a minimum time inside.
+
+    Next check whether the counter records a new ID inside the lane as an entry. Look for tracks that start far from any border. To repair this, count only a change of side of one track, never the birth of a track, and add the second pass for weak boxes.
+
+    Then check for moving false boxes, such as reflections or a vest on a moving forklift. Review clips for a random sample of 50 reported entries. Match each to a human count and classify the extra entries.
+
+    There are 412 - 268 = 144 excess entries on balance. Missed entries can hide additional false ones. Check misses separately. Per-frame precision and recall cannot locate the count error.
+questions:
+  - id: lowest-rate
+    kind: number
+    prompt: A box of fixed size is 60 pixels wide and moves 240 pixels per second sideways. Assume uniform sampling. The tracker compares with the last box and links at IoU 0.5 or more. What is the lowest frame rate that keeps the link?
+    answer: 12
+    unit: frames per second
+    tolerance: 0.02
+    check: 240 / (60 * (1 - 0.5) / (1 + 0.5))
+    difficulty: 2
+    why: The largest shift is 60 x 0.5/1.5 = 20 pixels, and 240/20 = 12. Half the width (30 pixels) gives an IoU of only 0.33.
+  - id: idf1-split
+    kind: number
+    prompt: A truck is visible for 300 frames with perfect boxes. The tracker gives it ID 4 for 200 frames and then ID 9 for 100 frames. What is IDF1?
+    answer: 0.667
+    tolerance: 0.01
+    check: 2 * 200 / (2 * 200 + 100 + 100)
+    difficulty: 2
+    why: The best single match is ID 4 with 200 frames. The other 100 true frames are missed and 100 predicted frames are false. MOTA would be 0.997 for the same output.
+  - id: weak-birth
+    kind: choice
+    prompt: "The strong threshold is 0.5 and the floor is 0.1. Why allow a 0.2 box to continue a track but prevent it from starting one?"
+    choices:
+      - The motion filter cannot start from a box with a low score
+      - A weak box has a bad position, and a new track needs an exact one
+      - "A predicted position gives extra evidence for a weak detection"
+      - Weak boxes come late, after the assignment of new tracks is done
+    answer: 2
+    difficulty: 2
+    why: "A match supports the weak detection. A motion filter can start from an uncertain box, but doing so can create false IDs. The restriction is a choice about errors."
+  - id: gap-limit-units
+    kind: choice
+    prompt: "A tracker retains a lost ID for 30 frame periods. After a change from 15 to 5 frames per second, a person at the same place 4 seconds later gets the old ID. Which change permits the link?"
+    choices:
+      - The limit now lasts 6 seconds in place of 2, so old tracks wait for new people
+      - The boxes are less exact at a low frame rate, so that the IoU of two workers rises
+      - The detector returns fewer weak boxes at 5 frames per second, so the second pass fails
+      - The motion model runs three times as often as the detector and moves too far
+    answer: 0
+    difficulty: 2
+    why: "The timeout grows from 2 to 6 seconds. Four seconds now fits. No change in detector scores is needed. Set the timeout in seconds."
+  - id: mota-high-dwell-wrong
+    kind: choice
+    prompt: "A tracker has MOTA 0.96. Missed visits and visits with more than one minute of duration error both fail the release test. Which measure counts both failures?"
+    choices:
+      - "Mean duration error among matched visits"
+      - "Fraction of true visits with any match"
+      - "Fraction of correct IDs across frames"
+      - "Fraction of true visits within tolerance"
+    answer: 3
+    difficulty: 2
+    why: "Use all true visits as the denominator and count only matched visits within tolerance. A mean over matches omits missed visits. A single split can cost one MOTA error in 108,000 boxes yet break a two-hour visit."
+  - id: detector-or-tracker
+    kind: choice
+    prompt: "An hourly count is 25 percent low. With labeled boxes at the original times, the same tracker and rule count correctly. You can fund one diagnostic test before choosing a new component. Which test separates missing boxes from sensitivity to position errors?"
+    choices:
+      - "Compare detector AP and tracker IDF1 on another dock"
+      - "Replay missing boxes and position shifts in separate trials"
+      - "Run a larger detector and a different tracker in one replay"
+      - "Replay perfect boxes at twice the original frame rate"
+    answer: 1
+    difficulty: 3
+    why: "Apply each observed fault separately to the labeled boxes. Keep timestamps and rules fixed. Good performance on perfect boxes does not show whether ordinary position noise breaks the tracker. Replacing both components hides the cause."
+  - id: feet-point
+    kind: choice
+    prompt: "A pallet hides the feet of a stationary worker. A visible-body box jumps across both floor lines faster than a worker can move. You know when the feet are hidden. Which rule avoids false crossings without losing the prior side?"
+    choices:
+      - Use the center of the box, because it moves less than the bottom edge when legs are hidden
+      - Raise the score threshold so that boxes of partly hidden workers are ignored
+      - "Hold the last side until a reliable foot point crosses the opposite line"
+      - Use the top edge of the box, because the head is seldom hidden by a pallet on the floor
+    answer: 2
+    difficulty: 3
+    why: "Two lines alone cannot stop this jump. Ignore unreliable foot points for a short gap and retain the last side. The center moves too. Changing to a head point requires a different mapping to the floor."
+  - id: tracker-order
+    kind: order
+    prompt: Order one update. Expire tracks by capture time before prediction. Create new IDs only after both matching passes.
+    items:
+      - Remove tracks past the time limit since their last match
+      - Predict each remaining box at the new capture time
+      - Link strong boxes to predicted tracks
+      - Link weak boxes to tracks that are still free
+      - Start tracks from strong boxes without a link
+    difficulty: 2
+    why: Expired tracks must have no chance to match. Strong boxes take priority. Delaying new IDs until both passes finish prevents a new track from taking a second box in the same frame.
+cards:
+  - id: shift-limit
+    kind: cloze
+    front: "With last-box matching, a fixed box of width $w$ links at IoU limit $t$ only if its sideways shift is at most {{$w(1-t)/(1+t)$}} between frames."
+  - id: second-pass
+    kind: basic
+    front: "What may a weak box do in a tracker with a second pass?"
+    back: "Continue a track that got no strong box. It never starts a new track."
+  - id: life-in-seconds
+    kind: basic
+    front: "In which unit do you set the limit for lost tracks?"
+    back: "In seconds. A limit in frames changes its meaning with each new frame rate."
+  - id: anchor-point
+    kind: basic
+    front: "Which point of a box do you use for lines and zones on the floor?"
+    back: "The middle of the bottom edge, if feet or wheels are visible."
+  - id: two-lines
+    kind: basic
+    front: "One waiting worker gives many crossings. What is the repair?"
+    back: "Two lines with a gap wider than the jitter. Count only a change from one side to the other."
+  - id: mota-blind
+    kind: cloze
+    front: "One split halfway through 100 frames with perfect boxes gives MOTA {{0.99}} and IDF1 {{0.5}}."
+  - id: oracle-test
+    kind: basic
+    front: "How do you find out if the detector or the tracker breaks a count?"
+    back: "Replay labeled boxes. If the error remains, inspect tracking and counting. If it goes away, test which detector errors break the link."
+interview:
+  - id: truck-turnaround
+    level: staff
+    prompt: Design a system that reports how long each truck stands at each of 12 docks, with an error under one minute for 95 percent of visits. A tracker with a good public score is available.
+    strong:
+      - Starts from the visit as the unit and asks how arrival and departure are defined.
+      - Considers occupancy per dock as an alternative to identity tracking. Checks rapid truck changes.
+      - Handles hidden trucks, night, a second truck that arrives soon after the first, and a camera that restarts.
+      - Budgets sampling error and delay at both endpoints. Tests whether gaps or occlusion consume the one-minute allowance.
+      - Matches true visits to reports and counts misses, extra visits and duration errors by dock.
+    weak:
+      - Picks the tracker with the best benchmark and tunes its limits on one video.
+      - Measures the result with MOTA or AP only.
+    followUps:
+      - The camera at dock 4 was offline for 20 minutes during a visit. What do you report?
+      - The customer now wants to follow one pallet from dock 3 to dock 9 over three cameras. What changes?

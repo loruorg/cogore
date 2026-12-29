@@ -1,0 +1,227 @@
+id: topology-aware-placement
+track: cluster
+title: Topology-aware placement
+minutes: 18
+depth: advanced
+summary: Put a job on the right nodes and its ranks in the right order, and keep free GPUs in blocks that a large job can use.
+requires: [job-scheduling, cluster-network-fabrics, tensor-parallelism]
+outcomes:
+  - Match each communication group of a job to a level of the network.
+  - Compute what a random rank order does to a ring on an oversubscribed network.
+  - Measure fragmentation and decide when a migration pays.
+sections:
+  - title: Three distances
+    text: |
+      Bandwidth per GPU falls in steps as the distance between GPUs increases:
+
+      | Two GPUs share | Example rate in one direction |
+      |---|---|
+      | A GB300 rack (NVLink) | 900 GB/s |
+      | A leaf switch at 800 Gbit/s | 100 GB/s |
+      | Only the spine at 4 to 1 | 25 GB/s when all send |
+
+      A job has groups with very different needs. Tensor parallel groups move data in every layer and belong inside NVLink. Expert groups belong inside NVLink or one full-bisection block. Pipeline neighbors and data parallel rings can cross blocks.
+
+      The scheduler knows which nodes are free, and the job knows its groups. The interface between them is the request. "512 nodes" loses the structure. "32 segments of 16 nodes, each segment inside one NVLink domain, all in one block if possible" keeps it. Slurm has a block topology with `--segment` for this. In Kubernetes, a queue layer such as Kueue places a gang by topology labels.
+  - title: The shape of a block
+    text: |
+      A rack with 72 GPUs has 18 trays of 4. Most jobs want powers of two, so they take 64 GPUs, which is 16 trays. Two trays stay free, 11 percent of the rack.
+
+      These trays are useful as spares. If trays fail independently and each tray is down 2 percent of the time, all 18 are up with probability $0.98^{18} = 70$ percent. At least 16 of 18 are up 99.5 percent of the time. A layout that needs all 72 GPUs finds almost a third of the racks unusable. A layout for 64 finds nearly every rack usable, and can restart within the rack if a spare is healthy.
+
+      The size of the domain also limits the model layout. A group of 128 GPUs needs at least two racks. With 64 in each rack, half of a uniform exchange crosses the slow network. Settle the group size with the rack type before the model team fixes the number of experts.
+
+      Keeping the job running typically costs 11 percent of the GPUs in this layout. You can recover some capacity by running small jobs on the spare trays if they release them immediately.
+  - title: Rank order
+    text: |
+      After the scheduler picks the nodes, the launcher gives each process a rank. A library can reorder ranks for a ring. Check the actual ring in its logs. The examples use rank order.
+
+      Two rules cover most cases. Local rank $i$ uses GPU $i$ and rail $i$ on every server, so that rings stay on one rail. Server order follows the network: all servers of one leaf, then the next leaf.
+
+      Tensor and pipeline groups need the same care. With tensor groups of 8 and ranks counted along the servers, ranks 0 to 7 share a server. If the launcher counts across servers first, ranks 0 to 7 sit on 8 servers, and the traffic of every layer leaves NVLink for a port that is 9 times slower. The job still trains, with a step that can be several times longer. Print the host and the GPU of the first two groups of each kind at start.
+
+      A host list sorted by name is right only if names follow the cabling. Replacements after a failure break the order too, because a new server from another leaf takes the rank of the dead one. Read the topology from the fabric at start and sort by it. Log the number of ring edges that cross a leaf, and compare it with the minimum, which is the number of leaves in the job.
+  - title: What a random order costs
+    text: |
+      Take 128 servers on 4 leaves per rail, with 32 servers per leaf. Sorted by leaf, a ring has 128 edges and 4 of them cross. In a random order, the next server sits on another leaf with probability $96/127 = 76$ percent, so 97 edges cross. Each leaf sends 24 flows up.
+
+      With 32 uplinks per leaf this costs nothing if routing spreads the flows well. With 8 uplinks, 24.2 flows share 8 links on average. With balanced traffic, estimate a slowdown of about 3 times. The busiest leaf can have more crossings than the mean. The table of nodes was the same in both cases, and only the order changed.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def crossing(order, per_leaf=32):
+            leaf = [server // per_leaf for server in order]
+            return sum(a != b for a, b in zip(leaf, leaf[1:] + leaf[:1]))
+
+        servers = list(range(128))
+        print(crossing(servers))
+        rng = random.Random(0)
+        runs = [crossing(rng.sample(servers, 128)) for _ in range(2000)]
+        print(round(sum(runs) / len(runs)))
+      output: |
+        4
+        97
+      caption: Ring edges that cross a leaf, in sorted and random order
+  - title: Fragmentation
+    text: |
+      A cluster can have many free GPUs and no place for a job. Say 10 racks have 6 free trays each. That is 240 free GPUs, and the largest job inside one rack is 24 GPUs.
+
+      For each requested shape, divide the largest group that fits by all free GPUs. Subtract this fraction from 1. Here the result is 1 - 24/240 = 90 percent. Best fit placement keeps it low: put a small job into the block that it fills best, and keep whole blocks empty. Spreading jobs evenly is right for web services and wrong here.
+
+      Defragmentation moves running jobs. Compare the cost of restarting each job with the idle time the move saves. If moving a job of 64 GPUs takes 12 minutes, it costs 13 GPU-hours. If this frees the last tray set for a job of 512 GPUs, whose other 448 GPUs would wait idle for 6 hours, the gain is 2,688 GPU-hours. Only jobs with a tested save and restart can move, so ask for this property when a user submits the job.
+
+      Placement quality also trades against waiting. A job that would run 8 percent faster in one block should not wait 2 days for it if it runs for 10 hours. Compare the extra run time with the extra wait, and let the job state how long it will wait for the better shape.
+worked:
+  problem: |
+    A job of 128 servers does one all-reduce of 10 GB per GPU and step over rails with 50 GB/s ports. The network has 32 servers and 8 uplinks per rail leaf. The step takes 2.0 s with sorted ranks, and the all-reduce does not overlap with compute. After a restart the launcher shuffles the host list. Use the mean load per leaf and balanced routing to estimate the new step time and the cost per day for 1,024 GPUs.
+  steps:
+    - "Sorted: the all-reduce takes $2 \\cdot \\frac{127}{128} \\cdot 10 / 50 = 0.397$ s. The rest of the step is 1.603 s."
+    - "Shuffled: each edge crosses with probability 96/127 = 0.756. A leaf with 32 servers sends 24.2 flows up."
+    - "24.2 flows on 8 uplinks give $50 / 3.02 = 16.5$ GB/s per flow, with a perfect spread. The all-reduce takes $0.397 \\cdot 3.02 = 1.20$ s."
+    - "The step takes 1.603 + 1.20 = 2.80 s."
+    - "Lost share: 1 - 2.0 / 2.80 = 29 percent. For 1,024 GPUs that is about 7,040 GPU-hours per day."
+  answer: The step grows from 2.0 to 2.8 s, and the job loses about 7,000 GPU-hours per day. Sort the list by leaf and verify that the library follows this order. A check of the crossing edges at start would show about 97 in place of 4.
+exercise:
+  prompt: |
+    You run 40 racks with 72 GPUs each. Users ask for jobs of 8, 64 and 512 GPUs. Each 64-GPU group must fit in one rack. The scheduler spreads jobs evenly. 512-GPU jobs wait 3 days although 25 percent of the GPUs are free. Design the placement policy and say which numbers you would report to show that it works.
+  hint: How many whole groups of 16 trays do 720 free GPUs contain when they are spread over 40 racks?
+  solution: |
+    25 percent of 2,880 is 720 free GPUs, or 18 per rack on average. With 16 or 24 free per rack, no rack has 64 free, so not one segment of a 512-GPU job fits, although it needs only 512 of the 720.
+
+    The policy: use best fit by rack. Jobs of 8 go first to the spare trays that 64-GPU segments leave, then to racks that are already broken up, and never to an empty rack while another has room. Jobs of 512 ask for 8 segments of 64. Keep a floor of whole free racks, for example 8 for a pending 512-GPU job. Jobs of 8 on spare trays must accept eviction, because the trays are also the spares.
+
+    Once per day, look for moves with a gain above 10 times their cost, and move only jobs that saved in the last few minutes.
+
+    Report the largest number of free 64-GPU segments, the wait at the 90th percentile for each size, the GPU-hours spent on moves, and the share of 512-GPU jobs that got one segment per rack. Free GPUs alone say nothing.
+questions:
+  - id: all-trays-up
+    kind: number
+    prompt: A rack has 18 trays. Each tray is down 3 percent of the time, independent of the others. What is the probability, in percent, that all 18 are up?
+    answer: 57.8
+    unit: percent
+    tolerance: 0.01
+    check: 0.97^18 * 100
+    difficulty: 2
+    why: "$0.97^{18} = 0.578$. A layout that needs the whole rack would find 4 of 10 racks unusable. This is why jobs leave two trays as spares."
+  - id: crossing-edges
+    kind: number
+    prompt: A ring runs over 64 servers on 8 leaves with 8 servers each. The rank order is random. How many of the 64 edges cross between leaves on average?
+    answer: 56.9
+    unit: edges
+    tolerance: 0.003
+    check: 64 * 56 / 63
+    difficulty: 2
+    why: For each server, 56 of the other 63 sit on another leaf. The sorted order has 8 crossing edges. The value 56 uses 56/64 and counts a server as its own neighbor.
+  - id: migration-gain
+    kind: number
+    prompt: Moving a job of 128 GPUs stops it for 15 minutes. The move lets a job of 1,024 GPUs start 4 hours earlier. The other 896 GPUs would have been idle. What is the net gain in GPU-hours?
+    answer: 3552
+    unit: GPU-hours
+    tolerance: 0
+    check: 896 * 4 - 128 * 15 / 60
+    difficulty: 2
+    why: The gain is 896 x 4 = 3,584 idle GPU-hours that end. The cost is 128 x 0.25 = 32. The 128 GPUs that become free were in use before and stay in use after the move, so they add nothing.
+  - id: group-to-level
+    kind: choice
+    prompt: A mixture-of-experts job uses tensor parallel groups of 8, expert groups of 64 that contain the tensor groups, 4 pipeline stages and data parallel copies. The cluster has 72-GPU NVLink racks. Which mapping is best?
+    choices:
+      - Pipeline neighbors inside a rack, expert groups across racks
+      - Data parallel copies inside a rack, tensor parallel groups across racks
+      - Each group spread over as many racks as possible to share the uplinks
+      - Expert and tensor groups inside a rack, the rest across racks
+    answer: 3
+    difficulty: 2
+    why: Expert all-to-all and tensor parallel sums move data in every layer, so they get the fast domain. Pipeline stages send one activation per micro-batch, and data parallel sums happen once per step.
+  - id: slow-after-replacement
+    kind: choice
+    prompt: A job runs at full speed for a week. After 5 failed servers are replaced by spares, the all-reduce takes 1.6 times as long. Every server passes its single-server test and the pair test. What do you check first?
+    choices:
+      - The batch size on the new servers
+      - The place of the spares in the network and rank order
+      - The learning rate and the warmup after the restart of the job
+      - The memory clocks of the five spare servers
+    answer: 1
+    difficulty: 2
+    why: Spares can take ranks on different leaves. Check for extra ring edges across the spine. A pair test can miss contention. Slow memory clocks would show in the single-server test and not in the network time.
+  - id: wait-or-start
+    kind: choice
+    prompt: A job runs 10 hours in one block and 11 hours when split over blocks. A split placement is free now. One block is expected in 5 hours. The owner wants the result soonest. All GPUs are required. Running jobs cannot move or stop. What do you do?
+    choices:
+      - Start now, because 11 hours is less than 5 + 10
+      - Wait, because the split costs 10 percent of the GPU-hours
+      - Start now on half of the GPUs
+      - Move other jobs to form the block at once
+    answer: 0
+    difficulty: 3
+    why: The result comes after 11 hours in place of 15. The 10 percent extra is 1 hour of the job, but waiting leaves the free nodes idle for 5 hours or gives them to others and delays this job. For a job of 100 hours the answer changes, because 10 hours of extra run time exceed the 5 hours of waiting.
+  - id: best-fit
+    kind: multi
+    prompt: Which actions lower fragmentation for jobs that need whole racks?
+    choices:
+      - Put a small job into the rack with the least free space that still fits it
+      - Balance the load evenly over all racks
+      - Reserve some empty racks for large segments
+      - Let small jobs use the spare trays and evict them on a failure
+      - Raise the priority of small jobs
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: Best fit, reserved racks and small jobs on spare trays all keep whole racks free. An even spread puts a small job into each rack, which is the worst state for a job that needs a whole one.
+  - id: request-shape
+    kind: choice
+    prompt: Your scheduler has perfect topology data, but large jobs still get poor placements. The users request "256 GPUs". What is the most useful change?
+    choices:
+      - Give large jobs a higher priority than all small jobs
+      - Add more spine switches, so that every placement is equally good
+      - Let the request state a segment size and the level it must share
+      - Ask users to choose the nodes by name
+    answer: 2
+    difficulty: 3
+    why: The scheduler cannot know that the job is 4 groups of 64 and not one flat group. Priority changes when the job starts, not where. Named nodes work once and fail at the next node fault.
+cards:
+  - id: domain-match
+    kind: basic
+    front: "Which groups belong inside the NVLink domain?"
+    back: "Tensor parallel and expert groups. Pipeline and data parallel can cross it."
+  - id: rack-spares
+    kind: cloze
+    front: "With independent trays down 2 percent of the time, all 18 trays of a rack are up {{70}} percent of the time, and at least 16 are up {{99.5}} percent."
+  - id: ring-minimum
+    kind: basic
+    front: "What is the lowest number of ring edges that cross leaves when a job spans $L > 1$ leaves?"
+    back: "$L$. Sort servers by leaf to reach it."
+  - id: rail-rank-rule
+    kind: cloze
+    front: "In a layout with matching device numbers, map local rank $i$ to GPU {{$i$}} and rail {{$i$}} on every server."
+  - id: fragmentation-metric
+    kind: basic
+    front: "How do you measure fragmentation?"
+    back: "For one job shape, subtract the fraction of free GPUs in the largest usable group from 1."
+  - id: packing-policy
+    kind: basic
+    front: "Spread or pack small jobs on a training cluster?"
+    back: "Pack. Best fit keeps whole racks free for large jobs."
+  - id: migration-rule
+    kind: basic
+    front: "When does defragmentation pay?"
+    back: "When the idle GPU-hours that end exceed the GPU-hours of the restart of the moved jobs. Look for a large factor."
+interview:
+  - id: placement-review
+    level: staff
+    prompt: Two runs with the same code and GPU count differ by 25 percent in step time, and only the nodes differ. Explain how you would find the reason and make placement a guarantee.
+    strong:
+      - Compares the timeline of both runs and finds which collective is slower.
+      - Counts crossing edges and the span of each group on both node sets.
+      - Separates rank order and spare placement from hardware faults with a controlled test.
+      - Moves the group structure into the job request and checks it at start.
+      - Weighs a strict guarantee against longer waiting with numbers.
+    weak:
+      - Blames noisy hardware and reruns.
+      - Demands dedicated nodes for every job.
+    followUps:
+      - The scheduler team says strict placement lowers utilization by 6 percent. How do you decide?
+      - How does the answer change when racks have 72 GPUs in one NVLink domain?
+related:
+  levels: [fabric-06, fabric-08]
+  concepts: [rack-and-power-spread, data-placement]

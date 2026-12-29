@@ -1,0 +1,217 @@
+id: cluster-network-fabrics
+track: cluster
+title: Cluster network fabrics
+minutes: 22
+depth: core
+summary: Size a leaf-spine or fat-tree network for a GPU cluster, compute its bisection and decide how much oversubscription to accept.
+requires: [interconnects, ring-and-tree-all-reduce]
+outcomes:
+  - Compute the largest cluster and the switch count for a given switch radix.
+  - Say which training traffic an oversubscribed uplink slows down, and by how much.
+  - Choose between rails, planes, a torus and a dragonfly for a stated workload.
+sections:
+  - title: Two networks with a 9 to 1 gap
+    text: |
+      A training cluster has a fast network inside the server or rack and a slower one between them. For example, a DGX H100 with 8 GPUs gives each GPU 450 GB/s in each direction over NVLink and one 400 Gbit/s network port, which is 50 GB/s. A GB300 NVL72 rack gives each GPU 900 GB/s in each direction and 800 Gbit/s, which is 100 GB/s. The ratio of peak rates is 9 to 1 in both.
+
+      Use this ratio to plan the job. Tensor parallel traffic moves several times per layer, so try to keep it inside the fast domain. Gradient sums, pipeline activations and expert exchange can go over the slower fabric.
+
+      Separate storage, user and management traffic from the training fabric where possible. A checkpoint of several TB that shares the ports with the all-reduce shows up as a slow step every few minutes.
+
+      Compare the cost of extra links with the GPU time they save.
+  - title: Leaf, spine and the radix
+    text: |
+      The radix $k$ is the number of ports on a switch. In a non-blocking two-tier network each leaf switch uses $k/2$ ports for GPUs and $k/2$ ports for spine switches. Each spine has one link to every leaf, so there are at most $k$ leaves:
+
+      $$N_2 = \frac{k^2}{2} \qquad N_3 = \frac{k^3}{4}$$
+
+      | Radix | Two tiers | Three tiers |
+      |---|---|---|
+      | 64 | 2,048 | 65,536 |
+      | 128 | 8,192 | 524,288 |
+      | 144 | 10,368 | 746,496 |
+
+      Here $N$ counts host ports. At full capacity, two tiers use $3N/k$ switches and three tiers use $5N/k$. Count both ends of every internal link. For smaller builds these are lower bounds. With one link per leaf and spine pair, keep all $k/2$ spines even if some ports are empty. A third tier adds two switch hops to the longest path and one more layer of optical links. Each optical link is a part that fails.
+
+      Radix is therefore worth money. A 51.2 Tbit/s chip is 128 ports of 400 Gbit/s or 512 ports of 100 Gbit/s. If each network card splits its 400 Gbit/s over 4 separate networks of 100 Gbit/s, called planes, a chip that supports this split has radix 512 and two tiers reach 131,072 GPUs. The price is more cables, and hosts that must spread each message over 4 planes.
+  - title: Rails
+    text: |
+      In a rail-optimized network, GPU number $i$ of every server connects to a leaf switch of rail $i$. With 8 GPUs per server and radix 64, eight leaves serve 32 servers, which is 256 GPUs. Two GPUs with the same number in that group are one switch apart.
+
+      An all-reduce between servers can run one ring per rail, so its traffic stays on the leaf as long as the job fits in the group. Traffic from GPU 0 to GPU 5 of another server first crosses NVLink to GPU 5 at home, then uses rail 5. This path needs a library that can forward data through a local GPU.
+
+      Compare the failures. With one leaf per rail, a dead leaf takes 1 of 8 ports from 32 servers. With one leaf per group of 4 servers, the same fault takes 4 servers off the network. With a fallback, the first job can run more slowly. The second job needs 4 spares. Check that the software can continue with 7 rails. If it cannot, the fault disconnects one rail on 256 GPUs. Even a single lost port can stop a larger job.
+    lab: fabric-paths
+  - title: Oversubscription and bisection
+    text: |
+      Cut a network into two equal halves. The bandwidth across the worst cut is the bisection bandwidth. A non-blocking network with $N$ ports of speed $B$ has $N B / 2$ in each direction.
+
+      A leaf with 48 ports down and 16 up is 3 to 1 oversubscribed. If a fraction $f$ of the traffic leaves the leaf and $o$ is the ratio, the upper bound per GPU under equal load and balanced routing is
+
+      $$B_{\text{eff}} = \min\left(B, \frac{B}{f\,o}\right)$$
+
+      The value of $f$ depends on the algorithm. If a ring visits all 48 local ranks in sequence before it leaves, only one outgoing edge crosses the cut. Then $f = 1/48$, about 2 percent. One uplink can carry this traffic. A uniform exchange over 8 such leaves sends 7/8 of its bytes away, so each GPU gets $1/(0.875 \cdot 3) = 38$ percent of its port.
+
+      Check the rank order and the expected traffic of future jobs. Even a ring can fill the uplinks if it alternates between leaves.
+  - title: Torus and dragonfly
+    text: |
+      A 3D torus connects each chip to 6 neighbors and needs no packet switches between them. Some TPU v4 slices use this form. A cube with side $n$ has $n^3$ chips. A cut crosses $2n^2$ links, because each row wraps around. For $n = 16$ that is 512 links for 4,096 chips, against 2,048 port speeds for a fat tree with one such link per chip. Bisection per chip falls as $2/n$. A ring along one axis can run at full speed, while a uniform exchange can hit the cut limit. Check that a free block has the shape the job needs.
+
+      A dragonfly joins switches into dense groups and links each group directly to every other group. For example, put 32 switches in a group. Each has 31 local links, 16 global links and 16 hosts. The 512 global links reach 512 other groups. This gives 513 x 512 = 262,656 hosts with at most 3 links between switches on a direct route. It has few links between one pair of groups, so two busy groups need detours through a third group. A detour uses two global links, so each byte uses twice the global capacity. Adaptive routing can avoid a busy direct link.
+
+      Start with a rail-optimized fat tree. Check the largest exchange against each cut before you remove uplinks.
+worked:
+  problem: |
+    You build 6,144 GPUs with 400 Gbit/s ports and switches with 128 ports. A full network has no oversubscription. The cheap one uses 96 ports down and 32 up. A switch costs USD 40,000 and a leaf to spine link costs USD 1,700 with its optics (example prices). The base cost is USD 40,000 per GPU before network costs. Use one link per leaf and spine pair. Assume balanced traffic and no overlap. The main job is a mixture of experts. Assume the same fraction crosses leaves in either layout and that bandwidth limits the exchange. A step takes 1.0 s on the full network, and 0.10 s of it is an all-to-all that sends 7/8 of its traffic off the leaf. Which network do you buy?
+  steps:
+    - "Full network: 6,144 / 64 = 96 leaves. They have 96 x 64 = 6,144 uplinks. Each leaf needs 64 distinct spines. That is 160 switches."
+    - "Cheap network: 6,144 / 96 = 64 leaves with 64 x 32 = 2,048 uplinks and 32 distinct spines. That is 96 switches."
+    - "Saving: 64 switches x USD 40,000 = USD 2.56 million, and 4,096 links x USD 1,700 = USD 6.96 million. The total is USD 9.5 million."
+    - "The all-to-all gets slower by $f \\cdot o = 0.875 \\cdot 3 = 2.625$. It takes 0.2625 s, so the step takes 0.9 + 0.2625 = 1.1625 s."
+    - "Throughput falls to 1 / 1.1625 = 86 percent. At the base price, 14 percent of 6,144 x USD 40,000 is about USD 34 million of capacity."
+  answer: Buy the full network. It adds USD 9.5 million, which is 3.9 percent of the base cost, and avoids a loss of 14 percent of the throughput. If all rings stay within leaves, the cheaper network wins.
+exercise:
+  prompt: |
+    You have 1,536 GPUs with 400 Gbit/s ports on 64-port switches, in a non-blocking two-tier network. The plan is 5,000 GPUs in a year, and the largest job will then use all of them. A vendor proposes to add leaves and keep the spines. Compute the limit of the present design, say what goes wrong and propose a design to buy now.
+  hint: Compute $k^2/2$ first. Then ask how many leaves one spine can reach.
+  solution: |
+    Two tiers of radix 64 stop at $64^2/2 = 2{,}048$ GPUs. Each spine has 64 ports, so it reaches 64 leaves. Leaf number 65 has no spine port. Even if you change the port split, one spine must still reach every leaf. With 56 down and 8 up the limit is 64 x 56 = 3,584 GPUs at 7 to 1, which is still too small and far too slow for an all-to-all.
+
+    A third tier needs at least 391 switches because 5 x 5,000 / 64 = 390.625. Check the actual pod layout. Partly filled pods can raise this count.
+
+    With radix 128, two tiers reach 8,192 GPUs. For 5,000 GPUs use 79 leaves of 64 hosts each and 64 spines. That is 143 switches.
+
+    Price the second design first. It has fewer switches and a shorter path. Include the cost and downtime to move the existing 1,536 GPUs to the new leaves.
+questions:
+  - id: two-tier-limit
+    kind: number
+    prompt: You have switches with 64 ports. How many GPUs with one port each can a non-blocking two-tier leaf-spine network connect?
+    answer: 2048
+    unit: GPUs
+    tolerance: 0
+    check: 64^2 / 2
+    difficulty: 2
+    why: "Each of 64 leaves uses 32 ports for GPUs. $64 \\cdot 32 = 2{,}048$. The answer 4,096 forgets that half of the leaf ports go up."
+  - id: effective-port-speed
+    kind: number
+    prompt: A leaf has 48 ports of 400 Gbit/s to GPUs and 16 uplinks of 400 Gbit/s. In an all-to-all, 75 percent of the traffic of each GPU leaves the leaf. With balanced traffic, what is the maximum rate per GPU, in Gbit/s?
+    answer: 177.8
+    unit: Gbit/s
+    tolerance: 0.01
+    check: 16 * 400 / (48 * 0.75)
+    difficulty: 2
+    why: The uplinks carry 6,400 Gbit/s. The 48 GPUs send 0.75 of their rate there, so 48 x 0.75 x rate = 6,400. The estimate of 133 uses the full 3 to 1 ratio and ignores the quarter of the traffic that stays on the leaf.
+  - id: torus-cut
+    kind: number
+    prompt: A 3D torus has a side of 12 chips in each dimension, with wrap-around links. How many links cross a plane cut along one axis that divides it into two equal halves?
+    answer: 288
+    unit: links
+    tolerance: 0
+    check: 2 * 12^2
+    difficulty: 2
+    why: The cut plane has 144 rows of chips through it. Each row is a ring, so the cut crosses it twice. The answer 144 forgets the wrap-around links.
+  - id: rail-reason
+    kind: choice
+    prompt: A job uses 256 GPUs in one group of 32 servers and one ring per rail. Why can the rail layout speed up its gradient all-reduce?
+    choices:
+      - Each network port gets a higher line rate
+      - The ring of each GPU number stays on one leaf switch
+      - The leaf switch takes over the NVLink traffic of the servers
+      - The all-reduce sends fewer bytes per GPU
+    answer: 1
+    difficulty: 1
+    why: All GPUs with number i in this group share the leaf of rail i, so the ring between servers never uses a spine link. The bytes per GPU and the line rate do not change.
+  - id: cross-rail-path
+    kind: order
+    prompt: GPU 0 on server A sends a tensor to GPU 5 on server B in the same rail group. The library uses rail 5. Put the steps in order.
+    items:
+      - The data leaves the memory of GPU 0 on server A
+      - It crosses NVLink to GPU 5 on server A
+      - It leaves through the network card of rail 5
+      - It passes the leaf switch of rail 5
+      - It enters GPU 5 on server B through its network card
+    difficulty: 2
+    why: The cheap hop comes first. NVLink is about 9 times faster than the port, and the rail 5 leaf then connects both ends directly. A send on rail 0 would reach GPU 0 on B and need a local transfer there.
+  - id: pick-oversubscription
+    kind: choice
+    prompt: A lab trains only dense models with data parallel rings on rails, tensor parallel inside servers and pipelines between neighbor servers. Next year it plans mixtures of experts with expert groups over 1,024 GPUs. A leaf group holds 256 GPUs. Uniform exchange must run at port speed. You cannot change cabling for 5 years. What do you buy?
+    choices:
+      - A 4 to 1 network, because rings and pipelines hardly use the uplinks today
+      - A non-blocking network up to 1,024 GPUs, because expert exchange crosses leaves
+      - A 4 to 1 network now, because more uplinks can be added when the first large job arrives
+      - A 3D torus, because a uniform exchange uses only adjacent racks
+    answer: 1
+    difficulty: 3
+    why: With 1,024 GPUs over 4 leaf groups, 3/4 of the exchange leaves a group. At 4 to 1 that traffic runs 3 times slower. The first choice is right for the present model and wrong for 4 of the 5 years. Uplinks need free leaf ports, which a 4 to 1 leaf has given to GPUs.
+  - id: dead-leaf
+    kind: multi
+    prompt: One leaf switch fails in a cluster with NVLink between local GPUs, 8 rails, 32 servers per group and one network port per GPU. Which statements are true?
+    choices:
+      - All 32 servers of the group lose one eighth of their network ports
+      - Four servers lose all of their network ports
+      - A job that needs all 8 ports on each server stops, even if it uses one server of that group
+      - NVLink can carry the traffic of the lost rail to another GPU in the server
+      - Each healthy rail loses one eighth of its physical capacity
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: A rail leaf touches one port on each of 32 servers. A library with a fallback can move that traffic over NVLink to a healthy rail, at a lower rate. Four dark servers is the failure of a layout with one leaf for each 4 servers.
+  - id: third-tier
+    kind: choice
+    prompt: You need 6,000 ports at full bisection. Option A has 64-port switches in three tiers. Option B has 128-port switches in two tiers at the same port speed. A 128-port switch costs 2.5 times as much as a 64-port switch. Use one link per leaf and spine pair in B. Which has the lower switch cost?
+    choices:
+      - Option A, because each switch is cheaper
+      - They cost the same, because the total number of ports is the same
+      - Option B, because it needs fewer switches per endpoint
+      - Option A, because three tiers need fewer uplinks
+    answer: 2
+    difficulty: 3
+    why: Three tiers need at least 469 switches since 5 x 6,000 / 64 = 468.75. Two tiers use 94 leaves and 64 spines. Those 158 switches cost as much as 395 small ones. The port counts are not equal, because three tiers use 5 ports per GPU and two tiers use 3.
+cards:
+  - id: fat-tree-limits
+    kind: cloze
+    front: "With switch radix $k$, a non-blocking network reaches {{$k^2/2$}} ports in two tiers and {{$k^3/4$}} in three."
+  - id: switch-count
+    kind: basic
+    front: "How many switches of radix $k$ does a fully populated network for $N$ ports need?"
+    back: "Two tiers: $3N/k$. Three tiers: $5N/k$."
+  - id: oversubscribed-rate
+    kind: basic
+    front: "Fraction $f$ of the traffic leaves a leaf with oversubscription $o$. What is the ideal rate per port under equal load?"
+    back: "$\\min(B, B/(f o))$."
+  - id: nvlink-to-port-ratio
+    kind: cloze
+    front: "In DGX H100 and GB300 NVL72 systems at peak rates, NVLink per GPU is about {{9}} times as fast as the network port in one direction."
+  - id: rail-definition
+    kind: basic
+    front: "What is a rail in a group of servers?"
+    back: "GPU number i of every server connects to leaf i, so rings between servers stay on one switch."
+  - id: torus-bisection
+    kind: cloze
+    front: "A 3D torus with side $n$ has {{$2n^2$}} links across its middle cut, so bisection per chip falls as {{$2/n$}}."
+  - id: who-needs-bisection
+    kind: basic
+    front: "Which training traffic suffers from oversubscribed uplinks?"
+    back: "All-to-all across leaves, as in expert parallelism. Rings on rails cross few uplinks and hardly notice."
+  - id: planes
+    kind: basic
+    front: "Why split one network card over 4 planes?"
+    back: "With suitable breakout ports, each plane gets 4 times the radix at a quarter of the port speed, so two tiers reach 16 times as many GPUs."
+interview:
+  - id: design-the-fabric
+    level: staff
+    prompt: Design the network for 16,000 GPUs that will run one large mixture-of-experts job and many small dense jobs. You have one budget. Where do you spend and where do you save?
+    strong:
+      - Starts with the traffic matrix of the large job, with bytes per step for each collective.
+      - Computes tiers and switch counts from the radix and compares at least two radix or plane options.
+      - Uses the traffic and the step budget to justify where to keep full bisection.
+      - Compares the price of the uplinks with the value of the GPU time that they save.
+      - Explains what one dead leaf, spine and optical link does to a running job.
+    weak:
+      - Asks for a non-blocking network everywhere and gives no cost.
+      - Names a vendor product and computes nothing.
+    followUps:
+      - The budget falls by 20 percent. What do you cut first?
+      - How do you prove after installation that the network has the bisection you paid for?
+related:
+  levels: [fabric-08, metal-12]
+  concepts: [bandwidth, failure-domains]

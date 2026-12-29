@@ -1,0 +1,221 @@
+id: count-parameters-and-flops
+track: architecture
+title: Count decoder parameters and training FLOPs
+minutes: 24
+depth: advanced
+summary: Count every learned weight in a dense decoder and a mixture, derive the 6ND estimate and add the attention cost at long context.
+requires: [mixture-of-experts, multi-head-variants, backpropagation]
+outcomes:
+  - Reconcile stored parameters with the matrix weights used per token.
+  - Estimate forward and backward work for dense and routed blocks.
+  - Calculate when attention products cost more than the feed-forward layers.
+sections:
+  - title: Count a dense decoder from its shapes
+    text: |
+      Use $d$ for model width and $D$ for the total number of training tokens. Consider 12 blocks of width 1,024. Each has 16 query heads and 4 key and value heads, all of width 64. Each SwiGLU branch has inner width 3,072. There are two RMSNorm gains per block, each a vector of length 1,024, and one final gain vector. The model uses fixed rotary frequencies, no biases and a tied vocabulary of 32,768 tokens.
+
+      | Part | Count | Parameters |
+      |---|---|---|
+      | Query and output per block | $2(1024)^2$ | 2,097,152 |
+      | Key and value per block | $2(1024)(4)(64)$ | 524,288 |
+      | Feed-forward per block | $3(1024)(3072)$ | 9,437,184 |
+      | All block matrices | $12(12{,}058{,}624)$ | 144,703,488 |
+      | Tied table | $32768(1024)$ | 33,554,432 |
+      | All gains | $25(1024)$ | 25,600 |
+
+      Add the last three rows to get 178,283,520 learned parameters. The first three rows already contribute to the fourth. A table of rotary sines and cosines can occupy memory without adding a learned parameter. If you find biases in the query, key and value maps, add $1024+256+256=1536$ per block. Count each output coordinate once even when the three maps share a single array.
+
+      For a checkpoint audit, group tensors by block and compare the sum of their shape products with this count. Check for shared storage before adding a second vocabulary table. An untied model adds 33,554,432 independent parameters here.
+  - title: Replace the feed-forward branch with a mixture
+    text: |
+      Keep the attention, gains and tied table. In each block, use 12 routed experts and one shared expert. Choose two of the routed experts per token. Each expert has inner width 1,024 and $3(1024)^2=3{,}145{,}728$ weights. The bias-free router adds $1024\times12=12{,}288$.
+
+      Each block now stores $13(3{,}145{,}728)+12{,}288=40{,}906{,}752$ branch weights. Each token uses $3(3{,}145{,}728)+12{,}288=9{,}449{,}472$ of them. The three active experts together match the original inner width.
+
+      The attention projections and vocabulary table contribute $12(2{,}621{,}440)+33{,}554{,}432=65{,}011{,}712$ weights in both models. Including the norm gains, the total parameter count of the mixture is
+
+      $$65{,}011{,}712+12(40{,}906{,}752)+25{,}600=555{,}918{,}336.$$
+
+      For matrix products per token, use $65{,}011{,}712+12(9{,}449{,}472)=178{,}405{,}376$ weights. Leave the norm gains out of this product count. At two bytes per parameter the mixture needs about 1.11 GB for weights alone. The dense model needs about 357 MB. Their matrix work per token differs only by the routers.
+    code:
+      lang: python
+      text: |
+        width, layers, vocab = 1024, 12, 32768
+        attention = width * (1024 + 256 + 256 + 1024)
+        common = width * vocab + layers * attention
+        gains = (2 * layers + 1) * width
+
+        def count(branch):
+            return common + layers * branch
+
+        dense = count(3 * width * 3072)
+        expert = 3 * width * 1024
+        router = width * 12
+        stored = count(13 * expert + router)
+        active = count(3 * expert + router)
+        print(dense + gains, stored + gains)
+        print(dense, active, active - dense)
+      output: |
+        178283520 555918336
+        178257920 178405376 147456
+      caption: The first row counts all parameters. The second compares matrix weights used per token.
+  - title: Derive the factor of six
+    text: |
+      Count each multiply-add as two floating-point operations. Under this convention a dot product of length 64 costs 128 FLOPs. Counting individual operations from the first product gives 64 multiplies and 63 additions. State your convention before comparing estimates. For $Y=XW$ with $D$ rows and a matrix of $m$ inputs by $n$ outputs, the forward product costs about $2Dmn$ FLOPs. Let $G$ be the incoming gradient. The backward pass computes $GW^\top$ for the input and $X^\top G$ for the weights. Each costs about $2Dmn$ more.
+
+      Let $N$ count matrix weights used per token, with one count per use. If both gradients are necessary, the three products cost about $6ND$. Different tokens can select different experts with the same active count. In the dense example $N=178{,}257{,}920$. Over 10 billion tokens the estimate is $1.06955\times10^{19}$ FLOPs. For the mixture, use the active count to get $1.07043\times10^{19}$ before attention pairs.
+
+      Count the vocabulary projection once per row that gets logits. An input lookup does not multiply by every row of its table. Untying the tables increases storage here with almost no change to the product estimate. A matrix used twice per token needs two entries in the work count even if the checkpoint stores it once. When you freeze a matrix but still propagate the input gradient, its two remaining products cost about $4Dmn$.
+  - title: Add the work between tokens
+    text: |
+      Let $T$ be the length of each sequence and $L$ the number of layers. Assume the combined query width equals $d$ and values have the same width per head as keys. Across all query heads, one allowed pair costs about $4d$ forward FLOPs for its score and value products. Each forward product has two gradient products. Together the forward and backward passes cost about $12d$ per pair per layer. Grouped keys leave the number of query heads unchanged.
+
+      There are $T(T+1)/2$ causal pairs per sequence and $D/T$ sequences. The training estimate becomes
+
+      $$C\approx 6ND+6LdD(T+1).$$
+
+      At $T=2048$ the dense model adds 151,068,672 FLOPs per token to 1,069,547,520 for the weight products. At $T=16384$ the pair term reaches 1,208,033,280 and exceeds all weight products combined. A kernel that computes the full square instead uses about $12LdDT$ pair FLOPs. For mixed lengths, sum the actual triangles. Doubling a long sequence nearly quadruples its pair work. At fixed total tokens, the number of sequences halves, so pair work roughly doubles.
+
+      The lab omits norm gains from the parameter count. At width 4,096 it rounds the gated inner width $F$ up to 11,008. Compare $6Ld(T+1)$ for pairs per token with $18LdF$ for feed-forward products. Pair products cost more when $T+1>3F$. The costs match at 33,023 tokens. Try the slider settings on either side, 32,768 and 33,792. Change Q per K at fixed width. This changes the projection count and leaves the crossing point fixed.
+    lab: parameter-map
+  - title: Reconcile the estimate with a training step
+    text: |
+      Count the operations the hardware runs separately from those the model requires. If the backward pass rebuilds a matrix output once, its coefficient rises from 6 to 8. If you repeat half the forward matrix FLOPs, the average coefficient rises to 7. This adds one sixth to the training cost of the weight products. An attention kernel may also recompute scores without repeating the value product.
+
+      Count padded rows when the kernel processes them. If 10,000 routed rows fill buffers for 12,800 and the products process every slot, expert matrix work exceeds the useful count by 28 percent. Check actual matrix shapes before applying this correction. A kernel that skips unused slots need not pay it.
+
+      The estimate omits softmax, activations, normalization, routing decisions and optimizer updates. A profiler can also miss a custom product. Compare counts by operation for one step. Then measure elapsed time, including communication. For example, $3\times10^{14}$ FLOPs in 0.2 seconds gives $1.5\times10^{15}$ FLOP/s. State which count you used. A higher rate from extra recomputation can coincide with fewer training tokens per second.
+worked:
+  problem: |
+    Count a decoder with 8 blocks of width 512, four square attention maps per block, SwiGLU width 1,536 and a tied vocabulary of 8,192. It has two RMSNorm gain vectors per block and one final vector, no biases and no learned positions. Estimate training FLOPs for one sequence of 4,096 tokens with logits on every row. Skip future pairs and assume no recomputation.
+  steps:
+    - Each block has $4(512)^2=1{,}048{,}576$ attention weights and $3(512)(1536)=2{,}359{,}296$ feed-forward weights.
+    - Multiply the sum by 8 to get 27,262,976 block matrix weights.
+    - Add $8192\times512=4{,}194{,}304$ for the shared table. The matrix count is 31,457,280.
+    - Add $17\times512=8704$ gains for 31,465,984 parameters.
+    - Weight products cost $6\times31{,}457{,}280=188{,}743{,}680$ FLOPs per token.
+    - Pair products cost $6\times8\times512\times4097=100{,}687{,}872$ FLOPs per token.
+    - Multiply $289{,}431{,}552$ by 4,096 to get $1{,}185{,}511{,}636{,}992$ FLOPs.
+  answer: The decoder stores 31,465,984 parameters. Training on one sequence costs about 1.186 trillion matrix FLOPs, including the causal pair products.
+exercise:
+  prompt: |
+    A cost report treats two independent documents of lengths 1,024 and 3,072 as two equal documents of length 2,048. Compute the error in the pair count per head. Then compute the count if a kernel executes a single causal triangle over the packed row and masks cross-document entries afterward.
+  hint: Sum the squares before averaging lengths. A single triangle also includes the rectangle between documents.
+  solution: |
+    The legal count is $1024(1025)/2+3072(3073)/2=5{,}244{,}928$. The equal-length estimate is $2048(2049)=4{,}196{,}352$. It misses 1,048,576 pairs.
+
+    The packed triangle contains $4096(4097)/2=8{,}390{,}656$ pairs. Its excess is $1024\times3072=3{,}145{,}728$. Weight products still process 4,096 rows in all three counts.
+questions:
+  - id: gain-count
+    kind: number
+    prompt: A 20-block decoder of width 1,536 has two RMSNorm gain vectors per block and one final gain vector. How many learned gain entries does it store?
+    answer: 62976
+    tolerance: 0
+    check: (2*20+1)*1536
+    difficulty: 2
+    why: Count 41 vectors. Using 40 misses the final norm before the output table.
+  - id: matrix-count
+    kind: number
+    prompt: A block of width 768 has 12 query heads and 3 KV heads. All head widths are 64. Its SwiGLU inner width is 2,048. Count all attention and feed-forward matrix weights without biases or norms.
+    answer: 6193152
+    tolerance: 0
+    check: 2*768*64*(12+3)+3*768*2048
+    difficulty: 2
+    why: The projections have 1,474,560 weights and the gated branch has 4,718,592. Four square maps would overcount the grouped keys and values.
+  - id: top-k-cost
+    kind: choice
+    prompt: A model uses 80 million common matrix weights per token including all routers and shared experts. Each of 10 blocks selects 2 of 16 routed experts with 3 million weights each. All selected routes run. Which $N$ fits the $6ND$ estimate?
+    choices: ["140 million", "560 million", "86 million", "70 million"]
+    answer: 0
+    difficulty: 2
+    why: Add 10 times 6 million routed weights to 80 million. The 560 million total includes experts that this token skips.
+  - id: pair-per-token
+    kind: number
+    prompt: A decoder has 16 full causal layers, combined query width 1,024 and matching value widths. At length 4,095, how many training FLOPs per token go to the two pair products and their gradients? Count two FLOPs per multiply-add. Skip future pairs and recomputation.
+    answer: 402653184
+    tolerance: 0
+    check: 6*16*1024*(4095+1)
+    difficulty: 2
+    why: Each row sees 2,048 keys on average. Charging all 4,095 keys to each row would nearly double the count.
+  - id: frozen-map
+    kind: choice
+    prompt: A frozen matrix has $n$ weights and processes $D$ rows. The layer below it still trains. Count two FLOPs per multiply-add. Which cost covers the forward and backward products without recomputation?
+    choices: ["$2nD$", "$6nD$", "$8nD$", "$4nD$"]
+    answer: 3
+    difficulty: 2
+    why: Keep the forward and input gradient products. Freezing removes the weight gradient alone when a lower layer needs gradients.
+  - id: tied-compute
+    kind: choice
+    prompt: A team unties the vocabulary tables. Its training estimate rises by six times the new table size per token. Logits still cover all positions. Which correction applies?
+    choices:
+      - Remove the output product because the lookup now has separate weights
+      - Charge the extra storage and keep one dense output product
+      - Charge both tables for a forward product and a weight gradient
+      - Multiply the full attention pair cost by the vocabulary ratio
+    answer: 1
+    difficulty: 3
+    why: The input lookup reads selected rows. Its gradient updates those rows without a dense product. The output head still scores every candidate.
+  - id: profile-difference
+    kind: choice
+    prompt: After a kernel change a profiler reports 30 percent fewer FLOPs. The model shapes, valid pairs and step time stay fixed. Which check distinguishes a missing count from an actual reduction?
+    choices:
+      - Count only the trainable parameters in the new checkpoint
+      - Compare the two runs at a higher peak device clock
+      - Count the tiles and repeated products the kernel executes
+      - Divide the reported rate by the number of active experts per token
+    answer: 2
+    difficulty: 3
+    why: The same shapes can use different numbers of tiles or recompute different products. Check the kernel against the reported operations. Counting parameters misses both effects.
+  - id: recompute
+    kind: number
+    prompt: Each of 10,000 tokens uses 200 million matrix weights once in the forward pass. Training computes both gradients and repeats each forward product once. At two FLOPs per multiply-add, how many trillion FLOPs do the weight products take?
+    answer: 16
+    tolerance: 0.001
+    check: 8*200000000*10000/1e12
+    difficulty: 2
+    why: Four products cost eight FLOPs per weight per token. The usual factor of six excludes the extra forward product.
+cards:
+  - id: six
+    kind: basic
+    front: Which three products give the factor of six in dense training?
+    back: The forward, input gradient and weight gradient products at two FLOPs per multiply-add.
+  - id: tied-count
+    kind: basic
+    front: How often does a tied vocabulary matrix enter the dense product count per fully scored token?
+    back: Once for the output. The input uses a lookup.
+  - id: routed-count
+    kind: basic
+    front: Which expert weights enter the per-token matrix estimate?
+    back: All shared experts and the routed experts that run on that token.
+  - id: pair-term
+    kind: basic
+    front: What training FLOPs per token do causal pairs add at length T across L layers of combined head width d with equal value widths?
+    back: About $6Ld(T+1)$ if the kernel skips future pairs and does no recomputation.
+  - id: variable-length
+    kind: basic
+    front: How do you count legal causal pairs for documents of different lengths?
+    back: Sum $T_i(T_i+1)/2$ over documents per head.
+  - id: repeat
+    kind: basic
+    front: What coefficient replaces 6 if training recomputes a forward matrix product once?
+    back: 8 when both gradients are required.
+  - id: step-rate
+    kind: basic
+    front: What distinguishes FLOPs from FLOP/s?
+    back: FLOPs count work. FLOP/s divides that work by elapsed seconds.
+interview:
+  - id: two-budgets
+    level: staff
+    prompt: A mixture triples stored parameters at the same active width. The team budgets the same training time as a dense model and plans to quadruple sequence length. Audit the estimate.
+    strong:
+      - Counts all expert weights for storage and only executed routes for the matrix work.
+      - Includes the shared path, router, vocabulary projection and exact attention shapes.
+      - Asks what stays fixed. Quadrupling length costs about four times the pair work at fixed tokens or 16 times at fixed sequence count.
+      - Derives the pair term and checks which masked tiles actually run.
+      - Checks padded expert rows, recomputation, communication and measured step time.
+    weak:
+      - Uses total mixture parameters in 6ND.
+      - Assumes a fixed active count makes length irrelevant.
+    followUps:
+      - How would you count a shared block used three times?
+      - What explains a drop in profiler FLOPs with no change in elapsed time?

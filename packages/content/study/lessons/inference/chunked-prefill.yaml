@@ -1,0 +1,214 @@
+id: chunked-prefill
+track: inference
+title: Chunked prefill
+minutes: 15
+depth: advanced
+summary: Cut long prompts into pieces, mix them with decode steps and set the token budget from a latency target.
+requires: [continuous-batching]
+outcomes:
+  - Compute the stall that one long prompt causes for running streams.
+  - Derive the token budget per step from a target for the gap between tokens.
+  - Say when chunking costs more than it gives.
+sections:
+  - title: One long prompt stops every stream
+    text: |
+      A server with a 70B model decodes for 32 users. A step takes 6 ms. Then a request with 32,000 prompt tokens arrives. The server prefills about 45,000 tokens/s, so the prompt takes 0.71 s in one pass. During this time no stream gets a token. The gap between two tokens jumps from 6 to 717 ms, 120 times more.
+
+      If this happens every 10 s, mean TPOT rises by only 8 percent even though users see the text freeze. Look at the gaps between tokens (ITL) and their 99th percentile, and count gaps above a limit such as 200 ms.
+
+      If prefill goes first, new users get a fast first token and running streams stall. If decode goes first and prefill waits until streams end, streams are smooth and TTFT has no limit.
+  - title: A token budget per step
+    text: |
+      Chunked prefill gives each step a budget of $S$ tokens. The scheduler first adds one token for each running sequence. It fills the rest with a piece of a waiting prompt. The piece writes its part of the KV cache, and the next piece continues there. The result is the same as one pass, apart from floating-point rounding, because each token still sees all earlier tokens.
+
+      Let a decode step take $a + bB$ and one prefill token take $c$. A first estimate adds the two parts:
+
+      $$t(S) = a + bB + c\,(S - B)$$
+
+      With $a = 3.7$ ms, $b = 0.07$ ms, $c = 0.022$ ms and $B = 32$, the decode part is 5.9 ms.
+
+      | Budget | Step | Steps for 32,000 tokens | TTFT |
+      |---|---|---|---|
+      | 256 | 10.9 ms | 143 | 1.55 s |
+      | 512 | 16.5 ms | 67 | 1.10 s |
+      | 2,048 | 50.3 ms | 16 | 0.80 s |
+      | no limit | 710 ms | 1 | 0.71 s |
+
+      Charge only remaining tokens in the last step. The budget controls the gap of the running streams and the TTFT of the new request. The sum can overestimate time: decode mostly waits for memory and prefill for compute, so a mixed step can be shorter than the sum. Fit $a$, $b$ and $c$ on your server.
+    lab: chunk-budget
+  - title: Derive the budget from the target
+    text: |
+      Calculate the budget directly from the target gap $G$.
+
+      $$S = B + \frac{G - a - bB}{c}$$
+
+      With a target of 25 ms and $B = 32$, $S = 32 + (25 - 5.94)/0.022 \approx 898$. Round down to a size that the kernels like, for example 896, a multiple of 128.
+
+      The budget must also carry the traffic. At steady state the prefill tokens per second are $(S - B)/t(S)$. For $S = 896$ this is $864 / 24.948$ ms = 34,600 tokens/s. If the traffic brings 40,000 uncached tokens per second, the queue grows for ever, whatever the TTFT of one request looks like. Then you need more servers, a higher cache hit ratio or a looser target.
+
+      The batch changes all the time, so a fixed budget misses the target when $B$ is large and wastes room when it is small. A better scheduler uses the fitted model and computes the budget for each step. In vLLM V1, chunking is on by default where the model permits it, and decode goes first. The token limit per step is the number you tune.
+  - title: What chunking costs
+    text: |
+      Each piece must read the KV of all earlier pieces. With $k$ pieces the cache of the prompt is read about $(k-1)/2$ times. For 32,000 tokens at 327,680 bytes the cache is 10.5 GB. With 67 pieces the server reads $33 \times 10.5 = 346$ GB, or 18 ms at 18.8 TB/s. That is small against 1.1 s.
+
+      At 200,000 tokens the same budget gives 417 pieces and a cache of 65.5 GB. The extra reads are 13.6 TB and take 0.73 s, against 4.4 s for the arithmetic of the feed-forward and projection layers. The cost grows with the square of the length.
+
+      Small pieces also lower the efficiency of the arithmetic. A piece of 64 tokens may not fill the compute units, and then $c$ is no longer constant. Plot prefill tokens per second against the piece size and stay to the right of the knee, for example by testing 256, 512 and 1,024 tokens. Measure it for your model.
+
+      For the same reason a prefix hit changes the picture. A prompt of 100,000 tokens with 98,000 cached is a job of 2,000 tokens. Count uncached tokens first. Also measure attention over the cached prefix.
+  - title: When to use something else
+    text: |
+      Offline jobs have no gap target. Use a large budget, 8,192 or more, and take the throughput.
+
+      When several long prompts arrive together, the pieces of the first one use every budget and a short prompt waits behind it. Split the budget: allow at most one or two long prompts at a time and keep a share for prompts below, for example, 1,000 uncached tokens.
+
+      For the 32,000-token example, even prefill alone takes 704 ms. No budget can meet 500 ms TTFT and 15 ms gaps. Each step still shares one GPU group. Separate pools for prefill and decode remove interference but still need enough prefill capacity, at the price of a KV transfer and a second pool to size.
+
+      A practical order for a mixed service: turn chunking on, set the budget from the gap target, raise the hit ratio, limit long prompts, and only then split the pools.
+worked:
+  problem: |
+    A server has $a = 2$ ms, $b = 0.05$ ms and $c = 0.04$ ms. 40 streams run. The target for the gap is 20 ms. Find the budget, the TTFT of a prompt of 10,000 uncached tokens with no queue, and the highest rate of prefill the server can carry at this budget.
+  steps:
+    - "Decode part: $2 + 0.05 \\times 40 = 4$ ms."
+    - "Room for prefill: $20 - 4 = 16$ ms, which is $16 / 0.04 = 400$ tokens."
+    - "Budget: $40 + 400 = 440$ tokens."
+    - "The prompt needs $10{,}000 / 400 = 25$ steps of 20 ms, so TTFT is 0.50 s. One pass would take 0.40 s plus one decode part."
+    - "Prefill rate: $400 / 0.020 = 20{,}000$ tokens/s. With no fixed cost or decode, divide 1,000 ms/s by 0.04 ms/token to get 25,000 tokens/s."
+  answer: The budget is 440 tokens and TTFT is 0.50 s. The server carries at most 20,000 uncached prompt tokens per second while it keeps the gap at 20 ms, so two such prompts per second are its limit.
+exercise:
+  prompt: |
+    Your server uses a budget of 512 with $a = 3.7$ ms, $b = 0.07$ ms and $c = 0.022$ ms. At peak, $B = 200$ streams run and 25,000 uncached prompt tokens arrive each second. The target gap is 30 ms. TTFT grows from minute to minute. Find the reason and one change of a setting that fixes it, or show that none does.
+  hint: Compute the prefill rate that each budget can carry at $B = 200$.
+  solution: |
+    The decode part is $3.7 + 0.07 \times 200 = 17.7$ ms. With a budget of 512, prefill gets 312 tokens and adds 6.9 ms. The step takes 24.6 ms. The prefill rate is $312 / 0.0246 = 12{,}700$ tokens/s, half of the 25,000 that arrive. The queue grows without end.
+
+    The largest budget that meets 30 ms gives prefill $12.3 / 0.022 = 559$ tokens, so $S = 759$. The rate is $559 / 0.030 = 18{,}600$ tokens/s. This is still too low.
+
+    No budget meets both. To carry 25,000 tokens/s you need $x$ prefill tokens per step with $x / (17.7 + 0.022x) = 25$ per ms, so $x \approx 983.33$. Round up to 984 tokens and a gap of 39.35 ms.
+
+    Options include a gap of 40 ms, about 35 percent more servers with fewer streams on each, or fewer uncached tokens. A hit ratio that removes 26 percent of the uncached tokens is enough at a budget of 759.
+questions:
+  - id: stall-length
+    kind: number
+    prompt: A server prefills 30,000 tokens/s and decodes with 8 ms per step. A prompt of 24,000 tokens runs in one pass between two decode steps. How long is the gap that running streams see?
+    answer: 808
+    unit: ms
+    tolerance: 0.001
+    check: 24000 / 30000 * 1000 + 8
+    difficulty: 1
+    why: The prompt takes 800 ms, and the next decode step takes 8 ms more. All running streams wait, not only the new request.
+  - id: solve-budget
+    kind: number
+    prompt: The decode part of a step takes 6 ms with 50 streams. One prefill token costs 0.02 ms. The target gap is 18 ms. What is the largest token budget per step?
+    answer: 650
+    unit: tokens
+    tolerance: 0.01
+    check: 50 + (18 - 6) / 0.02
+    difficulty: 2
+    why: 12 ms remain for prefill, which is 600 tokens. The 50 decode tokens also count in the budget, so it is 650.
+  - id: carry-rate
+    kind: number
+    prompt: With a budget of 1,064 tokens and 40 streams, a step takes 32 ms. How many uncached prompt tokens per second can the server carry?
+    answer: 32000
+    unit: tokens/s
+    tolerance: 0.01
+    check: (1064 - 40) / 0.032
+    difficulty: 2
+    why: Prefill gets 1,024 tokens per step, and 1,024 / 0.032 s is 32,000. If more arrives, the queue grows without a limit.
+  - id: mean-hides
+    kind: choice
+    prompt: Mean TPOT is 9 ms and stays in its target. Users complain that text freezes for about a second. Which metric shows the problem?
+    choices:
+      - Output tokens per second of the server
+      - The share of gaps above 200 ms
+      - The p99 of TTFT
+      - The mean number of running sequences over one minute
+    answer: 1
+    difficulty: 1
+    why: One gap of 800 ms in an answer of 500 tokens changes the mean by only 1.6 ms. One stall in 499 gaps is only 0.2 percent. Even p99 can miss it. TTFT describes the new request and not the running streams.
+  - id: smaller-budget
+    kind: choice
+    prompt: A team lowers the budget from 512 to 64 to get smoother streams. TPOT improves a little, but the prefill rate falls by far more than the formula predicts. Why?
+    choices:
+      - Each piece must run the earlier prompt tokens again from the start
+      - The KV cache of the prompt needs more blocks, so the server preempts more often
+      - The pieces are too small to fill the compute units, so the cost of each prefill token rises
+      - The sampler must run once for each piece of a prompt
+    answer: 2
+    difficulty: 2
+    why: The model with a constant cost per token holds only above the knee of the curve. Earlier tokens are not run again. Only their KV is read, and the final cache has the same size.
+  - id: long-and-short
+    kind: choice
+    prompt: The budget is 1,024. Five prompts of 80,000 tokens are in line, and short prompts of 300 tokens arrive all the time. Short requests see a TTFT of 10 s. The current budget is the largest one that meets the gap target. What do you change?
+    choices:
+      - Raise the budget to 16,384 so that long prompts finish sooner and free the line
+      - Reserve a part of each budget for prompts with few uncached tokens
+      - Turn off chunking so that each prompt runs in one pass
+      - Lower the budget to 256 so that each step is shorter
+    answer: 1
+    difficulty: 3
+    why: The short prompts wait behind 400,000 tokens. A reserved share lets them start at once, and the long ones lose little. A budget of 16,384 clears the line faster but breaks the gap target by a wide margin.
+  - id: no-budget-fits
+    kind: choice
+    prompt: "At peak, the largest budget that meets the gap target carries 18,000 uncached prompt tokens per second. 24,000 arrive. The hit ratio cannot rise. What do you tell the product owner?"
+    choices:
+      - A budget between the current one and the maximum will meet both targets
+      - The scheduler should give prefill priority over decode at peak
+      - Keep the budget and allow 33 percent more queue time at peak
+      - No budget works, so we need more servers or a looser gap target
+    answer: 3
+    difficulty: 3
+    why: Demand exceeds capacity by 6,000 tokens/s, or one third. More queue time cannot raise capacity. The queue then grows for as long as the peak lasts, so TTFT has no stable value. Priority for prefill only moves the failure to the streams.
+  - id: hidden-class
+    kind: choice
+    prompt: A router uses a slow lane above 20,000 uncached tokens. Tests include attention on hits up to 100,000 tokens. An agent request has 90,000 prompt tokens, of which 88,500 are in the prefix cache. Where should it go?
+    choices:
+      - To the fast lane, because it needs prefill for only 1,500 tokens
+      - To the slow lane, because its attention reads 90,000 tokens
+      - To the slow lane, because the cached tokens must run again
+      - To a lane of its own, because cached prompts cannot be chunked
+    answer: 0
+    difficulty: 2
+    why: The tested rule includes attention over the cached prefix. The KV read of the 88,500 tokens is real, but one read alone takes about 1.5 ms per piece at 18.8 TB/s and 320 KiB per token.
+cards:
+  - id: chunk-idea
+    kind: basic
+    front: "What does chunked prefill do in each step?"
+    back: "It adds one token per running stream first, then fills the rest of the token budget with a piece of a waiting prompt."
+  - id: budget-formula
+    kind: cloze
+    front: "For a gap target $G$, the token budget is {{$B + (G - a - bB)/c$}}."
+  - id: budget-dial
+    kind: cloze
+    front: "A larger token budget lowers {{TTFT}} and raises {{the gap between tokens}}."
+  - id: carry-check
+    kind: basic
+    front: "Which check tells you that no TTFT target can hold at a given budget?"
+    back: "$(S - B)/t(S)$ is lower than the arrival rate of uncached prompt tokens. The queue grows for ever."
+  - id: reread-cost
+    kind: cloze
+    front: "With $k$ pieces, the KV of the prompt is read about {{$(k-1)/2$}} times."
+  - id: gap-metric
+    kind: basic
+    front: "Which metric finds stalls from long prompts?"
+    back: "Count gaps above a limit. Even p99 can miss rare stalls. Mean TPOT hides them."
+  - id: uncached-class
+    kind: basic
+    front: "By which length do you classify a request for prefill scheduling?"
+    back: "Start with uncached tokens. Check attention cost for long cached prefixes."
+interview:
+  - id: frozen-streams
+    level: senior
+    prompt: Users say that streaming freezes several times per minute. The average speed is fine. Walk me through your diagnosis and the fix.
+    strong:
+      - Asks for the distribution of gaps between tokens and matches stalls in time with long prefills.
+      - Estimates the stall from prompt length and prefill rate and checks it against the trace.
+      - Sets a token budget from the gap target and shows the effect on TTFT.
+      - Checks that the budget still carries the prompt traffic.
+      - Names other causes of stalls, such as preemption and pauses of the host process.
+    weak:
+      - Adds GPUs before a look at one trace.
+      - Tunes the budget by trial with no target.
+    followUps:
+      - The stalls stay after chunking. What else stops all streams at once?
+      - When would you pay for separate prefill and decode pools?

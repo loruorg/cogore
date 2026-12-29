@@ -1,0 +1,224 @@
+id: group-relative-policy-optimization
+track: post-training
+title: Group relative policy optimization
+minutes: 19
+depth: advanced
+summary: Train a policy from groups of answers to the same prompt, compute the update by hand and choose the normalization on purpose.
+requires: [advantages-and-baselines, trust-regions-and-ppo]
+outcomes:
+  - Compute the advantages and the clipped update of a group of eight answers.
+  - Say what the division by the standard deviation and by the length does to the update, and when to remove it.
+  - Read the logs of a GRPO run and choose group size, batch and filters.
+sections:
+  - title: The group is the baseline
+    text: |
+      GRPO samples $K$ answers to each prompt, scores them, and uses the group itself as the baseline. No critic is needed. The advantage of answer $i$ is
+
+      $$A_i = \frac{R_i - \mathrm{mean}(R)}{\mathrm{std}(R) + \varepsilon}$$
+
+      Every token of the answer gets the same $A_i$. The loss is the clipped PPO loss with the token ratio, plus an optional KL penalty to a reference model:
+
+      $$\mathcal{L} = -\frac{1}{K}\sum_i \frac{1}{|y_i|} \sum_t \min\big(\rho_{i,t} A_i,\ \mathrm{clip}(\rho_{i,t}, 1-\epsilon, 1+\epsilon) A_i\big) + \beta\,\mathrm{KL}$$
+
+      This saves the memory and training time for a critic. You need $K$ samples per prompt, and one score applies to the whole answer. A correct step in a wrong answer gets the same penalty as the rest.
+  - title: A group of eight
+    text: |
+      Three of eight answers are right: $R = (1, 0, 0, 1, 0, 1, 0, 0)$. The mean is 0.375 and the standard deviation is $\sqrt{0.375 \cdot 0.625} = 0.484$. A right answer gets $0.625/0.484 = +1.29$ and a wrong one $-0.375/0.484 = -0.77$. The sum is zero.
+
+      Some libraries divide by $K - 1$ inside the standard deviation. Then the values are $+1.21$ and $-0.72$. The factor is about 0.94 for fixed groups of 8 and negligible epsilon. It changes the relative strength of a separate KL term.
+
+      If all eight answers are right or all are wrong, every advantage is zero. The group reward supplies no gradient. A separate KL term can still act. With independent samples at pass rate $p$ this happens with probability $p^8 + (1-p)^8$: 43 percent at $p = 0.1$, 0.8 percent at 0.5 and 43 percent at 0.9. So the pass rates of your prompts set how much of the sampling budget reaches the gradient.
+    lab: group-advantage
+    code:
+      lang: python
+      text: |
+        from statistics import mean, pstdev
+
+        def advantages(rewards, scale=True):
+            center, spread = mean(rewards), pstdev(rewards)
+            if spread == 0:
+                return [0.0] * len(rewards)
+            return [round((r - center) / (spread if scale else 1), 2) for r in rewards]
+
+        for right in (1, 3, 7):
+            group = [1] * right + [0] * (8 - right)
+            for scale in (True, False):
+                out = advantages(group, scale)
+                print(right, "scaled" if scale else "plain ", "right", out[0], "wrong", out[-1])
+      output: |
+        1 scaled right 2.65 wrong -0.38
+        1 plain  right 0.88 wrong -0.12
+        3 scaled right 1.29 wrong -0.77
+        3 plain  right 0.62 wrong -0.38
+        7 scaled right 0.38 wrong -2.65
+        7 plain  right 0.12 wrong -0.88
+  - title: What the standard deviation does
+    text: |
+      With 7 of 8 right the one wrong answer gets $-2.65$, and each right one gets $+0.38$. With 1 of 8 right the single success gets $+2.65$. So the scaling makes rare outcomes loud. Without it they would get $\pm 0.875$.
+
+      Compare the total absolute advantage per prompt, the sum of $|A_i|$. With scaling it is 5.3 at 1 of 8 and 8.0 at 4 of 8, a ratio of 0.66. Without scaling it is 1.75 and 4.0, a ratio of 0.44. The scaling therefore moves weight to prompts that are very hard or almost solved. This changes the objective: it is no longer the mean reward over prompts.
+
+      Scaling can magnify noise in dense rewards. Suppose a judge gives scores between 0.70 and 0.71 for eight equal answers. Scaling turns noise of 0.01 into advantages of $\pm 1$ or more, and the model trains on variation in the judge's scores. For binary rewards this also gives rare outcomes more weight. For judge scores, compare unscaled advantages with a floor on the denominator. Score each answer 10 times to estimate repeat noise.
+  - title: What the length does
+    text: |
+      In the original form each answer is averaged over its own tokens. A wrong answer with 4,000 tokens then gets $-0.77/4000$ per token, and one with 500 tokens gets eight times more per token. Long wrong answers are punished more softly than short wrong ones, so wrong answers can grow over the training. Growth is good when the model uses the tokens to think. Look at the length of right and wrong answers apart. If only wrong answers grow, test whether the denominator contributes.
+
+      Two alternatives remove the effect. Divide the sum over all tokens by the total number of tokens in the batch, or by a fixed number. Then each token has the same weight for the same advantage. Long answers now carry more of the gradient in total, so watch the gradient norm when one answer hits the token limit.
+
+      A second choice is the ratio. Even small token errors can put some ratios outside 0.8 to 1.2 in a long answer. One variant clips the geometric mean of token ratios per answer. This can reduce sensitivity to individual tokens, but it can also hide a large local change.
+  - title: Settings and logs
+    text: |
+      Example trial values: $K$ of 8 or 16, a clip of 0.2, one pass over each batch, a learning rate near $10^{-6}$ for full tuning, and $\beta = 0$ or very small. Without a KL penalty you do not need the reference model in memory. With a checkable reward this is common practice. With a learned reward keep the penalty, since the reward model fails far from its data.
+
+      With a fixed sample budget of $N \cdot K$, choose how many samples to draw per prompt. For pass rates of 0.2 to 0.8 take $K = 8$ and more prompts, because variety between prompts lowers the noise of the update. For pass rates near 0.02 take $K = 32$ to 64, since a group of 8 has a success only 15 percent of the time.
+
+      Log per step: the share of groups with mixed results, the pass rate by difficulty, the length of right and wrong answers, the entropy, the clip fraction and a held-out score. If mixed groups fall from 50 to 20 percent, check for repeated answers and changes in task difficulty.
+
+      Do not discard every prompt with a perfect group. At a true pass rate of 0.8, a group of 8 independent answers is perfect about 17 percent of the time. Keep a sample of these prompts to detect lost skills.
+worked:
+  problem: |
+    Eight answers have rewards (1, 0, 0, 1, 0, 1, 0, 0). A token in the first answer has ratio 1.3, and a token in the second answer has ratio 1.1. With scaling by the population standard deviation and $\epsilon = 0.2$, ignore the KL term and the outer averages. Find the clipped objective of each token and tell which one still has a gradient.
+  steps:
+    - "Mean 0.375, standard deviation 0.484. $A_1 = +1.29$ and $A_2 = -0.77$."
+    - "Token 1: $1.3 \\cdot 1.29 = 1.68$ and $1.2 \\cdot 1.29 = 1.55$. The min is 1.55, the clipped term. No gradient."
+    - "Token 2: $1.1 \\cdot (-0.77) = -0.85$, and the clip does not act at 1.1. The gradient for its log probability is $-0.85$."
+    - "If token 2 had ratio 0.7, the terms would be $-0.54$ and $-0.62$. The min is the clipped $-0.62$, again without a gradient."
+  answer: Token 1 gives 1.55 and has no gradient, because it already rose by 30 percent. Token 2 gives -0.85 and is pushed down, a little harder than at ratio 1, because it moved in the wrong direction.
+exercise:
+  prompt: |
+    A run with $K = 8$ on math has a mean pass rate of 0.62. Still, 71 percent of the groups have equal rewards, and the held-out score has been flat for 500 steps. How can both numbers be true? Compute the share of equal groups if all prompts had a pass rate of 0.62, and propose a new mix.
+  hint: A mean of 0.62 can come from many prompts near 0 and near 1.
+  solution: |
+    If every prompt had $p = 0.62$, equal groups would appear with probability $0.62^8 + 0.38^8 = 0.022$, only 2 percent. A share of 71 percent suggests extreme prompt difficulties or correlated samples. Check for duplicate outputs and shared random seeds. The mean hides this.
+
+    Thus 71 percent of groups give no gradient from the reward term. Make a histogram of the pass rate per prompt over the last visits. Expect a high bar near 1 and one near 0.
+
+    Build the next mix from prompts with a pass rate between 0.1 and 0.9, add new prompts of the next level, and keep 5 to 10 percent of solved ones as an alarm. For prompts near 0.02 use groups of 32 or give an easier version. The target is a share of mixed groups above 50 percent. A rate change alone cannot give an equal-reward group a nonzero advantage.
+questions:
+  - id: advantage-of-success
+    kind: number
+    prompt: Two of eight answers get reward 1, the others 0. What is the advantage of a right answer with division by the population standard deviation?
+    answer: 1.732
+    tolerance: 0.005
+    check: (1 - 0.25) / sqrt(0.25 * 0.75)
+    difficulty: 2
+    why: The mean is 0.25 and the deviation 0.433. Without the division the advantage is 0.75. A wrong answer gets -0.577.
+  - id: useless-groups
+    kind: number
+    prompt: A prompt has a pass rate of 0.2. With 8 independent samples, in what share of the groups are all rewards equal? Give percent.
+    answer: 16.8
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (0.2 ^ 8 + 0.8 ^ 8)
+    difficulty: 2
+    why: All wrong has probability $0.8^8 = 0.168$, and all right is almost impossible. With 16 samples the share falls to 2.8 percent.
+  - id: judge-noise
+    kind: choice
+    prompt: A judge scores answers between 0 and 1. Its repeat noise is 0.02. In many groups all eight scores lie within 0.03. The run uses the standard scaling and the model's style drifts from day to day. Which part of the loss amplifies the noise?
+    choices:
+      - The clip range is too wide for a judge reward
+      - Eight answers are too few for a judge
+      - The division by a tiny deviation makes noise full size
+      - The judge prefers a different style each day, so its scores drift
+    answer: 2
+    difficulty: 2
+    why: A spread of 0.01 scaled to 1 gives noise the same push as a real difference. Drop the scaling or set a floor near 0.02 for the deviation. More samples would give more exact noise.
+  - id: longer-wrong
+    kind: choice
+    prompt: Over 2,000 steps right answers stay at 900 tokens and wrong answers grow from 1,100 to 5,000. The pass rate is flat. Each answer is averaged over its own tokens. What do you change first?
+    choices:
+      - Divide by the tokens of the batch and not of the answer
+      - Pay a bonus for short answers, since shorter is better
+      - Lower the token limit to 1,000, because right answers fit there
+      - Raise the group size to 32, so that there are more right answers
+    answer: 0
+    difficulty: 3
+    why: Per-answer averaging weakens the push per token by the length, so long failures are cheap. A length bonus changes the goal and hurts hard problems. A limit of 1,000 cuts right answers above the mean.
+  - id: group-size-choice
+    kind: choice
+    prompt: "You can afford 4,096 samples. Each prompt has independent success probability between 0.3 and 0.7. Which split covers the most prompts while giving at least 90 percent probability of mixed rewards per prompt?"
+    choices:
+      - "32 prompts with 128 samples"
+      - "4,096 prompts with 1 sample"
+      - "2,048 prompts with 2 samples"
+      - "512 prompts with 8 samples"
+    answer: 3
+    difficulty: 2
+    why: "At either endpoint, 8 draws give a mixed group with probability 1 minus 0.7 to the eighth power minus 0.3 to the eighth power, about 94 percent. Two draws give at most 50 percent. With 128 draws you cover only 32 prompts."
+  - id: group-or-critic
+    kind: choice
+    prompt: An agent works in episodes of 60 turns with one final reward. Four episodes per task are affordable. GRPO learns slowly. Which limitation prevents direct credit for individual turns?
+    choices:
+      - "Long episodes need a wider policy clip range"
+      - "One advantage covers the entire episode"
+      - "The reference penalty ignores intermediate actions"
+      - "A sample deviation underestimates all rewards"
+    answer: 1
+    difficulty: 3
+    why: The group tells which episode was better and not which turn. A value per turn, rewards at checkpoints of the task or branches from the middle state give finer credit. The form of the deviation is only a constant factor.
+  - id: solved-prompts
+    kind: choice
+    prompt: A teammate removes each prompt as soon as a group of 8 is fully right. The training pass rate falls, and the held-out score drops on easy tasks after 1,500 steps. What was the mistake?
+    choices:
+      - The threshold was too strict, and prompts should leave at 6 of 8
+      - Removing prompts changes the learning rate that is best for the rest
+      - Nothing protects old skills when all solved prompts leave
+      - Easy tasks need a larger group to stay in the mix
+    answer: 2
+    difficulty: 3
+    why: At a pass rate of 0.8 a full group happens 17 percent of the time, so unsolved prompts leave too. The falling training pass rate is expected, because only hard prompts remain. Keep a small part of solved prompts.
+  - id: grpo-loop
+    kind: order
+    prompt: "Order a GRPO step in a pipeline that sends only scored groups with computed advantages to the trainer. The trainer computes ratios and applies the update."
+    items:
+      - Sample K answers for each prompt with the current weights
+      - Score each answer
+      - Subtract the group mean, with or without scaling
+      - Compute token ratios against the log probabilities from sampling
+      - Update the policy with the clipped loss
+    difficulty: 1
+    why: The baseline needs all scores of the group, so the step waits for its slowest answer. The ratios use the log probabilities that belong to the sampling weights.
+cards:
+  - id: group-advantage
+    kind: basic
+    front: "Advantage of answer i in GRPO?"
+    back: "$(R_i - mean)/std$ over the K answers to the same prompt. All tokens of the answer share it."
+  - id: three-of-eight
+    kind: cloze
+    front: "With 3 of 8 right, a right answer gets {{+1.29}} and a wrong one {{-0.77}} (population deviation)."
+  - id: equal-group
+    kind: basic
+    front: "How likely is a group without signal at pass rate p?"
+    back: "$p^K + (1-p)^K$. For K = 8 it is 43 percent at p = 0.1 and 0.8 percent at 0.5."
+  - id: std-danger
+    kind: basic
+    front: "When is division by the group deviation dangerous?"
+    back: "With dense or judge rewards. A tiny spread is noise, and the division makes it full size. Drop it or use a floor."
+  - id: length-average
+    kind: basic
+    front: "What does averaging over each answer's own tokens cause?"
+    back: "Long wrong answers get a weak push per token, so wrong answers can grow. Divide by batch tokens or a constant."
+  - id: fuel-gauge
+    kind: basic
+    front: "Which GRPO log tells you if tasks still teach?"
+    back: "The share of groups with mixed results. If the share falls, check difficulty and sample diversity."
+  - id: when-kl
+    kind: basic
+    front: "When do you keep a KL penalty in GRPO?"
+    back: "With a learned reward or judge. With a reliable check many runs use none and save the reference model."
+interview:
+  - id: grpo-flat
+    level: staff
+    prompt: Your GRPO run on math stopped improving. You have the full logs. Walk me through your first hour.
+    strong:
+      - Looks at the share of mixed groups and the histogram of pass rates before the optimizer.
+      - Splits length, entropy and pass rate by right and wrong answers and by difficulty.
+      - Reads failed answers to separate wrong reasoning from wrong checks and cut answers.
+      - Names the effect of the scaling and of the length average on this reward.
+      - Proposes one change with a held-out measure and a time limit.
+    weak:
+      - Starts a sweep over learning rate and clip range.
+      - Looks only at the mean training reward.
+    followUps:
+      - Entropy is at 0.05 nats per token. Does this change your plan?
+      - Would a critic help here?

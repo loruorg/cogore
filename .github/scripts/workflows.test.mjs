@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { triage } from "./triage.mjs";
+
+const workflow = (name) =>
+  readFileSync(new URL(`../workflows/${name}.yml`, import.meta.url), "utf8");
+const template = readFileSync(new URL("../pull_request_template.md", import.meta.url), "utf8");
+
+test("the agreement accepts the checked template and rejects missing consent", () => {
+  const script = workflow("agreement").split("run: |\n")[1];
+  const check = (body, login = "contributor") =>
+    spawnSync("bash", ["-ec", script], {
+      env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: "-" },
+      input: JSON.stringify({ pull_request: { body, user: { login } } }),
+    }).status;
+  assert.equal(check(template), 1);
+  assert.equal(check(null), 1);
+  assert.equal(check("- [x] Something else"), 1);
+  assert.equal(check(template.replace("[ ]", "[x]")), 0);
+  assert.equal(check(template.replace("[ ]", "[X]").replaceAll("\n", "\r\n")), 0);
+  assert.equal(check(null, "dependabot[bot]"), 0);
+  assert.doesNotMatch(workflow("agreement"), /checkout|secrets\./);
+});
+
+test("the write job can only read trusted scripts and API data", () => {
+  const job = workflow("triage");
+  assert.match(job, /ref: \$\{\{ github\.sha \}\}/);
+  assert.match(job, /sparse-checkout: \.github\/scripts/);
+  assert.doesNotMatch(job, /(?:artifact|cache)@|pull_request_target|secrets\.|contents: write/);
+});
+
+const sha = "a".repeat(40);
+function processRun({ head = sha, source = 2, comments = [], conclusion = "success" } = {}) {
+  const payload = {
+    repository: { id: 1, full_name: "loruorg/cogore" },
+    workflow_run: {
+      event: "pull_request",
+      head_sha: sha,
+      head_repository: { id: 2 },
+      id: 25,
+      conclusion,
+    },
+  };
+  const pr = {
+    number: 3,
+    state: "open",
+    head: { sha: head, repo: { id: source } },
+    base: { repo: { id: 1 } },
+  };
+  const writes = [];
+  triage(payload, (path, ...args) => {
+    if (args.includes("-X")) return writes.push([path, ...args]);
+    if (path.startsWith("commits/")) return [[pr]];
+    if (path.startsWith("pulls/3/files"))
+      return [
+        [{ filename: "packages/content/study/lessons/ml/test.yaml" }],
+        [{ filename: "apps/web/src/features/labs/attention-microscope/meta.ts" }],
+      ];
+    if (path.startsWith("issues/3/comments")) return [comments];
+    if (path === "pulls/3") return pr;
+    throw Error(`Unexpected API call: ${path}`);
+  });
+  return writes;
+}
+
+test("labels a fork and updates only the bot's own preview", () => {
+  const [labels, post] = processRun();
+  assert.equal(labels[0], "issues/3/labels");
+  assert.ok(labels.includes("labels[]=lessons") && labels.includes("labels[]=labs"));
+  assert.equal(post[0], "issues/3/comments");
+  assert.match(post.at(-1), /actions\/runs\/25/);
+  assert.match(post.at(-1), /4321\/labs\/attention-microscope/);
+  const comment = { id: 4, user: { login: "github-actions[bot]" }, body: post.at(-1).slice(5) };
+  assert.equal(processRun({ comments: [comment] }).length, 1);
+  assert.equal(
+    processRun({ comments: [{ ...comment, body: `${comment.body}old` }] })[1][0],
+    "issues/comments/4",
+  );
+  assert.equal(
+    processRun({ comments: [{ ...comment, user: { login: "contributor" } }] })[1][0],
+    post[0],
+  );
+  assert.equal(processRun({ conclusion: "failure" }).length, 1);
+  assert.deepEqual(processRun({ head: "b".repeat(40) }), []);
+  assert.deepEqual(processRun({ source: 9 }), []);
+});
+
+test("only the intended suites may be skipped", () => {
+  const check = (study, results) =>
+    spawnSync(
+      process.execPath,
+      [
+        ".github/scripts/status.mjs",
+        JSON.stringify({
+          changes: { result: "success", outputs: { study: String(study) } },
+          ...Object.fromEntries(Object.entries(results).map(([id, result]) => [id, { result }])),
+        }),
+      ],
+      { env: { GITHUB_EVENT_NAME: "pull_request", GITHUB_STEP_SUMMARY: "/dev/null" } },
+    );
+  const skips = {
+    rust: "skipped",
+    "api-integration": "skipped",
+    preview: "skipped",
+    web: "skipped",
+  };
+  assert.equal(check(true, skips).status, 0);
+  assert.equal(check(false, skips).status, 1);
+  assert.equal(check(true, { study: "skipped" }).status, 1);
+  assert.equal(check(true, { security: "cancelled" }).status, 1);
+  const result = check(false, { web: "failure" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr.toString(), /pnpm build/);
+});

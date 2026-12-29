@@ -1,0 +1,233 @@
+id: interconnects
+track: hardware
+title: Interconnects
+minutes: 17
+depth: advanced
+summary: Compare bandwidth from HBM to the network card, estimate message transfer time and choose a link for each type of traffic.
+requires: [gpu-memory-hierarchy]
+outcomes:
+  - Give the bandwidth per direction of the common links from memory.
+  - Compute the time and the effective bandwidth of a message from latency and bandwidth.
+  - Decide which traffic must stay inside a switch domain.
+sections:
+  - title: Bandwidth beyond the GPU
+    text: |
+      Use one-way link rates per GPU. PCIe entries are raw rates before encoding and packet overhead. Count HBM bandwidth once because reads and writes share it.
+
+      | Link | One direction |
+      |---|---|
+      | HBM of an H100, for comparison | 3,350 GB/s |
+      | NVLink 6 (Rubin) | 1,500 GB/s |
+      | NVLink 5 (B200, B300) | 900 GB/s |
+      | NVLink 4 (H100) | 450 GB/s |
+      | PCIe 6 x16 | 128 GB/s |
+      | 800 Gb/s network card | 100 GB/s |
+      | PCIe 5 x16 | 64 GB/s |
+      | 400 Gb/s network card | 50 GB/s |
+
+      Data sheets often give NVLink and PCIe as the sum of both directions: 900 GB/s for an H100 means 450 each way. Network cards are given in bits per second for one direction, so divide by 8. Mixing the two conventions gives errors of 2 and 8, respectively.
+
+      The drop from NVLink to the network card is a factor of 9 for an H100 with 400 Gb/s and for a B300 with 800 Gb/s. A B200 server with 400 Gb/s per GPU has a factor of 18. This one ratio decides most parallel layouts.
+  - title: Time of a message
+    text: |
+      A transfer of $n$ bytes takes a fixed latency $\alpha$ plus the bytes over the bandwidth $\beta$:
+
+      $$t = \alpha + \frac{n}{\beta}$$
+
+      Half of the bandwidth is reached at $n_{1/2} = \alpha \beta$. As an example, take 5 µs for a call between nodes at 50 GB/s. Then $n_{1/2} = 250$ KB. A message of 10 KB takes 5.2 µs and reaches 4 percent of the link. A message of 10 MB takes 205 µs and reaches 98 percent.
+
+      The latency includes software: the launch, the choice of an algorithm, a wait for the partner. For many small messages, test fewer calls with the same total bytes.
+
+      A model has thousands of gradient tensors, and many hold only some kilobytes. Sent one by one, 2,000 tensors cost 10 ms of latency alone. Packed into buckets of 25 MB or more, the 5 µs startup costs about 1 percent per full bucket. Buckets that are too large have a price too: the first byte waits until the bucket is full, so less of the transfer hides behind compute.
+    code:
+      lang: python
+      text: |
+        links = {"NVLink 4": (2e-6, 450e9), "400G card": (5e-6, 50e9)}
+        for name, (latency, speed) in links.items():
+            shares = []
+            for size in (1e4, 1e5, 1e6, 1e7, 1e8):
+                time = latency + size / speed
+                shares.append(f"{size / time / speed:.0%}")
+            print(name, *shares)
+      output: |
+        NVLink 4 1% 10% 53% 92% 99%
+        400G card 4% 29% 80% 98% 100%
+      caption: Share of the bandwidth for 10 KB to 100 MB, with example latencies
+  - title: The switch domain
+    text: |
+      A switch domain is a set of GPUs connected by NVLink switches. In an 8-GPU HGX server it has 8 GPUs. In an NVL72 rack it has 72. Sum both directions for the advertised aggregate. A rack of 72 with 1.8 TB/s each has 130 TB/s in total. Rubin NVL72 has 216 TB/s.
+
+      Inside the domain a ring all-reduce of 1 GB per GPU over 8 GPUs takes $2 \times \tfrac{7}{8} \times 1 / 450 = 3.9$ ms on H100. Over 50 GB/s network cards the same traffic takes 35 ms.
+
+      So sort the traffic of your job by bytes per second and put the largest inside the domain. Tensor parallelism moves activations in each layer, twice per layer. Expert parallelism moves tokens to experts and back. Keep the larger exposed cost inside. Pipeline stages pass one activation tensor per micro-batch, and data parallel groups exchange gradients once per step. Both can cross the network.
+
+      A domain of 72 changes what is possible. A mixture of experts can spread its experts over 64 GPUs without the network. It also changes failure: one bad switch tray or one lost GPU now touches a unit of 72, so plan spares by rack.
+  - title: From the GPU to the network card
+    text: |
+      A packet that leaves for another node goes from HBM over PCIe to the network card. With direct access the card reads GPU memory itself. Without it the data goes through host memory: two transfers that can add latency and consume host bandwidth.
+
+      The slowest part of the path sets the speed. A 400 Gb/s card needs 50 GB/s, so PCIe 5 x16 has enough bandwidth at 64 GB/s. An 800 Gb/s card needs 100 GB/s, so it needs PCIe 6 x16 or two PCIe 5 slots.
+
+      The GPU and network card should sit below the same PCIe switch. If the path crosses the link between two CPU sockets, bandwidth falls and jitter rises. On NVIDIA systems `nvidia-smi topo -m` prints the relation between each GPU and each card. If an image change maps ranks to the wrong cards, the job still runs but throughput falls.
+
+      Test each link alone and then all links together. Compare large messages with a healthy node of the same type. A single pair can miss a shared bottleneck.
+  - title: Decide with a budget
+    text: |
+      Compute for each link how many bytes may cross it while the GPU computes. A GPU at 400 TFLOP/s of real speed does 8,000 FLOP in the time in which a 50 GB/s card moves one byte. On NVLink 4 it is 890 FLOP per byte. If an operation offers fewer FLOPs per byte than this, the link is the limit.
+
+      Take tensor parallelism over 8 GPUs with a hidden size of 8,192. For each token a GPU does about $2 \times 12 d^2 / 8 = 201$ MFLOP per layer in the forward pass, where $12 d^2$ is a typical parameter count of a layer. Two all-reduces of $d$ BF16 values send $2 \times 2 \times \tfrac{7}{8} \times 16{,}384 = 57$ KB. That is 3,500 FLOP per byte: fine on NVLink at 890, and a factor of 2.3 too much for the network card at 8,000.
+
+      The result scales with $d$ and inversely with the number of GPUs minus one for this ring. A larger hidden size makes tensor parallelism cheaper, and a split over 64 GPUs makes it 9 times harder. When somebody asks for a second network card per GPU, answer with this table: which operation sits on the network, how much of it is exposed, and what the card saves per month against its price.
+worked:
+  problem: |
+    64 H100 in 8 servers must all-reduce 10 GB of gradients per GPU. Each GPU has NVLink at 450 GB/s and its own card at 50 GB/s, both per direction. Compare one flat ring over all 64 GPUs, with every edge between servers and no parallel rings, with a hierarchical plan: reduce-scatter in the server, all-reduce between servers, all-gather in the server.
+  steps:
+    - "Flat ring: each GPU sends $2 \\times \\tfrac{63}{64} \\times 10 = 19.7$ GB. At 50 GB/s this takes 394 ms."
+    - "Reduce-scatter over 8 GPUs in a server: $\\tfrac{7}{8} \\times 10 = 8.75$ GB at 450 GB/s, 19.4 ms. Each GPU now owns 1.25 GB."
+    - "All-reduce of 1.25 GB over 8 servers: $2 \\times \\tfrac{7}{8} \\times 1.25 = 2.19$ GB at 50 GB/s, 43.8 ms."
+    - "All-gather in the server: again 19.4 ms."
+    - "Total: 82.6 ms."
+  answer: The hierarchical plan takes 83 ms against 394 ms, 4.8 times faster. All 8 cards of each server carry different data, so each card moves a ninth of the bytes. The flat ring runs at the speed of its slowest link and leaves NVLink mostly idle.
+exercise:
+  prompt: |
+    A job on 32 servers with 8 GPUs each has one network card of 400 Gb/s per GPU. The network part of the gradient all-reduce should take 60 ms, but it takes 118 ms. A test between two servers with one card each reaches 47 GB/s. A test with all 8 cards at once reaches 24 GB/s per card. Explain what this tells you, and give the next two checks.
+  hint: What do 8 cards share that one card has alone?
+  solution: |
+    One card reaches 94 percent of the line rate, so that path works in isolation. This does not test all cards or prove direct access. With 8 cards the rate per card falls to a half. The cards share something: a PCIe link above a switch, a CPU socket link, or the uplinks of the network.
+
+    At fixed bytes, $60 \times 47/24 = 117.5$ ms. This agrees with 118 ms.
+
+    Check 1, inside the server: run the 8 cards in pairs within one server or on a loop, and print the topology. If ranks use the card of a far GPU, the traffic crosses the socket link or two GPUs share a slot. Each rank must use the card below its own PCIe switch. The fix is the mapping of ranks to cards.
+
+    Check 2, in the network: repeat the 8-card test between two servers on the same leaf switch and then between servers on different leaves. If only the second case is slow, the uplinks are oversubscribed or several flows share one link. The fix is routing or placement.
+
+    Then add the 8-card test to the node check before each job, since the test with one card passed and missed the fault.
+questions:
+  - id: bits-to-bytes
+    kind: number
+    prompt: A GPU has two network cards of 400 Gb/s each. How many seconds does it take at least to send 40 GB to another node?
+    answer: 0.4
+    unit: s
+    tolerance: 0.01
+    check: 40 / (2 * 400 / 8)
+    difficulty: 1
+    why: "Two cards give 800 Gb/s, which is 100 GB/s, so 40 GB take 0.4 s. Without the division by 8 you get 0.05 s."
+  - id: message-share
+    kind: number
+    prompt: "A link has 100 GB/s and a latency of 4 µs per message. Which share of the bandwidth does a message of 100 KB reach, in percent?"
+    answer: 20
+    unit: percent
+    tolerance: 0.01
+    check: (100e3 / 100e9) / (4e-6 + 100e3 / 100e9) * 100
+    difficulty: 2
+    why: "The transfer takes 1 µs and the latency 4 µs, so the link does useful work for 1 of 5 µs. The half point is $\\alpha\\beta = 400$ KB."
+  - id: domain-all-reduce
+    kind: number
+    prompt: "An all-reduce of 2 GB runs as a ring over 16 GPUs in one switch domain with 900 GB/s per direction. Ignore latency. How many milliseconds does it take?"
+    answer: 4.17
+    unit: ms
+    tolerance: 0.01
+    check: 2 * 15 / 16 * 2 / 900 * 1000
+    difficulty: 2
+    why: "Each GPU sends $2 \\times \\tfrac{15}{16} \\times 2 = 3.75$ GB, which takes 4.17 ms at 900 GB/s. The sum of both directions, 1,800, must not be used, because the 3.75 GB go out in one direction."
+  - id: sheet-direction
+    kind: choice
+    prompt: A plan uses 1.8 TB/s for sends from one B200 to another. The measured rate for large messages is 830 GB/s. What do you conclude?
+    choices:
+      - Half of the NVLink lanes are broken
+      - The switch is shared with the other GPUs of the server, so each one gets about a half
+      - The messages are too small to reach the full rate
+      - The plan doubled the one-way limit
+    answer: 3
+    difficulty: 2
+    why: 1.8 TB/s is the total of both directions, so 900 GB/s is the limit for a send, and 830 is 92 percent of it. The gap from 1.8 TB/s does not show a lane failure.
+  - id: place-traffic
+    kind: choice
+    prompt: A mixture-of-experts model runs on racks with a domain of 72 GPUs. Gradient transfers overlap with compute. Expert transfers stall every layer. Pipeline transfers are small. You can keep only one kind of traffic inside the rack. Which one?
+    choices:
+      - The gradient all-reduce between data parallel replicas
+      - The expert all-to-all in each layer
+      - The activations between two pipeline stages
+      - The sharded checkpoint that each GPU writes every 30 minutes
+    answer: 1
+    difficulty: 2
+    why: The all-to-all runs twice per layer in the forward pass and twice in the backward pass, and compute waits for it. Gradients move once per step and overlap with the backward pass. A pipeline stage sends one tensor per micro-batch.
+  - id: small-tensors
+    kind: choice
+    prompt: A model syncs 3,000 gradient tensors with one call each. The mean size is 300 KB, and the link has 50 GB/s with 5 µs per call. All tensors are ready together. Calls run in sequence. Which first change saves the most time?
+    choices:
+      - Pack the tensors into buckets of some tens of megabytes
+      - Double the network bandwidth
+      - Send the gradients in FP8 and convert them back on arrival
+      - Use a tree in place of a ring for each call
+    answer: 0
+    difficulty: 3
+    why: "Transfer takes $3000 \\times 6 = 18$ ms and latency 15 ms. Buckets remove nearly all of the 15 ms at no hardware cost and no risk for the gradients. Twice the bandwidth saves 9 ms. FP8 saves a similar amount but can change training."
+  - id: slow-after-image
+    kind: choice
+    prompt: "After an update of the host image, network throughput in training falls by 40 percent on all nodes. Tests between two single cards look normal. What do you check first?"
+    choices:
+      - The optical modules of the top switches
+      - The gradient bucket size, because small messages reach a low rate
+      - The mapping from each rank to its nearest network card
+      - The clock of the GPUs
+    answer: 2
+    difficulty: 3
+    why: The change came with software on all nodes at once, so a hardware fault in switches is unlikely. A new order of devices can send each GPU to a far card over the socket link. A test with one pair of near devices does not see this.
+  - id: ladder-links
+    kind: order
+    prompt: Order these from the highest to the lowest bandwidth in one direction.
+    items:
+      - HBM of an H100
+      - NVLink of a B200
+      - NVLink of an H100
+      - PCIe 6 x16
+      - Network card with 800 Gb/s
+      - Network card with 400 Gb/s
+    difficulty: 1
+    why: The values are 3,350, 900, 450, 128, 100 and 50 GB/s. The card with 800 Gb/s sounds faster than PCIe at 128, but it is given in bits.
+cards:
+  - id: nvlink-speeds
+    kind: cloze
+    front: "NVLink per direction: H100 {{450 GB/s}}, B200 {{900 GB/s}}, Rubin {{1,500 GB/s}}."
+  - id: card-speed
+    kind: cloze
+    front: "A 400 Gb/s network card moves {{50 GB/s}} in one direction."
+  - id: half-bandwidth
+    kind: basic
+    front: "At which message size does a link reach half of its bandwidth?"
+    back: "Latency times bandwidth. For 5 µs and 50 GB/s it is 250 KB."
+  - id: domain-sizes
+    kind: cloze
+    front: "A switch domain has {{8}} GPUs in a normal server and {{72}} in an NVL72 rack."
+  - id: network-gap
+    kind: basic
+    front: "How much slower is the network card than NVLink on a GPU server?"
+    back: "9 times on an H100 (450 to 50 GB/s) and on a B300 (900 to 100). 18 times on a B200 with 400 Gb/s cards."
+  - id: inside-domain
+    kind: basic
+    front: "Which traffic belongs inside the switch domain?"
+    back: "Tensor-parallel all-reduces and expert all-to-all, because they run in every layer and compute waits for them."
+  - id: card-mapping
+    kind: basic
+    front: "Which card should a GPU use?"
+    back: "The one below the same PCIe switch. Check the mapping with the topology tool after each image change."
+  - id: two-conventions
+    kind: basic
+    front: "Which two unit traps hide in link data sheets?"
+    back: "NVLink and PCIe are often the sum of both directions. Network cards are in bits per second."
+interview:
+  - id: rack-or-servers
+    level: staff
+    prompt: You can buy the same number of GPUs as 8-GPU servers or as racks with 72 GPUs in one switch domain, at a price that is 25 percent higher per GPU. How do you decide?
+    strong:
+      - Asks what will run, then estimates traffic per layer for dense and mixture models, and for serving.
+      - Computes which layouts become possible or cheaper in a domain of 72, with bytes and seconds.
+      - Checks if throughput rises by at least 25 percent, or time falls by at least 20 percent, at equal useful work and lifetime.
+      - Includes power, liquid cooling, delivery time and the size of the failure unit.
+    weak:
+      - Says that more bandwidth is always better.
+      - Compares only the peak FLOP rates.
+    followUps:
+      - The plan is only dense models of 70B. Does your answer change?
+      - One GPU in the rack fails during a run. What happens to the other 71?

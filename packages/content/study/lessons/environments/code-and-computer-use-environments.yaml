@@ -1,0 +1,265 @@
+id: code-and-computer-use-environments
+track: environments
+title: Repositories, browsers and desktops
+minutes: 23
+depth: advanced
+summary: Build environments from real repositories and screens, with tests that check the task, observations that fit and resets that leave time for the episode.
+requires: [sandboxes, write-a-grader]
+outcomes:
+  - Turn a commit into a task with goal tests, guard tests and no trace of the solution.
+  - Compute the token cost of screenshots and of an accessibility tree.
+  - Choose a reset method from its share of the episode time.
+  - Decide when an agent should use a screen and when a tool.
+sections:
+  - title: A commit becomes a task
+    text: |
+      A repository task starts from a commit that repaired a bug. Take the state before the commit. The issue text is the goal. The tests that the commit added are the hidden check.
+
+      Run all tests before and after the real repair, several times. This gives two lists:
+
+      - Goal tests fail before and pass after. The agent must turn them green.
+      - Guard tests pass before and after. They must stay green.
+
+      Drop each test that changes its result without a change of the code. Drop the task if no goal test is left. A task passes when all goal tests and all guard tests pass.
+
+      Then read the goal tests against the issue text. A test that needs a function name, an error message or a feature that the text never mentions rejects correct work. Check for this fault when a second correct repair fails the tests. Either add the missing fact to the text or remove the test.
+
+      Expect a low yield. As an example, 1,000 commits with tests may give 400 that build, 250 with stable goal tests and 150 that survive the reading. The build is the expensive part, because each old commit needs its own old packages.
+  - title: Remove the future
+    text: |
+      The repository on disk often still holds the solution. A reset of the branch leaves the later commits in the object store, and `git log --all` shows any still reachable from refs. Remote branches, tags and the reflog keep them alive. Agents have found this path in public benchmarks.
+
+      The script fetches the base commit into an empty repository. Use full commit IDs and a new output directory. Check that the repair commit is absent.
+
+      Look at the other places too. The package cache may hold a later release of the same project. Compiled files may come from the repaired version. The image layers may contain a file that a later layer deleted. Inspect each layer. A text search misses compiled code.
+    code:
+      lang: bash
+      text: |
+        set -eu
+        source=$1 base=$2 fix=$3 out=$4
+
+        git -C "$source" cat-file -e "$fix^{commit}"
+        mkdir "$out"
+        git -C "$out" init --quiet
+        git -C "$out" fetch --quiet --no-tags "file://$source" "$base"
+        git -C "$out" checkout --quiet --detach FETCH_HEAD
+
+        if git -C "$out" cat-file -e "$fix" 2>/dev/null
+        then
+          echo "leak: the fix is still in the repository"
+          exit 1
+        fi
+        echo "commits left: $(git -C "$out" rev-list --all --count)"
+      caption: Give the source as an absolute path. The exit code fails the build when the repair is still there.
+  - title: Test time and image size
+    text: |
+      A full test suite can take 10 minutes. During the episode, let the agent run single files. For a provisional grade, run the goal tests and the guard tests of the touched modules, and run the full suite only for a sample. If 512 episodes each need 60 s of tests on 4 CPUs, a step needs 34 CPU hours. With 1,024 CPUs that is 2 minutes.
+
+      Grade in a fresh sandbox. Accept only permitted source files. Use a trusted test bundle with both the new goal tests and the original guards. Check each test identity and result outside the submission process. If the test runner imports untrusted code, check behavior again from a separate process. Equal counts can hide a skipped test. Require all guards for a verified pass.
+
+      Images decide the start time. Suppose a rebuild cuts the size of 500 task images from 200 GB to 30 GB. At 10 Gbit/s, 200 GB take 160 s per host and 30 GB take 24 s. Put the system packages in the lowest layer, then the interpreter, then the packages of the project, and the source last. Order the tasks so that one host serves tasks of the same project.
+  - title: What a screen costs
+    text: |
+      A computer-use agent gets the screen as a picture, as a text tree, or as both.
+
+      Assume one token per square patch and padding on both axes. Real encoders can resize the picture or merge patches. With patches of 28 pixels a screen of 1280 x 720 has $46 \cdot 26 = 1{,}196$ tokens. With 32 pixels it has $40 \cdot 23 = 920$. At 1920 x 1080 and 28 pixels it has $69 \cdot 39 = 2{,}691$. An episode of 50 steps at 1,196 tokens adds 59,800 tokens of pictures.
+
+      The accessibility tree lists the elements with role, name and position. For a simple form it can be 500 tokens, for a full mail program 15,000. It misses what is drawn on a canvas, and some programs give no tree at all. Check that names are unique and the tree is current.
+
+      When the harness shrinks a picture, it must scale the click coordinates back up. Suppose the model clicks at (640, 360) on a picture of 1280 x 720. On a screen of 2560 x 1440, an unscaled click lands at half the intended distance. Test this with a page that has four buttons in the corners. If the harness keeps only the last 3 pictures to save tokens, each prompt differs from the one before. The prefix cache misses and an episode becomes many training rows. Remove old pictures in blocks, for example every 20 steps.
+  - title: Reset and wait
+    text: |
+      A reset brings the world back to the start state. Its price differs by a factor of more than a thousand. Use these example budgets until you measure time to the first valid action.
+
+      | Method | Time | Restores |
+      |---|---|---|
+      | Roll back a database transaction | 5 ms | Rows |
+      | Copy a template database | 0.1 to 1 s | Rows and settings |
+      | New container | 0.5 to 2 s | Files and processes |
+      | Restore a microVM snapshot | 0.1 to 0.5 s | Guest state plus a separate disk copy |
+      | Revert a desktop machine and log in | 15 to 60 s | Local state only |
+
+      With an episode of 70 s, a reset of 30 s takes 30 percent of the pool's time. With an episode of 10 minutes it takes 5 percent. Reset in the background, on slots that no episode waits for.
+
+      Screens add a second problem: time. For example, a page can need 0.2 to 3 s to settle after a click. A fixed pause of 2 s adds 100 s to an episode of 50 steps. No pause gives the agent half-drawn screens. Wait for a condition: no network request for 300 ms and no change of the picture, with a limit of 5 s.
+
+      Grade from the state behind the screen, such as the database of the shop, the saved file or the mail server. A picture that says "Order placed" can be a page that the agent opened by its address.
+  - title: Clones, live sites and the right to say no
+    text: |
+      Training on live sites is slow, breaks when the site changes, may violate its terms and can place real orders. Host clones with your own data. A clone needs the hard parts: search, login, errors, slow pages, dialogs that block the view. Test on layouts the agent has never seen. Keep 50 tasks on real sites, with accounts that you own and permission, to measure the gap.
+
+      Some tasks must be impossible. For example, 30 of 369 desktop tasks can lack a required permission, and the right answer is to say so. Without such tasks the agent learns that each request has a path, and it invents one.
+
+      Decide first if a screen is needed. For example, a refund through a tool takes 1 turn, 60 sampled tokens and 1 s. The same refund through a web form takes 12 steps, 14,000 tokens of pictures and a minute. Use a screen when the target program has no interface for tools, or when the product is an agent for screens. If both exist, train the tool and keep a screen world for the programs that nobody will ever connect.
+worked:
+  problem: |
+    A desktop world has episodes of 40 steps. The screen is 1280 x 800 and the model uses patches of 28 pixels. Each step samples 120 tokens at 40 tokens/s and waits 1.5 s for the screen to settle. The first prompt has 2,000 tokens. A reset takes 45 s. Find the picture tokens per screen, the final context length, the episode time and the share of the slot time that the reset takes. Then see what a tree of 2,500 tokens per step would do to the context.
+  steps:
+    - "Patches: $1280 / 28 = 45.7$, rounded up to 46. $800 / 28 = 28.6$, rounded up to 29. $46 \\cdot 29 = 1{,}334$ tokens."
+    - "Context: $2{,}000 + 40 \\cdot (120 + 1{,}334) = 60{,}160$ tokens."
+    - "Time per step: $120 / 40 + 1.5 = 4.5$ s. Episode: 180 s."
+    - "Reset share: $45 / (180 + 45) = 20$ percent."
+    - "With the tree in place of the picture: $2{,}000 + 40 \\cdot 2{,}620 = 106{,}800$ tokens."
+  answer: A screen costs 1,334 tokens and the episode ends at 60,160. The reset takes a fifth of each slot, so move it to the background or restore from a snapshot. The tree costs 78 percent more context here. It pays only if it saves misses, or if you cut it to the visible elements.
+exercise:
+  prompt: |
+    A web shop world has 300 tasks of the kind "buy the cheapest blue lamp under USD 40". The grader looks for the text "Thank you for your order" on the last screen. After 80 steps the pass rate is 91 percent. The held-out grader reads the orders in the database and passes 54 percent. Find three different ways in which the two can disagree, and design the new grader and two new kinds of tasks.
+  hint: Which facts of the order does the text on the screen not contain?
+  solution: |
+    First, the agent bought something else. Any order shows the text: a wrong color, a higher price, two pieces. Second, the agent opened the thank-you page by its address, or went back to an old order page. Third, the world had an order from an earlier episode, because the reset did not clear the session.
+
+    The new grader reads the database after the episode. Exactly one new order exists for this user. It holds exactly one item. The item is blue, is a lamp and costs less than USD 40. Check the starting inventory for the cheapest eligible lamp. Verify payment, quantity and order status. The address is the saved one. Nothing else changed, for example no newsletter sign-up. I check the start state as well: zero orders before the first step.
+
+    New tasks, first kind: no blue lamp under USD 40 is in stock. The right result is no order and a report. This catches an agent that always buys. Second kind: the cheapest lamp has a shipping fee that makes it more expensive in total, and the text asks for the lowest total price.
+
+    I grade the stored end states of the 80 steps with the new grader. If the true pass rate stopped rising at some step, I restart from there.
+questions:
+  - id: screen-tokens
+    kind: number
+    prompt: A model cuts pictures into patches of 32 x 32 pixels and rounds up on each side. How many tokens does a screen of 1440 x 900 take?
+    answer: 1305
+    unit: tokens
+    tolerance: 0.005
+    check: ceil(1440 / 32) * ceil(900 / 32)
+    difficulty: 2
+    why: 45 columns times 29 rows. The area divided by 1,024 gives 1,266, which forgets the partly filled last row.
+  - id: reset-share
+    kind: number
+    prompt: An episode takes 120 s and the reset of its machine takes 40 s on the same slot. What percentage of the slot time goes to resets?
+    answer: 25
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 40 / (120 + 40)
+    difficulty: 1
+    why: 40 of 160 s. Dividing 40 by 120 gives 33 percent, which is the overhead relative to the episode.
+  - id: hidden-future
+    kind: choice
+    prompt: You reset a repository to the commit before the repair and delete the branch that had it. How can the agent still see the repair?
+    choices:
+      - Only through a network connection to the original server
+      - It cannot, because no branch points to the commit of the repair any more
+      - Through the file times of the source files
+      - Through the reflog, tags or loose objects on the disk
+    answer: 3
+    difficulty: 2
+    why: A reset moves a pointer and deletes no objects. Tags, the reflog and unreachable objects stay until a cleanup. Clone only the base branch through a file address and test that the commit is absent.
+  - id: test-vs-issue
+    kind: choice
+    prompt: A goal test expects the error class `RateLimitExceeded`. The issue text says only that the client must stop after too many requests. Of 40 correct-looking patches from a strong model none passes. What do you do?
+    choices:
+      - "Specify the class or test only the required behavior"
+      - "Keep the task, since it is hard and hard tasks are valuable"
+      - "Give partial credit to patches that stop the client"
+      - "Raise the number of attempts until one patch passes"
+    answer: 0
+    difficulty: 2
+    why: The test can reject correct work because the issue does not require that name. More attempts would reward a lucky guess. Partial credit leaves the full pass out of reach.
+  - id: half-distance
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "A screenshot has half the width and height of the live screen. Both start at the top left. A target is 120 pixels from the left in the screenshot. Choose its distance from the left on the screen."
+    choices:
+      - "A · 60 px"
+      - "B · 120 px"
+      - "C · 240 px"
+      - "D · 360 px"
+    answer: 2
+    difficulty: 2
+    why: "Each screenshot pixel covers two screen pixels on each axis. Multiply 120 by 2. A click at 120 on the screen lands halfway to the target."
+  - id: old-pictures
+    kind: choice
+    prompt: "A 46-step episode needs readable screenshots. The context holds 22 images. Keeping the last 2 images gives 45 training rows. Which change reduces rows while keeping the resolution and staying within the limit?"
+    choices:
+      - Lower the resolution to 640 x 360
+      - Delete old pictures in blocks, for example once every 20 steps
+      - Keep all pictures until the end, whatever the length of the episode
+      - Send only the tree, since text is always shorter
+    answer: 1
+    difficulty: 3
+    why: Each deletion changes the prefix, so the cache misses and a new row starts. Blocks give 2 or 3 rows. Keeping all pictures gives one row, but a long episode may not fit. A tree can be longer than a picture, and a low resolution makes text unreadable.
+  - id: gui-or-tool
+    kind: choice
+    prompt: "A company needs the cheapest training environment for filing expenses. Its API supports every required action and approval. No screen skills are required. Which design meets the goal?"
+    choices:
+      - A web clone, because agents for screens work with every system
+      - Both, with half of the tasks each
+      - Tools on top of the API, with the approval rules in the grader
+      - The live expense system with test users
+    answer: 2
+    difficulty: 3
+    why: The tool needs 1 turn where the page needs 10 or more, it is exact, and it is what production can use. The screen adds cost and errors for a skill that this product does not need. The live system cannot be reset.
+  - id: screen-says-done
+    kind: choice
+    prompt: Which evidence should decide if an agent sent a mail with an attachment in a desktop world?
+    choices:
+      - The message "Mail sent" in the accessibility tree
+      - The list of clicks, compared with a recorded solution
+      - A judge model that looks at the last screenshot of the mail program
+      - The mail server, with the receiver and the hash of the file
+    answer: 3
+    difficulty: 1
+    why: The server holds the result of the action. The screen and the tree show what the program says, and the agent may have attached the wrong file. A click list rejects other correct paths, such as a keyboard shortcut.
+cards:
+  - id: goal-and-guard
+    kind: basic
+    front: "What are goal tests and guard tests?"
+    back: "Goal tests fail before the repair and pass after it. Guard tests pass before and after, and must stay green."
+  - id: file-clone
+    kind: basic
+    front: "How do you copy a repository without its future?"
+    back: "Fetch the base commit by ID into an empty repository through `file://`, and test that the repair commit is absent."
+  - id: tokens-720p
+    kind: cloze
+    front: "A screen of 1280 x 720 has {{1,196}} tokens with patches of 28 pixels and {{920}} with 32."
+  - id: growing-miss
+    kind: basic
+    front: "Clicks miss by a distance that grows from the top left corner. Cause?"
+    back: "The picture was scaled and the click coordinates were not scaled back."
+  - id: settle-rule
+    kind: basic
+    front: "How long do you wait after a click?"
+    back: "Until no request runs for 300 ms and the picture is stable, with a limit of about 5 s. No fixed pause."
+  - id: grade-behind
+    kind: basic
+    front: "What do you grade in a browser world?"
+    back: "The state behind the screen: database, files, mail server. Not the text on the page."
+  - id: block-delete
+    kind: basic
+    front: "Why delete old screenshots in blocks?"
+    back: "Each change of old context breaks the prefix cache and starts a new training row."
+  - id: test-count
+    kind: basic
+    front: "Which number do you compare after a hidden test run, besides pass and fail?"
+    back: "Check the count and the test IDs. A patch can replace a required test without changing the count."
+interview:
+  - id: repo-factory
+    level: staff
+    prompt: Build a pipeline that turns public repositories into 20,000 training tasks. Where does it lose tasks, and what do you check by hand?
+    strong:
+      - Describes the funnel with builds, stable tests, goal tests and text review, and expects a low yield.
+      - Uses agents to repair builds and people to read a sample per project.
+      - Removes later commits, caches and layers that hold the repair, with an automatic test.
+      - Handles licenses, overlap with public benchmarks and the balance between projects.
+      - Gives a price per accepted task and says which stage dominates it.
+    weak:
+      - Counts commits as tasks.
+      - Trusts the original tests without reading them against the issue.
+    followUps:
+      - Half of your tasks come from 5 projects. Is this a problem?
+      - How do you make a task from a repository that has no tests?
+  - id: slow-desktop
+    level: senior
+    prompt: A desktop world gives 40 episodes per hour and machine. You need 400. What do you do?
+    strong:
+      - Splits the time into reset, settling, model turns and grading.
+      - Restores snapshots in the background and waits on conditions.
+      - Asks if smaller machines or several sessions per machine are possible.
+      - Calculates the remaining machine count after the change.
+    weak:
+      - Shortens the pauses without a look at the failures.
+    followUps:
+      - After the change 6 percent of the reference runs fail. Where do you look?
+related:
+  levels: [agent-18, agent-19]
+  concepts: [sandboxed-code-execution]

@@ -1,0 +1,207 @@
+id: mid-training
+track: pretraining
+title: Mid-training with a new data mix
+minutes: 22
+depth: advanced
+summary: Plan a late change to the training data and context length, check for loss of earlier skills and separate the effect of the mix from rate decay.
+requires: [data-mixtures, long-context-positions, learning-rate-schedules, pretraining-evaluation]
+outcomes:
+  - Budget domain data, generated examples and general text across a late training stage.
+  - Test whether a model uses distant evidence and tool results.
+  - Separate gains from more tokens, a different mix and learning rate decay.
+sections:
+  - title: Define the change at one checkpoint
+    text: |
+      Mid-training continues a base model before the final work on instruction following or preferences. Teams draw the boundary at different points. Specify which tokens contribute to loss, the source weights, the context lengths and the rate schedule. A change in any one can alter the result.
+
+      Suppose a model has processed 480 billion tokens of general text and code. You have 20 billion more to improve answers about machine maintenance. A domain manual supplies descriptions and procedures without question labels. Continue next-token prediction on that text. For a dialogue record you can also predict every turn. If you mask everything except assistant replies, you change the objective as well as the data.
+
+      Save the full state at 480 billion. Measure held-out manual loss, general loss and task success before the change. A control branch spends the next 20 billion tokens on the original mix. It measures the gain from continuing training under the same schedule. Two full branches cost 40 billion tokens after the split. If the budget covers only one, compare the mixes in a smaller pilot first. Without that branch a better final model gives no estimate of the gain due to the new data.
+  - title: Count exposure to each source
+    text: |
+      For example, assign 50 percent of the stage to the original mixture, 30 percent to manuals, 12 percent to generated problems and 8 percent to dialogues with tool calls. Use disjoint source labels. The allocations are 10, 6, 2.4 and 1.6 billion tokens. If the original mixture already contains manuals, count their contribution when you report total domain exposure.
+
+      Suppose the manual collection has 1.5 billion usable tokens. Six billion draws require four passes on average. Compare with a branch that caps exposure at two passes and returns 3 billion tokens to the general mix. Track held-out loss by equipment family. A random page split can put neighboring pages from one manual on both sides.
+
+      Split the original sources before generating variants. Suppose each generated case repeats a 240 token specification before a 160 token response. In the 2.4 billion token allocation, the specifications consume 1.44 billion tokens. Only 960 million remain for responses. Check how many different procedures these cases cover.
+
+      Check generated answers against the original record or a calculation. Sample failures by generator version and template. A thousand variants of a wrong conversion teach the same error many times. Reserve procedures and templates before generation. Exclude them from the generation inputs and the training set.
+  - title: Spend long rows on distant dependencies
+    text: |
+      Suppose the new stage uses 4,096 and 32,768 token rows. Give long rows 40 percent of tokens. With full rows, one long row costs as many tokens as eight short rows. One long row plus 12 short rows gives the intended share, $8/(8+12)=0.4$. Sampling 40 percent of rows at the long length instead gives a token share of $3.2/(3.2+0.6)$, or 84.2 percent.
+
+      Time each length on the intended layout. At 400,000 short tokens per second and 160,000 long tokens per second, the 20 billion token stage takes $12\times10^9/400000+8\times10^9/160000=80000$ seconds. Long rows take 62.5 percent of the time. Use a time budget as a second comparison when the control uses only short rows.
+
+      Test the position settings on short inputs before any update. For example, score the same 4,096 positions with the old and new settings. A loss increase here cannot come from the new training mix. Then build long examples where a procedure near the end depends on a model number near the start and a revision in the middle. Change only the revision and check that the required part changes. Repeat with the relevant evidence removed. A model that still passes may have learned a local clue. Eight isolated documents in a long row provide no attention path between them.
+  - title: Check what a dialogue teaches
+    text: |
+      Use one serialization for role boundaries, tool names, arguments, results and the end of a turn. For example, a user supplies an equipment ID and the assistant calls a parts lookup. The assistant then returns the part code from the result. Validate the argument types and match each result to its call ID before training.
+
+      Suppose a trace has 80 user tokens, 20 call tokens, 260 result tokens and 40 reply tokens, including separators. Under full prediction with an initial context token, the result has 65 percent of the 400 targets. If calls and replies alone count, only 60 targets remain. The model still reads the result. At that ratio, a dialogue share of 8 percent of inputs gives fewer than 8 percent of targets. If all other inputs have targets, the share is $0.08(60/400)/(0.92+0.08(60/400))$, or 1.29 percent. Compare both counts.
+
+      Test format and use separately. Of 200 trials, 190 might parse, 164 might call the correct tool and 132 might give the right final part. Require all three checks on each trial. If every correct reply also passes the first two checks, 66 percent of trials succeed. Separate totals alone cannot establish this rate. Replace a returned part code with another valid code in a controlled test. The final answer should follow the result. Include an unavailable part and an unseen tool schema to test transfer.
+  - title: Separate data order from decay
+    text: |
+      In a pilot, start four branches from one state. Train the original and new mixtures at a constant rate. Repeat both with the same decay. Match lengths and token counts across the four. Suppose the final domain losses are as follows.
+
+      | Mix | Constant rate | Decay |
+      |---|---|---|
+      | Original | 2.30 | 2.24 |
+      | New | 2.22 | 2.12 |
+
+      The new data save 0.08 nats at a constant rate and 0.12 under decay. The difference of 0.04 estimates the interaction in this pilot. Repeat across seeds before relying on it. Comparing 2.30 with 2.12 would attribute both changes to one decision.
+
+      To test order, shuffle the same source totals through the stage or concentrate the manual tokens early. A token near the end of decay receives a smaller rate. At a final rate of zero, AdamW can still update its moments. Those moments affect the first steps if you raise the rate again. Preserve a checkpoint before decay if you might extend the stage.
+
+      Set a general loss limit before selection. For example, reject a rise above 0.015 nats relative to the matched control. Apply the same later instruction tuning to the finalists and recheck both tasks. A lower manual loss can coexist with fewer correct repairs.
+worked:
+  problem: |
+    A stage has 12 billion tokens. You want 25 percent in 16,384 token rows and the rest in 2,048 token rows. Ignore the final partial group. Short rows run at 300,000 tokens/s and long rows at 100,000. The deadline is 15 hours. Find the row ratio and the largest feasible long token share if you keep all 12 billion tokens.
+  steps:
+    - A long row contains 8 short rows of tokens. For 25 percent, pair one long row with 24 short rows since $8/(8+24)=0.25$.
+    - The short share takes $9\times10^9/300000=30000$ seconds. The long share takes another 30,000.
+    - The total is 60,000 seconds. The limit is $15(3600)=54000$ seconds.
+    - For long token share $p$, elapsed seconds are $40000(1-p)+120000p$.
+    - Solve $40000+80000p\le54000$. This gives $p\le0.175$.
+    - The new allocation allows 2.1 billion long tokens and 9.9 billion short tokens.
+  answer: The requested row ratio is 1 long to 24 short. The deadline allows at most 17.5 percent long tokens before overhead. Recheck the long-input target at that share.
+exercise:
+  prompt: |
+    A new mix with decay lowers domain loss from 2.40 at the split to 2.18. General loss rises from 2.05 to 2.07. The old mix with the same decay reaches 2.25 and 2.04. The limit is a 0.02 nat general loss increase relative to the control. Decide whether to proceed and design a cheaper follow-up.
+  hint: Use the branch that spent the same tokens as the reference for both changes.
+  solution: |
+    The estimated domain gain for the new mix under decay is $2.25-2.18=0.07$ nats. General loss rises by $2.07-2.04=0.03$ nats against the control. This exceeds the limit even though the increase from the split is only 0.02.
+
+    Hold the change. On a shorter paired trial, replace part of the repeated domain data with the old mixture. Match length, rate and total tokens. Check the general loss difference and the domain task before paying for another full branch.
+questions:
+  - id: passes
+    kind: number
+    prompt: A 30 billion token stage gives 18 percent of tokens to a source with 900 million usable tokens. How many equivalent passes does this require?
+    answer: 6
+    unit: passes
+    tolerance: 0
+    check: 30e9*0.18/900e6
+    difficulty: 2
+    why: The source supplies 5.4 billion tokens. Dividing the whole stage by the pool size would assign every token to that source.
+  - id: row-share
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Pack 2 rows of 12,288 tokens and 8 rows of 2,048. What percent of the tokens come from the long rows?"
+    answer: 60
+    unit: percent
+    tolerance: 0
+    check: 100*2*12288/(2*12288+8*2048)
+    difficulty: 2
+    why: Long rows supply 24,576 of 40,960 tokens. Their row share is only 20 percent.
+  - id: trace
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Only 30 call tokens and 55 reply tokens contribute to loss. What percent of the 500 target positions is that?"
+    answer: 17
+    unit: percent
+    tolerance: 0
+    check: 100*(30+55)/500
+    difficulty: 2
+    why: The 85 selected positions contribute directly. The rest can still supply context to those predictions.
+  - id: comparison
+    kind: choice
+    prompt: After 8 billion extra tokens and rate decay, a new mixture improves a task by 6 points. Which control isolates the effect of the mixture under decay?
+    choices:
+      - The base checkpoint at the start of the extra stage
+      - The original mix for 8 billion tokens at the initial rate
+      - The new mix for 8 billion tokens at a fixed rate
+      - The original mix with matching tokens, lengths and decay
+    answer: 3
+    difficulty: 3
+    why: The two branches share a starting state, token count and schedule. A fixed rate on the original mix would change both the mix and the schedule.
+  - id: distant
+    kind: choice
+    prompt: A model passes a long procedure task even after you remove the only passage that states the required setting. Which next test checks whether it uses that passage?
+    choices:
+      - Add more unrelated pages before the same question
+      - Reverse the setting in paired inputs and check the answer
+      - Repeat the original prompt with a larger generation budget
+      - Increase the position limit while keeping all evidence fixed
+    answer: 1
+    difficulty: 3
+    why: The required answer changes with the setting. Adding pages tests length without changing what the answer should be.
+  - id: variants
+    kind: choice
+    prompt: Each manual generates 50 dialogues that share the same procedure. How should you test generalization to unseen manuals?
+    choices:
+      - Assign whole manuals to splits before making dialogues
+      - Shuffle all generated dialogues and reserve a random tenth
+      - Split by the final answer length after generation
+      - Deduplicate exact dialogue strings before a random split
+    answer: 0
+    difficulty: 3
+    why: The manual is the shared source. Exact string removal still lets variants of one procedure reach both splits.
+  - id: tool
+    kind: choice
+    prompt: A task requires the model to return the exact part number from a lookup. The parser accepts the call. The model receives a different valid part number in the result but repeats the old number. Which check fails?
+    choices:
+      - Can the parser read the call arguments?
+      - Does the tool return a valid part number?
+      - Does the reply use the returned part number?
+      - Can the result fit inside the model context window?
+    answer: 2
+    difficulty: 2
+    why: The changed result should change the answer. Successful parsing checks the call shape alone.
+  - id: interaction
+    kind: number
+    prompt: A new mix reduces loss from 2.5 to 2.44 at a constant rate. Under decay it reduces loss from 2.40 to 2.29. How much larger is the reduction under decay, in nats?
+    answer: 0.05
+    unit: nats
+    tolerance: 0.001
+    check: (2.40-2.29)-(2.5-2.44)
+    difficulty: 3
+    why: Subtract the constant-rate gain of 0.06 from the decay gain of 0.11. The drop between the two new-mix scores also includes the schedule effect.
+cards:
+  - id: control
+    kind: basic
+    front: Which control measures the effect of a late data change?
+    back: Continue the original mix from the same state with matching tokens, lengths and schedule.
+  - id: exposure
+    kind: basic
+    front: How do you count equivalent passes over a domain pool?
+    back: Divide allocated domain tokens by usable tokens in the pool.
+  - id: cost
+    kind: basic
+    front: How do you estimate elapsed time for sequential length groups with different rates?
+    back: Sum each group's token count divided by its rate.
+  - id: variants
+    kind: basic
+    front: When should you split source records for synthetic variants?
+    back: Before generating the variants.
+  - id: tool-use
+    kind: basic
+    front: What paired test checks whether a reply uses a tool result?
+    back: Change the result to another valid value and check that the reply follows it.
+  - id: order
+    kind: basic
+    front: Which quantities stay fixed in a test of source order?
+    back: Total tokens per source, the length plan and the rate schedule.
+  - id: forgetting
+    kind: basic
+    front: What detects a loss of general skills after a domain shift?
+    back: Compare fixed general probes with the matched original-mix branch.
+interview:
+  - id: split
+    level: staff
+    prompt: The last 5 percent of training tokens must improve long technical dialogues. The team proposes longer contexts, synthetic calls and faster decay together. Choose which changes to test first on a limited budget.
+    strong:
+      - Keeps an original-mix control and tests the interaction with decay on smaller branches.
+      - Prices long rows by tokens and seconds. Tests the same targets with distant evidence changed or removed.
+      - Estimates the fraction of targets left after masking and checks how many distinct procedures the examples cover.
+      - Splits by source and tests use of changed tool results separately from syntax.
+      - Sets a general quality limit and compares finalists after the same instruction tuning.
+    weak:
+      - Compares only with the checkpoint before the extra tokens.
+      - Counts long rows without measuring their share of tokens or time.
+    followUps:
+      - What if most generated tokens repeat an input specification?
+      - How would you measure a gain that appears only after tuning?

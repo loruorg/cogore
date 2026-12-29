@@ -1,0 +1,252 @@
+id: diffusion-models
+track: multimodal
+title: Diffusion models
+minutes: 24
+depth: core
+summary: Add noise in known steps, train a network to remove it, and sample with a chosen number of steps and strength of guidance.
+requires: [probability-and-expectation]
+outcomes:
+  - Write the noisy sample at any time in one step and compute its signal-to-noise ratio.
+  - Explain the training target and convert between noise, data and velocity.
+  - Trade steps, guidance and quality in a sampler.
+sections:
+  - title: Add noise in one step
+    text: |
+      Take a data point $x_0$, such as an image scaled to a variance of about 1. Mix it with independent standard Gaussian noise $\epsilon$:
+
+      $$x_t = \alpha_t x_0 + \sigma_t \epsilon, \qquad \alpha_t^2 + \sigma_t^2 = 1$$
+
+      At $t = 0$ there is only data, at $t = 1$ almost only noise. The schedule is the curve $\alpha_t$. No chain of small steps is needed in training. Draw a random $t$ and compute $x_t$ directly.
+
+      The useful scale is the signal-to-noise ratio $\alpha_t^2 / \sigma_t^2$. At $\alpha = 0.9$ it is $0.81 / 0.19 = 4.3$. At $\alpha = 0.1$ it is 0.01.
+
+      The right schedule depends on resolution. Neighbor pixels of a large image are alike, so averaging removes noise. An image of 1,024 pixels at a given ratio still shows its layout where one of 64 pixels shows nothing. Test higher noise levels at large resolutions. A schedule with nonzero final signal can leave the layout visible at $t = 1$, and the sampler, which starts from pure noise, meets inputs it never saw. This mismatch can produce images with too little range in brightness.
+  - title: The target is an average
+    text: |
+      The network gets $x_t$ and $t$ and predicts the noise. The loss is a plain square:
+
+      $$L = \mathbb{E}_{x_0, \epsilon, t}\, \| \epsilon - \epsilon_\theta(x_t, t) \|^2$$
+
+      Many pairs of image and noise lead to the same $x_t$, so the network cannot know the noise. The best answer under a square loss is the mean of all that fit. At high noise the predicted image is a blur, the mean of many images. At intermediate noise, the conditional variance can keep the loss above zero. A flat loss curve alone does not establish convergence. Sample quality can rise for a long time at the same loss.
+
+      Noise, data and velocity are three forms of one prediction. With $x_t$ known, $\hat{x}_0 = (x_t - \sigma_t \hat\epsilon)/\alpha_t$. At $\alpha_t = 0.02$ a small error in $\hat\epsilon$ is multiplied by 50. So noise is a poor target near pure noise, and data is a poor target near clean images. The velocity $v = \alpha_t \epsilon - \sigma_t x_0$ behaves well at both ends.
+
+      For this mix, recover $x_0 = \alpha_t x_t - \sigma_t v$ and $\epsilon = \sigma_t x_t + \alpha_t v$. At fixed $x_t$, an error in $v$ scales by $\alpha_t$ in the noise estimate. Thus changing the target also changes the effective loss weight. Most of what the eye judges is decided at middle noise, so many recipes draw $t$ more often there.
+  - title: Walk back
+    text: |
+      To sample, start from noise and walk to $t = 0$ in $N$ steps. A deterministic step estimates $x_0$ and $\epsilon$, then mixes them again at the lower noise level:
+
+      $$x_{s} = \alpha_s \hat{x}_0 + \sigma_s \hat\epsilon$$
+
+      A stochastic sampler adds fresh noise at each step, which can change the path. Compare quality at equal cost.
+
+      Assume one network pass per step for this solver. With 50 steps, a network of 20 TFLOP per pass and 400 TFLOP/s of useful speed, an image takes 2.5 s. The early samplers used 1,000 steps. Better solvers, which use the slopes of the last two or three steps, give good images in 15 to 30.
+
+      The toy below has equally likely data values -1 and 1, so the best denoiser is known in closed form. Large steps land beside the data, and more steps repair it with no change to the model.
+    lab: denoise-steps
+    code:
+      lang: python
+      text: |
+        from math import cos, pi, sin, tanh
+
+        def denoise(x, a, s):  # best guess of x0 when data is -1 or 1
+            return tanh(a * x / s**2)
+
+        def sample(x, steps):
+            for i in range(steps, 0, -1):
+                now, then = 0.98 * i / steps * pi / 2, 0.98 * (i - 1) / steps * pi / 2
+                a, s = cos(now), sin(now)
+                x0 = denoise(x, a, s)
+                noise = (x - a * x0) / s
+                x = cos(then) * x0 + sin(then) * noise
+            return x
+
+        for steps in (1, 2, 4, 8, 32):
+            print(steps, [round(sample(x, steps), 2) for x in (0.3, 1.0, -2.0)])
+      output: |
+        1 [0.01, 0.03, -0.06]
+        2 [0.31, 0.79, -0.97]
+        4 [0.98, 1.0, -1.0]
+        8 [1.0, 1.0, -1.0]
+        32 [1.0, 1.0, -1.0]
+  - title: Guidance
+    text: |
+      A conditional model can follow the prompt weakly. Classifier-free guidance makes it stronger. In training drop the text in about 10 percent of the samples, so that the network also learns the case with no condition. In sampling run both and go past the conditional one:
+
+      $$\hat\epsilon = \epsilon_\theta(x_t, \varnothing) + w\,\big(\epsilon_\theta(x_t, c) - \epsilon_\theta(x_t, \varnothing)\big)$$
+
+      $w = 1$ is the plain conditional model. Values from 3 to 8 are common for images. A higher $w$ gives a better match to the prompt and less variety. Too high a value gives strong colors, hard contrast and copies of the same face.
+
+      Guidance costs two passes per step. To cut that cost, you can limit guidance to the middle of the noise range, where it has the most effect. Another option is to distill the guided model into one that takes $w$ as an input and needs one pass. A smaller, weaker model can also supply the second prediction in a different guidance scheme. Count its cost too.
+
+      Guidance is not sampling from the true distribution of the data. A distribution metric can favor a different weight from the one people prefer.
+  - title: Fewer steps
+    text: |
+      Each additional pass costs time. Distillation trains a student to jump over several steps of the teacher. The student can halve the steps again and again, learn that all points of a path have the same end, or learn from a critic that separates its images from real ones. One to four steps are possible.
+
+      Distillation reduces variety and fine detail. Each change to the teacher requires a new training run. Compare in a blind test of pairs at the same prompt, and count repeated layouts over 16 seeds of one prompt. Loss of variety does not show in single images.
+
+      A teacher with 28 steps and guidance needs 56 passes. A student with 4 steps and guidance built in needs 4, so 14 times less. At 5 million images per day and 0.05 s per pass, the loads are 162.04 and 11.57 GPU equivalents. Round up to at least 163 GPUs for the teacher and 12 for the student.
+
+      Set separate latency targets for drafts and final images. A preview in 0.3 s changes how people work: they try 20 prompts. The final image may take 5 s. Many products therefore ship the student for drafts and the teacher for the last render, and condition the final render on the draft when the layout must stay fixed. A shared seed does not guarantee the same layout across models.
+  - title: What breaks
+    text: |
+      Check these before you change the network.
+
+      Scale: match the data scale to the schedule. Latents from an autoencoder with a standard deviation of 5 make the noise too weak at every $t$.
+
+      Time: the code that maps $t$ to the noise level must be the same in training and sampling. An offset of one step gives grainy images.
+
+      Averages: sample from a moving average of the weights, with a decay of for example 0.9999. The raw weights jump from step to step, and the images show it.
+
+      Check loss in bins of $t$ as well as the mean. A new bug in the condition shows at high noise, and one in the fine layers at low noise. The mean hides both. As a cheap test, train on 10 images until the model repeats them. If this fails, check the implementation, capacity and optimizer.
+worked:
+  problem: |
+    At a time $t$ with $\alpha = 0.6$ and $\sigma = 0.8$ a sample is $x_t = 1.0$. The model predicts the noise 0.5 without and 0.8 with the condition. Use guidance $w = 3$ and make one deterministic step to $\alpha = 0.8$, $\sigma = 0.6$. Compare the predicted data with and without guidance.
+  steps:
+    - "Guided noise: $0.5 + 3 \\cdot (0.8 - 0.5) = 1.4$."
+    - "Predicted data: $\\hat{x}_0 = (1.0 - 0.8 \\cdot 1.4) / 0.6 = -0.2$."
+    - "The step: $x = 0.8 \\cdot (-0.2) + 0.6 \\cdot 1.4 = 0.68$."
+    - "Without guidance ($w = 1$) the data is $(1.0 - 0.8 \\cdot 0.8)/0.6 = 0.6$ and the step gives $0.48 + 0.48 = 0.96$."
+    - "With no condition the data is $(1.0 - 0.4)/0.6 = 1.0$."
+  answer: The estimates of the data are 1.0 with no condition, 0.6 with it and -0.2 with guidance. Guidance moves on in the same direction, past the conditional estimate. In images such an overshoot shows as strong contrast, and some samplers clip or rescale the estimate.
+exercise:
+  prompt: |
+    Your new model at 1,024 pixels never makes a really dark or bright image. "A black cat in a dark cellar" comes out gray. The noise schedule is copied from a model at 256 pixels. Explain the cause, prove it with one measurement and fix it.
+  hint: What does the network see at the last time of training, and what does the sampler give it as the first input?
+  solution: |
+    At the last training time the old schedule still leaves some signal, for example $\alpha = 0.07$. The mean brightness of an image is an average over a million pixels. For independent noise, its standard deviation in the mean is about $1/1024$, so a signal of 0.07 shows the brightness clearly. The network learns to read it from the input.
+
+    The sampler starts from pure noise with a mean near zero. The network reads "medium brightness" and keeps it to the end.
+
+    To prove it, take 100 dark training images, noise them to the last time, and compare the mean of the input with that of pure noise. If the two groups can be told apart, the leak is there. Another test: start the sampler from the noised version of a dark image. If the result is dark, the start is the fault.
+
+    Fix: move the schedule to more noise, so that the last step has no signal, or shift it by the resolution. For a global mean with independent pixel noise, four times the side length cuts the noise in the mean by four. Try dividing the signal-to-noise amplitude ratio by four. Use a target that is defined at zero signal, such as velocity, because noise as a target says nothing about the data there. Then train on with the new schedule, since the network has not seen these inputs.
+questions:
+  - id: snr-value
+    kind: number
+    prompt: "At a time with alpha = 0.6 and sigma = 0.8, what is the signal-to-noise ratio alpha^2 / sigma^2?"
+    answer: 0.5625
+    tolerance: 0.01
+    check: 0.6 ^ 2 / 0.8 ^ 2
+    difficulty: 1
+    why: It is $0.36 / 0.64$. The ratio of the amplitudes is 0.75, and the ratio of the powers is its square.
+  - id: guided-noise
+    kind: number
+    prompt: "The model predicts 0.2 without the prompt and 0.5 with it. What is the guided prediction for w = 4?"
+    answer: 1.4
+    tolerance: 0.01
+    check: 0.2 + 4 * (0.5 - 0.2)
+    difficulty: 1
+    why: Start from the prediction without the prompt and add 4 times the difference. It goes past the conditional value of 0.5, which is the aim and also the source of the hard contrast.
+  - id: pass-count
+    kind: number
+    prompt: "A service makes 2 million images per day. Each image needs 30 steps with guidance, two passes per step, at 40 ms per pass on one GPU. How many GPUs are busy at full use on average?"
+    answer: 55.6
+    unit: GPUs
+    tolerance: 0.02
+    check: 2e6 * 30 * 2 * 0.040 / 86400
+    difficulty: 2
+    why: One image takes 60 passes or 2.4 s. The day needs 4.8 million GPU seconds. If you forget the second pass of guidance, you plan half the fleet.
+  - id: blurry-guess
+    kind: choice
+    prompt: "At high noise the predicted clean image of a well trained model is a blur. Why?"
+    choices:
+      - The network is too small to predict sharp images at this noise level
+      - Under a square loss the best guess is the mean of all images that fit the input
+      - The sampler has not yet made enough steps to sharpen the prediction
+      - The autoencoder removes detail at high noise
+    answer: 1
+    difficulty: 2
+    why: Many images fit a very noisy input, and their mean is a blur. A perfect network gives the same blur. Detail appears later, when less noise leaves fewer candidates.
+  - id: flat-loss
+    kind: choice
+    prompt: "The training loss of a diffusion model has been flat for 100,000 steps. What do you do?"
+    choices:
+      - Stop, because the model has converged
+      - Raise the learning rate by a factor of ten to leave the plateau
+      - Check samples and loss by noise level
+      - Reduce the model size, because the capacity is not used
+    answer: 2
+    difficulty: 2
+    why: The mean can hide changes at specific noise levels. A flat mean alone cannot establish convergence. The bins by noise level and the samples show progress. A stop now can waste the best part of the run.
+  - id: guidance-too-high
+    kind: choice
+    prompt: "With different random seeds and strong guidance, users like the prompt match but complain that all portraits look alike and too colorful. Which change do you try first?"
+    choices:
+      - Raise the number of sampling steps from 30 to 100, so that the sampler makes smaller errors
+      - Lower the guidance weight, or use it only in the middle of the noise range
+      - Train longer on more portraits with natural colors
+      - Use a new random seed for each image
+    answer: 1
+    difficulty: 2
+    why: Strong color and low variety are the signs of too much guidance. More steps follow the same guided path more exactly. New seeds were there already, and the guidance pulls them to the same place.
+  - id: gray-images
+    kind: choice
+    prompt: "A model at high resolution never produces very dark images, although the training data has many. The schedule leaves alpha = 0.06 at the last time. What is the best fix?"
+    choices:
+      - Add 20 percent more dark images to the training data
+      - Increase the guidance weight for prompts with the word dark
+      - Darken the output after sampling when the prompt asks for a night scene or a dark room
+      - Shift the schedule to full noise and train on with a velocity target
+    answer: 3
+    difficulty: 3
+    why: The network reads the mean brightness from the rest of the signal, and pure noise tells it "medium". More dark images do not change what the sampler gives as the first input. Velocity stays a useful target when no signal is left.
+  - id: ship-the-student
+    kind: choice
+    prompt: "A distilled model needs 4 passes in place of 56. In blind pairs people choose it in 47 percent of the cases. Over 16 seeds of a prompt it gives 5 clearly different layouts against 11. Users of the product try many prompts and then order one large print. What do you ship?"
+    choices:
+      - The student for quick drafts and the teacher for the final image
+      - The student for everything, because 47 percent is close to a tie
+      - The teacher for everything, because variety must not fall
+      - The student with a higher guidance weight to win the comparison
+    answer: 0
+    difficulty: 3
+    why: Drafts gain most from speed, and the few final images can pay for 56 passes. The 47 percent preference rate alone hides the loss of variety, which users meet when they press the button again. More guidance would lower the variety further.
+cards:
+  - id: forward-noise
+    kind: basic
+    front: "Write the noisy sample of a diffusion model."
+    back: "$x_t = \\alpha_t x_0 + \\sigma_t \\epsilon$ with $\\alpha_t^2 + \\sigma_t^2 = 1$."
+  - id: x0-from-noise
+    kind: basic
+    front: "How do you get the data estimate from the predicted noise?"
+    back: "$\\hat{x}_0 = (x_t - \\sigma_t \\hat\\epsilon)/\\alpha_t$. It is unstable when $\\alpha_t$ is small."
+  - id: guidance-formula
+    kind: basic
+    front: "Write classifier-free guidance."
+    back: "Unconditional plus $w$ times (conditional minus unconditional). It needs two passes per step."
+  - id: guidance-signs
+    kind: basic
+    front: "What are the signs of too much guidance?"
+    back: "Strong colors, hard contrast and little variety."
+  - id: resolution-noise
+    kind: basic
+    front: "Why do larger images need more noise?"
+    back: "Neighbor pixels are alike, so averaging removes noise and the layout stays visible."
+  - id: step-count
+    kind: cloze
+    front: "Example step budgets to compare are {{15 to 30}} for a solver and {{1 to 4}} for a distilled student."
+  - id: loss-plateau
+    kind: basic
+    front: "What does a flat diffusion loss tell you?"
+    back: "Little. The mean can hide progress at some noise levels. Look at samples and at the loss by noise level."
+  - id: sample-average
+    kind: basic
+    front: "Which weights do you sample from?"
+    back: "A moving average, for example with decay 0.9999."
+interview:
+  - id: explain-diffusion
+    level: senior
+    prompt: Explain how a diffusion model makes an image from a prompt. Then tell me how you would make it four times faster.
+    strong:
+      - States the noisy mix, the square loss and why the network predicts a mean.
+      - Counts passes, including the second one for guidance.
+      - Lists better solvers, guidance in part of the range and distillation, with the price of each.
+      - Measures variety as well as single image quality.
+    weak:
+      - Says that the model removes noise and cannot say what the target is.
+      - Lowers the number of steps with the same solver and no test.
+    followUps:
+      - Why not train one network to go from noise to image in one step from the start?
+      - The metric on distributions gets worse with guidance, and people like it more. Explain.

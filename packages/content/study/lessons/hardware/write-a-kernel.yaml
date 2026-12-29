@@ -1,0 +1,281 @@
+id: write-a-kernel
+track: hardware
+title: Write a kernel
+minutes: 20
+depth: advanced
+summary: Fuse a normalization into one pass, write it in Triton and in CUDA, prove it is correct and decide if it should ship.
+requires: [memory-access-patterns, occupancy-and-divergence, normalization]
+outcomes:
+  - Predict the gain of a fused kernel from the bytes of each pass.
+  - Write a row-wise reduction in Triton and in CUDA with correct barriers.
+  - Test a kernel against a reference on the shapes that break kernels.
+sections:
+  - title: Predict before you write
+    text: |
+      The task is RMS normalization of each row with a learned gain:
+
+      $$y_i = \frac{g_i\, x_i}{\sqrt{\frac{1}{d}\sum_j x_j^2 + \epsilon}}$$
+
+      The input is BF16 with 65,536 rows of 4,096 values, 268 million values. A direct version with one framework operation per step converts to FP32, squares, averages, multiplies twice and converts back. Assume the gain stays in cache. Ignore row scalars. Count HBM bytes per value.
+
+      | Step | Read | Write |
+      |---|---|---|
+      | To FP32 | 2 | 4 |
+      | Square | 4 | 4 |
+      | Mean over the row | 4 | 0 |
+      | Times the inverse root | 4 | 4 |
+      | Times the gain | 4 | 4 |
+      | To BF16 | 4 | 2 |
+
+      That is 40 bytes per value, 10.7 GB. One fused pass reads 2 and writes 2 bytes, 1.07 GB. The kernel is memory bound, so the prediction is a factor of 10.
+
+      For example, at 504 GB/s the two limits are 21.3 and 2.1 ms. Time both versions after warmup with device events. Check the HBM bytes and the rate. The prediction assumes equal bandwidth and no reuse of temporary tensors.
+  - title: The kernel in Triton
+    text: |
+      In Triton you write a program for a tile, and the compiler maps the tile to threads, loads and barriers. Here one program handles one row. `cols` is a vector of 4,096 indices, and each load, sum and store works on the whole vector.
+
+      The mask stops reads and writes past the end of the row when `d` is not a power of two. `other=0.0` gives the masked lanes a value that does not change the sum. The mean divides by `d` and not by `BLOCK`.
+
+      To avoid spills, check how much of the row stays live. With 4 warps, 4,096 FP32 values are 32 per thread, which is fine. At 65,536 values per row it would be 512 per thread, above the limit of 255. Then the kernel needs more warps or a loop over tiles.
+    code:
+      lang: python
+      needs: [torch]
+      text: |
+        import torch, triton
+        import triton.language as tl
+
+        @triton.jit
+        def rmsnorm_kernel(x_ptr, gain_ptr, y_ptr, stride, d, eps,
+                           BLOCK: tl.constexpr):
+            row = tl.program_id(0).to(tl.int64)
+            cols = tl.arange(0, BLOCK)
+            keep = cols < d
+            x = tl.load(x_ptr + row * stride + cols, mask=keep, other=0.0)
+            gain = tl.load(gain_ptr + cols, mask=keep, other=0.0)
+            x, gain = x.to(tl.float32), gain.to(tl.float32)
+            mean_square = tl.sum(x * x, axis=0) / d
+            y = x * gain * tl.rsqrt(mean_square + eps)
+            y = y.to(y_ptr.dtype.element_ty)
+            tl.store(y_ptr + row * stride + cols, y, mask=keep)
+
+        def rmsnorm(x, gain, eps=1e-6):
+            rows, d = x.shape
+            assert x.is_contiguous() and gain.is_contiguous() and gain.shape == (d,)
+            assert x.is_cuda and x.device == gain.device and 0 < d <= 4096 and rows > 0
+            y = torch.empty_like(x)
+            rmsnorm_kernel[(rows,)](x, gain, y, d, d, eps,
+                                    BLOCK=triton.next_power_of_2(d), num_warps=4)
+            return y
+      caption: Forward pass for contiguous inputs on the current CUDA device. Use a positive epsilon.
+  - title: The same kernel in CUDA
+    text: |
+      In CUDA you place each thread. One block of 256 threads handles one row. Thread `t` takes elements `t`, `t + 256` and so on, so each warp reads 32 neighbor values and the loads coalesce.
+
+      The reduction goes through shared memory. Each thread writes its partial sum. Then the active half adds the other half, 8 rounds for 256 threads. The barrier at the start of each round makes sure that the values of the round before are visible. The barrier after the loop makes sure that all threads see `part[0]` and not an old value. Without the last barrier the code often works in small tests and fails under load.
+
+      This CUDA version uses FP32 input and output and reads each row twice. A row of 4,096 FP32 values takes 16 KiB. The second pass may hit in cache unless other rows evict the data. Measure HBM traffic before you assume one read.
+    code:
+      lang: cpp
+      text: |
+        extern "C" __global__
+        void rmsnorm(const float* x, const float* gain, float* y,
+                     int d, float eps) {
+          __shared__ float part[256];  // launch with 256 threads per block
+          const float* row = x + (size_t)blockIdx.x * d;
+          float* out = y + (size_t)blockIdx.x * d;
+          int t = threadIdx.x, n = blockDim.x;
+
+          float sum = 0.0f;
+          for (int i = t; i < d; i += n) sum += row[i] * row[i];
+          part[t] = sum;
+
+          for (int half = n / 2; half > 0; half /= 2) {
+            __syncthreads();
+            if (t < half) part[t] += part[t + half];
+          }
+          __syncthreads();
+
+          float scale = rsqrtf(part[0] / d + eps);
+          for (int i = t; i < d; i += n) out[i] = row[i] * gain[i] * scale;
+        }
+      caption: One block per row, a tree reduction in shared memory
+  - title: Test the kernel
+    text: |
+      A kernel can be wrong only for some shapes, only on some runs, or only in the last bits. Test for each.
+
+      - Shapes: 1 column, 7, 255, 257, 1,000 and the real size. Bugs live on both sides of a power of two and of the block size.
+      - Compare with the formula in FP64 on the same inputs. Separate the reduction error from the final conversion. For example, in the range from 4 to 8, BF16 has a step of 1/32. Rounding an FP32 result to the nearest BF16 adds at most 1/64 in this range. The total error can be larger.
+      - Bounds: allocate the output with a guard zone of a known value on both sides and check that it did not change.
+      - Values: rows of zeros, one very large value, NaN. The square of $10^{20}$ overflows FP32, and so does the reference in FP32. Decide what should happen and write it down.
+      - Repeats: for these fixed reduction trees, 100 runs with the same input must give the same bits. A difference points to a race.
+      - Gradients: if you wrote a backward kernel, compare it with finite differences in FP64.
+
+      Do not compare with a tolerance of $10^{-2}$ only because the test then passes. Derive the tolerance from the format.
+  - title: Decide if it ships
+    text: |
+      For example, suppose a library kernel takes 2.47 ms, compiled code takes 2.51 ms and the custom kernel takes 2.48 ms. Repeat the tests to measure variation. If the difference stays small, use the library. The gain over separate operations does not justify a second implementation.
+
+      Compilers usually handle a chain of element-wise steps and one reduction well. A custom kernel can save time when you know something the compiler cannot infer, such as a sparsity pattern, a tile order, a fused communication step or a custom format.
+
+      Price the ownership too. A kernel needs tests on each GPU type, a backward pass, a path for new types and an owner. Suppose normalization takes 3 percent of a step and a better kernel saves a fifth of it. That is 0.6 percent. At full use for a fixed amount of work on 4,000 GPUs at USD 2 per hour it is USD 48 per hour, about USD 420,000 per year, which can pay for an owner. On 16 GPUs it is about USD 1,700 per year, and it is not.
+worked:
+  problem: |
+    A step computes $z = \text{sum}(\text{sigmoid}(a) \cdot b)$ over the last axis. $a$ and $b$ are BF16 tensors with 2 billion values each. As separate framework operations, sigmoid and the product each write a BF16 result, and the sum reads it. The GPU has 3.35 TB/s and reaches 85 percent of it. Assume long rows with negligible output traffic. Predict both times and the gain.
+  steps:
+    - "Sigmoid reads 2 and writes 2 bytes per value."
+    - "The product reads $2 + 2$ and writes 2 bytes. The sum reads 2. Together this is $4 + 6 + 2 = 12$ bytes per value."
+    - "Separate steps: $12 \\times 2 \\times 10^9 = 24$ GB at 2.85 TB/s take 8.4 ms."
+    - "One fused kernel reads $a$ and $b$ and writes almost nothing: 4 bytes per value, 8 GB, 2.8 ms."
+    - "For example, 10 ordinary FLOPs per value give 20 GFLOP, or 0.3 ms at 67 TFLOP/s. Check exponential throughput separately. The FP32 peak does not cover it."
+  answer: The separate steps need about 8.4 ms and the fused kernel about 2.8 ms, a gain of 3 times. Peak memory can fall by 8 GB if both temporaries were live together, because the two temporary results disappear.
+exercise:
+  prompt: |
+    Change the CUDA kernel so that it returns the largest absolute value of each row in place of the normalized row. A teammate writes this version and removes both barriers "because a maximum does not depend on the order". Is that correct? Write the reduction part and list four tests.
+  hint: The order of a maximum does not matter. Ask instead whether the value in part[t + half] is already there when a thread reads it.
+  solution: |
+    It is not correct. The order of the operations is free, but each thread must read a finished value. Without the barrier, thread 0 can read `part[128]` before thread 128 wrote it and read an undefined value. Only thread 0 writes the final maximum, so the last barrier can go.
+
+    Tests: rows with the maximum in the first, the last and a random place, with $d$ of 1, 255, 256, 257 and 4,096. A row where only the last thread has a value above zero, which catches a missing round. A NaN in one place with a written rule for the result, because `fmaxf` drops NaN. 1,000 repeats under load with equal bits.
+  code:
+    lang: cpp
+    text: |
+      float top = 0.0f;
+      for (int i = t; i < d; i += n) top = fmaxf(top, fabsf(row[i]));
+      part[t] = top;
+      for (int half = n / 2; half > 0; half /= 2) {
+        __syncthreads();
+        if (t < half) part[t] = fmaxf(part[t], part[t + half]);
+      }
+      if (t == 0) y[blockIdx.x] = part[0];
+    caption: Use the base pointer y for the row maxima. Remove the original row output pointer.
+questions:
+  - id: predict-gain
+    kind: number
+    prompt: "Separate FP32 operations compute y = tanh(a * x + b), where x and y are large tensors and a and b are single numbers. Each of the three operations reads and writes a full tensor. How many times fewer bytes does one fused kernel move?"
+    answer: 3
+    unit: times
+    tolerance: 0.001
+    check: (3 * (4 + 4)) / (4 + 4)
+    difficulty: 1
+    why: Three operations move 3 x 8 = 24 bytes per value, and the fused kernel moves 8. The numbers a and b come from the kernel arguments and cost no traffic.
+  - id: missing-barrier
+    kind: choice
+    prompt: In the CUDA kernel you remove only the barrier after the reduction loop. What can happen?
+    choices:
+      - Nothing, because the loop already has a barrier in each round
+      - The compiler reports an error, because shared memory needs a final barrier
+      - Some threads can scale the row with an unfinished sum
+      - The kernel hangs, because threads leave the loop at different times
+    answer: 2
+    difficulty: 2
+    why: In the last round thread 0 adds part[1] to part[0]. Another warp can read part[0] before that. The barriers in the loop come before each round and not after the last one. All threads run the same number of rounds, so nothing hangs.
+  - id: mask-mean
+    kind: choice
+    prompt: A Triton kernel for row means is correct for d = 1,024 and returns values that are too small by 2.34 percent on rows of ones for d = 1,000. FP32 loads use a mask with other=0.0. What is the bug?
+    choices:
+      - It divides the sum by the block size of 1,024 and not by d
+      - The masked loads return random values
+      - 1,000 is not a multiple of 32, so the last warp does not run
+      - The sum runs in BF16 and loses small values
+    answer: 0
+    difficulty: 2
+    why: Masked lanes add zero, so the sum is right and dividing by 1,024 scales the mean by 1,000 / 1,024. The error is 2.34 percent. Random values would not be too small each time. An FP32 sum of 1,000 ones is exact.
+  - id: bf16-tolerance
+    kind: number
+    prompt: A kernel computes in FP32 and rounds the result to BF16, which has 7 bits after the leading one. What is the largest absolute error from this final round to nearest alone for results between 16 and 32?
+    answer: 0.0625
+    tolerance: 0.001
+    check: 16 / 2 ^ 7 / 2
+    difficulty: 2
+    why: "The step in this range is $16 / 2^7 = 0.125$, and correct rounding is off by at most half a step. A fixed tolerance of 0.01 would reject a correct kernel."
+  - id: measured-below-limit
+    kind: choice
+    prompt: "You benchmark a kernel that must read 4 GB of distinct cold data on a GPU with 3.35 TB/s of HBM. The timer shows 0.02 ms. What is the most likely reason?"
+    choices:
+      - The data comes from L2 and not from HBM
+      - The kernel is compute bound, so the memory limit does not apply
+      - The timer includes the time for the compile step
+      - The host timer stopped before the device finished
+    answer: 3
+    difficulty: 2
+    why: "The limit is $4 / 3.35 = 1.2$ ms. A launch returns to the host at once, so 0.02 ms is launch time. Wait for the device before you stop the clock. Data of 4 GB cannot sit in an L2 of 50 MB, and a compile would make the time longer."
+  - id: row-too-long
+    kind: number
+    prompt: "A Triton program holds one row of 16,384 FP32 values in registers and runs with 8 warps of 32 threads. How many registers per thread does the row take?"
+    answer: 64
+    unit: registers
+    tolerance: 0
+    check: 16384 / (8 * 32)
+    difficulty: 1
+    why: "16,384 values over 256 threads are 64 registers of 32 bits each. Two such vectors alive at once take 128, so watch the number of live vectors and not only the row."
+  - id: ship-or-delete
+    kind: choice
+    prompt: Your custom fused kernel is 9 times faster than the eager code and takes 4 percent less time than compiled code. The compiled operation takes 2 percent of a 64 GPU job. The team requires a 1 percent step saving to maintain custom code. What do you recommend?
+    choices:
+      - Ship it, because 9 times is a large gain
+      - Use the compiled code and delete the kernel
+      - Ship it behind a flag, so that both versions stay in use
+      - Rewrite it in CUDA to raise the 4 percent
+    answer: 1
+    difficulty: 3
+    why: Against the real alternative it saves 4 percent of 2 percent, 0.08 percent of the job. That does not pay for tests, new GPU types and an owner. A flag doubles the paths that must be tested.
+  - id: test-plan
+    kind: multi
+    prompt: A 1,024 x 1,024 test passes once. You suspect a tail mask error, an out-of-bounds write or a race. Which tests directly target these three risks?
+    choices:
+      - A row length of 1,000
+      - A guard zone around the output buffer
+      - Check a second set of expected results against the same saved output
+      - 100 runs with a check for equal bits
+      - The same test with a larger tolerance
+    answers: [0, 1, 3]
+    difficulty: 3
+    why: A length with a partial tile tests the mask, a guard zone finds writes past the end, and repeats find races. Checking saved results cannot expose a new race or a write outside the buffer, and a larger tolerance hides errors.
+cards:
+  - id: fusion-gain
+    kind: basic
+    front: "How do you predict the gain of a fused memory-bound kernel?"
+    back: "Bytes moved by all separate steps, writes included, divided by the bytes of the fused kernel."
+  - id: triton-model
+    kind: cloze
+    front: "In Triton you write a program for one {{tile}}. In CUDA you write a program for one {{thread}}."
+  - id: triton-mask
+    kind: basic
+    front: "What do `mask` and `other` do in a Triton load?"
+    back: "`mask` stops the access outside the data. `other` gives the masked lanes a neutral value, such as 0 for a sum."
+  - id: tree-reduction
+    kind: basic
+    front: "Where do the barriers go in a shared memory tree reduction?"
+    back: "One before each round, and one after the last round if other threads read the result."
+  - id: edge-shapes
+    kind: basic
+    front: "Which row lengths do you test for a kernel with a block of 256?"
+    back: "1, 7, 255, 256, 257, one non-power of two such as 1,000, and the real size."
+  - id: half-step
+    kind: basic
+    front: What is the maximum error from rounding a positive normal FP32 value to the nearest normal BF16 within range?
+    back: "Half a step: the power of two at or below the value, divided by 256."
+  - id: device-timer
+    kind: basic
+    front: "Why must you synchronize before you read the clock?"
+    back: "A launch returns at once. Without a wait you measure launch time and not kernel time."
+  - id: ship-rule
+    kind: basic
+    front: "Against which version do you compare a custom kernel before you ship it?"
+    back: "The best library or compiled version, weighted by its share of the step. Not the eager version."
+interview:
+  - id: review-a-kernel
+    level: staff
+    prompt: A teammate sends you a custom fused attention and normalization kernel that makes the training step 6 percent faster. You own the training stack. What do you ask before it goes into a run on 8,000 GPUs?
+    strong:
+      - Asks for the baseline, the prediction from bytes and the share of the step, and checks that they agree.
+      - Wants tests on edge shapes, repeats, guard zones and a gradient check in FP64.
+      - Asks for a short run that compares loss and gradient norm with the old path, and knows that equal bits are not expected.
+      - Wants a fallback switch for the run, a named owner and a test in the nightly suite for each GPU type.
+      - Turns 6 percent into GPU hours and compares it with the risk.
+    weak:
+      - Accepts it because the loss of a short run looks similar.
+      - Rejects all custom kernels as a rule.
+    followUps:
+      - On the new GPU type the kernel is 10 percent slower than the library. What do you do?
+      - The loss differs in the fourth digit after 100 steps. Is that a bug?

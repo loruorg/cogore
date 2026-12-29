@@ -1,0 +1,258 @@
+id: profiling-a-training-step
+track: hardware
+title: Profile a training step
+minutes: 19
+depth: advanced
+summary: Turn a slow step into a list of causes with MFU, a timeline and one-change tests, and keep the speed with a regression gate.
+requires: [streams-and-launch-overhead, count-parameters-and-flops]
+outcomes:
+  - Compute MFU from tokens per second and split it into its factors.
+  - Recognize an input stall, exposed communication and a slow rank on a timeline.
+  - Estimate how often a speed test detects a 2 percent change and how often it gives a false alarm.
+sections:
+  - title: Start with one honest number
+    text: |
+      Model FLOP utilization (MFU) compares the FLOPs that the model needs with the peak of the hardware:
+
+      $$\text{MFU} = \frac{6N \times \text{tokens per second}}{\text{GPUs} \times P}$$
+
+      $6N$ counts 2 FLOP per parameter in the forward pass and 4 in the backward pass. For a mixture of experts use the active parameters. At long context add the attention term.
+
+      For example, a dense 70B model on 2,048 H100 runs at 1.6 million tokens per second. The model needs $6 \times 70 \times 10^9 \times 1.6 \times 10^6 = 6.7 \times 10^{17}$ FLOP/s. The peak is $2048 \times 989 \times 10^{12} = 2.03 \times 10^{18}$. MFU is 33 percent.
+
+      Say what you put into $P$. The BF16 peak and the FP8 peak differ by 2, so an FP8 run at 25 percent of one is at 50 percent of the other. Do not count recomputed activations as useful FLOPs. Compare with a run that used the same model, shapes, precision and FLOP count.
+  - title: Split it into factors
+    text: |
+      Use total GPU time across ranks. Count overlapping compute intervals only once per GPU. Use the same compute intervals for both the rate and the executed FLOPs. Then MFU is a product of three factors.
+
+      $$\text{MFU} = \underbrace{\frac{t_\text{compute}}{t_\text{step}}}_{\text{time busy}} \times \underbrace{\frac{\text{FLOP/s in kernels}}{P}}_{\text{kernel speed}} \times \underbrace{\frac{\text{needed FLOPs}}{\text{executed FLOPs}}}_{\text{no repeat}}$$
+
+      For the run above: kernels are active for 78 percent of the step, they run at 53 percent of the peak while active, and 20 percent of the executed FLOPs are recompute. That gives $0.78 \times 0.53 \times 0.80 = 0.33$.
+
+      If memory permits, eliminating recomputation can speed up the step by at most 1.25 times. Eliminating idle time gives a speedup of 1.28 times. The kernel factor contains small kernels, norms and low clocks.
+
+      The standard tool reports GPU utilization as the share of time with at least one active kernel. A sequence of tiny kernels can show 100 percent at an MFU of 5 percent. Even a 350 W reading on a 700 W GPU cannot tell you the matrix rate. Check the counters.
+  - title: Read the timeline
+    text: |
+      A trace has a row for host threads, a row for each device stream and a row for communication. First look for gaps in the compute row. Then look at what ends right when a gap ends.
+
+      | What you see | Likely cause | One test |
+      |---|---|---|
+      | Gap at the start of each step, host in the loader | input stall | train on one repeated batch |
+      | Many short gaps, host row full | launch overhead | larger batch, same model |
+      | Gap that ends with a collective | exposed communication | run with the network calls removed |
+      | Collective long on all ranks but one | that rank is late | compare the start times per rank |
+      | Host in a wait inside a layer | hidden synchronization | search for reads of tensor values |
+
+      A 400 ms collective entirely inside 450 ms of compute has zero exposed time on that row. It can still slow compute through contention for memory or SMs. Compare compute times with and without the overlap. Also check which operation delays the next step.
+    code:
+      lang: python
+      text: |
+        def merge(spans):
+            out = []
+            for start, end in sorted(spans):
+                if out and start <= out[-1][1]:
+                    out[-1][1] = max(out[-1][1], end)
+                else:
+                    out.append([start, end])
+            return out
+
+        def exposed(network, compute):
+            total = 0
+            for start, end in merge(network):
+                covered = sum(max(0, min(end, b) - max(start, a))
+                              for a, b in merge(compute))
+                total += end - start - covered
+            return total
+
+        compute = [(40, 300), (300, 520), (610, 700)]   # ms in one step
+        network = [(100, 260), (480, 610), (690, 720)]
+        busy = sum(b - a for a, b in merge(compute))
+        print("compute", busy, "of 720 ms")
+        print("network", sum(b - a for a, b in network), "exposed", exposed(network, compute))
+        print("input gap", compute[0][0])
+      output: |
+        compute 570 of 720 ms
+        network 320 exposed 110
+        input gap 40
+      caption: Exposed time on one rank. The intervals alone cannot show contention.
+  - title: Capture without fooling yourself
+    text: |
+      A profiler changes what it measures. Skip the first steps, because they contain compiles, cache fills and memory growth. Then let the profiler warm up for one step and record two or three. In PyTorch this is a schedule such as `wait=10, warmup=1, active=2`. Stacks and shapes add overhead, and recorded shapes keep references to tensors, which raises memory. Turn them on only for the second look.
+
+      Always compare the step time with and without the profiler. If it differs by more than some percent, trust the trace for the order of events and not for the durations.
+
+      One rank is not the job. Capture at least one rank per node type and the rank with the longest compute time. For 4,000 ranks do not store 4,000 traces. Log six numbers per rank and step in place of them: step time, compute time, exposed communication, input wait, clock and memory peak. Traces then answer why, for the few ranks that stand out.
+
+      Use a separate test job. Replace one input, collective, checkpoint or log at a time with a cheaper substitute. Keep shapes and work fixed where possible. Compare step times. Changes in overlap or contention can change the result. Discard the test updates.
+  - title: Keep the speed
+    text: |
+      Measure small changes across releases. On 16,000 GPUs at USD 2 per hour, one percent is USD 320 per hour, or USD 2.8 million per year.
+
+      Put a speed test into the merge process. Fix the model, the data, the seed, the node type and the software image. Run 60 steps, drop the first 20 and take the median step time. Then set the limit from the noise. Suppose independent run medians have normal errors with a known standard deviation of 0.8 percent of baseline. The difference of two means of 5 runs has a standard error of $0.8 \sqrt{2/5} = 0.51$ percent. A limit of 1.5 percent is 3 standard errors, so the one-sided false alarm rate is about 0.15 percent. A true slowdown of 2 percent crosses the limit about 84 percent of the time. For 2.5 percent the chance is about 98 percent.
+
+      Use the same machines for both sides and alternate the runs. Two nodes can differ by more than the change that you test.
+
+      Track MFU, peak memory and exposed communication as well. A change that saves 1 percent of time and adds 6 GB of memory may block the next model size. The staff decision is who may override the gate, and for how long.
+worked:
+  problem: |
+    A 32B dense model trains on 512 B200 (2.25 PFLOP/s dense BF16 each). A step has 16.8 million tokens and takes 9.0 s. The trace of each rank shows: input wait 0.2 s, compute active 6.6 s, exposed communication 1.7 s, other gaps 0.5 s. A quarter of the executed FLOPs are recompute and the rest are useful model work. Find the MFU, the speed of the kernels while active, and the gain from hiding all exposed communication, removing recompute or raising kernel speed to 75 percent of peak. Change one factor at a time. Keep all other durations fixed.
+  steps:
+    - "Tokens per second: $16.8 \\times 10^6 / 9.0 = 1.867$ million. Needed: $6 \\times 32 \\times 10^9 \\times 1.867 \\times 10^6 = 3.58 \\times 10^{17}$ FLOP/s."
+    - "Peak: $512 \\times 2.25 \\times 10^{15} = 1.152 \\times 10^{18}$. MFU is 31.1 percent."
+    - "Time busy: $6.6 / 9.0 = 0.733$. No repeat: 0.75. Kernel speed: $0.311 / (0.733 \\times 0.75) = 0.566$ of the peak."
+    - "All exposed communication hidden: $9.0 / 7.3 = 1.23$ times."
+    - "No recompute: the compute time falls by a quarter, 1.65 s, so $9.0 / 7.35 = 1.22$ times. This needs more memory."
+    - "Kernels at 75 percent in place of 56.6: compute falls to $6.6 \\times 0.566 / 0.75 = 4.98$ s, so $9.0 / 7.38 = 1.22$ times."
+  answer: MFU is 31 percent. The three fixes have nearly the same upper limit, about 1.22 times each. Test the cheapest change on a separate job. Check whether faster compute exposes more communication.
+exercise:
+  prompt: |
+    A run on 1,024 GPUs slows from 2.00 to 2.30 s per step over a weekend. No code changed. On the timeline of rank 0, compute takes 1.7 s as before, and the all-reduce at the end grew from 0.2 to 0.5 s. The network team sees no errors. What are your next three measurements, and what do you expect in each case?
+  hint: All ranks must contribute before the result is complete. What does rank 0 do if one rank arrives late?
+  solution: |
+    Rank 0 cannot tell a slow network from a late partner. Both look like a long all-reduce.
+
+    First, compare the start time of the all-reduce over all ranks, with synchronized clocks, or simply the compute time per rank. If one or a few ranks need 2.0 s of compute and the rest 1.7 s, those ranks are late, and all others wait for them.
+
+    Second, on the late ranks read clock, temperature, power and memory errors, and compare with a healthy node. A lower clock from heat or a power cap is one possible cause. A process that shares the CPU cores is another.
+
+    Third, if all ranks arrive together, test the network alone: the same all-reduce with the same sizes on the same nodes, and then on halves of the nodes to find the link.
+
+    If a hardware fault is confirmed, take the node out, replace it from the spares and open a repair ticket. Then add an alarm on the spread of compute time per rank. A mean over the job would have hidden this for days: one of 1,024 ranks slows the step by 15 percent and the mean compute time by 0.02 percent.
+questions:
+  - id: mfu-dense
+    kind: number
+    prompt: "A dense model with 13 billion parameters trains on 256 GPUs with a dense peak of 989 TFLOP/s each. It reaches 1.3 million tokens per second. Use 6 FLOP per parameter and token. What is the MFU in percent?"
+    answer: 40
+    unit: percent
+    tolerance: 0.01
+    check: 6 * 13e9 * 1.3e6 / (256 * 989e12) * 100
+    difficulty: 1
+    why: "The model needs $1.014 \\times 10^{17}$ FLOP/s and the peak is $2.53 \\times 10^{17}$, so MFU is 40 percent. With the sparse peak in the divisor you get 20."
+  - id: kernel-factor
+    kind: number
+    figure:
+      kind: share
+    prompt: "MFU is 36 percent. Kernels are active in 80 percent of the step, and 10 percent of the executed FLOPs are recompute. The rest are useful model FLOPs. At what share of the peak do the kernels run while they are active, in percent?"
+    answer: 50
+    unit: percent
+    tolerance: 0.01
+    check: 0.36 / (0.8 * 0.9) * 100
+    difficulty: 2
+    why: "Divide by both other factors: $0.36 / (0.8 \\times 0.9) = 0.50$. Leaving out the recompute gives 45 and blames the kernels for repeated work."
+  - id: full-utilization
+    kind: choice
+    prompt: The monitoring tool shows 99 percent GPU utilization for a job with an MFU of 8 percent. What is the most useful reading of this pair?
+    choices:
+      - The tool is broken, because the two numbers must agree
+      - Kernels run most of the time with low useful throughput
+      - The network takes the other 91 percent of the time
+      - The job is input bound, and the loader keeps the GPU busy
+    answer: 1
+    difficulty: 2
+    why: Utilization counts the time with at least one active kernel. Small, memory-bound or badly shaped kernels fill the time without many FLOPs. Communication kernels can also raise utilization. The two percentages do not partition step time.
+  - id: long-collective
+    kind: choice
+    prompt: The operation list shows that the all-gather takes 31 percent of the total time, more than any other operation. The compute row has no gaps while it runs. What do you do with it?
+    choices:
+      - Optimize it first, because it is the longest operation
+      - Split it into smaller messages, so that it ends earlier
+      - Move it to the end of the step, so that it does not disturb compute
+      - Compare compute time with and without the all-gather
+    answer: 3
+    difficulty: 3
+    why: The trace shows no exposed interval. The collective can still use SMs or bandwidth that compute needs. Compare compute duration with and without contention before you choose a target. Total duration alone cannot rank the gain.
+  - id: ablation-first
+    kind: choice
+    prompt: A trace suggests that input, network and logging each cost some time. You have one day. What gives you the best plan for the next month?
+    choices:
+      - Three short runs, each with one of the costs removed
+      - A trace with stacks and shapes from all ranks
+      - A rewrite of the loader, because input stalls are the easiest to fix
+      - A longer profile of 500 steps on rank 0
+    answer: 0
+    difficulty: 3
+    why: Each ablation tests potential savings, including effects of overlap that a trace does not show. A larger trace adds detail but no test of the change, and rank 0 may not be the slow one.
+  - id: exposed-time
+    kind: number
+    figure:
+      kind: blocks
+      max: 900
+      step: 5
+    prompt: "Compute runs over 0 to 400 ms and 520 to 900 ms. Collectives run over 350 to 520 ms and 700 to 800 ms. How many ms of communication overlap no compute?"
+    answer: 120
+    unit: ms
+    tolerance: 0
+    check: (520 - 400) + 0
+    difficulty: 1
+    why: The first collective has compute behind it until 400 ms, so 120 ms are exposed. The second one is fully covered. The total of 270 ms overstates the cost.
+  - id: gate-noise
+    kind: number
+    prompt: "Repeated runs of the same code have a standard deviation of 1.2 percent in step time. You compare the mean of 8 independent runs of the new code with the mean of 8 independent runs of the old code. What is the standard error of the difference, in percent?"
+    answer: 0.6
+    unit: percent
+    tolerance: 0.01
+    check: 1.2 * sqrt(2 / 8)
+    difficulty: 2
+    why: "$1.2 \\sqrt{1/8 + 1/8} = 0.6$ percent. A limit of 1.8 percent is then 3 standard errors. If you use only one of the two means you get 0.42 and too many false alarms."
+  - id: slow-weekend
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The bars show collective times. Ranks start compute together and finish the collective together. Which rank spent the most time in compute?"
+    choices:
+      - "Rank 729 · 216 ms"
+      - "Rank 730 · 220 ms"
+      - "Rank 731 · 18 ms"
+      - "Rank 732 · 215 ms"
+    answer: 2
+    difficulty: 2
+    why: "Rank 731 waited the least because it finished compute last. A longer collective can mean earlier arrival."
+cards:
+  - id: mfu-formula
+    kind: basic
+    front: "How do you compute MFU for a dense model?"
+    back: "6 x parameters x tokens per second, divided by GPUs x dense peak FLOP/s. Say which format the peak is for."
+  - id: mfu-factors
+    kind: basic
+    front: "Into which three factors do you split MFU?"
+    back: "Share of time with compute, kernel speed relative to the peak, and needed over executed FLOPs."
+  - id: utilization-trap
+    kind: basic
+    front: "What does the standard GPU utilization value measure?"
+    back: "The share of time in which at least one kernel ran. It says nothing about FLOPs."
+  - id: exposed-part
+    kind: cloze
+    front: The {{exposed}} part of a collective has no overlap with {{compute}}. Check for contention during overlap too.
+  - id: late-rank
+    kind: basic
+    front: "How does a slow rank look on the timelines?"
+    back: "Its compute is longer and its collective is short. All other ranks show a long collective."
+  - id: ablation-limit
+    kind: basic
+    front: "What does a run with one cost removed tell you?"
+    back: An estimate of what you can save if other work and overlap stay the same.
+  - id: warmup-steps
+    kind: basic
+    front: "Why skip the first steps in a profile?"
+    back: "They contain compiles, cache fills and memory growth."
+  - id: speed-gate
+    kind: basic
+    front: "How do you set the limit of a speed test?"
+    back: "About 3 standard errors of the difference: 3 x sd x sqrt(2 / n) for n independent runs on each side."
+interview:
+  - id: double-the-throughput
+    level: staff
+    prompt: You join a team whose 10,000 GPU run has an MFU of 21 percent. Leadership asks for twice the speed in a quarter. What do you do in the first two weeks?
+    strong:
+      - Checks the number first, with the FLOP count, the peak in use and the recompute.
+      - Splits it into factors, collects per-rank numbers and runs ablations for upper limits.
+      - Gives a list of fixes with gain, cost and risk, and says whether a factor of two is possible at all.
+      - Protects the current run and tests changes on a small copy with the same layout per node.
+      - Puts a speed gate in place early, so that gains stay.
+    weak:
+      - Names favorite tricks before any measurement.
+      - Reports GPU utilization as the target.
+    followUps:
+      - The ablation without network gives only 9 percent. Where do you look next?
+      - Two fixes need a restart of the run. How do you decide when?

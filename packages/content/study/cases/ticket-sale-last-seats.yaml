@@ -1,0 +1,197 @@
+id: ticket-sale-last-seats
+title: Sell the last seats at a concert
+area: infrastructure
+kind: design
+minutes: 60
+summary: Design a ticket sale for a crowded opening minute and the last few seats, including group holds, late payments and a zone failure.
+prompt: |
+  Tickets for a concert go on sale at noon. Buyers choose seats on a map. At the last sale, two families arrived with tickets for the same seats. Design the next sale. Walk me through the last pair of seats.
+clarify:
+  - ask: How many seats and buyers are there? How fast do buyers arrive?
+    answer: There are 48,000 numbered seats. At noon 240,000 signed-in buyers arrive uniformly over 30 s. They can wait outside the sale. Give each buyer one active place in line. After a failed choice the buyer may join again at the back.
+  - ask: What can a buyer reserve?
+    answer: One group of 1 to 4 adjacent numbered seats in one row. Give them all the seats or none. The mean successful hold takes 2.4 seats. An account may hold one group at a time. It cannot reserve again after buying a group for this show.
+  - ask: What do we promise while buyers wait and after admission?
+    answer: Randomize the first 30 s of arrivals as one group. Serve later arrivals in order behind them. Refresh waiting status every 10 s. An admitted buyer should get a hold decision within 400 ms at p99. Do not show a seat as available on a map older than 2 s. A map can mark availability unknown.
+  - ask: How long does a hold last and how often do people pay?
+    answer: Hold for 120 s. In the planning mix, 75 percent of holds sell after 40 s and the rest expire at 120 s. Use the same mean group size for both. Give each admitted buyer 30 s to pick seats before the first hold request.
+  - ask: What traffic does an admitted buyer create?
+    answer: Plan for one hold attempt per admission, with 80 percent success while seats are plentiful. During selection each buyer gets a 60 kB map on entry and one 2 kB change set every 2 s. A waiting status reply is 500 bytes.
+  - ask: What capacity can we rely on after losing a zone?
+    answer: A replicated store across three zones sustains 600 group attempts/s within the latency target with spare capacity for payment and expiry in the normal mix. Keep 25 percent of that attempt rate free. A busy row can serialize one decision every 5 ms.
+  - ask: How does payment work?
+    answer: Authorize first, then capture. The provider accepts 300 new authorizations/s. It deduplicates each action key for 48 hours and supports lookup by that key. Capture and void have separate quotas. Replies can be lost. A late authorization can be voided. Never issue a ticket before capture.
+  - ask: How much does a sale cost to run?
+    answer: Use USD 0.08 per decimal GB to clients and USD 30 per hour for each of three store nodes. Charge the full first hour. Keep operation results for 48 hours at 320 bytes each before indexes.
+plan:
+  - phase: Sale contract
+    minutes: 7
+    aim: Define fairness, the indivisible group, deadlines and the point of sale.
+    cue: "What counts as fair? When are the seats mine?"
+  - phase: Demand and admission
+    minutes: 10
+    aim: Size both queues, the map path and the downstream limit.
+    cue: "How big do the queues get? Which part of the sale limits how fast you can admit people?"
+  - phase: Last seats
+    minutes: 13
+    aim: Race two overlapping groups and recover an unknown commit.
+    cue: "We both want the same seat. Who gets it? What if the commit result never comes back?"
+  - phase: Money and time
+    minutes: 12
+    aim: Resolve a late authorization, an uncertain capture and a retry.
+    cue: "My payment went through late and I tried again. What happens to my money?"
+  - phase: Failure rehearsal
+    minutes: 10
+    aim: Lose a zone and verify tickets, assignments and charges.
+    cue: "Now a zone fails. How do you check the tickets against the seats and the charges?"
+  - phase: Changed rules
+    minutes: 8
+    aim: Rework the limits for a hotter row or a different payment contract.
+    cue: "What change to demand or payment terms would make you revise the limits?"
+numbers:
+  - label: New buyers per second at opening
+    value: 8000
+    unit: buyers/s
+    check: 240000 / 30
+  - label: Status replies if all buyers wait with evenly spread polls
+    value: 24000
+    unit: replies/s
+    check: 240000 / 10
+  - label: Client traffic for those status replies
+    value: 12
+    unit: MB/s
+    check: 240000 / 10 * 500 / 1e6
+  - label: Store attempt limit with reserve
+    value: 450
+    unit: attempts/s
+    check: 600 * (1 - 0.25)
+  - label: Admission ceiling from payment at the initial success rate
+    value: 375
+    unit: buyers/s
+    check: 300 / 0.8
+    note: Assume each new hold can request authorization. A lower conversion rate does not remove the burst risk.
+  - label: Mean hold duration in the planning mix
+    value: 60
+    unit: s
+    check: 0.75 * 40 + 0.25 * 120
+  - label: Seats in live holds at a sustained 300 admissions per second
+    value: 34560
+    unit: seats
+    check: 300 * 0.8 * 60 * 2.4
+    note: This is a stationary demand estimate before stock limits and sales.
+  - label: Expected seats sold per second once the first payments complete
+    value: 432
+    unit: seats/s
+    check: 300 * 0.8 * 0.75 * 2.4
+  - label: Peak selectors if all use 30 seconds
+    value: 9000
+    unit: buyers
+    check: 300 * 30
+  - label: Map traffic at that selector count
+    value: 27
+    unit: MB/s
+    check: (300 * 60000 + 300 * 30 * 2000 / 2) / 1e6
+  - label: Storage for three copies of one result per opening buyer
+    value: 230.4
+    unit: MB
+    check: 240000 * 320 * 3 / 1e6
+  - label: First hour of store nodes and one hour at both upper traffic estimates
+    value: 101.232
+    unit: USD
+    check: 3 * 30 + (12 + 27) * 3600 / 1000 * 0.08
+    note: An allowance for these two components only. The initial crowd will not sustain both rates for an hour.
+walkthrough:
+  - title: Give a place in line before showing a seat
+    text: |
+      I would open a waiting room at noon. Its first job is to accept 8,000 joins/s. I keep one queue record per show and signed-in account. A new attempt after a refusal advances its generation. A repeated join for the old generation retrieves its original receipt. The first accepted join gets a durable receipt. Reopening the page or joining on a phone returns the same receipt. A durable arrival log orders joins and the cutoff. At 30 s I append a barrier and finish all earlier joins before assigning ranks. A lost reply at 29.9 s must not move a buyer behind the opening group.
+
+      I assign a random order once, store it and publish the group size. I use a stable tie breaker. Place later joins behind it by accepted sequence. I test a restart while ranks are being assigned. Only a complete generation of ranks can admit buyers. An admission binds the account, show and queue generation to one selection window. I pace the start of those windows. Ten seconds of polling delay can otherwise release 3,000 buyers at once. Multiple tabs share it. Admission gives the right to try. It cannot promise that a particular pair is still free.
+
+      A queue of 240,000 with a status check every 10 s means 24,000 checks/s if I spread them out. At 500 bytes each, that is 12 MB/s before headers. If all browsers poll on the same second, it becomes 240,000 checks in that second. I assign the next check time with a spread. I keep rank and the latest admitted position outside the seat store. The seat service verifies eligibility again before a hold. A cached position cannot authorize a purchase.
+  - title: Set the opening rate and its stop condition
+    text: |
+      The store leaves 450 group attempts/s after the reserve. At 80 percent success, 450 attempts could create 360 authorization requests/s. Payment permits 300. I start with 300 admissions/s, which should create about 240 holds/s. I enforce a separate authorization rate limit. Buyers can all click Pay at once. I include payment wait in the hold clock and reduce admissions if that queue grows.
+
+      Up to 9,000 buyers can be choosing seats at once. Map entry costs 18 MB/s. Deltas add 9 MB/s. I serve one common map per show version and versioned changes. A missed change triggers a fresh map. At 2 s between changes, even 100 ms of transit can make a map 2.1 s old. I mark availability unknown at 2 s until a new version arrives. A continuous display would need more frequent updates. I omit buyer IDs. A stale green seat can lose at the hold check. I return the current row on a conflict. For this sale, the buyer can rejoin at the back for a different seat set. A retry after a lost reply keeps the same admission and request key.
+
+      The mean hold lasts 60 s. A steady stream would occupy 34,560 seats and sell 432 seats/s after the payment delay. This show cannot sustain that stream. In the first 40 s of successful holds, 240 times 2.4 times 40 = 23,040 seats leave free stock. A sale moves held seats to sold. It does not free them. Before any expiry, 48,000 / 576 is about 83.3 s of that demand. The mean hold count never tells me how many seats are still for sale.
+
+      I slow admissions using free seats, active selectors, expected group sizes and the next expiry times. At 2,400 free seats the current rate could use them in 4.17 s. Even 9,000 admitted selectors exceed that supply. I cut the rate before this point. I show temporarily held separately from sold out. At the end, count contiguous runs by row. Forty single seats cannot fill one request for a pair.
+  - title: Race two groups through one transaction
+    text: |
+      I keep this show in one transactional store. Partition maps and waiting records separately. Use one seat record per show, row and seat number, plus an account record per show. An order stores the exact seat set, price in cents, hold deadline and state. I scope each request key to the account, show and operation. I bind it to the admission generation and sorted seat set. A retry reads the saved result. A changed set needs a new admission and key. I reject expired admissions even after removing their saved results.
+
+      Seats 17 and 18 are the last free pair. At 0 ms family A requests both. At 1 ms family B requests 18 alone. The map showed 18 free to both. If each seat commits separately, A can keep 17 even if B gets 18. If both trust the map, both can sell 18.
+
+      I claim the key and lock the account. I validate the current admission, group size, adjacency and account limit. I consume the admission in the transaction even on a seat conflict. Otherwise two tabs with different keys get two tries. I lock the seats in ascending order and check their state. A reaches the locks first and takes 17 and 18 at 3 ms and commits its hold, deadline, seat changes and receipt at 8 ms. B waits on 18. At 9 ms it sees A's hold. B records a refusal with no seat changes. A lost reply at 10 ms sends A through the same key. It gets the same hold and original deadline. All changes that touch an order use a consistent lock order. A deadlock abort retries the entire operation within its budget.
+
+      For 400 ms I allow 80 ms for transport, 50 ms for admission and account checks, 200 ms for lock wait and 70 ms for the decision, commit and reply processing. These are budgets. I test end to end. At 5 ms per serialized decision a row can handle 200/s, or only 40 ahead in the wait allowance. I limit contenders per row and refuse excess work before it queues. A service timeout is different from proof that a seat is taken.
+  - title: Decide who wins at second 120
+    text: |
+      When the buyer requests payment, I lock the order. I record one authorization request for the active hold. A second click uses the same command. Each external action uses its own stable key. I call the provider outside the seat transaction. At 119.7 s the provider approves. The worker receives the answer at 120.2 s. The expiry worker locked the order at 120.0 s and returned both seats. The payment worker finds an expired hold and records a durable void command. If expiry has yet to run, the payment worker expires the due hold under the same lock. If the reply never arrives, I look up the authorization by its original key and void any late approval. The buyer has no tickets. I state this rule on the payment screen. The deciding clock is the store clock under the lock.
+
+      If the approval arrives and the hold is still active and unexpired under the lock, the worker changes held to capturing and records a capture command atomically. I ignore a duplicate approval in capturing or sold. An expiry worker releases only a due held order. I index held orders by deadline. At a sustained 240 holds/s with 25 percent expiring, I plan for 60 expiries/s and test a burst of 240/s if buyers abandon payment together. The expiry worker cannot free seats in capturing. A lost capture reply leaves the seats unavailable. I look up the same action and repeat it only within the agreed key lifetime. Only a final failure of that capture can cancel a capturing order. I release its seats once and record a void for any remaining authorization. An older failure for another action cannot release the seats. An unresolved action goes to review before the key expires.
+
+      On confirmed capture, a transaction changes the whole group to sold. It creates one ticket per seat with a unique show and seat constraint and records a delivery event. A second callback reads the completed order. A lost email can cause a second delivery of the same tickets. It must never create another valid set. I verify the order ID, amount and currency before issuing tickets. I compare the sold seat set with the issued tickets before the doors open.
+  - title: Rehearse a zone failure at the last row
+    text: |
+      I place one voting copy in each of three zones and require two to commit. Cut the leader off after a majority commit but before the buyer receives a reply. The surviving majority must recover the hold and its key. A minority cannot issue new tickets. I pause admissions on loss of a majority and keep the queue positions. A replacement leader must have a safe clock before expiring holds. If clock uncertainty spans a deadline, I keep the seats blocked until the store can decide. I let the store decide which deadlines passed during recovery. I would agree on an outage credit policy before launch. Extending a hold after its seats have been granted again is unsafe.
+
+      For 10,000 admitted attempts at the planned mix, I require at least 9,900 real decisions within 400 ms. A busy reply counts as a miss.
+
+      In a separate overload test, I send 500 attempts/s to one row for 20 s. Without a cap the row accumulates 300/s. Even with the full 400 ms after the last arrival, only 20.4 times 200 = 4,080 decisions can finish. I cannot promise 99 percent here. I throttle admission for the last row before buyers choose, keep their ranks and check latency on unrelated rows. I repeat a payment callback, pause expiry workers, lose the map stream and restart the rank allocator. At each step every seat is in one state. Each sold seat maps to one ticket and one paid group. I require zero duplicates, no partial groups and no captured order absent from reconciliation.
+
+      With one result per opening buyer, three copies take 230.4 MB before indexes. An hour of store nodes costs USD 90. Allowing the full 39 MB/s of map and status replies for an hour adds 140.4 GB or USD 11.23. That estimate excludes ingress, payment fees and waiting room compute. I would spend more on waiting capacity before increasing seat throughput. Another 100 admitted buyers/s can exhaust payment capacity without selling the last pair any faster.
+turns:
+  - ask: The last 500 seats are all singles. Buyers still request pairs. Do you keep the line moving?
+    answer: |
+      I stop admitting pair requests while no adjacent run exists. I show the number of singles and let a buyer opt into a single without silently splitting a group. I keep the original order among buyers eligible for each release. A held pair may expire. I publish the rule for who gets that next chance and hold a place for buyers waiting for pairs. I stop the sale only after every seat sells or the sale closes.
+  - ask: The promoter now allows groups across two rows on different shards. The hold must remain indivisible.
+    answer: |
+      I would first keep the show on one store and check that two-row groups fit the measured limit. If the split is fixed, I need a transaction that can commit both reservations together or a coordinator with tentative locks on both shards. Each shard must keep its prepared seats until it learns the durable group decision. A lost reply after prepare can block both rows. I refuse new groups before prepare if the budget is too short. After prepare, I report pending and recover the decision. A timeout cannot authorize a local release.
+  - ask: The provider now remembers a key for only 5 minutes and a settlement file arrives the next morning. A capture reply is missing at minute 6.
+    answer: |
+      I stop automatic capture retries. The same bytes can create another debit after key expiry. I keep the seats in an unresolved state and query by permanent merchant reference if the provider supports it. Otherwise I need a final settlement record to issue tickets or a definitive failure to return stock. Absence from a partial file proves neither. I measure the number and value of blocked seats. If an overnight delay is unacceptable, I need a provider with a longer lookup contract or an earlier sales cutoff.
+  - ask: Each buyer can try three seat sets during one admission. What rate can you promise if every buyer uses all three?
+    answer: |
+      The store permits 450 attempts/s. Three attempts per admission allow at most 150 admissions/s at this mix. This is a sustained ceiling. I still pace attempts and cap them by row. If only one hold can succeed per admission, at most 150 new holds/s arise in steady flow, below the authorization limit. I can lend unused attempts to the next waiting buyers after I measure retry timing. I keep the same key for a transport retry and issue a new one for a changed seat set.
+  - ask: The map stream breaks. Every selector now downloads 60 kB every 2 s instead of a delta. Do you continue?
+    answer: |
+      At 9,000 selectors the repeated downloads alone reach 270 MB/s, compared with 9 MB/s for deltas. Entry still adds 18 MB/s. I check edge capacity and the effect on checkout. I can lower admission, serve shared row maps or pause selection while preserving rank. I do not increase the allowed age without changing the 2 s promise.
+rubric:
+  - id: demand
+    criterion: Sets a fair admission limit from the whole sale
+    weight: 0.2
+    weak: Sends the opening crowd to a seat database and sizes by seats sold.
+    senior: Separates joins, status reads and reserves. Computes the store and payment limits.
+    staff: Preserves rank across a lost join reply and a restart at the cutoff. Counts outstanding selectors and adjacent seats before admitting more buyers.
+  - id: atomicity
+    criterion: Prevents duplicate and partial seat grants
+    weight: 0.25
+    weak: Trusts the map or holds seats in separate transactions.
+    senior: Locks the full seat set in order and enforces one buyer limit.
+    staff: Consumes one admission across competing keys. Replays a lost receipt without extending the hold. Proves when a single row cannot meet the deadline.
+  - id: payment
+    criterion: Resolves expiry and uncertain payment
+    weight: 0.25
+    weak: Releases every hold at 120 s regardless of payment state.
+    senior: Separates authorization from capture and issues tickets after capture.
+    staff: Tests approval on both sides of expiry and a duplicate after capture. Blocks resale during uncertainty and resolves a lost reply beyond key expiry.
+  - id: recovery
+    criterion: Proves the inventory and ticket rules through a failure
+    weight: 0.2
+    weak: Relies on replicas to prevent duplicates.
+    senior: Requires a majority and tests retry after a lost reply.
+    staff: Tests a leader loss at commit, repeated callbacks and stopped expiry. Reconciles the provider, group and ticket records before entry.
+  - id: trade
+    criterion: Responds to a changed sale with numbers
+    weight: 0.1
+    weak: Adds servers for every change.
+    senior: Revises admission for extra attempts and sizes client traffic.
+    staff: Distinguishes row, provider and map limits. Explains the user cost of changing group or waiting rules.
+pitfalls:
+  - Treating admission order as a guarantee of seat choice.
+  - Returning a seat to free stock when its hold turns into a sale.
+  - Starting a fresh payment after a lost response or key expiry.
+  - Checking only a nonnegative inventory count when two tickets can name the same seat.
+lessons: [reserve-stock-under-retries, consistency-across-services, overload-and-failure, objectives-and-alarms, partition-and-hot-keys]

@@ -1,0 +1,208 @@
+id: initialization
+track: networks
+title: Initialization
+minutes: 17
+depth: core
+summary: Follow the variance through the layers, set weight scales that keep it stable, and predict the first loss.
+requires: [backpropagation, probability-and-expectation]
+outcomes:
+  - Compute how a layer changes the size of its signal, and pick the weight scale that keeps it.
+  - Scale residual outputs and the embedding for a deep model.
+  - Diagnose an initialization from the first loss and the size of activations by depth.
+sections:
+  - title: Each layer multiplies the variance
+    text: |
+      One output of a linear layer is a sum of $n$ products: $y = \sum_j w_j x_j$. Assume each input has the same mean square. If the weights are independent of the inputs and of each other, with mean 0 and variance $\sigma^2$, then
+
+      $$\text{Var}(y) = n\,\sigma^2\,\mathbb{E}[x^2]$$
+
+      The factor $n\sigma^2$ is the gain of the layer. Here $n$ is the number of inputs, called the fan-in. With a gain of 1 the signal keeps its size. With $n = 4096$ this needs $\sigma = 1/\sqrt{4096} = 0.0156$.
+
+      A gain of 0.8 over 50 layers leaves a variance of $1.4 \times 10^{-5}$. Over the same depth, a gain of 1.2 gives 9,100. The signal must have a gain very near 1, or something else must reset its size in each layer.
+
+      Break symmetry between hidden units. If two units have identical incoming weights, biases and outgoing weights, the same deterministic update keeps them equal. Random weights break that symmetry even with zero biases.
+  - title: Xavier and He
+    text: |
+      The backward signal passes through $W^\top$, so its gain is $m\sigma^2$ with $m$ the number of outputs. You cannot make both gains 1 when $n \ne m$. Xavier initialization takes the compromise $\sigma^2 = 2/(n + m)$. It fits layers that are linear or use tanh near zero.
+
+      ReLU sets negative inputs to zero. For a symmetric input that halves the mean square, so the gain is $n\sigma^2/2$. He initialization repairs it with $\sigma^2 = 2/n$.
+
+      The run below pushes random data through 50 ReLU layers of width 512. The column shows the mean square of the last activations for three values of $n\sigma^2$.
+
+      Check the default of your library before you rely on it. The linear layer in PyTorch draws from a uniform distribution between $-1/\sqrt{n}$ and $1/\sqrt{n}$. Its variance is $1/(3n)$, so the gain is $1/3$ without a nonlinearity. With zero biases, twenty such linear layers in a row shrink the standard deviation to about $2 \times 10^{-5}$. Check the activation scale before you train a deep network with this default.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        for gain in (1, 2, 3):
+            x = rng.standard_normal((256, 512))
+            for _ in range(50):
+                w = rng.standard_normal((512, 512)) * (gain / 512) ** 0.5
+                x = np.maximum(x @ w, 0)
+            print(gain, f"{(x ** 2).mean():.0e}")
+      output: |
+        1 5e-16
+        2 5e-01
+        3 4e+08
+  - title: Residual networks grow by addition
+    text: |
+      In a residual network each branch adds its output: $x_{l+1} = x_l + f_l(x_l)$. If the branches are independent at the start and each one writes with variance $v$, the variances add. After $N$ branches it is $\text{Var}(x_0) + Nv$. Growth is linear and no longer exponential. This is why residual networks forgive a poor scale.
+
+      A decoder with 48 blocks has 96 branches. If each one writes with variance 1, the stream ends with a standard deviation near 9.8. Writes from the first layers change the stream considerably, while those from the last layers barely change it.
+
+      The common fix divides the weights of the last matrix in each branch by $\sqrt{N}$ at the start. All branches together then add a variance of $v$. Another option sets that matrix to zero, so each block starts as the identity. Zero is safe here, because the other matrices of the branch are random. The zero matrix gets a gradient on the first step, and the rest of the branch gets one from the second step on.
+  - title: Embedding and output scale set the first loss
+    text: |
+      The scores are $z = U h$. Assume independent output weights with mean zero. If the final norm gives $h$ entries of size 1, then $h$ has length $\sqrt{d}$, and with weights of standard deviation $s$ the scores have a standard deviation of $s\sqrt{d}$. For many independent Gaussian scores with mean zero and moderate standard deviation $\sigma_z$ the expected loss is about
+
+      $$\ln V + \frac{\sigma_z^2}{2}$$
+
+      With $V = 128{,}000$, $d = 4096$ and $s = 0.02$ the spread is 1.28 and the first loss is $11.76 + 0.82 = 12.58$. With $s = 1$ the spread is 64. The formula fails for such a large spread, because the largest score alone controls the sum. The first loss is then close to the expected largest score, about 280 nats. The model then spends its first steps on shrinking the scores.
+
+      If the same matrix is used for the input embedding, one number must serve two jobs. The output wants a small scale. The input wants a scale that the first blocks do not drown. A common answer is a small matrix with the input multiplied by $\sqrt{d}$. The other answer is two separate matrices, which costs $Vd$ parameters: 524 million in this example.
+  - title: What to choose today
+    text: |
+      The traditional default standard deviation of 0.02 for all matrices still works for many models, but the gain depends on the fan-in. For a fan-in of 768 it gives a gain of 0.31, and for 4,096 it gives 1.64. Scaling the standard deviation with $1/\sqrt{n}$ keeps the linear gain fixed. Check the rate separately at each width.
+
+      In a normalized residual model, the exact scale of the inner weights matters less than in a plain network, because the norm resets the input of each branch. It then acts mostly through the effective step size: larger weights change more slowly relative to their size.
+
+      Before a large run, spend one minute on a check. Push one real batch through the fresh model. Print the standard deviation of the stream after each block, and of the scores. The stream should grow slowly and smoothly. Compare the loss with the prediction for the measured score spread. Check the gradient norm at each block against a smaller run. Inspect sudden jumps and zero gradients.
+worked:
+  problem: |
+    A decoder has 40 blocks with two branches each. The embedding gives the stream a variance of 1. Assume the branch outputs and the input are uncorrelated. At the start each branch writes with a variance of 0.5. Find the standard deviation of the stream at the end, the share of the variance that still comes from the embedding, and both values when the last matrix of each branch is divided by $\sqrt{80}$.
+  steps:
+    - "There are 80 branches. Uncorrelated writes add their variances: $80 \\cdot 0.5 = 40$."
+    - "The stream ends with variance $1 + 40 = 41$, so the standard deviation is 6.4."
+    - "The embedding holds $1/41 = 2.4$ percent of the variance."
+    - "Dividing the weights by $\\sqrt{80}$ divides each written variance by 80, to 0.00625."
+    - "All branches together now add $80 \\cdot 0.00625 = 0.5$. The final variance is 1.5 and the standard deviation is 1.22."
+    - "The embedding now holds $1/1.5 = 67$ percent."
+  answer: Without scaling the stream grows to 6.4 and the initial embedding supplies 2.4 percent of the variance. With scaling it grows to 1.22 and the embedding supplies 67 percent. This calculation measures variance. It cannot tell how much token information survives.
+exercise:
+  prompt: |
+    A 24-block model starts with a loss of 27.9 for a vocabulary of 50,000 tokens. The embedding is shared with the output and has a standard deviation of 0.2. The width is 1,024. Explain the number, propose two fixes, and say which one you pick when the checkpoint format must keep the shared matrix.
+  hint: Compute the spread of the scores from the width and the weight scale, then compare the formula with the observed loss.
+  solution: |
+    Assume the final states have RMS 1. With tied weights, measure the score spread and check the current token separately. The uniform loss is $\ln 50000 = 10.82$. The independent estimate gives a spread of $0.2 \cdot \sqrt{1024} = 6.4$, and the formula predicts $10.82 + 20.5 = 31.3$. At this spread, a few scores can dominate. The approximation can overestimate the loss. Check the measured log-sum-exp and target score before attributing 27.9 to the scale alone.
+
+    First fix: start the matrix with a standard deviation of 0.02 and multiply the input embedding by a constant, for example $\sqrt{1024} = 32$. The input then has entries of 0.64 and the scores have a spread of 0.64. The first loss is about 11.0.
+
+    Second fix: keep the matrix and multiply the scores by a constant, for example 0.1. The spread is again 0.64. This constant also scales the gradient that reaches the shared matrix from the output side, so it changes the balance between the two uses.
+
+    Both keep the shared matrix. Pick the first when the model is new. Pick the second when old weights must be loaded with their scale. Write the constant into the model configuration, because an inference server that forgets it returns scores with a wrong temperature, 10 times too sharp.
+questions:
+  - id: scale-for-gain-one
+    kind: number
+    prompt: With zero-mean inputs and independent zero-mean weights, a linear layer has 2,500 inputs and 400 outputs and no nonlinearity. Which standard deviation of the weights keeps the variance of the forward signal?
+    answer: 0.02
+    tolerance: 0.01
+    check: 1 / sqrt(2500)
+    difficulty: 2
+    why: The forward gain is $n\sigma^2$ with the fan-in $n = 2500$. The value $1/\sqrt{400} = 0.05$ keeps the backward signal and makes the forward variance 6.25 times larger.
+  - id: gain-over-depth
+    kind: number
+    prompt: Each layer of a plain network multiplies the variance by 0.9. What is the standard deviation after 60 layers, if it starts at 1?
+    answer: 0.0424
+    tolerance: 0.02
+    check: sqrt(0.9 ^ 60)
+    difficulty: 2
+    why: The variance is $0.9^{60} = 0.0018$, and the standard deviation is its square root. If you report 0.0018 you gave the variance.
+  - id: first-loss
+    kind: number
+    prompt: "A fresh model has a vocabulary of 32,000, a width of 2,048, final-norm outputs of size 1 and output weights with a standard deviation of 0.02. Use $\\ln V + \\sigma_z^2/2$. What first loss do you expect?"
+    answer: 10.78
+    unit: nats
+    tolerance: 0.01
+    check: ln(32000) + 0.02^2 * 2048 / 2
+    difficulty: 2
+    why: The scores have a variance of $0.0004 \cdot 2048 = 0.82$, which adds 0.41 nats to $\ln 32000 = 10.37$. Using 10.37 alone assumes uniform probabilities and omits the variance term.
+  - id: residual-scale
+    kind: number
+    prompt: A model has 64 blocks with 2 independent residual branches each. The branches have equal variance. By what number do you divide the last matrix of each branch, so that all branches together add the variance of one unscaled branch?
+    answer: 11.31
+    tolerance: 0.01
+    check: sqrt(2 * 64)
+    difficulty: 2
+    why: There are 128 independent writes, so each variance must fall by 128 and each weight by $\sqrt{128}$. Using $\sqrt{64} = 8$ counts blocks and forgets that each one writes twice.
+  - id: all-zero-start
+    kind: choice
+    prompt: Someone sets every weight matrix and bias of a two-layer network to zero. Only the hidden layer uses ReLU. What happens in training?
+    choices:
+      - "Both matrices can learn at once"
+      - "Only the output matrix can learn"
+      - "Only the output bias can learn"
+      - "Only the hidden biases can learn"
+    answer: 2
+    difficulty: 2
+    why: The gradient of the last matrix needs a nonzero hidden output, and the gradient of the first needs a nonzero last matrix. Both are zero. A zero output matrix can learn if its input is nonzero.
+  - id: width-change
+    kind: choice
+    prompt: You tuned a model of width 1,024 with a standard deviation of 0.02 for all matrices. You now build width 8,192 with the same value. What is the most accurate statement?
+    choices:
+      - Nothing changes, because 0.02 is a standard value for language models
+      - The gain grows 8 times, so the tuned rate may no longer fit
+      - The gain falls by 8 times, so signals vanish
+      - Only the first loss changes, because normalization hides every other effect
+    answer: 1
+    difficulty: 3
+    why: "The gain $n\\sigma^2$ goes from 0.41 to 3.28. Normalization keeps the signal stable, but branch outputs, scores and the size of an update relative to the weight all change with width. Use a rule with $1/\\sqrt{n}$ and test the rate again."
+  - id: block-jump
+    kind: choice
+    prompt: In a fresh 32-block model the stream has a standard deviation of 1.0 to 1.3 for blocks 1 to 17, then 9.0 from block 18 on. The first loss is normal. What do you do?
+    choices:
+      - Start the run, because the final norm removes the difference
+      - Divide all residual outputs by a larger constant
+      - Lower the learning rate for the whole model
+      - Inspect block 18, because one branch writes far too much
+    answer: 3
+    difficulty: 3
+    why: A smooth design does not jump at one block. A missed scale, a wrong layer index or a loaded weight is likely. The final norm hides it from the loss, and every later block then has little influence on the stream. A global constant treats all blocks for the fault of one.
+cards:
+  - id: gain-formula
+    kind: cloze
+    front: "With independent zero-mean inputs and weights, a linear layer multiplies the input variance by {{$n\\sigma^2$}}, where $n$ is {{the number of inputs}}."
+  - id: he-init
+    kind: basic
+    front: "What variance does He initialization use, and why?"
+    back: "$2/n$. ReLU removes half of the mean square, and the factor 2 repairs it."
+  - id: xavier-init
+    kind: basic
+    front: "What variance does Xavier initialization use?"
+    back: "$2/(n + m)$, a compromise between the forward and the backward gain."
+  - id: residual-init
+    kind: basic
+    front: "How do you scale residual outputs for $N$ branches at the start?"
+    back: "Divide the last matrix of each branch by $\\sqrt{N}$, or start it at zero."
+  - id: random-score-loss
+    kind: basic
+    front: "What first loss do random scores with a small spread $\\sigma_z$ give?"
+    back: "About $\\ln V + \\sigma_z^2/2$."
+  - id: score-spread
+    kind: cloze
+    front: "With normalized states of width $d$ and output weights of standard deviation $s$, the scores have a spread of {{$s\\sqrt d$}}."
+  - id: fresh-model-check
+    kind: basic
+    front: "Which three things do you print for a fresh model?"
+    back: "The size of the stream after each block, the first loss against $\\ln V$, and the gradient norm for each block."
+  - id: torch-default
+    kind: basic
+    front: "What is the default weight variance of a PyTorch linear layer?"
+    back: "$1/(3n)$: uniform between $-1/\\sqrt n$ and $1/\\sqrt n$."
+interview:
+  - id: init-for-new-width
+    level: staff
+    prompt: Your lab trains a family of models from width 512 to 16,384. How do you choose the initialization, and how do you know that it works at the largest width before you pay for it?
+    strong:
+      - Uses scales that depend on fan-in and depth, and explains what would change with a constant.
+      - Links the initialization to the learning rate for each kind of matrix, because the two must scale together.
+      - Checks activation and gradient sizes at several widths after a few steps, and compares them with the expected scales for each layer.
+      - Runs the largest width for some hundred steps as a gate, and says which numbers would stop it.
+    weak:
+      - Uses 0.02 everywhere because known models did.
+      - Checks only that the first loss is finite.
+    followUps:
+      - The embedding is shared with the output. What changes?
+      - Activations are flat at step 0 but grow with width at step 100. What does it mean?

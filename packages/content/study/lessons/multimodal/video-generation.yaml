@@ -1,0 +1,233 @@
+id: video-generation
+track: multimodal
+title: Video generation
+minutes: 19
+depth: frontier
+summary: Size spacetime tokens, attention and memory for a clip, keep objects consistent over time, and choose what to give up.
+requires: [latent-diffusion]
+outcomes:
+  - Compute the tokens and FLOP of a clip and see when attention dominates.
+  - Compare full, factorized and causal attention over time.
+  - Test temporal consistency apart from image quality.
+sections:
+  - title: Spacetime tokens
+    text: |
+      A clip of 5 s at 24 frames per second and 1,280 x 720 has 120 frames and 332 million numbers. A video autoencoder compresses space by 8 and time by 4. The latent has $160 \times 90 \times 30$ cells. With a patch of 2 x 2 in space this gives $80 \cdot 45 \cdot 30 = 108{,}000$ tokens.
+
+      An image of 1,024 x 1,024 has 4,096 tokens, so these five seconds are as long as 26 images. A minute has 1.3 million tokens.
+
+      The counts above assume groups of four with no special first frame. Some encoders handle the first frame alone, so that a single image is a video of length one. Then the same model trains on images and clips. Images are cheap and rich in content, and they give the model styles and objects that clips lack.
+
+      Compression in time blurs fast motion. A hand that crosses the picture in 4 frames falls into one latent step. Test the autoencoder with sport and fingers and not with landscapes.
+  - title: Compute, and where it goes
+    text: |
+      Take a transformer with 14B parameters, 40 layers and a width of 5,120. The weights cost $2 \cdot 14 \cdot 10^9 \cdot 108000 = 3.0$ PFLOP per pass.
+
+      Attention costs about $4 T^2 d$ per layer for the scores and the mixing. For 40 layers this is $4 \cdot 108000^2 \cdot 5120 \cdot 40 = 9.6$ PFLOP. It is three times the cost of the weights. The ratio grows with the token count: at 8,192 tokens it would be only a quarter.
+
+      A pass takes 12.6 PFLOP. With 50 steps and two passes for guidance a clip takes 1,260 PFLOP. At 400 TFLOP/s this is 3,100 s, 52 minutes on one H100 for 5 seconds of video.
+
+      Each lever is visible in the formula. Half the resolution per side gives a quarter of the tokens and about a tenth of the total. Distillation to 4 steps without guidance gives a factor of 25. More compression in the autoencoder cuts the tokens, and attention falls with the square.
+    code:
+      lang: python
+      text: |
+        def clip(seconds, width, height, fps=24, params=14e9, layers=40, dim=5120):
+            tokens = (width // 16) * (height // 16) * (seconds * fps // 4)
+            weights = 2 * params * tokens
+            attention = 4 * tokens**2 * dim * layers
+            return tokens, weights / 1e15, attention / 1e15
+
+        for spec in ((5, 1280, 720), (5, 640, 352), (10, 1280, 720)):
+            tokens, weights, attention = clip(*spec)
+            minutes = (weights + attention) * 1e15 * 100 / 400e12 / 60
+            print(tokens, f"{weights:.1f} + {attention:.1f} PFLOP, {minutes:.0f} min")
+      output: |
+        108000 3.0 + 9.6 PFLOP, 52 min
+        26400 0.7 + 0.6 PFLOP, 5 min
+        216000 6.0 + 38.2 PFLOP, 184 min
+  - title: Attention over time
+    text: |
+      Full attention lets each token see all others. It gives direct links across frames at the cost above.
+
+      Factorized attention first mixes within a frame, 3,600 tokens, and then along time at each place, 30 tokens. The attention term falls by a factor of 108,000 / (3,600 + 30), about 30. The weight term remains. An object can move to a new position between frames. Attention along time at a fixed position has no direct link between those two positions. It must go through two steps, which can cause drift and flicker.
+
+      Windows in space and time lie between the two. Moving windows in alternate layers let information travel.
+
+      Causal attention in time lets a frame see only the past. Then you can make video as a stream, chunk by chunk, with a cache of earlier chunks. This is the base for interactive use. The problem is drift: the model reads its own output, small errors add up, and colors or faces can change. Compare 5 and 60 seconds. Training on its own generated history and a noisy version of the context lower the drift.
+  - title: Memory and the split over GPUs
+    text: |
+      Assume a memory-efficient kernel that does not store the full attention matrix. 14B weights in 16-bit take 28 GB. The states of 108,000 tokens at a width of 5,120 take 1.1 GB per layer output, and there is no cache to store in full attention.
+
+      Training stores the states of all layers. With about 10 such tensors per block, 40 blocks need 440 GB per clip. Recomputation and splitting the sequence can reduce this cost. With checkpoints at the block borders it is 44 GB plus one open block.
+
+      Split the token sequence over 8 GPUs, 13,500 tokens each, and exchange heads and tokens for the attention. This brings one clip to one node. In inference the same split lowers the waiting time: the ideal time falls from 52 minutes to 6.5 before exchange costs. Measure them on the target hardware.
+
+      Memory use peaks when the autoencoder decodes full-resolution pixels. Decoding 120 frames at once can need more than 80 GB. Decode in tiles with overlap in space and time, and blend the borders.
+  - title: Judge it
+    text: |
+      Look at three things apart: each frame as an image, the consistency over time, and the motion.
+
+      A model can win on the first two by making almost nothing move. So measure the amount of motion as well, for example the mean optical flow, and report it next to the quality. If quality rises and motion falls by 40 percent, the model learned to make moving posters.
+
+      Consistency has cheap tests. Compare the features of a face or an object in frames 1, 40 and 120. Count objects that appear or vanish. Let an object pass behind another and see if it returns the same.
+
+      Physical errors, such as water that flows up, need people or a strong video model as a judge. With people use pairs, the same prompt and the full clip at normal speed. A judge that sees 8 frames of 120 can miss brief flicker.
+  - title: Decide what to give up
+    text: |
+      The product determines how to trade clip length and resolution against quality and speed.
+
+      A film tool can take minutes per clip. Filmmakers need control over the first and last frames, the camera path and the appearance of the same person over ten shots. A social app needs 3 seconds of video in under 10 seconds, and 480 pixels are enough. An interactive world must generate each chunk in less time than it takes to play. It can use a causal model with few steps if it can tolerate drift.
+
+      A usual design uses stages. A base model makes 5 seconds at low resolution, where motion and content are decided. A second model raises the resolution with few steps and windowed attention. In the example the base costs about a tenth of the full pass. The refiner must keep the content, so check it for changed faces.
+
+      Count the money. At 52 GPU minutes and USD 3 per hour a clip costs USD 2.60. After distillation by a factor of 25 it costs 0.10. At 1 million clips per day the two estimates are USD 2.6 million and USD 104,000 per day before overhead.
+worked:
+  problem: |
+    A service wants 4 s clips at 24 frames per second and 832 x 480. The autoencoder compresses 8 x 8 in space and 4 in time, with patch 2 x 2. The model has 5B parameters, 30 layers and a width of 3,072. It is distilled to 4 passes. Useful speed is 400 TFLOP/s. How long does a clip take on one GPU, and how many GPUs does 1 clip per second need?
+  steps:
+    - "Frames: 96, latent steps 24. Tokens: $52 \\cdot 30 \\cdot 24 = 37440$."
+    - "Weights: $2 \\cdot 5 \\cdot 10^9 \\cdot 37440 = 0.374$ PFLOP."
+    - "Attention: $4 \\cdot 37440^2 \\cdot 3072 \\cdot 30 = 0.517$ PFLOP."
+    - "One pass: 0.891 PFLOP or 2.23 s. Four passes: 8.9 s."
+    - "Add for example 2 s for the text encoder and the decoder: 10.9 s per clip."
+    - "For 1 clip per second about 11 GPUs are busy. At 65 percent use plan 17."
+  answer: About 11 s per clip and 17 GPUs for one clip per second. At USD 3 per hour this is USD 0.014 per clip. The attention term is 58 percent of a pass, so a stronger compression in time or space is the next lever.
+exercise:
+  prompt: |
+    Your model makes good clips of 5 s. For 60 s clips the team feeds the last 1 s of each clip as the start of the next one. After 30 s the person has another face, and the colors are too strong. Explain both faults and offer a design. Say what you would still not promise.
+  hint: What does the model at second 30 know about second 1?
+  solution: |
+    Each new clip sees only one second of the previous clip. A 5-second clip adds 4 new seconds. You need 15 clips to cover 60 seconds and must trim the last second. The face at second 1 is unknown to it, so each hand-over allows a small change, and changes add up like a random walk. Check whether guidance or repeated encoding increases contrast at each handover. The eighth clip covers second 30, after seven handovers.
+
+    Design. Keep a memory: give the model two or three key frames from the first clip in addition to the last second, with their times. This ties the face to the start. Train for it: use long real clips, take the context from the model's own output in a part of the samples, and add noise to the context, so that the model learns to repair and not to copy. Lower the guidance on the context, and match the mean and the deviation of the latents of each new clip to the first one as a cheap correction.
+
+    Another way plans first. Make 12 key frames over the 60 s together in one pass, then fill the gaps. Fixed endpoints can reduce drift between segments. The key frames can still disagree. It does not work for a live stream.
+
+    I would not promise that a scene left at second 10 looks the same when the camera returns at second 50. The key frames cover only what they show.
+questions:
+  - id: clip-tokens
+    kind: number
+    prompt: "A clip has 8 s at 16 frames per second and 640 x 480 pixels. The autoencoder compresses space by 8 per side and time by 4, and the patch is 2 x 2. How many tokens does it have?"
+    answer: 38400
+    unit: tokens
+    tolerance: 0
+    check: (640 / 16) * (480 / 16) * (8 * 16 / 4)
+    difficulty: 1
+    why: 1,200 tokens per latent frame and 32 latent frames. If you forget the compression in time you get 153,600.
+  - id: attention-growth
+    kind: number
+    prompt: "In a pass with full attention the weights cost 2 PFLOP and attention costs 3 PFLOP. You double the length of the clip. What does a pass cost in PFLOP?"
+    answer: 16
+    unit: PFLOP
+    tolerance: 0.001
+    check: 2 * 2 + 3 * 4
+    difficulty: 2
+    why: The weights grow with the tokens and attention with their square. The total grows by 3.2 and not by 2, so long clips need another form of attention or a memory.
+  - id: seconds-to-money
+    kind: number
+    prompt: "A clip needs 100 passes of 5 PFLOP. The useful speed of a GPU is 500 TFLOP/s and an hour costs USD 3.60. What does a clip cost in USD?"
+    answer: 1.0
+    unit: USD
+    tolerance: 0.02
+    check: 100 * 5e15 / 500e12 / 3600 * 3.6
+    difficulty: 1
+    why: 500 PFLOP take 1,000 s, and the GPU costs USD 0.001 per second. A distilled model with 4 passes would cost 0.04.
+  - id: still-videos
+    kind: choice
+    prompt: "A new version wins on image quality and on consistency over time. Users say that the videos are boring. What do you check?"
+    choices:
+      - The amount of motion against the old version at the same prompts
+      - The number of sampling steps, because more steps give more life to a scene
+      - The resolution of the training clips
+      - The length of the prompts that the users write
+    answer: 0
+    difficulty: 2
+    why: A nearly still clip has perfect consistency and good frames, so both metrics reward less motion. Report motion together with them, and look for a data filter that removed clips with strong motion.
+  - id: flicker-cause
+    kind: choice
+    prompt: "A model with attention inside frames plus attention along time at each fixed place keeps static scenes well. A person who walks through the picture changes clothes. Why?"
+    choices:
+      - The text prompt does not mention the clothes in every frame
+      - The autoencoder compresses the time too little
+      - Motion breaks direct links at a fixed position
+      - The model has seen too few people in the training data to know their clothes
+    answer: 2
+    difficulty: 2
+    why: The link must go through a spatial step and a temporal step. It can be weak. Full attention or windows in space and time connect them directly. Static scenes hide the fault, since their places do not change.
+  - id: live-stream
+    kind: choice
+    prompt: "You build an interactive world that reacts to keys. Which design fits?"
+    choices:
+      - Full attention over 60 s with 50 steps, computed ahead for all keys
+      - A causal model in short chunks with a cache and few steps
+      - Key frames for the full minute first, then the frames between them
+      - A model for images that makes each frame alone at a very high rate
+    answer: 1
+    difficulty: 3
+    why: The next chunk depends on a key that is not known before, so the model can use only the past and must finish faster than real time. Key frames need the future. Single images have no memory of the frame before.
+  - id: decoder-memory
+    kind: choice
+    prompt: "Sampling of a clip works on an 80 GB GPU, and the job then fails with out of memory at the very end. What is the likely cause and fix?"
+    choices:
+      - The cache of the attention has grown, so use fewer sampling steps
+      - The guidance doubles the batch in the last step, so turn it off there
+      - The weights were loaded twice, so restart the process before each clip
+      - The decoder expands all frames to pixels at once, so decode in tiles that overlap
+    answer: 3
+    difficulty: 2
+    why: The latents are small, and the decoder holds many feature maps at full size for 120 frames. Tiles with a blend keep the peak low. Diffusion with full attention keeps no cache over steps.
+  - id: spend-the-budget
+    kind: choice
+    prompt: "A social app needs 3 s clips for phones with a wait below 10 s. You have one team for one quarter. The current model takes 6 minutes at 720p with 50 steps and guidance. What do you choose?"
+    choices:
+      - A larger model, because quality brings users
+      - Longer clips, because 3 s are too short for a story on a phone screen
+      - Split each clip over 36 GPUs and keep the model as it is
+      - Lower resolution for the base model and distillation to few steps
+    answer: 3
+    difficulty: 3
+    why: At fixed aspect ratio, 480p uses about 4/9 of the tokens and 16/81 of the attention work. With 4 passes in place of 100, even linear scaling gives 360 x 4/9 x 4/100 = 6.4 s before fixed costs. Test end-to-end time and quality. Even perfect scaling on 36 GPUs gives 10 s before communication.
+cards:
+  - id: spacetime-count
+    kind: basic
+    front: "How many tokens does a clip have?"
+    back: "(width / 16) x (height / 16) x (frames / 4) with factor 8, patch 2 and time factor 4. At 24 frames per second, 5 s at 1,280 x 720 give 108,000."
+  - id: video-attention
+    kind: basic
+    front: "Which term dominates a pass over a 5 s clip at 720p?"
+    back: "Attention, about three times the weights in a 14B model, because it grows with the square of the tokens."
+  - id: factorized-weakness
+    kind: basic
+    front: "What is weak in attention along time at fixed places?"
+    back: "Moving objects. They are at another place in the next frame."
+  - id: causal-video
+    kind: basic
+    front: "What does causal attention in time allow, and what is its price?"
+    back: "Streaming in chunks. The price is drift, because the model reads its own output."
+  - id: motion-metric
+    kind: basic
+    front: "Why report the amount of motion with video quality?"
+    back: "Nearly still clips win on frame quality and consistency."
+  - id: first-frame-alone
+    kind: basic
+    front: "Why encode the first frame alone in a video autoencoder?"
+    back: "An image is then a video of length one, and one model can train on both."
+  - id: resolution-lever
+    kind: cloze
+    front: "Half the resolution per side gives {{1/4}} of the tokens and {{1/16}} of the attention cost."
+interview:
+  - id: longer-clips
+    level: staff
+    prompt: Marketing has promised clips of two minutes. Your model makes good clips of five seconds. What do you tell them, and what do you build?
+    strong:
+      - Estimates full attention cost over two minutes and compares it with the budget.
+      - Explains drift and the lack of memory when clips are joined.
+      - Proposes shots with key frames and a memory of people and places, and shows what stays unsolved.
+      - Asks what users make with two minutes, since most edited video has short shots.
+      - Gives a price per clip and a date for a first version with clear limits.
+    weak:
+      - Promises to extend the context window.
+      - Shows one chosen sample as proof.
+    followUps:
+      - How do you test that a face stays the same over ten shots?
+      - Which part would you give up first if the budget is halved?

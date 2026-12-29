@@ -1,0 +1,56 @@
+id: speculative-decoding-verifier
+title: A speculative decoding verifier with a proof by test
+minutes: 75
+level: deep
+summary: Accept or replace draft tokens so that the output distribution is exactly that of the large model.
+needs: []
+brief: |
+  A small draft model proposes k tokens. The large target model scores all of them in one pass, and a verifier decides how many to keep. The output must follow the target distribution exactly. A small error can change the probabilities even when the text looks fine.
+
+  Write the verifier and the decoding loop. Then calculate when drafting saves time.
+
+  Make all random choices through two methods, `flip` and `pick`. The checks replace them with an object that follows every possible path and adds exact fractions. They compare the probability of each output with the target probability. An error of one percent fails the check.
+
+  A row is a list of probabilities, one for each token. Use plain arithmetic, so that the code works with fractions and with floats.
+tasks:
+  - title: Overlap and rest
+    ask: Write `acceptance`, the chance that a draft token passes, and `residual`, the row to draw from after a rejection.
+  - title: The verifier
+    ask: Write `verify`. Keep a draft token with the probability min(1, p / q). At the first rejection, draw one token from the residual and stop. If all k pass, the last target row gives one more token for free.
+  - title: The loop
+    ask: Write `generate`. Each round drafts at most k tokens, calls the target once and adds what the verifier returns. It ends with exactly `count` tokens.
+  - title: The price
+    ask: Write `expected_tokens` for a given acceptance rate, and `best_draft_length`, which compares the tokens of a round with its cost.
+hints:
+  - Look at one token. Write down the chance that the output is x, as the sum of two ways to get there.
+  - The first way is that x is drafted and passes. It has the chance min(p, q). So the second way must add what is missing up to p.
+  - "The missing part is max(p - q, 0) for each token. Its sum is exactly the chance of a rejection, so the scaled row is what you draw from."
+  - "The place i + 1 of a round exists only if the first i drafts passed. So the mean number of tokens is $1 + a + a^2 + \\dots + a^k$ for an acceptance rate of $a$."
+notes: |
+  The proof takes three lines. Token x comes out if it is drafted and passes, with the chance $q(x) \cdot \min(1, p(x)/q(x)) = \min(p(x), q(x))$. Or the draft is rejected, with the chance $1 - \sum_y \min(p(y), q(y))$, and x comes from the residual. The sum of $\max(p - q, 0)$ over all tokens is this same chance, so it cancels, and the second way adds $\max(p(x) - q(x), 0)$. Together this is $p(x)$.
+
+  After a rejection, discard the rest of the draft because it depends on the rejected token. After k accepted tokens the target has already computed the row for the next place, so one more token is free. A round therefore gives at least one token, and it never needs more target passes than normal decoding.
+
+  The quality of the draft affects speed. Even if the draft model reads an old context, a correct verifier preserves the target distribution. You may only notice the error when the number of target passes rises. Log the acceptance rate in production.
+
+  With an acceptance rate of 0.8 and a draft pass that costs 5 percent of a target pass, the best length is 8 and the speedup is 3.09. At a rate of 0.5 it is 3 and 1.63. The curve is flat near its top: at a rate of 0.8 a length of 4 still gives 2.80.
+
+  The formula assumes that k + 1 tokens cost the target as much as one. This holds for a small batch, where decode waits for memory. With a large batch the arithmetic is the limit, each rejected token costs real time, and the speedup can fall below 1. As the load rises, shorten the draft or stop drafting.
+
+  What the checks catch:
+  - A replacement from the full target row. This favors tokens the draft overpredicts. In the check, the first token has probability 0.35 instead of 0.5.
+  - An extra token from the wrong row.
+  - A verifier that goes on after a rejection.
+  - A rule that accepts when the target likes the token more. It looks sensible and is biased.
+
+  Follow-up questions for practice
+  - Where do temperature and top-p go? Apply them to both rows before the test. The proof holds for any p and q, so p must be the row that you want to sample from.
+  - What happens to the cache? Both models have stored tokens that were rejected. Set the length of each cache back to the last kept token.
+  - Can you draft without a second model? Copy what followed the same words earlier in the text. Then q is 1 for one token, and the test accepts it with the probability p.
+  - Is the output for one seed the same as without drafts? No. The distribution is the same, and the random numbers are used in another order.
+extend:
+  - Draft from n-grams of the prompt, where each draft row has a single token with probability 1.
+  - Draft a small tree in place of a line, and verify two candidates for the same place without a bias.
+  - Change the draft length from round to round with the acceptance rate of the last rounds.
+  - Accept tokens that are only close to the target on purpose, and measure how far the distribution moves.
+lessons: [speculative-decoding, sampling-and-constrained-decoding, probability-and-expectation, multi-token-prediction]

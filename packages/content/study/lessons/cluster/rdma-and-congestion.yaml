@@ -1,0 +1,231 @@
+id: rdma-and-congestion
+track: cluster
+title: RDMA and congestion
+minutes: 21
+depth: advanced
+summary: Move GPU data without the kernel, predict flow collisions and incast, and find out why an all-reduce runs below line rate.
+requires: [cluster-network-fabrics]
+outcomes:
+  - Compute the bytes in flight, the time to fill a buffer and the slowdown from colliding flows.
+  - Compare InfiniBand and RDMA over Ethernet by how each avoids loss and spreads load.
+  - Diagnose a slow collective from the link up, in a fixed order.
+sections:
+  - title: What RDMA removes
+    text: |
+      A conventional TCP send copies data to a socket buffer. A 400 Gbit/s port moves 50 GB/s. If a core sustains 5 GB/s in a test, eight ports need 80 such cores at full rate.
+
+      RDMA lets the network card read and write application memory directly. The program registers a memory region, which can pin its pages, and posts work to a queue pair. The card handles the transfer. With GPUDirect, it reads GPU memory over PCIe without passing the data through host memory. Measure small message latency separately from sustained bandwidth.
+
+      The cost moves to setup and to the network. Registration of a large region can take milliseconds, so libraries register once and reuse it. The card also keeps the state of each connection, and many cards recover badly from lost packets.
+  - title: Why loss hurts
+    text: |
+      The bytes in flight on a path are bandwidth times round-trip time. At 50 GB/s and 10 microseconds that is 500,000 bytes, or about 122 payloads of 4 KiB each.
+
+      A classic RDMA card uses go-back-N: when one packet is lost, it sends again everything after it. If each loss costs one window of $W$ packets and the loss rate is $p$, the useful share is about
+
+      $$\frac{1}{1 + pW}$$
+
+      With $W = 122$, a loss rate of 0.01 percent costs 1.2 percent, 0.1 percent costs 11 percent, and 1 percent leaves 45 percent of the link. Check whether the cards can resend only the missing packets.
+  - title: InfiniBand and Ethernet
+    text: |
+      InfiniBand avoids loss with credits. A sender transmits only when the next switch has said that it has buffer space. A central subnet manager computes the routes, and some switches support adaptive routing.
+
+      RoCEv2 carries RDMA in UDP over Ethernet. With explicit congestion notification (ECN), a switch marks packets as its queue grows. The receiver tells the sender to slow down. With priority flow control (PFC), a switch that is almost full tells its neighbor to pause. A pause stops all traffic of that priority, also flows that go somewhere else. Pauses can spread back through the network, and one bad network card that sends pauses without end can stop a whole pod. Track pause duration. Find the source and drain affected jobs before you isolate a port.
+
+      Some Ethernet systems spread packets across paths. Check whether the receiver accepts packets out of order. Choose by price, supply, the skills of your network team and a measured all-reduce at your scale. For a 1 GB transfer, bandwidth accounts for 20 ms and latency for a few microseconds. A latency claim alone should not decide the choice.
+  - title: Flows that collide
+    text: |
+      Classic Ethernet routing hashes the addresses and ports of a flow to pick one of several equal paths. Web traffic has thousands of small flows, so the load averages out. Training has a few flows, and each one wants the full link.
+
+      Put 8 full-speed flows on 8 uplinks at random. The chance that no two share a link is $8!/8^8 = 0.24$ percent. On average 34 percent of the links carry nothing, and the busiest carries 2.6 flows. For equal transfers that start together, this link sets the time. Expect a factor of 2.6 if only these uplinks limit the rate.
+
+      Try several queue pairs per connection with independent path hashes. For example, 16 parts per flow bring the factor to 1.37. Pin routes by hand, which is exact until a link fails. Or use adaptive routing or packet spraying, if the hardware supports it. Measure the result.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def slowdown(flows, links, parts, trials=4000):
+            rng, total = random.Random(1), 0
+            for _ in range(trials):
+                load = [0] * links
+                for _ in range(flows * parts):
+                    load[rng.randrange(links)] += 1
+                total += max(load) / parts
+            return total / trials / (flows / links)
+
+        for parts in (1, 4, 16):
+            print(parts, round(slowdown(8, 8, parts), 1))
+      output: |
+        1 2.6
+        4 1.8
+        16 1.4
+      caption: Expected time against a perfect spread, for 8 flows on 8 links
+  - title: Incast
+    text: |
+      Incast is the case that no routing can solve: many senders, one receiver. If 32 GPUs send at 50 GB/s to one port, 1,600 GB/s arrive and 50 GB/s leave. A 10 MB share of the switch buffer fills in $10\,\text{MB} / 1{,}550\,\text{GB/s} = 6.5$ microseconds. With a 10 microsecond round trip, feedback comes too late to prevent this burst.
+
+      The remedy is in the algorithm. A good all-to-all uses a schedule: in round $r$, rank $i$ sends to rank $(i + r)$ modulo the number of ranks. Each receiver then has one sender at a time. Storage reads, checkpoint writes to a few servers and parameter gathers to rank 0 are the usual sources of incast. Put storage on its own network or its own priority, and limit the number of parallel senders.
+  - title: Diagnose from the link up
+    text: |
+      A slow all-reduce has many suspects. Test in this order, because each step makes the next one meaningful:
+
+      1. Link: speed and width as negotiated, symbol errors, flaps. A lane fault can reduce the negotiated width or bring the link down.
+      2. Pair: a bandwidth test between two network cards on one leaf. Compare with a healthy pair at the same message size. For example, 47.5 of 50 GB/s is 95 percent.
+      3. GPU path: the same test with GPU memory. A large drop points to the PCIe path or to GPUDirect that is off.
+      4. Pairs across the spine, all at the same time. A drop under load suggests a shared limit. Check for collisions and oversubscription.
+      5. The collective at 2, 8, 64 and all servers. Map the first drop to the links and algorithm in use at that size.
+
+      Read the counters during step 4: pauses, ECN marks and retransmissions. Do not tune library variables before step 4 passes. A setting that hides a bad cable will be in every launch script for years.
+worked:
+  problem: |
+    A job runs one all-reduce ring per rail over 16 servers. The servers sit on two leaves and the rank order alternates between them, so all 16 ring edges cross the spine: 8 flows in each direction, over 8 uplinks per leaf. Each GPU reduces 8 GB, and the port gives 50 GB/s. The measured time is 0.80 s. Assume each rail has separate uplinks and one flow per edge. Explain it and rank two repairs.
+  steps:
+    - "Ideal time: $2 \\cdot \\frac{15}{16} \\cdot 8 / 50 = 0.30$ s."
+    - "The measured factor is 0.80 / 0.30 = 2.7. For 8 random flows on 8 links the busiest link has 2.6 flows on average, so collisions are plausible. Check link errors and per-uplink bytes. Change the flow hashes and see if the busy links move."
+    - "Repair A, 16 queue pairs per connection: the model for one set of 8 uplinks predicts a factor of 1.37, or 0.41 s. The slowest of several sets can take longer."
+    - "Repair B, sort the ranks by leaf: only 2 of 16 edges cross, one in each direction. No two flows share an uplink in one direction, so the ideal time is 0.30 s."
+  answer: The gap is 0.50 s per all-reduce. Test the sorted order first. It removes 14 crossing edges per rail. Then add adaptive routing or more queue pairs for the traffic that must cross.
+exercise:
+  prompt: |
+    After a cluster grows from 512 to 2,048 GPUs, the expert exchange of a model runs at 40 percent of its earlier speed. Pair tests give 48 GB/s on every pair, one pair at a time. PFC pause counters rise fast on spine ports. The storage traffic shares the network. Give two hypotheses, the test that separates them and the repair for each.
+  hint: Compare the counters with storage traffic on and off, and the exchange with one receiver per sender at a time.
+  solution: |
+    Hypothesis 1: collisions between the flows of the exchange. The old job fitted into a few leaves, and the new one crosses the spine with few large flows. Hypothesis 2: incast from storage or from an exchange without a schedule. It fills buffers, and pauses spread to flows that have nothing to do with it.
+
+    Test: run the exchange alone, with no storage traffic. If it recovers, check whether storage bursts fill a receiver queue or share a busy uplink. If it stays slow, run a fixed permutation in which each GPU has one sender and one receiver, all across the spine. This removes many-to-one traffic at the final port. Repeat with different hashes. Look for load that moves between uplinks. Check total cut capacity too. For incast, verify that many flows fill the same output queue and that staggered sends reduce the queue.
+
+    Repairs: for collisions, turn on adaptive routing or packet spraying if the cards accept packets out of order. If not, use more queue pairs. For storage, use a separate network or a priority with its own buffer and a rate limit. For the exchange, use a schedule with one sender per receiver in each round. Single pair tests pass in all cases, so add the all-pairs test to acceptance.
+questions:
+  - id: bytes-in-flight
+    kind: number
+    prompt: A port runs at 800 Gbit/s and the round trip takes 8 microseconds. How many kilobytes (1 KB = 1,000 bytes) must be in flight to fill the link?
+    answer: 800
+    unit: KB
+    tolerance: 0.01
+    check: 800e9 / 8 * 8e-6 / 1000
+    difficulty: 1
+    why: 800 Gbit/s is 100 GB/s. Times 8 microseconds gives 800 KB. An answer of 6,400 forgets to change bits to bytes.
+  - id: no-collision
+    kind: number
+    prompt: Four full-speed flows are hashed at random on four equal uplinks. What is the probability, in percent, that at least two flows share a link?
+    answer: 90.6
+    unit: percent
+    tolerance: 0.01
+    check: (1 - 4 * 3 * 2 * 1 / 4^4) * 100
+    difficulty: 2
+    why: "All four differ with probability $4!/4^4 = 9.4$ percent. The rest, 90.6 percent, has a collision. Equal flow and link counts do not protect you when the choice is random."
+  - id: buffer-fill
+    kind: number
+    prompt: Sixteen senders at 50 GB/s each send to one 50 GB/s port. The port can use 15 MB of buffer. After how many microseconds is the buffer full?
+    answer: 20
+    unit: microseconds
+    tolerance: 0.02
+    check: 15e6 / ((16 - 1) * 50e9) * 1e6
+    difficulty: 2
+    why: The excess is 15 x 50 = 750 GB/s, because one share leaves. 15 MB / 750 GB/s = 20 microseconds. Using all 800 GB/s ignores the 50 GB/s that leaves the port.
+  - id: slow-only-together
+    kind: choice
+    prompt: Each pair of servers reaches 48 GB/s in a test alone. When 64 pairs across the spine run together, some reach 48 and some 16 to 24 GB/s. The slow pairs change when you restart the test. What is the likely cause?
+    choices:
+      - A bad cable on the slow servers
+      - GPUDirect is off on some servers
+      - Flows that hash to the same uplink
+      - A memory region that is not registered
+    answer: 2
+    difficulty: 2
+    why: New connections get new ports and a new hash, so the unlucky pairs change. A bad cable or a missing GPUDirect path stays with the same server and also shows in the test alone. Rates of a half and a third fit two or three flows on one link.
+  - id: pause-side-effect
+    kind: choice
+    prompt: A RoCE network uses priority flow control. A flow to a healthy, idle server becomes slow because another server is overloaded. Why?
+    choices:
+      - The pause stops the whole priority on the upstream link
+      - The healthy server lowers its credits to share the loss
+      - ECN marks tell all servers in the network to slow down
+      - The hash moves the healthy flow to the overloaded server
+    answer: 0
+    difficulty: 2
+    why: PFC works on a link and a priority, so all flows behind the pause wait. ECN acts on the flows whose packets are marked. Credits belong to InfiniBand links and have the same head-of-line effect, but the receiver of a healthy flow does not lower them to share loss.
+  - id: diagnosis-order
+    kind: order
+    prompt: An all-reduce runs at a third of the expected speed. Build up from the physical link. Test host memory before GPU memory and pairs before collectives.
+    items:
+      - Check link speed, width and error counters
+      - Test one pair on the same leaf with host memory
+      - Test the same pair with GPU memory
+      - Test many pairs across the spine at the same time
+      - Run the collective at growing sizes
+    difficulty: 2
+    why: Each test adds one part to a path that already passed. A collective that fails first tells you only that something on the path is wrong.
+  - id: spray-or-pairs
+    kind: choice
+    prompt: Your all-reduce uses rings and hashes each queue pair independently. Your cards use go-back-N when packets arrive out of order. The switches offer per-packet spraying. The all-reduce suffers from collisions, and you must repair it this week. What do you do?
+    choices:
+      - Turn on spraying, because it gives the best balance over all paths
+      - Split each connection over more queue pairs and sort ranks by leaf
+      - Raise the PFC threshold so that packets wait longer
+      - Lower the message size until each flow is small
+    answer: 1
+    difficulty: 3
+    why: Spraying reorders packets, and these cards treat reordering as loss, so throughput would collapse. More queue pairs keep the order inside each flow and spread the load. Sorted ranks remove most of the crossing traffic. Smaller messages on the same connection still hash to the same path.
+  - id: ib-or-ethernet
+    kind: choice
+    prompt: You choose a fabric for 8,000 GPUs. A vendor shows 0.6 microseconds less latency for its network. Each message on the network is 50 MB or larger, and ports run at 50 GB/s. Which evidence should decide?
+    choices:
+      - The difference in start time for each transfer on an idle network
+      - The peak one-way rate of a single port in the two data sheets
+      - The number of queue pairs that each card supports
+      - Times for large collectives under load at the planned scale
+    answer: 3
+    difficulty: 3
+    why: A 50 MB message takes 1,000 microseconds, so 0.6 per message is 0.06 percent, however many messages you send. Port speeds are equal on paper, and the difference appears under load with collisions and congestion. Only a test at scale with background traffic shows it.
+cards:
+  - id: go-back-n-share
+    kind: basic
+    front: "Useful share of a go-back-N link with loss rate $p$ and window of $W$ packets?"
+    back: "About $1/(1+pW)$. With $W = 122$ and 1 percent loss, 45 percent."
+  - id: eight-on-eight
+    kind: cloze
+    front: "8 full-speed flows hashed on 8 links: the busiest link carries {{2.6}} flows on average, and {{34}} percent of the links are idle."
+  - id: pfc-risk
+    kind: basic
+    front: "What is the main danger of priority flow control?"
+    back: "A pause stops every flow of the priority on that link and can spread back through the network."
+  - id: incast-fix
+    kind: basic
+    front: "Why can adaptive routing not repair incast?"
+    back: "The bottleneck is the last port. Limit the total send rate or use a schedule."
+  - id: pair-test-goal
+    kind: cloze
+    front: "A pair test at {{95}} percent of line rate gives {{47.5}} GB/s on a 400 Gbit/s port."
+  - id: collision-signature
+    kind: basic
+    front: "Pairs are fast alone and slow together, and the slow ones change after a restart. What is a likely cause?"
+    back: "Hash collisions of a few large flows."
+  - id: roce-signals
+    kind: basic
+    front: "Name the two congestion signals of RoCEv2 and their roles."
+    back: "ECN marks slow the sender of a flow. PFC pauses the link as the last guard against loss."
+  - id: gpudirect
+    kind: basic
+    front: "What does GPUDirect RDMA skip?"
+    back: "The copy through host memory. The network card reads and writes GPU memory over PCIe."
+interview:
+  - id: slow-after-growth
+    level: staff
+    prompt: All-reduce efficiency falls from 92 to 55 percent when a job grows from 256 to 4,096 GPUs. How do you find the cause, and how do you stop it from coming back?
+    strong:
+      - Asks how efficiency is defined. Gets the bytes, algorithm and bandwidth to compute the time gap.
+      - Works from links to pairs to all pairs to the collective, and finds the scale at which it breaks.
+      - Separates collisions, incast, a wrong rank order and one slow link by a test for each.
+      - Tests one change at a time and checks the effect on step time.
+      - Turns the test into a gate for new servers and a regular job on idle nodes.
+    weak:
+      - Changes several library settings without a baseline.
+      - Blames latency without checking message sizes.
+    followUps:
+      - The all-pairs test passes, but the slowdown appears for ten minutes each hour. What now?
+      - Which counters do you put on the main dashboard?
+related:
+  levels: [metal-08, metal-13]
+  concepts: [transport, backpressure, bandwidth]

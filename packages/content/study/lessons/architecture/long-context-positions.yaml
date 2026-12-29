@@ -1,0 +1,214 @@
+id: long-context-positions
+track: architecture
+title: Extend the context of a rotary decoder
+minutes: 21
+depth: advanced
+summary: Compare position interpolation, a change of base and YaRN scaling, then test which distances a decoder can use after training.
+requires: [rotary-positions, attention-masks]
+outcomes:
+  - Calculate how a context extension changes the angle for each rotary pair.
+  - Choose a training mix and estimate the extra attention work at a fixed token budget.
+  - Test long-range retrieval, use of several facts and short-input quality separately.
+sections:
+  - title: A larger index range is only the first test
+    text: |
+      Suppose a decoder trained on sequences of up to 8,192 tokens. You want it to use 32,768. A learned table with 8,192 position rows stops at index 8,191. Adding random rows fixes the indexing error. The new rows still need training. With RoPE you can compute the sine and cosine at any of these indices. The problem moves to the distribution of relative angles.
+
+      For a slow pair at 0.0002 radians per token, a gap of 8,000 gives 1.6 radians. A gap of 32,000 gives 6.4 radians. The pair has now passed a full turn. Two identical unit inputs have a dot product near 0.993 after rotation at that large gap. The head can confuse a distant match with a nearby one if it relies on that pair alone.
+
+      Moving a prompt of length 512 from position 0 to 20,000 preserves its internal gaps. With fixed rates, the rotary score for the same projected inputs should stay the same. This tests large indices and arithmetic precision. To test extrapolation, put the information and the query more than 8,191 tokens apart.
+  - title: Compress all distances or change the base
+    text: |
+      Let $s=L_{\text{new}}/L_{\text{old}}$. In the example $s=4$. Linear position interpolation replaces position $p$ by $p/s$ in the angle calculation. The last index 32,767 maps to 8,191.75. That exceeds the last old index by 0.75. If you need both endpoints to match, use $p\,(8191/32767)$ instead. Keep the fraction in either case. Integer division would assign four consecutive tokens exactly the same position. Use the original token order for the causal mask.
+
+      Under $p/4$, a pair with rate 1 now sees adjacent tokens 0.25 radians apart. For identical unit inputs the adjacent score rises from $\cos(1)=0.540$ to $\cos(0.25)=0.969$. Check local order on short prompts. Swap two adjacent items in a list and ask which comes first.
+
+      A different choice increases the base $b$ in $\omega_i=b^{-2i/r}$ for rotary width $r$. Multiplying $b$ by 16 keeps pair 0 at rate 1. For $r=8$, the four rate multipliers are 1, 0.5, 0.25 and 0.125. The fastest pair keeps its original local resolution. Slower pairs change by different amounts.
+
+      To slow the last pair by exactly $s$ while keeping the first fixed, use $b'=b\,s^{r/(r-2)}$ for $r>2$. The last exponent is $-(r-2)/r$, so the multiplier there is $1/s$. This choice does not guarantee that the intermediate pairs stay within their original angle ranges.
+  - title: Choose a scale for each band
+    text: |
+      A YaRN-style schedule distinguishes pairs by the number of turns they make over the old context. Compute $c_i=L_{\text{old}}\omega_i/(2\pi)$. At length 8,192, rates of 0.1 and 0.0002 give about 130.4 and 0.26 turns. The first pair has seen many cycles. The second has seen only a small arc.
+
+      For example, use 32 turns as the fast cutoff and one turn as the slow cutoff. Keep the fast rates and divide the slow rates by $s$. Blend between the cutoffs. With $a_i$ the fraction of the original rate in the blend, use
+
+      $$\omega'_i=(1-a_i)\omega_i/s+a_i\omega_i.$$
+
+      With $s=4$ and $a_i=0.5$, the pair keeps 62.5 percent of its old rate. A linear ramp in pair index differs from one in turn count because rates decrease geometrically. Match the checkpoint's rounding rule.
+
+      For $r=64$ and $b=10000$, the rate is $10^{-i/8}$. Solve for the pair index at $c$ turns to get $i=8\log_{10}(8192/(2\pi c))$. The two cutoffs fall at 12.88 and 24.92. Rounding outward gives indices 12 and 25. Pair 16 keeps $(25-16)/(25-12)=9/13$ of the original term and $4/13$ of the interpolated term.
+
+      YaRN also adjusts the attention score scale. More competing keys can spread probability over many positions. At a fixed score advantage $\ln(99)$ over 99 tied alternatives, one key gets half the weight. Against 396 such alternatives it gets one fifth. If you multiply both fully rotated vectors by 1.1, their dot product changes by a factor of 1.21. Applying that factor again to the logits would count it twice. Confirm which part of the head receives the scale.
+    code:
+      lang: python
+      text: |
+        def scaled(pair):
+            rate = 10 ** (-pair / 8)
+            keep = min(1, max(0, (25 - pair) / 13))
+            return rate * (keep + (1 - keep) / 4)
+
+        for pair in (8, 16, 28):
+            print(f"{scaled(pair):.8f}")
+      output: |
+        0.10000000
+        0.00769231
+        0.00007906
+      caption: The ramp uses pair indices 12 through 25. The score scale is separate.
+  - title: Train on the distances you need
+    text: |
+      Test the original model at the longer length without changing its rates. This measures extrapolation. Continuing training with the new schedule gives the model a chance to adapt. Keep a baseline with the old settings on short examples. Compare the new schedule before and after the extra training. Without that first comparison you cannot tell how much accuracy the schedule cost on its own.
+
+      Hold the token budget fixed. Four separate sequences of 8,192 tokens have about 134 million legal causal pairs per head. One sequence of 32,768 has about 537 million. The projections process the same number of tokens, but the pair work increases by a factor of about four. If a quarter of all training tokens move to long sequences, the pair work reaches about $0.75+0.25 \times 4=1.75$ times the original cost.
+
+      Inspect the actual mask and document lengths. Four isolated documents of 8,192 tokens in one long row still expose no gap above 8,191. Count visible pairs by separation and check that some targets require the distant text. Mix in short sequences and track their loss. Choose the mix from the tasks the model must retain and the training time available.
+  - title: Separate position errors from retrieval failures
+    text: |
+      Test input lengths on both sides of the old limit. Reserve space for the reply if the service counts output tokens against the window. For example, use 2,048, 8,192, 8,193, 16,384 and 32,768 tokens. Record the token count after formatting. Verify that the input still contains the expected evidence and the final query. A service can truncate a prompt before it reaches the model.
+
+      Assign a new random bin number to each item in a list. Ask for one item at the end. Move its entry between the start, middle and end at fixed length. Next, place the requested item and its bin in separate records linked by a code. Add similar codes as distractors. Report exact match by length, position and task.
+
+      Change the correct bin and repeat. Then replace its record with an unrelated one of equal length. If the old answer persists across trials, check for another clue in the prompt or the scoring code.
+
+      Also compare a single pass with cached processing across the 8,192 boundary. If the schedule changes with current length, old keys can carry different rates from new queries. Fix the schedule for the request or rebuild the affected cache under the chosen schedule. Recomputing angles for keys alone may miss changes in the earlier hidden states. Check short validation loss and application accuracy before accepting the larger window.
+worked:
+  problem: |
+    Extend a model from 6,144 to 24,576 tokens. Two pairs have rates 0.2 and 0.0005 radians per token. A band rule keeps a rate if it gave more than 32 turns over the old window. It fully interpolates below one turn. Compare the angles at a gap of 12,000 tokens with those from uniform interpolation.
+  steps:
+    - Divide the lengths to get $s=24576/6144=4$.
+    - The fast pair makes $6144 \times 0.2/(2\pi)=195.57$ turns. Keep its rate.
+    - The slow pair makes $6144 \times 0.0005/(2\pi)=0.489$ turns. Divide its rate by 4 to get 0.000125.
+    - The band rule gives $12000 \times 0.2=2400$ radians and $12000 \times 0.000125=1.5$ radians.
+    - Uniform interpolation also divides the fast rate by 4. Its angle becomes 600 radians. The slow angle remains 1.5 radians.
+  answer: Before wrapping, the two angles are 2,400 and 1.5 radians with the band rule. Uniform interpolation gives 600 and 1.5 radians.
+exercise:
+  prompt: |
+    A decoder with full causal attention passes a retrieval test at 24,000 tokens in one call. The same input fails when the server first caches 8,000 tokens. Its scaling factor changes at 8,192. Design a test that distinguishes a rate mismatch from truncation or a wrong causal offset.
+  hint: Keep the input IDs fixed. Compare a single pass with two split points and one fixed schedule.
+  solution: |
+    Record token counts and compare the IDs after formatting and truncation. Run the same request in one pass and with splits at 8,000 and 9,000. Check the number of visible keys for the first new query. It should be 8,001 or 9,001. Compare its logical position too.
+
+    Force the final schedule for all chunks and for the single pass. Compare logits with dropout off. If agreement returns, inspect rates on the saved keys and the first new query in the failing run. Rebuild the prefix at the final rates and repeat. A mask offset error should remain under a fixed schedule. A retrieval miss in both paths calls for a separate distance test.
+questions:
+  - id: interpolation
+    kind: number
+    prompt: Uniform interpolation divides positions by the ratio of sequence lengths. The length increases from 4,096 to 24,576 tokens. What effective gap does a separation of 15,003 tokens have in the angle calculation?
+    answer: 2500.5
+    unit: tokens
+    tolerance: 0
+    check: 15003 / (24576 / 4096)
+    difficulty: 2
+    why: Divide by 6 and keep the fraction. Rounding down would give different token positions the same angle.
+  - id: base
+    kind: number
+    prompt: The rotary width is 16. The rate of pair i is $b^{-2i/16}$. Multiply the base by 81. What fraction of its old rate does pair 4 keep?
+    answer: 0.111111
+    tolerance: 0.001
+    check: 81^(-2 * 4 / 16)
+    difficulty: 2
+    why: The exponent is minus one half. The rate changes by a factor of one ninth. A factor of one over 81 would use exponent minus one.
+  - id: high-offset
+    kind: choice
+    prompt: You move every position of an isolated 128-token prompt forward by 50,000 at fixed rotary rates. What does agreement of the logits test most directly?
+    choices:
+      - Retrieval over a gap of 50,000 tokens
+      - The effect of 50,000 competing keys
+      - Stability under a common position shift
+      - Generalization to longer documents
+    answer: 2
+    difficulty: 2
+    why: The largest gap is still 127. No competing keys or longer dependencies entered the prompt.
+  - id: blend
+    kind: number
+    prompt: A pair has rate 0.08 radians per token and stretch factor 8. A blend uses 25 percent original rate and 75 percent fully interpolated rate. What rate results?
+    answer: 0.0275
+    unit: rad/token
+    tolerance: 0.001
+    check: 0.25 * 0.08 + 0.75 * 0.08 / 8
+    difficulty: 2
+    why: The original term gives 0.02 and the compressed term gives 0.0075. Averaging the stretch factors first changes the rule.
+  - id: training
+    kind: choice
+    prompt: Training moves from rows of 8,192 tokens to rows of 32,768. Each new row contains four independent documents of 8,192 tokens. The model uses a separate causal mask for each document. Which fact limits what it can learn about a gap of 20,000 tokens?
+    choices:
+      - Document boundaries exclude all pairs at that gap
+      - A larger row automatically slows every rotary pair
+      - Resetting the indices alone prevents distant reads
+      - The last token of each row sees all 32,768 keys
+    answer: 0
+    difficulty: 3
+    why: Isolation limits the maximum gap to 8,191. Even with continuous position indices, the last query sees only its own 8,192 keys. Resetting indices alone would still permit reads across documents.
+  - id: cache
+    kind: choice
+    prompt: A dynamic schedule changes rates above 8,192. The full pass works. A cached run fails only when it crosses that limit. Which test isolates the schedule?
+    choices:
+      - Move the answer to the end in both tests
+      - Increase the number of retrieval distractors
+      - Repeat the cached run with a larger token budget
+      - Fix rates across chunks and the full pass
+    answer: 3
+    difficulty: 3
+    why: A fixed schedule removes disagreement between earlier and later rotations. More space for tokens does not change how the existing keys were computed.
+  - id: scale
+    kind: number
+    prompt: A decoder rotates all coordinates and multiplies both query and key by 1.2 after rotation. By what factor does a nonzero dot product change?
+    answer: 1.44
+    tolerance: 0.001
+    check: 1.2 * 1.2
+    difficulty: 1
+    why: Both vectors carry the scale. A factor of 1.2 would apply if only one vector changed.
+  - id: measure
+    kind: choice
+    prompt: Single-record recall stays high at 32,768 tokens. Users report wrong results when they must follow a link between two distant records. Which next test targets that complaint?
+    choices:
+      - Average language model loss over more short text
+      - Separate linked records and vary the gap with distractors
+      - Move a single record through all positions in a longer input
+      - Test the maximum input length that fits in memory
+    answer: 1
+    difficulty: 3
+    why: The linked task requires both retrieval and composition. A single record can test position bias and still miss this failure.
+cards:
+  - id: gap
+    kind: basic
+    front: What does uniform position interpolation do to a gap g at stretch s?
+    back: Use $g/s$ in the angle calculation.
+  - id: base
+    kind: basic
+    front: Which pair keeps its rate when only the geometric RoPE base changes?
+    back: Pair 0. Its exponent is zero.
+  - id: turns
+    kind: basic
+    front: How do you estimate turns over an old length L at angular rate $\omega$?
+    back: $L\omega/(2\pi)$.
+  - id: bands
+    kind: basic
+    front: Which rates get full interpolation in a YaRN-style band rule?
+    back: The slow rates that made few turns during training.
+  - id: costs
+    kind: basic
+    front: At fixed total tokens, what happens to dense pair work if you quadruple sequence length?
+    back: About four times as much for those tokens.
+  - id: distance
+    kind: basic
+    front: Why does a common shift fail to test long-range retrieval?
+    back: It leaves every pairwise gap unchanged.
+  - id: cache
+    kind: basic
+    front: What can go wrong when a rotary schedule changes during generation?
+    back: Cached keys and new queries can use different angular rates.
+interview:
+  - id: approve-window
+    level: staff
+    prompt: A team wants to advertise a fourfold context increase after a configuration change. What evidence would you require before release?
+    strong:
+      - Explains the effect on fast and slow pairs and separates a larger index from a larger gap.
+      - Compares the original model, the new schedule and continued training on the same short tasks.
+      - Checks for truncation and tests one or two linked records at several positions. Changes the answer and removes the evidence in control trials.
+      - Compares cached and full runs across the threshold and budgets the extra pair work.
+      - Defines the longest usable length from task accuracy by position, short-input regression limits and latency at the intended batch size.
+    weak:
+      - Accepts one successful maximum-length request as proof.
+      - Tests only a fact near the final question.
+    followUps:
+      - How would you estimate the cost of a mixed-length training run?
+      - What evidence would make you keep the shorter limit?

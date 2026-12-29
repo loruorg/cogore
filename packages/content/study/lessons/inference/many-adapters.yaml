@@ -1,0 +1,232 @@
+id: many-adapters
+track: inference
+title: Serving many adapters
+minutes: 15
+depth: advanced
+summary: Serve hundreds of LoRA adapters on one base model with correct memory, batching, caching and cold starts.
+requires: [matrices-as-maps, continuous-batching, paged-and-prefix-caches]
+outcomes:
+  - Compute the size and the extra compute of an adapter.
+  - Explain how one batch holds several adapters and where the overhead comes from.
+  - Choose between shared adapters, merged weights and separate deployments.
+sections:
+  - title: Small changes on one base
+    text: |
+      A LoRA adapter changes a weight matrix by a product of two thin ones:
+
+      $$W' x = W x + \tfrac{\alpha}{r}\, B (A x)$$
+
+      $A$ maps $d_{in}$ to $r$ and $B$ maps $r$ to $d_{out}$, so a matrix needs $r\,(d_{in} + d_{out})$ extra numbers.
+
+      Take the 70B model with a width of 8,192, key and value outputs of 1,024 and rank 16. Query and output matrices have $16 \times 16{,}384$ numbers each, key and value $16 \times 9{,}216$ each. One layer has 819,200 and 80 layers have 65.5 million. In bf16 this is 131 MB. With the three feed-forward matrices (width 28,672) it is 207 million numbers or 414 MB.
+
+      A merged copy of the base takes 70 GB in FP8. One GPU group with one base and 100 adapters of 131 MB uses 83 GB. 100 merged copies use 7 TB. That difference is the business case: customers with little traffic can share a base that runs at a full batch.
+    code:
+      lang: python
+      text: |
+        D, KV, FF, LAYERS = 8192, 1024, 28672, 80
+        attention = [(D, D), (D, KV), (D, KV), (D, D)]
+        feed_forward = [(D, FF), (D, FF), (FF, D)]
+
+        def size(shapes, rank):
+            return LAYERS * rank * sum(a + b for a, b in shapes)
+
+        for rank in (8, 16, 64):
+            small = size(attention, rank) * 2 / 1e6
+            full = size(attention + feed_forward, rank) * 2 / 1e6
+            print(rank, round(small), "MB", round(full), "MB")
+      output: |
+        8 66 MB 207 MB
+        16 131 MB 414 MB
+        64 524 MB 1657 MB
+  - title: One batch, many adapters
+    text: |
+      The engine computes $Wx$ once for the whole batch, as always. Then each token gets the correction of its own adapter. The adapters sit in a stacked tensor on the GPU, and an index per token picks the right $A$ and $B$.
+
+      The adapter adds 207 million numbers to the base model's 70 billion, an increase of only 0.3 percent in FLOPs. The overhead is larger because each matrix needs two more small kernels and per-token selection is less regular than one large product. The stack also pads adapters of lower rank to the largest rank. For example, a drop from 1,000 to 900 tokens/s costs 10 percent of throughput. Measure it at the ranks you serve.
+
+      The stack has a fixed number of slots and a fixed maximum rank. In vLLM the default is 1 adapter per batch and a maximum rank of 16, so raise the slot count for mixed batches. Raise the rank limit only for higher ranks. Do not set the maximum rank to 512 because one customer needs it. The memory is reserved for each slot: at rank 512 one slot of the attention set takes 4.2 GB.
+  - title: Slots, queues and fairness
+    text: |
+      A batch of 64 sequences can need 50 adapters. If 16 slots exist, 48 sequences may stand in the queue although the cache has room. The slot count is a new limit of the scheduler, next to sequences, tokens and blocks.
+
+      A good policy serves requests whose adapter is loaded first, up to a time limit, then swaps in the adapter of the oldest request. A pure policy of loaded-first starves rare adapters. Strict arrival order swaps all the time.
+
+      A slot is busy until the last sequence of its adapter ends. One long answer keeps an adapter on the GPU for a minute. So count slots against the number of adapters that are active at once, and not against the number of customers. With 2,000 customers, 60 requests per second and 5 s per answer, 300 sequences run. If traffic follows a power law, they may use 100 different adapters. Take the number from your logs.
+  - title: Caches and cold starts
+    text: |
+      An adapter can change keys and values, either directly or through earlier layers. Treat the KV cache as adapter-specific unless you prove equivalence. The adapter ID and version must be part of the block key, or customers get the state of another adapter. The price: a shared system prompt of 3,000 tokens exists once per active adapter. For 100 adapters this is 98 GB of cache at 320 KiB per token, while the adapters themselves take 13 GB. The cache is the larger cost.
+
+      A cold start copies the adapter through the tiers. For 131 MB:
+
+      | Step | Example rate | Time |
+      |---|---|---|
+      | Object storage to host | 1 GB/s | 131 ms |
+      | Local NVMe to host | 5 GB/s | 26 ms |
+      | Host to one GPU | 50 GB/s | 3 ms |
+
+      Keep all adapters on NVMe and the recent ones in host memory. 1,000 adapters take 131 GB of host memory, which is cheap. Route requests for one adapter to a few replicas, so that its weights and its cached prefixes stay warm. This is the same problem as prefix-aware routing, with the adapter as part of the prefix.
+
+      Check a new adapter at upload: base model version, rank, target matrices, number formats and a short test prompt. Matching shapes can let an incompatible adapter load. Test output quality before release.
+  - title: When to leave the shared pool
+    text: |
+      - One adapter has most of the traffic. If a customer fills a replica alone, merge the adapter into the base for that replica. The overhead goes away, and all layers can use the fastest kernels. Merging into quantized weights rounds the small change again, so merge in high precision, quantize after it and test.
+      - The customer needs more than an adapter can give. Fine-tuning that changes many layers strongly needs high rank or full weights. Then you serve another model, with its own memory and its own batch.
+      - A shared batch with correct keys does not mix data, but some customers pay for separate machines.
+
+      A quick test for the merge: a replica costs, for example, USD 24 per hour. An overhead of 10 percent on a shared pool costs USD 2.40 per replica-hour of that customer's work. If the customer fills 2 replicas all day, merging saves about USD 115 per day, and you need spare capacity for only one model more. If the customer fills 0.2 replicas, a dedicated one wastes 80 percent of USD 24 each hour. Stay shared.
+
+      Also ask if the adapter is needed at all. Many adapters teach a format or a tone that a good prompt with a cached prefix can also give. Count the extra KV reads.
+worked:
+  problem: |
+    A base model has 40 layers, a width of 4,096 and key-value outputs of 1,024. Adapters have rank 32 on the query, key, value and output matrices, in bf16. The GPU has 10 GB for adapters. Host memory has 200 GB for them. How many adapters fit in each tier? How long does a load from object storage at 0.5 GB/s take?
+  steps:
+    - "Query and output: $32 \\times (4{,}096 + 4{,}096) = 262{,}144$ numbers each."
+    - "Key and value: $32 \\times (4{,}096 + 1{,}024) = 163{,}840$ numbers each."
+    - "One layer: $2 \\times 262{,}144 + 2 \\times 163{,}840 = 851{,}968$. 40 layers: 34.1 million."
+    - "Size in bf16: 68.2 MB."
+    - "GPU: $10{,}000 / 68.15744 = 146$ adapters. Host: $200{,}000 / 68.15744 = 2{,}934$."
+    - "Load time: $68.2 / 500 = 0.14$ s."
+  answer: 146 adapters fit on the GPU and about 2,900 in host memory. Allow at least 0.14 s for the read and add the host-to-GPU copy and any slot wait.
+exercise:
+  prompt: |
+    A platform has 800 adapters on 4 replicas with 32 slots each. Routing is random. TTFT p95 is 3 s, GPU use is 45 percent, and the engine log shows 40 adapter loads per second per replica. The prefix hit ratio is 12 percent, although each customer has a fixed system prompt of 4,000 tokens. Find the causes and fix them in order.
+  hint: How many different adapters does each replica see with random routing?
+  solution: |
+    Random routing sends every adapter to every replica. Each one sees all 800 adapters with 32 slots, so it swaps all the time. Requests wait for a slot while the GPU has room. This explains low use with high TTFT.
+
+    The cached system prompt belongs to one adapter on one replica. The next request of the customer lands elsewhere with 75 percent chance, or finds the blocks evicted. Check eviction logs. Random routing alone does not predict the hit ratio if copies survive on several replicas.
+
+    First, route by adapter with a load limit. Each replica then serves about 200 adapters, and far fewer at the same moment. Loads and misses fall together.
+
+    Second, raise the slots to the number of adapters active at once per replica, from the log. At 131 MB, 100 slots take 13 GB, which comes out of the KV cache, so check the balance.
+
+    Third, serve loaded adapters first with a limit of, for example, 200 ms for the oldest request.
+
+    Fourth, give the largest customers two home replicas.
+questions:
+  - id: adapter-numbers
+    kind: number
+    prompt: One matrix maps 6,000 inputs to 2,000 outputs. How many numbers does a LoRA adapter of rank 8 add for it?
+    answer: 64000
+    unit: numbers
+    tolerance: 0.005
+    check: 8 * (6000 + 2000)
+    difficulty: 1
+    why: A has $8 \times 6{,}000$ and B has $2{,}000 \times 8$. The full matrix has 12 million, so the adapter is 0.5 percent of it.
+  - id: prefix-copies
+    kind: number
+    prompt: 50 active adapters with separate caches share the text of a system prompt with 2,000 tokens. The cache has 200,000 bytes per token. How many GB do the cached prompts take?
+    answer: 20
+    unit: GB
+    tolerance: 0.01
+    check: 50 * 2000 * 200000 / 1e9
+    difficulty: 2
+    why: Each adapter has its own keys and values for the same text, so nothing is shared. With one adapter it is 0.4 GB.
+  - id: slot-memory
+    kind: number
+    prompt: Adapters take 90 MB at rank 16. You raise the maximum rank to 128 and reserve 40 slots. How many GB do the slots take?
+    answer: 28.8
+    unit: GB
+    tolerance: 0.01
+    check: 90e6 * (128 / 16) * 40 / 1e9
+    difficulty: 2
+    why: The size grows in proportion to the rank, so a slot takes 720 MB, also when a rank-16 adapter sits in it.
+  - id: real-overhead
+    kind: choice
+    prompt: Adapters add 0.3 percent of FLOPs, but throughput fell by 14 percent after you turned them on. Which explanation fits best?
+    choices:
+      - The base weights are read once for each adapter, so the memory read grows with the batch
+      - Small kernels, selection per token and padding of ranks are inefficient
+      - The adapters are applied to the KV cache at each step
+      - The low-rank product needs double precision
+    answer: 1
+    difficulty: 2
+    why: The base product runs once for the full batch. The corrections are many small and irregular operations, which use a small part of the peak. FLOPs are a poor guide for them.
+  - id: slot-limit
+    kind: choice
+    prompt: The queue is long, cache blocks are 55 percent free, 20 of 256 sequences run, the token budget has room and all 8 slots are taken. Waiting requests need other adapters. What do you change?
+    choices:
+      - Add slots, and route each adapter to few replicas
+      - Raise the maximum number of sequences to fill the free blocks
+      - Store the KV cache in 8 bits
+      - Raise the token budget per step
+    answer: 0
+    difficulty: 2
+    why: Only the slots are used up, so waiting requests need an adapter that cannot load. Better routing lowers the number of adapters per replica. The other limits have a lot of room.
+  - id: merge-or-share
+    kind: choice
+    prompt: Customer M fills 3 replicas around the clock with one adapter. 400 other customers fill 5 replicas together. Adapter overhead is 12 percent. What do you do?
+    choices:
+      - Merge each adapter and give each customer a separate deployment
+      - Keep everything shared, because an overhead below 20 percent is normal for adapters
+      - Merge the adapter of M on dedicated replicas and keep the others shared
+      - Give M a higher rank, so that the overhead pays off
+    answer: 2
+    difficulty: 3
+    why: M fills whole replicas, so a dedicated deployment has no idle time and can free capacity worth 12 percent of 3 replicas if the overhead is 12 percent of runtime. The other 400 use about 0.01 replicas each, so own deployments would idle at 99 percent.
+  - id: wrong-base
+    kind: choice
+    prompt: After an update of the base model with the same architecture, 5 percent of the customers report worse answers. No load errors appear. Their adapters were trained before the update. What is the right rule?
+    choices:
+      - Lower the scale of all adapters by half until the customers train them again
+      - Merge the old adapters into the new base in high precision
+      - Raise the rank of the adapters when they load
+      - Pin the base version and test each migration
+    answer: 3
+    difficulty: 3
+    why: The shapes match, so nothing fails, but the change was learned for other weights. A smaller scale cannot guarantee compatibility. Merging does the same wrong sum. Keep the old base in service until its adapters pass tests or are trained again, and check the version at load.
+  - id: leak-check
+    kind: choice
+    prompt: Two adapters change key and value projections for two hospitals. Requests start with the same public guideline of 6,000 tokens. The engine reuses the cached guideline from hospital A for hospital B. What is the main fault?
+    choices:
+      - Private text of A becomes visible in the prompt of B
+      - B continues from keys and values that the adapter of A produced
+      - The guideline is counted twice on the bill of B
+      - Nothing, because the text of the guideline is equal for both and public
+    answer: 1
+    difficulty: 2
+    why: Equal text gives different keys and values under another adapter, so B runs on a mix of two models. No private text moves here, because the shared part is public, but the result is wrong and reuse crosses a tenant boundary.
+cards:
+  - id: lora-size
+    kind: cloze
+    front: "A LoRA adapter adds {{rank × (inputs + outputs)}} numbers per matrix."
+  - id: seventy-b-adapter
+    kind: cloze
+    front: "Rank 16 on all four attention projections in 80 layers with width 8,192 and KV output 1,024 is about {{131 MB}} in bf16, against {{70 GB}} for the FP8 base."
+  - id: batch-many
+    kind: basic
+    front: "How does one batch hold several adapters?"
+    back: "The base product runs once for all tokens. An index per token picks its A and B from a stack for the correction."
+  - id: overhead-source
+    kind: basic
+    front: "Why is adapter overhead larger than its 0.3 percent of FLOPs?"
+    back: "Extra small kernels, irregular selection per token, and padding to the maximum rank."
+  - id: key-with-adapter
+    kind: basic
+    front: "Can two adapters share the KV cache of the same system prompt?"
+    back: "Only if the KV values are identical and isolation permits sharing. Include adapter ID and version by default."
+  - id: fourth-limit
+    kind: basic
+    front: "Which extra limit does an adapter service give the scheduler?"
+    back: "The number of adapter slots on the GPU. A slot is busy until the last sequence of its adapter ends."
+  - id: when-merge
+    kind: basic
+    front: "When do you merge an adapter into the base?"
+    back: "When one customer fills whole replicas. Merge in high precision, then quantize and test."
+interview:
+  - id: adapter-platform
+    level: senior
+    prompt: Design a service where 5,000 customers upload their own LoRA adapters for one base model.
+    strong:
+      - Computes adapter size and tiers for GPU, host memory and disk.
+      - Routes by adapter and explains the link to prefix caching.
+      - Handles slot limits, starvation and cold starts.
+      - Checks uploads for base version, rank and shapes, and runs a test prompt.
+      - Plans the update of the base model with a period for both versions.
+    weak:
+      - Starts one deployment per customer.
+      - Forgets that the KV cache depends on the adapter.
+    followUps:
+      - One customer grows to 30 percent of the traffic. What changes?
+      - How do you price an idle adapter?

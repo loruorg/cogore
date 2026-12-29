@@ -1,0 +1,204 @@
+id: migrate-a-prompt-contract
+track: agents
+title: "Migrate a prompt contract"
+minutes: 20
+depth: advanced
+summary: "Change a model response format while old clients, queued work and a rollback can still require the previous format."
+requires: [validate-model-extractions]
+outcomes:
+  - "Test instruction and example changes independently."
+  - "Match each saved response to the parser for its declared version."
+  - "Keep a rollback path for values that an old client cannot express."
+sections:
+  - title: "A number that changes units"
+    text: |
+      A technician writes "Stop the line for 3 minutes." The shop uses a model to extract a delay from the note. The model returns 3. A controller reads the number as whole minutes. A new controller needs seconds because a short stop can last 45 seconds.
+
+      A developer changes the instructions to request seconds. The model now returns 180. The old parser still accepts a positive integer. A controller that follows the old contract will stop the line for 180 minutes.
+
+      Give the two meanings different names. Version 1 requires a positive integer in the field `minutes`. Version 2 requires a positive integer in `seconds`. Each accepts exactly one field. A trusted job record states which version the worker requested. Reject a response with an unexpected field, even if you can guess its meaning.
+
+      Keep the client contract separate. An old controller may still need whole minutes after the model switches to seconds. The service can translate some results for it. Record which format the client asked for before starting work. A retry must keep that choice.
+  - title: "Test the instructions and examples separately"
+    text: |
+      For a test of the change, choose 100 notes with known durations. Each duration is a whole number of minutes so both contracts can express it. Keep the model version and output limit fixed. Save the rendered instructions and examples for each run using fictional notes.
+
+      For each response, compare the version 2 record with the source duration. Every row uses the same version 2 check. The old instruction still asks for minutes.
+
+      | Instructions | Examples | Correct out of 100 |
+      |---|---|---|
+      | Old | Old | 0 |
+      | New | Old | 61 |
+      | Old | New | 22 |
+      | New | New | 96 |
+
+      At fixed old examples, changing instructions adds 61 correct records. With new examples, it adds 74. Changing examples after the instruction change adds 35. The two changes interact on this test. Adding 61 and 22 would predict only 83.
+
+      The zero says how often the old pair satisfies the new contract. Check the old pair against version 1 before comparing service quality. Inspect the 4 failures of the new pair. A response of 3 seconds can pass a type check and still fail on the original note.
+  - title: "Replay stored bytes through each parser"
+    text: |
+      Separate generation from parsing. Save one set of response bytes and the requested version for each case. Feed exactly those bytes to the old reader and the new service. Another model call could change the input to the comparison.
+
+      The old reader understands version 1 only. The new service selects a strict parser from the requested version. It converts valid minutes to seconds internally. Test the following inputs for a 3 minute stop.
+
+      | Requested | Response | New service |
+      |---|---|---|
+      | 1 | minutes = 3 | 180 seconds |
+      | 2 | seconds = 180 | 180 seconds |
+      | 2 | minutes = 3 | Reject |
+      | 1 | seconds = 180 | Reject |
+
+      Also try both fields together and a response with neither. A reader that accepts the first field it recognizes can return a different answer after the fields change order. Send a missing duration to review. A default of zero would tell the controller to skip a required stop.
+
+      Check the normalized result against the note after parsing. If a second step reads 180 seconds as minutes and converts again, it returns 10,800 seconds. Keep the conversion in one place and test the value the controller receives.
+  - title: "Decide which clients can receive a result"
+    text: |
+      A version 2 client can use 180 seconds. A version 1 client can use 3 whole minutes. For a 90 second stop, the old client can express either 60 or 120 seconds nearby. Both miss the request by 30 seconds. Assume the shop forbids rounding.
+
+      Convert to whole minutes only when the seconds divide by 60 with no remainder and the value fits the client's allowed range. Otherwise return a controlled error and send the note for manual scheduling. Keep the original duration for the scheduler.
+
+      Suppose 500 requests come from old controllers. The new model returns 470 correct durations that divide exactly and fit the old range. The other 30 have a remainder. The translation rate is 94 percent. At 4 minutes of review per exception the remaining 30 consume 120 minutes. Check capacity before enabling this route.
+
+      Include the response version in cache keys. A cache keyed only by note text can give an old client the bytes for a new one. Also separate results when the rendered examples or instructions change during a comparison.
+  - title: "Rehearse the rollback with a queue"
+    text: |
+      Deploy the reader that handles both versions while every producer still requests version 1. Check a delayed version 1 response. Then enable version 2 on a small group and leave at least one version 2 job pending during a rollback test.
+
+      Test a rollback with 80 jobs waiting. Give 12 of them a version 2 request. Switching new requests back to version 1 leaves 12 responses that still need the new reader. Keep that reader until all 12 have completed or moved to a compatible review queue. Restoring the old reader first strands them.
+
+      A new client can also submit a 45 second request after the switch. The old producer cannot represent it exactly. Keep a compatible route for these clients or explicitly defer those requests. Test the response at the client, including a retry of a job started before the switch.
+
+      Retire a parser only after supported clients, queued retries and stored responses no longer need it. If a delayed queue can retry for 48 hours, one quiet hour gives little evidence. Inspect the queue itself and test a message near the retry limit.
+worked:
+  problem: "The old controller takes whole minutes up to 10. A new worker produces 120, 90, 600, 660 and 45 seconds. All five values match their notes. Rounding is forbidden. Which can the controller use and how much review time is needed at 3 minutes per exception?"
+  steps:
+    - "Divide each duration by 60. The results are 2, 1.5, 10, 11 and 0.75 minutes."
+    - "Only 2, 10 and 11 are whole minutes. The maximum excludes 11."
+    - "The remaining 3 requests need 3 times 3 = 9 minutes of review."
+  answer: "Send 2 and 10 minutes. Hold the other three for 9 minutes of review in total."
+exercise:
+  prompt: "An old reader accepts only minutes. A new reader handles both versions. The plan switches the producer to seconds first, deploys the reader next and rolls both back together. Repair the order. Include a delayed seconds response and an old client that needs a stop of 75 seconds."
+  hint: "List the reader required by every version still in flight."
+  solution: |
+    Deploy the reader for both formats first. Replay minutes and seconds, including mismatched fields. Then switch the producer. Keep old clients on exact translations. Defer 75 seconds because it is 1.25 minutes.
+
+    On rollback stop new seconds jobs where the old route can serve them. Keep the new reader for the delayed seconds response and any retries. Verify that remaining clients and queued jobs can use the old contract before removing the new reader.
+questions:
+  - id: isolate
+    kind: choice
+    prompt: "A change updates the prompt and the parser. You need to isolate the parser effect. Which comparison does that?"
+    choices:
+      - "Rerun the old prompt once for each parser"
+      - "Pass the same saved replies through both readers"
+      - "Compare complete requests before and after release"
+    answer: 1
+    difficulty: 3
+    why: "The same bytes remove generation as a source of variation. Two calls with the same prompt can produce different replies."
+  - id: interaction
+    kind: number
+    prompt: "On 100 matched notes the new instructions give 58 correct responses with old examples and 91 with new examples. Old instructions give 24 with new examples. How many more responses are correct after changing only the examples under new instructions?"
+    figure:
+      kind: blocks
+      max: 100
+      step: 1
+    answer: 33
+    unit: "responses"
+    tolerance: 0
+    check: "91-58"
+    difficulty: 2
+    why: "Compare the two runs with new instructions. Subtracting 24 changes the instructions instead."
+  - id: mismatch
+    kind: choice
+    prompt: "A trusted job requests version 2, which allows only seconds. The response contains only minutes, with a plausible value. What does a strict reader do?"
+    choices:
+      - "Reject the reply for this job"
+      - "Select the minutes reader from the field name"
+      - "Convert the minutes and mark version 2 valid"
+    answer: 0
+    difficulty: 3
+    why: "The producer violated the requested format. Guessing a parser from the output hides the mismatch."
+  - id: range
+    kind: number
+    prompt: "A client accepts 1 through 5 whole minutes. No rounding is allowed. How many of 30, 60, 120, 210, 300 and 360 seconds can it use?"
+    figure:
+      kind: blocks
+      max: 10
+      step: 1
+    answer: 3
+    unit: "values"
+    tolerance: 0
+    check: "6-2-1"
+    difficulty: 2
+    why: "Only 60, 120 and 300 fit. Two have a remainder and 360 exceeds the limit."
+  - id: queue
+    kind: choice
+    prompt: "The producer returns to version 1. Nine version 2 jobs can still retry. Which reader must stay available until those jobs finish?"
+    choices:
+      - "The old reader because all new traffic is version 1"
+      - "The reader selected by the current deployment flag"
+      - "A reader that accepts version 2"
+    answer: 2
+    difficulty: 3
+    why: "The job fixes the response contract. Switching new traffic does not rewrite jobs already in the queue."
+  - id: capacity
+    kind: number
+    prompt: "Of 240 requests from old clients, 15 percent need manual conversion review. Each review takes 5 minutes. How many reviewer minutes are needed?"
+    figure:
+      kind: blocks
+      max: 300
+      step: 5
+    answer: 180
+    unit: "minutes"
+    tolerance: 0
+    check: "240*0.15*5"
+    difficulty: 2
+    why: "There are 36 exceptions. The count of exceptions alone omits the time for each."
+  - id: meaning
+    kind: choice
+    prompt: "A note says 2 minutes. A version 2 response contains an integer of 2 in the seconds field. Which check finds this error?"
+    choices:
+      - "Compare the normalized duration with the source"
+      - "Check that the response has exactly one integer field"
+      - "Check that the client requested the seconds format"
+    answer: 0
+    difficulty: 3
+    why: "The field and type are valid. Converting the source gives 120 seconds, which exposes the error."
+cards:
+  - id: job
+    kind: basic
+    front: "Where should a service get the expected parser version?"
+    back: "From trusted request state saved before generation."
+  - id: examples
+    kind: basic
+    front: "How do you measure the effect of new prompt examples?"
+    back: "Keep the instructions and inputs fixed and change only the examples."
+  - id: parser
+    kind: basic
+    front: "How do you remove generation noise from a parser comparison?"
+    back: "Replay the same stored response bytes through both readers."
+  - id: translation
+    kind: basic
+    front: "When can a whole-minute client use a positive duration in seconds exactly?"
+    back: "When it divides by 60 with no remainder and the result is within range."
+  - id: deploy
+    kind: basic
+    front: "Which component must support a new response shape before producers emit it?"
+    back: "The reader on every route that can receive it."
+  - id: rollback
+    kind: basic
+    front: "Why can a prompt rollback still require the new parser?"
+    back: "Queued calls and retries can still return the new format."
+interview:
+  - id: migrate-a-prompt-contract-round
+    level: staff
+    prompt: "Every response still parses after a unit change. Some controllers now wait 60 times too long. How do you repair the rollout?"
+    strong:
+      - "Traces one note through rendered examples, saved bytes and the client value."
+      - "Tests the two prompt changes independently of parsing."
+      - "Preserves a compatible reader through rollback and handles inexact conversions."
+    weak:
+      - "Uses parse success as proof that the units match."
+      - "Reverts all readers while new responses remain pending."
+    followUps:
+      - "How would you test an old cached response?"
+      - "Which clients still need service after rollout stops?"

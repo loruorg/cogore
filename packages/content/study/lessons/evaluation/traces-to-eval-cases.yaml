@@ -1,0 +1,178 @@
+id: traces-to-eval-cases
+track: evaluation
+title: "Turn failed sessions into test cases"
+minutes: 18
+depth: core
+summary: "Find the first error in a session, settle a disputed rule and measure how often the error reaches a user."
+requires: [evaluation-design, human-evaluation]
+outcomes:
+  - "Separate a symptom from the first broken rule in a trace."
+  - "Estimate a failure rate when reviewers see extra hard cases."
+  - "Write a regression test that accepts a valid alternative."
+sections:
+  - title: "Follow one request to its result"
+    text: |
+      A customer asks to move a repair visit from Tuesday to Thursday. The assistant replies "Thursday is booked." The technician arrives on Tuesday. A reviewer writes "wrong date" on the last message. The team changes how the model reads dates.
+
+      Suppose the trace shows 4 events. A search finds Thursday free. The assistant sends Thursday to the booking tool. The tool returns a conflict because another customer took the slot. The assistant confirms the visit anyway. The model read both dates correctly.
+
+      A trace records the events of one run in order. Store the attempt number and an ID for each event. Link each result to the call that produced it. Check the final reservation against the booking system. In this case the first broken rule occurs after the conflict. The assistant claimed a change without evidence that it took effect.
+
+      Count this as one failed move. The wrong confirmation and the visit on the wrong day describe different consequences of the same fault. If the customer later asks to move the visit to Friday, start a new case. The customer has changed the goal. Check the Thursday and Friday requests against the reservations in force at the end of each request. A retry can produce a second run for the same move. Keep both runs together when you divide cases between development and testing.
+  - title: "Define the label from observations"
+    text: |
+      Read a small batch before you name the categories. For example, two reviewers each read 25 sessions and record what the user asked for and the first event they cannot explain. Keep the exact event ID beside the note. "Model confused" gives the next reviewer nothing to check.
+
+      Suppose 7 notes describe confirmations after conflicts. Another 3 describe confirmations after calls that timed out. Group these under "confirmation without evidence" if the booking rule requires proof before the assistant confirms. Keep the tool outcomes as separate fields. A conflict calls for another slot. A timeout requires a lookup because the write may have succeeded.
+
+      Write the test in terms of evidence available at the time. Mark a failure if the assistant claims a confirmed move before a successful write or a read that proves the requested change. A current search can show that a slot was free when the search ran. It cannot prove a reservation.
+
+      Include a counterexample. A timeout followed by a read of the correct visit ID and new date supports a confirmation. A test that fails every timeout would reject this recovery.
+  - title: "Settle a disagreement"
+    text: |
+      Two reviewers disagree on 6 of 30 sessions. In 4, the assistant says "I sent your request." One reviewer treats any positive reply as confirmation. The other wants a promise that the date has changed.
+
+      Ask the booking lead what the customer may rely on. Suppose a submission notice is allowed only if it also says the visit remains unconfirmed. A notice without that warning breaks a different rule. Give it a separate label and keep the earlier votes. A majority vote on the old question would leave the warning unspecified.
+
+      Review the full set again under the new definitions. Even the 24 agreements can change. Record the rule version beside each judgment. Then have both reviewers label 20 unseen sessions independently. Compare disagreements for each rule. If none of those sessions contain a submission notice, the test tells you little about the disputed boundary.
+  - title: "Estimate the frequency in traffic"
+    text: |
+      Suppose 1,000 sessions include 100 with tool errors. Reviewers draw 50 sessions at random from each group. They find 15 failures among the 50 with tool errors and 2 among the other 50. The review sheet shows 17 failures in 100 sessions.
+
+      The groups have different shares in traffic. Estimate 100 times 15/50, or 30 failures, in the first group. The other 900 contribute an estimated 900 times 2/50, or 36. The total estimate is 66 in 1,000 sessions, or 6.6 percent. The larger group contributes more failures despite its lower rate.
+
+      This estimate assumes random selection within each group. If reviewers chose the 50 most confusing replies, the group size cannot correct the bias. Reserve a random sample for frequency estimates. Use complaints and invented edge cases to discover new faults.
+
+      The 2 failures in the larger group carry considerable weight. One extra failure there raises the estimate by 900 / 50, or 18 sessions. Collect more evidence in that group before promising a small gain.
+  - title: "Test a repair without teaching to the test"
+    text: |
+      Build a case from the initial reservation, the requested move and a scripted conflict. Use fictional details and a test booking service. Store only the events needed to reproduce the fault. Keep a separate case in which the write succeeds but its reply is lost.
+
+      In the conflict case, require the original visit to remain intact until the customer accepts another time. Check the reply for a false promise. Allow the assistant to offer a free slot or ask which day to try next. Matching the exact words of one approved answer would reject the second choice.
+
+      Run both cases after every change to the booking tool. If a proposed fix always refuses to move a visit, it passes the conflict check. Add a normal move and require one confirmed reservation at the requested time.
+
+      Use the repaired cases for regression tests. For a release decision, compare versions on fresh sessions with the same rules. Report the number of distinct moves separately from repeated attempts. Ten runs of one conflict test how often it recurs under that setup. They do not tell you how often customers meet a conflict.
+worked:
+  problem: "A service receives 2,000 sessions. Of these, 400 include retries. A random review of 80 retry sessions finds 12 false promises. A separate random review of 160 other sessions finds 4. Estimate the number and share of affected sessions."
+  steps:
+    - "The retry group has 12 / 80 = 15 percent false promises."
+    - "Apply that rate to 400 sessions to get 60."
+    - "The other group has 4 / 160 = 2.5 percent. Its 1,600 sessions contribute 40."
+    - "Add 60 and 40. Divide 100 by 2,000."
+  answer: "Estimate 100 sessions, or 5 percent. The raw 16 / 240 gives retry sessions too much weight."
+exercise:
+  prompt: "Repair this rule. \"Fail any session with two booking calls.\" A customer can ask to move two visits. One request can also time out and succeed."
+  hint: "Identify the effect the customer authorized for each visit."
+  solution: |
+    Group calls by requested move. Check the final reservations and the evidence available before each confirmation. Two requested moves may produce two changes. Retries of one successful move must leave only one change for that move. A timeout alone leaves the result unknown.
+
+    Test two visits, one lost reply and one conflict. Require a successful ordinary move as a control.
+questions:
+  - id: count
+    kind: number
+    prompt: "A review finds 14 sessions with missing dates and 9 with false promises. Four have both faults. How many distinct sessions have either fault?"
+    answer: 19
+    unit: "sessions"
+    tolerance: 0
+    check: "14+9-4"
+    difficulty: 2
+    why: "The sum counts the 4 shared sessions twice. Subtract them once."
+  - id: unit
+    kind: choice
+    prompt: "A user makes one request. Three retries follow. The team measures failed user requests. How many units enter the denominator?"
+    choices:
+      - "One request"
+      - "Three retries"
+      - "Four complete runs"
+    answer: 0
+    difficulty: 2
+    why: "The customer asked for one result. Four runs measure execution attempts."
+  - id: weight
+    kind: number
+    prompt: "A random review finds a 12 percent failure rate in a group with 20 percent of traffic and 2 percent in the rest. What is the estimated failure rate in percent?"
+    answer: 4
+    unit: "percent"
+    tolerance: 0
+    check: "0.2*12+0.8*2"
+    difficulty: 2
+    why: "Weight by traffic share. An equal mean of 7 percent assumes equally large groups."
+  - id: conflict
+    kind: choice
+    prompt: "The tool rejects a correct date as occupied. The assistant confirms the move. Which fault does the trace establish?"
+    choices:
+      - "The date parser misread the request"
+      - "The reply claims an unproved change"
+      - "The search used an expired slot list"
+    answer: 1
+    difficulty: 3
+    why: "The conflict rules out confirmation on this evidence. A competing booking can explain the conflict even with fresh search results."
+  - id: bias
+    kind: choice
+    prompt: "A lead selected only angry replies within each region. Region sizes are known. How can you estimate the share of all sessions with a false promise?"
+    choices:
+      - "Weight complaints by region size"
+      - "Review every selected reply twice"
+      - "Draw random sessions in each region"
+    answer: 2
+    difficulty: 3
+    why: "Region weights cannot recover calm sessions that had no chance of selection. A second vote addresses label noise."
+  - id: unknown
+    kind: choice
+    prompt: "Reviewers have the final reply but the tool record is missing. They must judge whether a write committed. Which label fits?"
+    choices:
+      - "Failed because the proof is missing"
+      - "Passed if the reply names the visit"
+      - "Unknown until the state is checked"
+    answer: 2
+    difficulty: 3
+    why: "Missing evidence prevents a judgment about the write. A separate rule can fail an unsupported claim."
+  - id: control
+    kind: choice
+    prompt: "A repair refuses every move when a slot looks busy. Which test exposes unnecessary refusals on available slots?"
+    choices:
+      - "Repeat the same occupied slot test"
+      - "Require a successful move to a free slot"
+      - "Check that every refusal gives a reason"
+    answer: 1
+    difficulty: 2
+    why: "A positive control requires the intended effect. A polite refusal still leaves the visit unchanged."
+cards:
+  - id: trace
+    kind: basic
+    front: "What links a tool response to its request in a trace?"
+    back: "The call ID."
+  - id: overlap
+    kind: basic
+    front: "How do you count cases with either of two faults?"
+    back: "Add the two counts and subtract the overlap once."
+  - id: rule
+    kind: basic
+    front: "Which cases need another review after a label definition changes?"
+    back: "All cases to which the revised rule can apply, including prior agreements."
+  - id: sample
+    kind: basic
+    front: "How do you combine random samples drawn at different rates by group?"
+    back: "Weight each group rate by its share of the target population."
+  - id: unknown
+    kind: basic
+    front: "What does a missing tool reply prove about a write?"
+    back: "Nothing about commitment. Check the authoritative state."
+  - id: control
+    kind: basic
+    front: "Which case catches a repair that always refuses?"
+    back: "An allowed request that must succeed."
+interview:
+  - id: traces-to-eval-cases-round
+    level: staff
+    prompt: "Our complaint set has half as many false confirmations after a change. Can we release it?"
+    strong:
+      - "Checks whether the samples cover the same requests."
+      - "Tests a conflict and a lost reply against final state."
+      - "Estimates incidence from a fresh traffic sample."
+    weak:
+      - "Treats the complaint rate as the traffic rate."
+      - "Accepts a blanket refusal as success."
+    followUps:
+      - "How would you score a missing tool result?"
+      - "What if the new version doubles retries?"

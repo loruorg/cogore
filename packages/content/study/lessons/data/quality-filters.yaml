@@ -1,0 +1,211 @@
+id: quality-filters
+track: data
+title: Quality filters for training text
+minutes: 18
+depth: core
+summary: Combine page rules, perplexity and a classifier, then set a cutoff from the cost of each type of error.
+requires: [metrics-and-calibration, entropy-and-kl, splits-and-leakage]
+outcomes:
+  - Estimate how many useful pages a filter removes from a crawl.
+  - Choose a score threshold from error costs and check it on a new source.
+  - Find a change in the training mix that a global pass rate hides.
+sections:
+  - title: Define a defect that a reviewer can see
+    text: |
+      A parts list can be useful for a model that must read repair instructions. A rule that requires complete sentences will remove it. Give reviewers a specific job. For example, mark a page as defective if it contains only a menu, repeats one ad or joins unrelated lines from different columns. Give a separate label to useful text outside the target domain.
+
+      Start with cheap rules, or heuristics, on the extracted body. Count words, characters in links and lines that repeat after the first copy. Define the denominator. If a page has 50 nonempty lines and 15 distinct lines, 35 of 50 lines repeat. The fraction is 0.70. Look at pages near a proposed cutoff of 0.65. A timetable can list the same stops for several routes. A repeated stop can still belong to a different route.
+
+      Run the rules together on a sample before you put them in sequence. For example, length flags 600 pages and repetition flags 500. With 300 pages in common, the two rules flag 800 distinct pages. If you apply the length rule first, repetition removes only 200 more. Save all rule results for this audit. The first failure alone hides the overlap.
+
+      Let a rule abstain when an input is missing. A text export can omit all link data. A count of zero would tell the rule that the page had no links. Measure how often the rule can run on each source and review pages that no rule can score.
+  - title: Score the text with a reference model
+    text: |
+      A small language model gives the probability of each token given the tokens before it. Use the same tokenizer, context limit and boundary rules for all pages. For $T$ scored tokens, the mean loss in nats and the perplexity are
+
+      $$H = -\frac{1}{T}\sum_{t=1}^T \ln p(x_t \mid x_{<t}), \qquad P = e^H$$
+
+      For example, a total loss of 600 nats on 200 tokens gives $H=3$ and $P=20.1$. Another page costs 400 nats on 80 tokens. Its total is lower, but its perplexity is $e^5=148.4$. A cutoff on total loss would penalize long pages.
+
+      Inspect both ends of the distribution. A loop of menu items can be very predictable. A broken decode can have high perplexity. A correct list of chemical symbols can also surprise a model trained on news. Compare pages of similar length in the same language and domain. Dropping the highest 5 percent by rank can remove useful pages even in a group with no defects. Check actual defects in each band.
+  - title: Train a classifier and test its shortcuts
+    text: |
+      A classifier can combine signals that no single rule captures. For example, label 4,000 pages, reserve entire hosts for validation and fit a logistic model to word counts and layout features. Let the positive class mean defective. The output score rises with evidence for rejection. A more costly alternative uses a text encoder to distinguish an explanation of an error from a page of error messages.
+
+      If the positive examples all come from one host, the model can recognize its footer. A random page split rewards this shortcut. Test on new hosts and new dates. Score a second copy of each validation page with the site name removed. A large change on otherwise identical text is a reason to inspect the features.
+
+      An unlabeled page has no verdict. Sample it for review before using it as a negative. Check disagreements between reviewers on rare formats. A classifier trained to separate an edited collection from a crawl can learn formal style or topic. A high score on that task gives no direct estimate of factual error.
+
+      A cheap check can reduce the cost of scoring. If it retains 95 percent of useful pages and the classifier keeps 90 percent of those, only 85.5 percent survive both. Check the classifier on the pages that reach it. Early rules can change the defect rate in each score band.
+  - title: Set the price of a false rejection
+    text: |
+      Suppose 2 percent of 50,000 pages are defective. A threshold catches 80 percent of defects and rejects 3 percent of useful pages. It flags 800 defects and 1,470 useful pages. The precision is $800/2270 \approx 0.352$, or 35.2 percent. The much larger pool of useful pages supplies most of the flags.
+
+      If a score $p$ is a calibrated probability of a defect on this input, keeping the page costs $p C_k$ in expectation. Dropping it costs $(1-p) C_d$. Here $C_k$ is the cost of keeping a defect and $C_d$ the cost of dropping useful text. Correct decisions cost zero. Drop the page when
+
+      $$p > \frac{C_d}{C_k+C_d}$$
+
+      If keeping a defect costs 6 units and losing a useful page costs 2, the cutoff is 0.25. At $p=0.3$, keeping costs 1.8 and dropping costs 1.4. If you have only a ranking, measure both error counts on a representative sample at several thresholds. Use token counts for costs that scale with length. One broken 8,000-token page can cost as much training time as 20 broken 400-token pages.
+
+      If only 18 of 100 pages near a score of 0.3 have defects, check calibration before you use 0.25 as a cutoff.
+    code:
+      lang: python
+      text: |
+        for threshold, missed, lost in [(0.3, 20, 180), (0.6, 45, 50), (0.9, 90, 5)]:
+            cost = 6 * missed + 2 * lost
+            print(threshold, cost)
+      output: |
+        0.3 480
+        0.6 370
+        0.9 550
+      caption: On this sample the middle threshold costs least. The highest threshold loses the fewest useful pages.
+  - title: Audit the text that disappears
+    text: |
+      Start with 800 million tokens of prose and 200 million tokens of technical discussion. A filter keeps 90 percent of the prose and 40 percent of the discussion. It keeps 800 million tokens in all. Discussion falls from 20 percent to $80/800=0.10$, or 10 percent of the output. A report of 80 percent retention hides that change.
+
+      Compare the rate of false rejection among reviewed useful pages by language variety, topic and length. A word list can flag a neutral technical term. A punctuation rule can reject a whole script. Inspect rejects far from the threshold too. A confident classifier can repeat a labeling error across a host.
+
+      For an overall estimate, weight each review group by its share of the population you measure. If you sample half the reviews from rejects, use the actual rejection share to estimate the total error rate. Keep separate counts for pages and tokens.
+
+      Compare three training runs with the same token budget. Use the filter in one. Draw randomly from the full pool in another. In the third, draw randomly within each source to match the filtered source shares. Record how often each pool repeats. Compare loss on fixed sources and performance on tasks that need the affected vocabulary. If the third run matches the first across several seeds, test whether a cheaper change to the sampler is enough.
+worked:
+  problem: A review finds 400 defective and 9,600 useful pages. Cutoff A catches 360 defects and drops 480 useful pages. Cutoff B catches 300 defects and drops 120 useful pages. Losing useful text costs 1 unit per page. Keeping a defect costs 5. Choose a cutoff and find the break-even cost per defect.
+  steps:
+    - A misses 400 - 360 = 40 defects. It costs 40 times 5 plus 480, or 680 units.
+    - B misses 400 - 300 = 100 defects. It costs 100 times 5 plus 120, or 620 units.
+    - A catches 60 more defects at the cost of 360 more useful pages.
+    - Divide 360 by 60. At 6 units per defect the two costs are equal.
+  answer: Choose B at 5 units. A catches 60 more defects at a price of 6 units each. Choose A above that price.
+exercise:
+  prompt: A filter rejects 10 percent of a million pages. Of 200 random rejects, 50 are useful. Of 200 random survivors, 4 are defective. Estimate the two error counts and the overall error rate. Which error costs more if a missed defect costs twice as much as a lost useful page?
+  hint: Apply each sample rate to the group from which you drew it.
+  solution: |
+    The filter loses about 100,000 times 50/200 = 25,000 useful pages. It keeps about 900,000 times 4/200 = 18,000 defects. The total is 43,000 errors, or 4.3 percent. Pooling the reviews gives 54/400 = 13.5 percent because rejects have too much weight.
+
+    The missed defects cost 36,000 units against 25,000 for useful pages. Only 4 observed misses support the first estimate. Review more survivors before changing the threshold.
+questions:
+  - id: rule-union
+    kind: number
+    prompt: Two filters flag 1,200 and 900 documents in the same sample. They both flag 350 documents. How many distinct documents do they flag?
+    answer: 1750
+    unit: documents
+    tolerance: 0
+    check: 1200 + 900 - 350
+    difficulty: 2
+    why: Each shared page enters the sum twice. Subtract one copy of the overlap. Subtracting two copies would count only pages with one flag.
+  - id: perplexity
+    kind: number
+    prompt: A reference model assigns 1,800 nats of total negative log probability to 450 scored tokens. What is the perplexity?
+    answer: 54.6
+    tolerance: 0.005
+    check: exp(1800 / 450)
+    difficulty: 2
+    why: The mean is 4 nats per token. Take the natural exponential. Raising 2 to the fourth power would require a loss in bits.
+  - id: novel-domain
+    kind: choice
+    prompt: A news model gives high perplexity to correct hardware specifications and corrupt text. You need specifications. What should guide the cutoff?
+    choices:
+      - The mean total loss of the longest news articles
+      - One fixed percentile across all types of text
+      - Reviewed defects by domain and score band
+      - The lowest perplexity among accepted news pages
+    answer: 2
+    difficulty: 3
+    why: The model can find both sets unfamiliar. A common percentile can remove correct specifications even if they have few defects.
+  - id: price
+    kind: number
+    prompt: A calibrated score gives the probability of a defect. Losing a useful page costs 3 units. Keeping a defect costs 7. Correct decisions cost zero. At what probability are the costs equal?
+    answer: 0.3
+    tolerance: 0.001
+    check: 3 / (3 + 7)
+    difficulty: 2
+    why: Solve 7p = 3(1 - p). A cutoff of 0.7 would exchange the costs of the two errors.
+  - id: holdout
+    kind: choice
+    prompt: The classifier scores well on random pages and poorly on a new host. You suspect it learned site names. Which test isolates that cue?
+    choices:
+      - Mask site names on the same pages and rescore
+      - Add more pages from the old hosts to the training split
+      - Recompute scores on a random set of longer pages
+      - Compare the average defect rate on two new hosts
+    answer: 0
+    difficulty: 3
+    why: A paired change holds the article fixed. Different hosts can have different defect rates even if the model ignores names.
+  - id: precision-shift
+    kind: choice
+    prompt: Defect recall stays at 80 percent. The false positive rate stays at 5 percent. The fraction of defective pages falls from 10 to 2 percent. What happens to precision for defects?
+    choices:
+      - It rises because more pages are useful
+      - It stays fixed with the conditional rates
+      - It falls by exactly a factor of five
+      - It falls as false flags take a larger share
+    answer: 3
+    difficulty: 2
+    why: The ratio of useful to defective pages rises from 9 to 49. Precision falls from 0.08 / 0.125 = 64 percent to 0.016 / 0.065 = 24.6 percent. The fraction of defective pages falls by a factor of five. Precision falls by a smaller factor.
+  - id: audit-sampling
+    kind: choice
+    prompt: You drew equal random samples from accepted and rejected pages. The filter rejects 4 percent of production pages. How do you estimate overall error per page?
+    choices:
+      - Average the two error rates with equal weights
+      - Weight the error rates by 96 and 4 percent
+      - Weight each group by its share of training tokens
+      - Use the error rate of the accepted pages alone
+    answer: 1
+    difficulty: 3
+    why: Accepted pages account for 96 percent of the population. Equal weights would give rejects half the influence with only 4 percent of the pages.
+  - id: cascade
+    kind: number
+    figure:
+      kind: share
+    prompt: A length rule keeps 80 percent of useful pages. The next filter keeps 75 percent of useful pages that reach it. What percentage of the original useful pages remains?
+    answer: 60
+    unit: percent
+    tolerance: 0
+    check: 100 * 0.8 * 0.75
+    difficulty: 2
+    why: The second rate applies to survivors. Adding the two loss percentages would charge the second filter for pages it never sees.
+cards:
+  - id: signal
+    kind: basic
+    front: What does high perplexity measure about a document?
+    back: The geometric mean of the probabilities that the model assigned to the observed tokens is low.
+  - id: low-tail
+    kind: basic
+    front: What defect can give very low perplexity?
+    back: Repeated predictable text such as a menu.
+  - id: overlap
+    kind: basic
+    front: How do you count the distinct pages that at least one of two rules flags?
+    back: Add their counts and subtract the count flagged by both once.
+  - id: score
+    kind: basic
+    front: What property lets you use a score of 0.8 as a defect probability?
+    back: Calibration on the target population. About 80 percent of pages near that score must have a defect.
+  - id: cutoff
+    kind: basic
+    front: For a calibrated defect probability, what cutoff balances two error costs?
+    back: Cost of losing a useful page divided by the sum of both error costs. Correct decisions cost zero.
+  - id: split
+    kind: basic
+    front: Which validation split tests a page classifier on new sites?
+    back: Hold out entire hosts.
+  - id: bias
+    kind: basic
+    front: Which denominator measures false rejection for one language?
+    back: All useful pages in that language, including the useful ones that the filter drops.
+interview:
+  - id: costly-classifier
+    level: staff
+    prompt: A classifier costs 20 times as much per page as a rule. It raises precision on a balanced sample and halves the technical token count. You can spend three rule calls per page on average. How do you decide where to use it?
+    strong:
+      - Defines the defect and estimates error costs on the actual source mix.
+      - Measures which useful pages the cheap stage loses before the classifier can see them.
+      - Runs the rule on all pages. The remaining budget covers the classifier on at most (3 - 1) / 20 = 10 percent of pages.
+      - Compares the combined policy with each stage alone on a sample. Audits confident rejects by domain.
+      - Compares models at equal training tokens with a fixed technical test and reports scoring cost.
+    weak:
+      - Selects the classifier from balanced precision alone.
+      - Counts rejected pages without checking their lengths or contents.
+    followUps:
+      - How would you test whether a change in source weights explains the result?
+      - How would you choose between scoring uncertain pages and scoring all technical pages if each group is 10 percent of the input?

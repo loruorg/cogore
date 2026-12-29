@@ -1,0 +1,201 @@
+id: small-scale-proxies
+track: pretraining
+title: Small models as proxies for a training run
+minutes: 22
+depth: advanced
+summary: Design a ladder of small runs, check whether the ranking survives a change in scale and decide which settings to transfer.
+requires: [scaling-laws, width-scaling-and-mup, batch-size-and-noise]
+outcomes:
+  - Price a ladder at a fixed number of tokens per parameter.
+  - Test a forecast of the difference between two training methods.
+  - Identify changes that invalidate a proxy and fund a targeted test.
+sections:
+  - title: Specify the decision before you shrink the model
+    text: |
+      A proxy is a cheaper run that stands in for a specified part of a larger run. Suppose you want to replace a feed-forward block. The new block takes 6 percent longer per token. The question is whether it gives lower validation loss after the same number of GPU hours. At equal tokens it gets 6 percent more time. At constant rates the token ratio for equal time is $1/1.06$. The new block sees 94.34 percent as many tokens.
+
+      Write down the comparison and a minimum useful difference. For example, require a gain of 0.008 nats per target at equal cost and at most a 0.01 nat increase in code loss. Choose these limits from the cost of a change and the quality requirement. Keep the old block in each size of the experiment. A loss for the new block alone gives no estimate of the gain.
+
+      Use different tests for different risks. A 12 million parameter model can test a data transform against known rows. A short run at full width can measure the speed of the actual matrix shapes. Repeat across nodes before you use that rate to price a run. For example, if the new block saves 6 ms of compute but adds 9 ms of communication outside compute, each step takes 3 ms longer. Neither speed test measures learning over a full schedule.
+  - title: Construct a fixed-ratio ladder
+    text: |
+      Pick a ratio $r$ between successive parameter counts. Separately choose a training ratio $q=D/N$ to match the intended run. Use this ratio for the baseline. At equal GPU hours, adjust the candidate token count for its measured speed at each size. With $q$ fixed, a dense estimate gives $C=6qN^2$. Each step up the ladder multiplies work by $r^2$. For example, use $r=3$ and $q=40$.
+
+      | Parameters in millions | Tokens in billions | Work in units of the first run |
+      |---|---|---|
+      | 60 | 2.4 | 1 |
+      | 180 | 7.2 | 9 |
+      | 540 | 21.6 | 81 |
+      | 1,620 | 64.8 | 729 |
+
+      The first three runs cost 91 units together. That is 12.48 percent of the fourth run. With equal costs per method, three seeds for each of two methods cost about 75 percent of one target run. Reserve the largest proxy for the candidates that survive the cheap tests. Price the actual shapes before you reserve devices. Small products can achieve fewer FLOPs per second.
+
+      Count parameters the same way on every row. At width 512 a fixed vocabulary of 64,000 uses 32.768 million embedding weights. That is more than half of a 60 million parameter model. If you want to test hidden layers, start with enough blocks to represent the target design. Report the share of weights in those blocks.
+  - title: Predict a difference you can test
+    text: |
+      Let $\Delta=L_{\rm new}-L_{\rm old}$ at matched cost within each size. Lower is better. Within each pair, match the data order and evaluation documents. Match the initial weights where shapes allow it. Repeat with independent pairs. Compute the spread of the paired differences. The two losses often move together when a seed changes the order of difficult data.
+
+      Suppose the first two sizes give differences of -0.026 and -0.019 nats. As a local test, assume a constant change per step in log size. With a size ratio of 3 the next prediction is $-0.019+0.007=-0.012$ nats. Record it before the 540 million parameter result arrives. This straight line is a short extrapolation. Extending it indefinitely would imply an unbounded difference.
+
+      If the observed difference is -0.003, the forecast missed by 0.009 nats. Both methods could still have excellent forecasts for total loss on a scale of 3 nats. The miss exceeds the required gain of 0.008. The measured gain also falls short. Keep the old block unless a new test resolves a specific reason for the miss.
+
+      Check the ranking as well. If all three candidates keep their order but the predicted gains are twice the actual gains, the proxy can still screen candidates. It gives a poor estimate of the return on a larger run.
+  - title: Transfer a setting under stated conditions
+    text: |
+      Tune the base rate at the smallest useful width. Suppose rates 0.0002, 0.0004 and 0.0008 yield losses of 3.02, 2.99 and 3.00. At the next width test all three again with the prescribed group multipliers. Measure the penalty of using the transferred choice. If the new losses are 2.80, 2.76 and 2.758, the penalty is 0.002 nats. If the acceptable penalty is 0.005 nats, the transferred rate still passes on these estimates.
+
+      Record the batch and schedule for each size. At 2.4 billion tokens and 1.2 million tokens per update, the smallest run has 2,000 updates. A fixed warmup of 1,000 updates consumes half of it. At the same batch size, 64.8 billion tokens give 54,000 updates. Warmup then takes 1.85 percent. Match the intended fraction for a schedule test. Check that the shorter warmup still controls the first updates.
+
+      A rule for width transfer under maximal update parametrization may fail when depth or batch size changes. Change one of those at the middle size. Compare the penalty again. Give both methods equal search budgets. The minimum of 12 noisy trials has more chances to look good than the minimum of 2.
+  - title: Find conditions the small run never sees
+    text: |
+      If one document in 5,000 contains a required format, an independent draw of 2,000 documents misses it with probability $(1-1/5000)^{2000}=0.6703$. Count documents with the format in each training sample. For validation, draw enough examples of the format separately. Restore the intended source weights for the overall score. A training sample with extra rare examples tests a different mixture.
+
+      For a task with four possible answers, both small models can score near the 25 percent guessing rate. Inspect the log probability of the correct answer minus that of its strongest rival. A change from -1.2 to -0.1 nats on one item improves the margin. The model still answers incorrectly. Test whether margin changes predict accuracy at a reserved size before using them to rank methods.
+
+      If the target uses 16,384 positions and the proxy uses 2,048, no example tests a dependency 8,000 positions away. Spend a small part of the budget on full-length rows. Change the length alone first. If the ranking reverses, even a larger model trained on short sequences will miss the effect of the longer context.
+worked:
+  problem: |
+    Use a ladder with a size ratio of 2 and fixed tokens per parameter. The target costs 6,400 GPU hours. Assume equal sustained FLOP rates and dense quadratic cost in size. The proposed plan tests two methods at one eighth, one quarter and one half of target size. It uses three seeds at the smallest size and one at each other size. You have 4,000 GPU hours. Which size can you drop to keep the two largest pairs? If you need all three sizes and the seed study, can you reduce the top size to 45 percent instead?
+  steps:
+    - The single-run costs are $6400/64=100$, $6400/16=400$ and $6400/4=1600$ GPU hours.
+    - With both methods the smallest size costs $2(3)(100)=600$ GPU hours.
+    - The middle pair costs 800. The largest pair costs 3,200. The total is 4,600.
+    - The two larger pairs alone use 4,000. Dropping the smallest loses the seed study.
+    - An alternative retains three levels. Replace the half-size pair with a pair at 45 percent of target size. Each costs $6400(0.45)^2=1296$.
+    - The revised total is $600+800+2592=3992$ GPU hours. The last size ratio is now 1.8. Use the actual log distance for that forecast.
+  answer: Keep the quarter and half sizes for 4,000 GPU hours if the largest pair is mandatory. If its size can change, the plan with 3,992 hours includes a seed study.
+exercise:
+  prompt: |
+    Two methods have paired loss differences of -0.022, -0.010 and -0.016 nats across three seeds at one size. Use new minus old. Compute the mean and its standard error. A trial at the next size gives +0.002 on one seed. Choose between more seeds at the first size and a repeat at the second.
+  hint: Use the sample standard deviation of the differences. Identify which result could distinguish a reversal from a noisy trial.
+  solution: |
+    The mean is -0.016. The deviations are -0.006, 0.006 and 0. The sample variance is $0.000072/2=0.000036$. The standard deviation is 0.006 and the standard error is $0.006/\sqrt 3=0.00346$ nats.
+
+    Repeat the pair at the second size. The first estimate measures seed noise at the first size only. Check for a changed batch, context length or group rate before paying for repeats. If a change was accidental, correct it and rerun the pair.
+questions:
+  - id: ratio
+    kind: number
+    prompt: A dense ladder multiplies parameter count by 2.5 at fixed tokens per parameter. Under $6ND$, how many times as much work does the next run take?
+    answer: 6.25
+    tolerance: 0
+    check: 2.5^2
+    difficulty: 1
+    why: Both counts rise by 2.5. A factor of 2.5 would keep the token count fixed.
+  - id: total
+    kind: number
+    prompt: A target costs 8,100 GPU hours. At fixed tokens per parameter and equal sustained rates, cost scales as size squared. What do 2 methods with 2 seeds each cost at one third and one ninth of target size combined?
+    answer: 4000
+    unit: GPU hours
+    tolerance: 0
+    check: 2*2*8100*(1/9+1/81)
+    difficulty: 2
+    why: One pair of sizes costs 900 plus 100 hours per method and seed. Counting only the larger size omits 400 hours.
+  - id: regret
+    kind: number
+    prompt: A transferred rate gives 2.331 nats. Two other rates give 2.322 and 2.358 at the same cost. What is the penalty in nats relative to the best trial?
+    answer: 0.009
+    unit: nats
+    tolerance: 0.001
+    check: 2.331-min(2.331,2.322,2.358)
+    difficulty: 2
+    why: Subtract the lowest loss at this size. The distance to the worst rate is unrelated to the transfer penalty.
+  - id: rare
+    kind: number
+    figure:
+      kind: share
+    prompt: "Each of 500 independent documents has a 0.002 chance of including a rare format. What is the chance that none includes it?"
+    answer: 0.36751
+    tolerance: 0.005
+    check: (1-0.002)^500
+    difficulty: 2
+    why: "Each document misses with probability 0.998. Raise 0.998 to the power of 500. One expected match does not guarantee a match."
+  - id: ranking
+    kind: choice
+    prompt: A proxy ranks 6 designs correctly on a reserved size. It overstates each gain by a factor of 3. What use has direct support?
+    choices:
+      - Estimate GPU hours saved from the raw predicted gains
+      - Select the top designs for a larger paired trial
+      - Set the minimum gain for a full deployment from the fit
+      - Transfer the batch size to the largest run
+    answer: 1
+    difficulty: 3
+    why: The order held. A cost estimate needs the size of the gain, which the proxy predicted poorly.
+  - id: horizon
+    kind: choice
+    prompt: A method wins on a large model with 1,200 warmup updates out of 10,000. It loses on a small model with 1,200 out of 1,500. Which repeat isolates the warmup fraction?
+    choices:
+      - Test more seeds with the same 1,200 warmup updates
+      - Increase the small model width and keep the schedule
+      - Reduce the batch and keep the number of warmup updates
+      - Use 180 warmup updates and keep the batch size fixed
+    answer: 3
+    difficulty: 3
+    why: Warmup takes 12 percent of the large run. At fixed batch and size, 180 of 1,500 updates gives the same fraction. A smaller batch also changes gradient noise.
+  - id: coverage
+    kind: choice
+    prompt: A candidate can attend across 6,000 positions. Both proxies train on 1,024 positions. Which test isolates the benefit of access to distant evidence?
+    choices:
+      - Replace only the distant evidence on matched long rows
+      - Train both models to the target token count on short rows
+      - Compare average loss on long rows with loss on short rows
+      - Increase width until the total parameter count matches
+    answer: 0
+    difficulty: 3
+    why: Replace the distant evidence with unrelated text of equal length and score the same targets. Changing row length also changes the distribution of positions and available context.
+  - id: forecast
+    kind: choice
+    prompt: New minus old loss is -0.030 and -0.020 at two successive doublings. A constant change per doubling predicts the next gap. You measure +0.004. What is the observed minus predicted error?
+    choices:
+      - -0.014 nats
+      - +0.024 nats
+      - +0.014 nats
+      - -0.006 nats
+    answer: 2
+    difficulty: 2
+    why: The forecast is -0.010. Subtract it from +0.004. The difference of 0.024 uses the previous measurement as the forecast.
+cards:
+  - id: quadratic
+    kind: basic
+    front: What is the dense work ratio for a size ratio $r$ at fixed tokens per parameter?
+    back: $r^2$ under the weight product estimate.
+  - id: baseline
+    kind: basic
+    front: Why keep the baseline at every proxy size?
+    back: To measure how the gain changes with scale.
+  - id: penalty
+    kind: basic
+    front: How do you measure the loss penalty of a transferred setting?
+    back: Subtract the best loss at the new size from the loss with the transferred setting.
+  - id: missing
+    kind: basic
+    front: What is the chance of zero hits in $n$ independent draws with hit probability $p$?
+    back: $(1-p)^n$.
+  - id: accuracy
+    kind: basic
+    front: What continuous score can change before a multiple-choice prediction flips?
+    back: The correct answer's log probability minus the strongest rival's log probability.
+  - id: paired
+    kind: basic
+    front: Which observations give the seed error of a paired comparison?
+    back: Differences within pairs, repeated across independent seeds.
+  - id: time
+    kind: basic
+    front: Which short run tests the speed of a proposed matrix shape?
+    back: A run with the actual shape and device layout.
+interview:
+  - id: one-slot
+    level: staff
+    prompt: A new block wins at 100 million parameters, ties at 300 million and costs 8 percent more per token. You have one more paired trial before a 3 billion parameter run. Design it.
+    strong:
+      - Checks the previous comparisons for equal cost, tuning effort and schedule phase.
+      - Selects a size and a target condition that can expose a reversal.
+      - Records the predicted gap and a minimum useful gain before starting.
+      - States what a single pair cannot establish about seed noise.
+      - Gives the token budget for each method. At the stated cost ratio, the new block gets about 92.6 percent as many tokens.
+    weak:
+      - Fits only the new block's losses and assumes the baseline scales the same way.
+      - Counts the same tokens without charging for the slower block.
+    followUps:
+      - Which test would you run if the target context is four times longer?
+      - How would a limit on serving memory change the decision?

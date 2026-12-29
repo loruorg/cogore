@@ -1,0 +1,173 @@
+id: surprising-result-two-weeks
+title: Judge a surprising result with two weeks and a small budget
+area: research
+kind: research
+minutes: 45
+summary: A change to the transformer block claims 8 percent less compute at 1B from one run per arm. Decide with 2,000 GPU-hours if it goes into a large run.
+prompt: |
+  A researcher on your team changed the transformer block. At 1 billion parameters, trained on 20 billion tokens, the new model reaches the final validation loss of the baseline with 8 percent less compute. There is one run for each arm. The plot looks clean.
+
+  Leadership wants the change in the next large run, a 70B model that starts in three weeks. You have two weeks and 2,000 GPU-hours to tell them yes or no. The researcher is excited and a little defensive. How do you spend the time and the budget?
+clarify:
+  - ask: What is the change, roughly?
+    answer: A small change inside the block. It adds about 0.5 percent parameters and one extra element-wise operation per layer.
+  - ask: How was the learning rate chosen for each arm?
+    answer: The baseline used the team's standard value. The researcher tried three values for the new arm and kept the best.
+  - ask: How large is the loss gap at the end?
+    answer: 0.012 nats at a final loss near 2.80.
+  - ask: How much does the final loss vary between seeds?
+    answer: Nobody measured it for this setup. Earlier ladders saw a spread of about 0.005 nats, as a standard deviation.
+  - ask: Does the new block run as fast as the old one?
+    answer: In the current code it is 3 percent slower per step, because the new operation is not fused.
+  - ask: What does a run cost?
+    answer: "Assume 4 times 10 to the 14 useful FLOP/s per GPU, so 1B on 20B tokens is about 83 GPU-hours."
+plan:
+  - phase: Understand the claim
+    minutes: 7
+    aim: Turn the plot into a claim with a number, and list what could produce it.
+    cue: "What's the claim behind this plot? Give me a number and another explanation for it."
+  - phase: Audit before compute
+    minutes: 8
+    aim: Find the problems that cost no GPU-hours to check.
+    cue: "Before we spend a GPU-hour, what can you check?"
+  - phase: Experiment plan
+    minutes: 15
+    aim: Spend the budget on the questions that change the decision.
+    cue: "Which runs could change your mind? Show me where you'd spend the budget."
+  - phase: Decision rule
+    minutes: 8
+    aim: Write what result gives yes, no or a smaller yes, before the runs end.
+    cue: "Before we start, what result would make you stop, scale up or try a smaller run?"
+  - phase: The people
+    minutes: 7
+    aim: Work with the researcher and report to leadership.
+    cue: "How would you talk to the researcher? What would you tell leadership?"
+numbers:
+  - label: Cost of one 1B run on 20B tokens
+    value: 83
+    unit: GPU-hours
+    check: 6 * 1e9 * 20e9 / 4e14 / 3600
+  - label: Standard deviation of the gap between two single runs
+    value: 0.0071
+    unit: nats
+    check: 0.005 * sqrt(2)
+  - label: Claimed gap in standard deviations, one run per arm
+    value: 1.7
+    unit: standard deviations
+    check: 0.012 / (0.005 * sqrt(2))
+  - label: Same gap with three seeds per arm
+    value: 2.94
+    unit: standard deviations
+    check: 0.012 / (0.005 * sqrt(2 / 3))
+  - label: Cost of one 300M run on 6B tokens
+    value: 7.5
+    unit: GPU-hours
+    check: 6 * 3e8 * 6e9 / 4e14 / 3600
+  - label: Cost of one 2B run on 40B tokens
+    value: 333
+    unit: GPU-hours
+    check: 6 * 2e9 * 40e9 / 4e14 / 3600
+  - label: Planned spend before the reserve
+    value: 1287.5
+    unit: GPU-hours
+    check: (8 * 0.3^2 + 4 * (0.15^2 + 0.4^2) + 6 + 2 * 2^2) * 6e9 * 20e9 / 4e14 / 3600
+  - label: Time saved with 8 percent fewer steps and 3 percent more time per step
+    value: 5.2
+    unit: percent
+    check: 100 * (1 - 0.92 * 1.03)
+walkthrough:
+  - title: Turn the plot into a claim
+    text: |
+      The claim is: at 1B, the new block reaches the same loss with 8 percent less compute. For the 70B run, the claim that matters is different: the block saves compute at 70B, costs no stability, and does not hurt the abilities that we measure downstream.
+
+      The gap is 0.012 nats. Seed noise in our ladders is about 0.005 nats per run, so the gap between two single runs has a standard deviation of about 0.007. The gap is 1.7 standard deviations. That is interesting, and it is not strong. For a single comparison of independent runs with normal noise, a gap this large in one direction occurs about 4.5 percent of the time under no effect. That estimate ignores selection of the best run.
+
+      There is a second problem. The new arm had a learning rate search with three values, and the baseline had none. A search usually gains something by itself. If the baseline value was not the best one for this setup, part of the 8 percent is the search, not the block.
+  - title: Audit before any GPU-hour
+    text: |
+      Some problems cost no compute to find. I spend the first day on them, with the researcher.
+
+      - Same data: both runs read the same tokens in the same order. I compare the data hashes in the logs.
+      - Same tokens and compute counted: the 0.5 percent extra parameters and the extra operation are counted in the compute of the new arm.
+      - Same evaluation: the same validation set, the same code, no overlap with training.
+      - Curves: is the gap there at all points, or does it open only in the last decay? A gap that appears only when the learning rate falls often means a different effective learning rate, not a better block.
+      - Wall clock: the new block is 3 percent slower per step today. If we need 8 percent fewer steps, the time saving is about $1 - 0.92 \cdot 1.03 = 5.2$ percent. Compute per step changed too, so I check the actual step counts and times.
+
+      If one of these breaks the claim, I save the budget and say so on day two.
+  - title: Spend the budget on what changes the decision
+    text: |
+      I have 2,000 GPU-hours. A 1B run costs 83. I estimate 1,288 GPU-hours at baseline speed and use the rest for overhead and follow-up tests. At 20 tokens per parameter, cost scales with the square of parameter count. I reserve eight GPUs for two weeks, up to 2,688 GPU-hours of capacity, with a hard spend limit of 2,000. I check that the largest pair can run in parallel on this hardware.
+
+      1. A fair learning rate. Both arms get the same sweep of four values at 300M parameters on 6B tokens: 8 runs at 7.5 GPU-hours, 60 in total. If the best value differs between the arms, I use each arm's best value at 1B. I use about 167 GPU-hours from the reserve for one extra 1B run per arm to test a nearby rate.
+      2. Seeds at 1B. Three seeds per arm with the fair values: 6 runs, about 500 GPU-hours. With three seeds per arm the gap, if it stays at 0.012, is near 2.9 standard deviations. I check the actual seed spread and report an interval. The old spread was a planning assumption.
+      3. The trend with scale. Two small sizes, 150M on 3B tokens and 400M on 8B, two seeds per arm, about 61 GPU-hours. Plus one pair at 2B on 40B tokens, about 670 GPU-hours. The question for 70B is whether the saving grows, stays or shrinks with size. Four sizes give a trend. One pair at 2B has high uncertainty.
+      4. Stability. I use about 167 more GPU-hours for both arms at 1B with twice the chosen learning rate. Many block changes show their value or their danger as a change of stability, and a 70B run cares more about that than about 5 percent.
+
+      Downstream evaluation of the 1B and 2B checkpoints costs little and runs in parallel. At this size most benchmarks are noisy, so I use it only to catch a clear loss.
+    lab: scaling-fit
+  - title: The rule, written before the runs finish
+    text: |
+      I write the rule on day three, so that nobody, me included, reads the results to fit a wish.
+
+      - Yes: with fair learning rates, the mean gap at 1B is at least 0.008 nats over three seeds, the 2B gap is at least as large as the 1B gap, neither stress test has a loss spike or a nonfinite update, downstream checks pass and the fused version adds at most 1 percent to step time.
+      - A smaller yes: all checks except the scale test pass and the gap stays positive but shrinks at 2B. The change goes into the next mid-size run as an experiment, not into the 70B run.
+      - No for 70B in all other cases, including missing results. I also hold the change if the measured uncertainty allows a loss at 1B.
+
+      "Same loss with 8 percent less compute" also needs care with the size of the run. For example, if total loss scales as $C^{-0.05}$ with no constant term, $0.92^{-0.05} - 1$ is about 0.4 percent. At a loss of 2.8 that is about 0.012 nats. With a constant floor, only the loss above it scales this way. I check equal-loss crossings directly. They also show how small a real gain is, and why one run cannot prove it.
+  - title: Working with the researcher
+    text: |
+      The researcher found something possibly real, and I want them to own the test, not to watch me attack their work. I ask them to write the rule with me and to run the experiments. I tell them early what would make me say no, so it is not a surprise.
+
+      If the result is a no, the credit for a clean test is theirs too. I record the tested sizes, the result and the uncertainty. An inconclusive test at 2B cannot establish failure at 70B.
+  - title: Report to leadership
+    text: |
+      Leadership gets one short update at the end of each week. The first one says: "The claim is plausible and weak. One run per arm, an unfair learning rate search and a 3 percent slower step. We test it with a budget of 2,000 GPU-hours and a rule that I attach. Answer by day 10, which leaves a week to fuse the kernel and add it to the 70B config."
+
+      If the answer is no, I say it plainly and early. A 70B run with an unproven change costs much more than two weeks of tests: if the change hurts at scale, we learn it after weeks of a run that cannot be repeated.
+turns:
+  - ask: After the sweep, the best learning rate of the baseline is higher than the standard value, and the gap at 1B with three seeds falls to 0.004 nats.
+    answer: |
+      That is under one standard deviation of the gap between single runs, and about one for three seeds. The block is not proven. I report a no for the 70B run. I would keep one cheap question open: does the block allow a higher learning rate with stability? If the reserve runs show that, the change has a different value, and I would write it up as a separate claim. I also fix the cause: the standard learning rate of the baseline was out of date, and other comparisons may have the same problem.
+  - ask: The gain grows from 0.006 at 150M to 0.012 at 1B and to 0.015 at 2B.
+    answer: |
+      A gain that grows with size is the best case, and it is also the case where people extrapolate too far. The observed gaps increase, but the 2B result is one pair. I apply the full rule, including the stability and kernel checks. If it passes, I start the 70B run, with a check after the first 5 percent of the run: the loss curve of the large run against the prediction of the ladder. If it falls behind the agreed range, I stop and use a tested baseline start. The new block can make its checkpoints incompatible with the baseline.
+  - ask: Leadership says that two weeks is too long, decide now.
+    answer: |
+      Today I would say no for the 70B run. The evidence is one run per arm and an unfair search, and the cost of a wrong yes is a large run that is hard to repeat. I offer a short path: the 1B seeds alone need about 500 GPU-hours. On eight GPUs at the assumed rate they take at least 62.5 hours. I allow extra time for the sweep and scheduling. I can bring a yes or no with that evidence and with the 2B run left out, and I would name the risk that this leaves open.
+rubric:
+  - id: claim
+    criterion: Turns the result into a precise claim with its noise
+    weight: 0.2
+    weak: Accepts the plot, or rejects it because it is surprising.
+    senior: Asks for seeds and computes that one run per arm is weak.
+    staff: Computes the gap in standard deviations, spots the unfair search, and restates the claim that matters at 70B.
+  - id: audit
+    criterion: Finds the free checks first
+    weight: 0.15
+    weak: Starts by running more of the same runs.
+    senior: Checks data, evaluation and compute accounting.
+    staff: Also reads the shape of the curves and corrects the saving for the slower step.
+  - id: experiments
+    criterion: Spends the budget on the questions that decide
+    weight: 0.25
+    weak: Runs many seeds at 1B only, or one large run.
+    senior: Equal learning rate sweeps and several seeds, inside the budget.
+    staff: Adds a scale trend and a stability test, prices each part, and keeps a reserve.
+  - id: decision
+    criterion: Writes the decision rule in advance
+    weight: 0.2
+    weak: Decides after looking at the results.
+    senior: States what counts as a success.
+    staff: Writes yes, smaller yes and no with thresholds before the runs end, and links the result to the start date of the large run.
+  - id: people
+    criterion: Works with the researcher and leadership
+    weight: 0.2
+    weak: Treats the researcher as a suspect or leadership as an obstacle.
+    senior: Keeps both informed.
+    staff: Makes the researcher co-owner of the test, sends weekly updates with a date for the answer, and offers a faster path with its named risk.
+pitfalls:
+  - Treating an 8 percent compute saving as a known loss gap without checking the curves.
+  - Forgetting that one arm had a learning rate search.
+  - Spending the whole budget on one run at a larger size, with one seed per arm.
+  - Reporting a no as a failure of the researcher. Then nobody brings the next surprise.
+lessons: [architecture-ablations, small-scale-proxies, scaling-laws, learning-rate-schedules, research-discussion, read-a-paper-fast, variance-and-intervals, count-parameters-and-flops]

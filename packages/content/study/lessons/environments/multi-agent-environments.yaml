@@ -1,0 +1,277 @@
+id: multi-agent-environments
+track: environments
+title: Several agents in one world
+minutes: 21
+depth: frontier
+summary: Decide who learns and who stays fixed, share out one reward, and measure progress when the opponent changes too.
+requires: [episode-control, reward-design]
+outcomes:
+  - Define roles, turn order and private observations for several agents.
+  - Explain why self-play can run in circles and which repairs work.
+  - Give credit to one member of a team with a difference reward.
+  - Measure progress with a fixed panel and ratings.
+sections:
+  - title: Roles before agents
+    text: |
+      A world can have several actors. At a help desk, a customer writes to the agent. For code review, one model writes code and another looks for bugs. A game can pit two players against each other.
+
+      Fix four things for each role:
+
+      - What it sees. The customer knows that the lamp fell from the table at home. The agent must not see this.
+      - When it acts. Turns in a fixed order are easy to replay. Free timing needs a queue with a recorded order.
+      - What it wants. The customer has a goal and a limit of patience, and no reward.
+      - If it learns. Most roles should stay fixed.
+
+      The state is now shared, and each agent has its own observation. In the terms of decision processes the single process becomes a game: the next state depends on the joint action of all.
+
+      Start with one learner. A fixed partner is part of the world, all earlier rules hold, and a replay needs the partner's text only once. Add a second learner when the fixed partner is the limit: the policy beats it always, or the skill is to deal with somebody who adapts.
+  - title: The simulated customer
+    text: |
+      A common second role is a user played by a model. It turns a form into a dialogue, and it brings errors into the state. In one public service benchmark, a manual review of two domains found that the simulated user made the task impossible in 12 to 13 percent of the conversations.
+
+      Keep the facts away from the model. A profile in code holds the order, the date and the reason. The model only phrases what the profile allows. Check each message by code: it may name the order number only after the agent asked for it. This removes the worst errors.
+
+      The cost is real. With 8 user messages of 80 tokens each, the second model adds about 640 sampled tokens to the 2,500 of the agent. It also reads the growing dialogue and adds one more wait per turn.
+
+      Never train the customer with the reward of the agent. Both then earn by making the task easy, and the customer learns to give the order number in the first message. The pass rate rises and the agent learns nothing. If you want a harder customer, reward it for tasks in which the pass rate of the agent is near 50 percent, with the facts still checked by code.
+  - title: Self-play goes in circles
+    text: |
+      In self-play the policy plays against copies of itself. The level of the opponent rises with the policy, and no data from people is needed. For two players with opposite goals this produced the strongest programs for several board games.
+
+      It has a trap. Rock beats scissors, scissors beat paper, paper beats rock. A policy that learns to beat its newest copy moves from one to the next and never settles. In the code, the newest policy after 4,000 steps loses 0.95 per game to a perfect opponent, almost the worst value of 1. The mean of all policies over time loses 0.01.
+
+      In a finite two-player zero-sum game, the average strategies approach equilibrium if both players have vanishing average regret. This does not guarantee convergence of the latest strategy. In this example, an entropy bonus of 0.2 also stabilizes the latest strategy.
+
+      In practice people also keep a pool of old copies and play a part of the games against them, for example 20 to 50 percent. This can reduce forgetting. It is useful and carries no guarantee for the newest policy.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        PAYOFF = [[0, -1, 1], [1, 0, -1], [-1, 1, 0]]   # rock, paper, scissors for the row player
+
+        def values(mix):
+            return [sum(PAYOFF[row][col] * mix[col] for col in range(3)) for row in range(3)]
+
+        def exploit(mix):
+            """What a perfect opponent wins against this mix, for each game."""
+            return max(values(mix))
+
+        def softmax(scores):
+            top = max(scores)
+            weights = [exp(score - top) for score in scores]
+            return [w / sum(weights) for w in weights]
+
+        def self_play(entropy, steps=4000, rate=0.1):
+            """Each step the policy learns against its newest copy."""
+            scores, mean = [0.5, 0.0, 0.0], [0.0] * 3
+            for step in range(1, steps + 1):
+                policy = softmax(scores)
+                mean = [m + (p - m) / step for m, p in zip(mean, policy)]
+                gains = values(policy)
+                scores = [(1 - rate * entropy) * s + rate * g for s, g in zip(scores, gains)]
+            return exploit(softmax(scores)), exploit(mean)
+
+        for entropy in (0.0, 0.2):
+            last, mean = self_play(entropy)
+            print(f"entropy bonus {entropy}: newest policy loses {last:.2f}, mean of all {mean:.2f}")
+      output: |
+        entropy bonus 0.0: newest policy loses 0.95, mean of all 0.01
+        entropy bonus 0.2: newest policy loses 0.00, mean of all 0.00
+      caption: 0 means that no opponent can win against the policy. 1 means that it loses every game.
+  - title: Who earned the reward
+    text: |
+      A team of agents gets one reward. A planner and three workers solve a ticket, and all four get 1. One worker did nothing.
+
+      The reward of each agent now contains the luck and the errors of the others. If each of $n$ agents adds independent noise of the same size, the noise in the shared reward grows with $\sqrt{n}$. Each agent then needs about $n$ times as many episodes for the same quality of signal. Four agents need four times as many.
+
+      The difference reward removes the others:
+
+      $$D_i = R(\text{team}) - R(\text{team with agent } i \text{ replaced by a default})$$
+
+      The default can be "no message". It needs one more run of the episode per agent, from the point where the agent acted. For a team of 4 the environment work grows by a factor of up to 5. A help desk replay takes milliseconds, but the cost rises if the other agents must answer again.
+
+      Two simpler ways often do well enough. Give each role its own check: the searcher found the right order, the writer named the right amount. Or train one role at a time while the others stay fixed.
+  - title: Measure against something fixed
+    text: |
+      With symmetric roles and half credit for draws, identical copies have an expected score of 50 percent. It says nothing.
+
+      Freeze a panel of opponents: the start policy, three checkpoints from the run, a scripted player and an outside model. Play 200 games against each every 50 steps. With 200 games the standard error is 3.5 points. Check the lowest result as well as the mean. A weakness against one old checkpoint is a sign of a cycle.
+
+      Ratings sum up many pairs. In the Elo scale the expected score is $1 / (1 + 10^{-d/400})$ for a rating gap $d$. A gap of 100 points means 64 percent and 200 points mean 76. A rating assumes that strength is one number. In a circle of three it is not, and all three get the same rating although each result is certain.
+
+      Storage limits the pool. A model with 32 billion parameters is 64 GB in 16-bit form. Fifty checkpoints are 3.2 TB, and loading one takes time from the rollout engine. With low-rank adapters of about 0.5 GB the pool is 25 GB, and one engine serves several opponents in the same batch.
+  - title: When more agents are worth it
+    text: |
+      Every further agent multiplies tokens and adds ways to fail. A team of four with 2,500 tokens each uses four times the generation of one agent. Compare it with one agent that gets four times the budget, on the same tasks. The single agent wins more often than people expect, since no fact gets lost between agents.
+
+      Choose several learning agents when the task has it in its nature: negotiation, games, attack and defense, review by an opponent. A pair of proposer and solver is a case of its own. The proposer earns when the solver passes about half of the attempts, so it makes tasks at the right level. It needs a check that the tasks are valid. Otherwise it learns to write tasks with a coin flip in them, such as two orders that fit equally well. The solver passes these half of the time forever.
+
+      Agents that train together can also drift into a private language or a silent deal: a reviewer that passes everything and a writer that never complains. Keep a fixed judge outside, and read 20 dialogues per week.
+worked:
+  problem: |
+    A reviewer agent and a writer agent share a reward of 1 when the final code passes the hidden tests. The team passes 48 percent. You replay 400 episodes with the reviewer replaced by "no comments" and the writer continuing from there. The pass rate is 45 percent. 40 episodes change their result. Compute the mean difference reward of the reviewer, its standard error and what you decide. The reviewer uses 1,800 of the 5,000 sampled tokens per episode.
+  steps:
+    - "Mean difference reward: $0.48 - 0.45 = 0.03$ per episode."
+    - "Changed episodes: 40. A net gain of $0.03 \\cdot 400 = 12$ means 26 from fail to pass and 14 from pass to fail."
+    - "Standard error of the net change: $\\sqrt{26 + 14} / 400 = 6.3 / 400 = 1.6$ points, so the gain is 1.9 standard errors."
+    - "The writer alone passes 180 episodes. The reviewer spoils 14 of them, 8 percent."
+    - "Price: 36 percent of the tokens for 3 points. One writer with the full 5,000 tokens is the fair comparison and is still missing."
+  answer: The reviewer is worth about 3 points, plus or minus 3. First run a single writer with 5,000 tokens on the same 400 tasks. If that also gives 48 percent, drop the reviewer. If not, train the reviewer on its difference reward, if the gain survives replication and pays for the extra generation. A shared failure alone does not identify who caused it.
+exercise:
+  prompt: |
+    You train a negotiation agent for a purchase team by self-play. Buyer and seller are copies of the same policy. After 300 steps most games end in a deal at exactly the middle of the two secret limits, in two short messages. Against people the agent earns less than before. Explain what happened and propose a new setup.
+  hint: What do two copies of one policy know about each other?
+  solution: |
+    Test for a shared convention by inspecting the messages and checking for leaked limits. Each side can count on the other to state its real limit and to split the difference. This is a good solution between copies and a bad one against a person, who does not state the limit and uses the honest number of the agent. The game also is not purely opposed: both sides lose when no deal happens. So the theory for opposite goals gives no promise here, and many conventions are stable.
+
+    A deal rate can hide a loss to the buyer. For fixed terms of trade and a completed deal, a higher price transfers value to the seller. A failed deal can hurt both sides.
+
+    New setup. First, a panel: five scripted sellers with different styles, one outside model with three personalities, the start policy, and 100 recorded deals of people as start positions. I report the share of the available gain that the agent gets against each, and the lowest value decides.
+
+    Second, training: 50 percent of the games against the fixed panel for training, which differs from the panel for the test, 30 percent against old checkpoints and 20 percent against the newest copy. Each opponent gets a random style that the agent does not see.
+
+    Third, a rule check: the agent may not lie about facts that code can check, and may keep its limit secret. This is a decision of the company and belongs in the gate.
+questions:
+  - id: elo-gap
+    kind: number
+    prompt: "Two policies are 150 Elo points apart on the standard base-10 scale with divisor 400. What score does the stronger one expect, in percent?"
+    answer: 70.3
+    unit: percent
+    tolerance: 0.01
+    check: 100 / (1 + 10 ^ (-150 / 400))
+    difficulty: 1
+    why: $1 / (1 + 10^{-0.375}) = 0.703$. The rating gap of 400 means 91 percent, so 150 points are a clear lead and no guarantee.
+  - id: panel-error
+    kind: number
+    prompt: "You play 300 independent games against a fixed opponent and win 180. What is the standard error of the win rate, in points?"
+    answer: 2.83
+    unit: points
+    tolerance: 0.02
+    check: 100 * sqrt(0.6 * 0.4 / 300)
+    difficulty: 2
+    why: $\sqrt{0.24 / 300} = 0.0283$. A later result of 63 percent is inside this noise, so do not read it as progress.
+  - id: pool-storage
+    kind: number
+    prompt: You keep 80 old opponents of a model with 14 billion parameters in 16-bit form. How many TB do the full weights take?
+    answer: 2.24
+    unit: TB
+    tolerance: 0.01
+    check: 80 * 14e9 * 2 / 1e12
+    difficulty: 2
+    why: One copy is 28 GB. With adapters of a few hundred MB the pool is a hundred times smaller, and one engine can serve many opponents.
+  - id: fifty-percent
+    kind: choice
+    prompt: In self-play the win rate against the newest copy has been 50 percent for 500 steps. What does this say about progress?
+    choices:
+      - The policy has stopped learning
+      - Nothing, because both sides change
+      - The learning rate is too low
+      - The policy has reached the equilibrium
+    answer: 1
+    difficulty: 1
+    why: Two equal copies always score about 50 percent, whether they get better, worse or go in circles. Only opponents that do not change show a direction.
+  - id: generous-customer
+    kind: choice
+    prompt: You train the simulated customer and the support agent together on the pass rate of the tickets. After 100 steps customers state the order number, the date and the wanted refund in the first message. What went wrong?
+    choices:
+      - The customer model is too small to play a real person
+      - The tickets in the task set are too easy
+      - The agent asks too many questions, and the customers adapted to this
+      - Both roles earn from easy tickets, so the customer helps
+    answer: 3
+    difficulty: 2
+    why: The shared reward pays the customer for help. Keep the customer fixed, with facts and rules in code. A larger model would find the same way faster.
+  - id: circle-sign
+    kind: choice
+    prompt: Checkpoint 600 beats checkpoint 500 with 70 percent and 500 beats 400 with 68. Checkpoint 400 beats 600 with 61 percent. What do you change?
+    choices:
+      - Mix in old checkpoints, add an entropy bonus, watch a panel
+      - Go back to checkpoint 400, which is the strongest
+      - Use a longer step between checkpoints, so that the gaps between them become clear
+      - Nothing, since the newest checkpoint beats the one before it
+    answer: 0
+    difficulty: 3
+    why: The three results form a circle, so no single one is the strongest. Old opponents and a bonus for mixed play act against it, and the worst panel result shows if they work. A longer step hides the circle.
+  - id: team-credit
+    kind: choice
+    prompt: "A planner and four workers share a reward. Each role has a reliable check in code. Replay costs milliseconds but each new answer takes 8 s. What can improve credit assignment without more generation?"
+    choices:
+      - A judge that divides the reward among the five by reading the dialogue
+      - A difference reward with a full new run of the team for each member
+      - A separate check for each role, and one role in training at a time
+      - Four times more episodes with the same shared reward
+    answer: 2
+    difficulty: 3
+    why: Role checks remove most of the noise from the others and cost no generation. The full difference reward needs up to five more runs with answers of 8 s. More episodes pay for the noise instead of removing it, and the judge adds errors that agents can use.
+  - id: valid-proposer
+    kind: choice
+    prompt: A proposer earns when the solver passes about half of its attempts. After 80 steps the pass rate is near 50 percent on all new tasks, and the solver does not improve on the panel. In the transcripts two orders often fit the ticket equally well. What was missing?
+    choices:
+      - "A higher reward for the solver, so that it tries harder on new tasks"
+      - "Check that visible facts identify the correct order"
+      - "A stronger solver, which was trained for longer before the two roles met"
+      - "A limit on the length of the tasks"
+    answer: 1
+    difficulty: 2
+    why: "Two indistinguishable tickets with different required actions force a guess. Test these pairs with an observation-only reference. A stronger solver cannot recover hidden facts."
+cards:
+  - id: four-per-role
+    kind: basic
+    front: "Which four things do you fix for each role in a world?"
+    back: "What it sees, when it acts, what it wants, and if it learns."
+  - id: one-learner
+    kind: basic
+    front: "How many learning agents do you start with?"
+    back: "One. A fixed partner is part of the world, and all rules for single agents hold."
+  - id: self-play-average
+    kind: basic
+    front: "What comes near the equilibrium in self-play between two opponents?"
+    back: "The average of the policies over time. The newest policy may go in circles unless you add regularization such as an entropy bonus."
+  - id: difference-reward
+    kind: basic
+    front: "What is a difference reward?"
+    back: "The team reward minus the team reward with this agent replaced by a default action."
+  - id: noise-of-team
+    kind: cloze
+    front: "With a shared reward, a team of $n$ agents needs about {{$n$ times}} as many episodes for the same signal per agent."
+  - id: elo-numbers
+    kind: cloze
+    front: "An Elo gap of 100 points means an expected score of {{64}} percent, and 200 points mean {{76}}."
+  - id: frozen-panel
+    kind: basic
+    front: "How do you measure progress in self-play?"
+    back: "Against a frozen panel of old checkpoints, scripts and outside models. Look at the worst result."
+  - id: facts-in-code
+    kind: basic
+    front: "How do you keep a simulated user honest?"
+    back: "Facts and limits live in code. The model only phrases them, and code checks each message."
+interview:
+  - id: add-self-play
+    level: staff
+    prompt: A colleague wants to use self-play to improve a coding agent, one copy writes bugs and the other repairs them. Would you fund it?
+    strong:
+      - Separates the good idea, tasks at the right level, from the risks, invalid or narrow bugs.
+      - Demands a check of validity by execution and a measure of variety.
+      - Compares it with mutation by scripts and with real commits at the same cost.
+      - Measures transfer to real repositories, and names a stop rule.
+    weak:
+      - Points to the success in board games as proof.
+    followUps:
+      - The bugs become unreadable tricks after 100 steps. What do you change?
+      - Which part of the theory for games does not hold here?
+  - id: user-simulator
+    level: senior
+    prompt: Your agent is trained against a simulated user and disappoints with real users. Find the cause.
+    strong:
+      - Compares real and simulated dialogues by length, missing facts, order of facts and mood.
+      - Replays real first messages in the training world.
+      - Checks how often the simulator breaks its own profile.
+      - Adds several user styles and keeps a test set from real users.
+    weak:
+      - Uses a larger model as user and hopes.
+    followUps:
+      - Real users give up after 4 turns. How do you put this into the world?
+related:
+  levels: [agent-22]
+  concepts: [agent-orchestration]

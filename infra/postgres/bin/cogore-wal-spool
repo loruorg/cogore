@@ -1,0 +1,21 @@
+#!/bin/sh
+# Postgres archive_command: cogore-wal-spool %p %f
+# Copies one finished WAL file into the spool volume. It has no network step and no
+# key, so Postgres never waits for object storage. The backup service uploads the
+# spool every minute (cogore-backup-run). A nonzero exit makes Postgres try again.
+set -eu
+source_path="$1"
+name="$2"
+spool="${WAL_SPOOL_DIR:-/var/lib/cogore/wal-spool}"
+case "$name" in
+  "" | */* | .*) echo "Invalid WAL file name" >&2; exit 2 ;;
+esac
+target="$spool/$name"
+if [ -f "$target" ]; then
+  # A repeated call after a crash: success only for the same bytes.
+  cmp -s "$source_path" "$target"
+  exit $?
+fi
+cp "$source_path" "$target.part"
+sync "$target.part" 2>/dev/null || true
+mv "$target.part" "$target"

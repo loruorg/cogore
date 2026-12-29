@@ -1,0 +1,214 @@
+id: containers-and-host-tuning
+track: cluster
+title: Containers and host tuning
+minutes: 20
+depth: core
+summary: Keep the host out of the way of the GPUs with correct placement, CPU limits, pages, drivers and image delivery.
+requires: [rdma-and-congestion, streams-and-launch-overhead]
+outcomes:
+  - Bind each rank to the cores, memory and network card that are close to its GPU.
+  - Compute the stall from a CPU quota and the time to deliver an image to every node.
+  - Pin the software stack and test for differences in speed and results.
+sections:
+  - title: A server is a small network
+    text: |
+      An example training server has two CPU sockets, 8 GPUs and 8 network cards. GPUs 0 to 3 hang on the PCIe switches of socket 0 and GPUs 4 to 7 on socket 1. Suppose a read of local memory takes 100 ns. A read from the other socket takes 150 to 200 ns and shares the link between the sockets with everything else.
+
+      `nvidia-smi topo -m` prints the distance between each GPU and each card. PIX indicates one PCIe switch. PXB indicates several with no host bridge. NODE crosses host bridges within a NUMA node. SYS crosses the link between NUMA nodes. These labels show the path. Test GPU transfers to verify that GPUDirect works.
+
+      The usual fault is quiet. The launcher starts 8 ranks with no binding, rank 5 runs on socket 0, and its launch loop and its pinned buffers sit on the wrong side. Compare launch gaps and transfer rates with local binding. Bind the process and its memory to the socket of the GPU, for example with `numactl --cpunodebind=1 --membind=1`, and choose the network card from the same PCIe switch. Then check it from inside the job.
+  - title: Cores and quotas
+    text: |
+      Two sockets with 56 cores each give you 112 cores. Keep 8 for the kernel, the agents and the storage client. Each of the 8 ranks gets 13. A rank needs one fast core for the Python thread that launches kernels, one or two for communication threads, and the rest for data workers. Text needs little. Image decoding at 10 ms per image gives 100 images per second per core, so 4,000 images per second need 40 cores.
+
+      A container limit is often a time quota, not a set of cores. A limit of 8 CPUs gives 800 ms of CPU time in each period of 100 ms. If 32 threads are busy, they use the 800 ms in 25 ms, and the kernel then stops all of them for 75 ms. The launch thread stops too, the GPU queue runs dry, and mean CPU use still looks like a modest 8 cores.
+
+      Read `nr_throttled` in the `cpu.stat` file of the cgroup. For training, give each rank exclusive cores (a dedicated cpuset, or static CPU management for Guaranteed pods with whole CPU requests in Kubernetes) and set thread counts such as `OMP_NUM_THREADS` by hand. A library that sees 112 cores may start 112 threads.
+  - title: Pages and shared memory
+    text: |
+      The CPU finds physical memory through a small cache of page addresses. A pinned buffer of 64 GiB has 16.8 million pages of 4 KiB, or 32,768 pages of 2 MiB. Huge pages can make registration for RDMA faster and reduce misses in this cache and in the table of the network card. Reserve them at boot, because free memory breaks into small pieces after some days of use.
+
+      Check three container settings:
+
+      - `/dev/shm` defaults to 64 MiB in Docker. If data workers fill it, the loader can fail with a bus error. Size it for all batches in flight.
+      - If the limit for locked memory is low, RDMA registration can fail, and a library may fall back to TCP with one line in the log. Compare the transport logs across nodes.
+      - Missing network devices can cause the same fallback.
+
+      Make the job fail at the start when the fast transport is missing. A crash in the first minute costs less than a week at the wrong speed.
+  - title: What the image does not contain
+    text: |
+      The image holds user space: CUDA libraries, the communication library, the framework and your code. The kernel driver, the GPU firmware, the network driver and the kernel belong to the host. The container runtime mounts the driver libraries of the host into the container at start.
+
+      Two nodes that use the same image can still run different software stacks. Each CUDA version needs a minimum driver. On systems that need Fabric Manager, check its compatibility with the GPU driver before launch.
+
+      Build one versioned host image and deploy it to 1 percent of the nodes. Run the acceptance test and one real job before you continue. During the roll the scheduler must not mix versions in one job. A driver change in the middle of a long run is a change to the experiment: it can change kernel choice, speed and the last bits of a result.
+  - title: Deliver the image
+    text: |
+      An image of 15 GB for 2,000 nodes is 30 TB. A registry with 100 Gbit/s sends 12.5 GB/s, so transfer alone takes at least 40 minutes. If all 16,000 GPUs wait, they lose about 10,700 GPU-hours, for one line of changed Python.
+
+      Repairs, in order of value:
+
+      1. Layers: put the framework in base layers that change each month and the code in a small top layer, or mount the code from shared storage. A daily change is then 50 MB.
+      2. Pull before the job: the node pulls base layers when it is idle.
+      3. Peers: nodes serve parts to each other. With copies that double each round, 2,000 nodes need 11 rounds. At an effective 3 GB/s per copy, one round of 15 GB takes 5 s, and all 11 take 55 s.
+      4. Lazy loading: start with an index and fetch files on first use. This makes small jobs fast, but it moves the storm to the first import on every rank.
+
+      Unpacking counts too. If one thread inflates gzip at 300 MB/s, 30 GB of files take 100 s on each node, however fast the network is.
+  - title: Make two nodes equal
+    text: |
+      You need equal nodes for speed, because the slowest one sets the step time, and for results, because replay is the main tool against bad hardware. Pin the image by digest, never by tag. Record the image digest, driver, firmware, network driver, kernel, library versions and nonsecret settings that affect execution in the run log at each start. Compare the values across ranks and stop on a mismatch in settings that must agree.
+
+      Exact equality of bits needs more: deterministic kernels, fixed kernel choice in place of benchmarking at run time, fixed seeds, input order, compatible hardware and the same world size, because the order of sums changes with it. Deterministic modes can cost several percent. A sensible policy is to run production with normal kernels and keep a tested deterministic mode for replay. Replay a fixed batch twice and compare the outputs before you rely on this mode.
+worked:
+  problem: |
+    A vision-language job uses servers with 8 GPUs. Each rank runs in a container with a limit of 12 CPUs, set as a quota with a 100 ms period. It starts 16 data workers, 28 math library threads and 4 other busy threads. GPU use drops to 0 for part of each period. The CPU chart shows 12 of 12 cores in use. Find the stall and repair it.
+  steps:
+    - "Busy threads: 16 + 28 + 4 = 48. The quota per period is 12 x 100 ms = 1,200 ms of CPU time."
+    - "The threads use it in 1,200 / 48 = 25 ms if there are 48 free cores to run on."
+    - "The kernel then stops the container for 100 - 25 = 75 ms. The launch thread cannot send work, so the GPU runs dry after its queue empties."
+    - "Check the timing. The counter `nr_throttled` rises in almost every period, and the GPU timeline has gaps with a period of 100 ms."
+    - "Repair: replace the quota with a set of 12 own cores on the socket of the GPU. Use 1 math thread, 7 data workers and the 4 remaining threads for launch and communication."
+  answer: The container stands still for up to 75 ms of each 100 ms. Exclusive cores and fewer threads remove the stall. A quota of 48 CPUs would remove the stall but cost four times the CPU budget.
+exercise:
+  prompt: |
+    After a maintenance window, a job on 256 servers of 8 GPUs each loses 18 percent of its throughput. The image digest and the code are the same. 32 of the 256 servers came back from repair with a new host image. Write the order of your checks and the rule that prevents a repeat.
+  hint: One rank with a slow path makes all ranks slow. What differs between 32 servers and 224?
+  solution: |
+    Test whether the loss follows the 32 servers. Compare the time that each rank spends outside collectives, or run the same single-server test on 4 new and 4 old servers. In a synchronous job the ranks on slow servers wait least in collectives.
+
+    Then compare the stacks: kernel, GPU driver, firmware, network driver, PCIe settings, CPU frequency policy, huge pages and BIOS options. The frequent faults after a new host image are a CPU governor in power-save mode, PCIe access control that sends GPUDirect traffic through the root complex, a missing peer memory module, and wrong binding.
+
+    A pair test with GPU memory between a new and an old server checks the transfer path. Compare with a pair of old servers. Drain the 32 servers at once if you have spares, because each hour at 18 percent less on 2,048 GPUs costs 369 GPU-hours.
+
+    The rule: a node returns to the pool only when its host image version equals the version of the pool and it has passed the acceptance test. The job start compares versions across ranks and refuses a mix.
+questions:
+  - id: quota-stall
+    kind: number
+    prompt: A container has a limit of 10 CPUs as a quota with a period of 100 ms. 40 threads are busy all the time, and the host has 112 free cores. For how many milliseconds of each period does the container stand still?
+    answer: 75
+    unit: ms
+    tolerance: 0.01
+    check: 100 - 10 * 100 / 40
+    difficulty: 2
+    why: The quota is 1,000 ms of CPU time. 40 threads use it in 25 ms, and the kernel stops them for the other 75 ms. The mean still reads 10 cores, which hides the stall.
+  - id: registry-time
+    kind: number
+    prompt: An image of 12 GB goes to 1,500 nodes from one registry with a 200 Gbit/s link. How many minutes pass until the last node has it, at full link speed?
+    answer: 12
+    unit: minutes
+    tolerance: 0.02
+    check: 12 * 1500 / (200 / 8) / 60
+    difficulty: 2
+    why: 18,000 GB at 25 GB/s takes 720 s. Using 200 GB/s would confuse bits with bytes.
+  - id: huge-page-count
+    kind: number
+    prompt: How many pages of 2 MiB cover a pinned buffer of 48 GiB?
+    answer: 24576
+    unit: pages
+    tolerance: 0
+    check: 48 * 1024 / 2
+    difficulty: 2
+    why: 48 GiB is 49,152 MiB, so 24,576 pages. With pages of 4 KiB it would be 12.6 million, which makes registration slow and fills the address cache.
+  - id: topology-sys
+    kind: choice
+    prompt: GPUDirect from GPU 6 reaches 21 GB/s on a 50 GB/s port. GPU 2 reaches 48 GB/s. The topology matrix shows PIX between GPU 2 and its card and SYS between GPU 6 and the card in use. What do you change?
+    choices:
+      - Use the card under the same PCIe switch as GPU 6
+      - Turn off GPUDirect for GPU 6
+      - Move the process of GPU 6 to socket 0
+      - Raise the number of queue pairs per connection of GPU 6
+    answer: 0
+    difficulty: 2
+    why: SYS indicates a link between NUMA nodes. The card choice sets this path. Moving the process helps the CPU side only, because GPUDirect data does not go through the process.
+  - id: silent-fallback
+    kind: choice
+    prompt: A new container image makes the all-reduce 12 times slower. No error appears. What do you check first?
+    choices:
+      - Whether the image was pulled by digest
+      - Which transport the communication library reports at start
+      - Whether the GPU driver supports the CUDA version of the image
+      - Whether the data loader has enough shared memory
+    answer: 1
+    difficulty: 2
+    why: Check for a fallback to TCP. A missing device or low locked memory limit can cause it. A digest identifies the image but does not tell you which transport ran.
+  - id: stack-layers
+    kind: multi
+    prompt: Two nodes run the same image digest. Which parts can still differ between them?
+    choices:
+      - The GPU kernel driver
+      - The version of the framework inside the image
+      - The GPU firmware
+      - The network card driver
+      - The CUDA math libraries inside the image
+    answers: [0, 2, 3]
+    difficulty: 2
+    why: Drivers and firmware belong to the host. The digest fixes everything inside the image, which includes the framework and the CUDA math libraries.
+  - id: code-change-delivery
+    kind: choice
+    prompt: Researchers change Python code 200 times a day and start jobs on up to 500 nodes. Each start pulls 14 GB. Only a few MB of code change. Which plan removes most registry traffic without moving downloads to the first import?
+    choices:
+      - A second registry server
+      - Lazy loading of all files, so that each process fetches only the files that it opens
+      - A base image that nodes hold already, with the code in a mounted snapshot
+      - A faster compression format for the image
+    answer: 2
+    difficulty: 3
+    why: The change is a few megabytes, so moving 14 GB is waste. A second registry can reduce the time but sends the same bytes in total. Lazy loading keeps a storm at the first import. The snapshot must be read-only and recorded in the run log, or the run cannot be repeated.
+  - id: driver-roll
+    kind: choice
+    prompt: A security fix needs a new GPU driver on 2,000 nodes. A flagship run uses 1,500 of them and ends in 3 weeks. The fix closes a hole that only local users can use, and this run has nodes for itself. All nodes must be patched this week. What do you do?
+    choices:
+      - Update all 2,000 nodes tonight in one step, because an open hole is worse than one restart
+      - Update the nodes of the run one by one, each time one restarts after a failure
+      - Wait for the run to end before testing the driver on shared nodes
+      - Test on a few nodes, patch shared nodes, then restart the run once
+    answer: 3
+    difficulty: 3
+    why: Shared nodes have the exposure and can move first. The run has little exposure and a high price for change, so it moves once, whole and tested. Updating as nodes restart mixes two drivers in one job, which can change speed and replay results.
+cards:
+  - id: topo-codes
+    kind: basic
+    front: "PIX, PXB, NODE and SYS in the GPU topology matrix: which path is worst?"
+    back: "SYS. It crosses NUMA nodes. PIX and PXB stay under PCIe switches."
+  - id: quota-formula
+    kind: basic
+    front: "A quota of $q$ CPUs, period $P$ and $n > q$ busy threads. How long is the stall per period?"
+    back: "$P (1 - q/n)$, if $n$ cores are free."
+  - id: throttle-counter
+    kind: cloze
+    front: "CPU quota stalls show in {{nr_throttled}} of the cgroup file {{cpu.stat}}."
+  - id: shm-default
+    kind: cloze
+    front: "Docker defaults to {{64 MiB}} for `/dev/shm`. If it fills, workers can fail with a {{bus error}}."
+  - id: host-owned
+    kind: basic
+    front: "Which parts of the stack does the image not contain?"
+    back: "Kernel, GPU driver and firmware, network driver, fabric manager."
+  - id: slow-ten-times
+    kind: basic
+    front: "Collectives are 10 times slower with a new image and there is no error. First suspect?"
+    back: "RDMA is not available in the container and the library fell back to TCP sockets."
+  - id: image-rounds
+    kind: cloze
+    front: "Copies that double each round reach 2,000 nodes in {{11}} rounds."
+  - id: pin-digest
+    kind: basic
+    front: "Why pin an image by digest and not by tag?"
+    back: "A tag can move between two node pulls, so one job can run two versions."
+interview:
+  - id: same-job-two-speeds
+    level: senior
+    prompt: The same job runs at 100 percent speed on one set of nodes and at 85 percent on another. The hardware is the same model. How do you find the reason?
+    strong:
+      - Runs one short benchmark per layer on both sets, such as GPU compute, host memory, PCIe, pair bandwidth and storage.
+      - Compares host image, driver, firmware, BIOS, CPU frequency policy and binding.
+      - Knows that one slow node slows all ranks and looks for the outlier before the average.
+      - Ends with an automatic check at job start.
+    weak:
+      - Restarts the job on other nodes and stops there.
+      - Assumes that equal images mean equal software.
+    followUps:
+      - All single-node tests are equal. What is left?
+      - How do you keep 3,000 nodes on one version while jobs run for months?
+related:
+  concepts: [dependency-pinning, memory-hierarchy]

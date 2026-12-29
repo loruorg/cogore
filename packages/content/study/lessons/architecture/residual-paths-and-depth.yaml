@@ -1,0 +1,220 @@
+id: residual-paths-and-depth
+track: architecture
+title: Residual paths and model depth
+minutes: 21
+depth: advanced
+summary: Compare depth and width at a fixed weight count, estimate signal growth and test when a model needs another path across layers.
+requires: [block-design, feed-forward-and-gating, residual-connections]
+outcomes:
+  - Compare two decoder shapes at the same block parameter budget.
+  - Predict signal growth for independent and correlated residual writes.
+  - Estimate the costs of attention across depth and of multiple residual streams.
+sections:
+  - title: Trade width for depth at a fixed budget
+    text: |
+      Consider a dense decoder of width $D$ with $L$ blocks. Use four square attention projections and a two-matrix feed-forward branch of inner width $4D$. Each block has $4D^2+8D^2=12D^2$ matrix weights. For a fixed count of block weights, increasing depth by a factor of four lets you use half the width. The vocabulary tables and norm gains need a separate count.
+
+      Compare 16 blocks of width 3,072 with 36 of width 2,048. Both have 1,811,939,328 block matrix weights. The deeper model can perform more successive transformations, but each must pass its result through a narrower stream. For a tied vocabulary of 65,536 tokens, the wider model also needs $65536 \times 1024=67{,}108{,}864$ more embedding weights.
+
+      Matrix FLOPs for the block weights are close at equal token count. Dense attention across positions scales with $LD$ at fixed sequence length. Here $LD$ rises from 49,152 to 73,728, a factor of 1.5. Count two FLOPs per multiply-add and skip future pairs. For $T$ tokens the two causal pair products cost about $2LDT(T+1)$ FLOPs per forward pass. At length 8,192 this gives 6.60 and 9.90 trillion FLOPs per sequence. With a separate key and value for each head, the cache grows by the same factor. Sharing keys and values can change that ratio.
+
+      Evaluate both shapes at the intended sequence lengths. More sequential blocks can also add communication delays. Measure time per training step and time per generated token at a fixed batch. Neither follows from parameter count alone.
+  - title: Account for the direction of each write
+    text: |
+      In a pre-norm decoder, let $f$ be a branch output before scaling and $\alpha$ its multiplier. The new stream is $x'=x+\alpha f$. Its squared length obeys
+
+      $$\|x'\|^2=\|x\|^2+\alpha^2\|f\|^2+2\alpha x^\top f.$$
+
+      Suppose $\|x\|=10$, $\|f\|=2$ and $\alpha=0.5$. The write has length 1. For a perpendicular write the new length is $\sqrt{101}=10.05$. If the cosine between $x$ and $f$ is 0.5, the cross term adds 10 and the new length is $\sqrt{111}=10.54$.
+
+      For one coordinate, the change in variance is $\alpha^2\operatorname{Var}(f)+2\alpha\operatorname{Cov}(x,f)$. Use centered values for this calculation. A constant offset changes the mean but leaves the variance fixed.
+
+      Record the RMS of the stream and the scaled branch output before each addition. Also record their cosine for nonzero vectors. A large positive cosine can explain growth that the write norms alone miss. A large negative cosine can signal cancellation. Separate attention and feed-forward branches. An average over both can hide a repeated pattern in which one branch grows the stream and the next removes much of that change.
+  - title: Scale the branch and check the backward path
+    text: |
+      Assume that each unscaled write has expected mean square 1 and zero expected dot product with the current stream. Start with stream mean square 1. After $N$ additions the expected mean square is $1+N\alpha^2$. For 32 sequential blocks with two additions each, $\alpha=1$ gives 65. A scale of $1/\sqrt{64}=0.125$ gives 2. These are estimates of mean square. Take the square root for the corresponding RMS over all entries and trials.
+
+      For a branch that ends in a bias-free projection, you can scale its weights at initialization or multiply its output every time. These give the same initial result for the same starting matrix. An extra RMSNorm after the projection can cancel most of the effect of scaling the weights. A permanent multiplier also scales the gradient on the unscaled branch weights. For $y=\alpha Wx$, the gradient on $W$ includes $\alpha$. Initializing a new parameter $W'=\alpha W$ and using $y=W'x$ removes this factor from the gradient on $W'$. Without an intervening norm, applying both factors of 0.125 gives an initial scale of 0.015625.
+
+      A branch can cancel the gradient on the direct path. In one dimension the derivative of a residual update is $1+\alpha f'(x)$. At $\alpha f'=-1$ the gradient vanishes. If $\alpha f'=-0.2$ along ten successive updates, a unit gradient becomes $0.8^{10}=0.107$. Check gradients at several depths. If late writes look small, skip one branch on held-out examples and measure the change in loss. Two small individual effects can combine, so retest any proposed group of removals.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        def length(count, scale, cosine):
+            norm = 1.0
+            for _ in range(count):
+                norm = sqrt(norm**2 + scale**2 + 2*scale*norm*cosine)
+            return norm
+
+        for c in (0, 0.25, 1):
+            print(f"{length(64, 0.125, c):.3f}")
+      output: |
+        1.414
+        3.241
+        9.000
+      caption: Each unscaled write has length 1 and a fixed cosine with the current stream.
+  - title: Give a layer access to earlier outputs
+    text: |
+      With plain addition the next layer receives one sum. Two writes of 5 and $-5$ to one coordinate cancel each other. A separate record of those writes would allow a later layer to use one without the other.
+
+      Attention across depth keeps earlier outputs for the same token. In one form, a learned query for layer $l$ scores normalized earlier vectors $v_i$. Softmax across depth gives the weights for a sum of the original vectors. Suppose the only sources are the two writes above. If the first score exceeds the second by $\ln 3$, the weights are 0.75 and 0.25. Their weighted sum is 2.5. The query can be a fixed parameter while the weights change with the token.
+
+      Count the scores as well as the states. If layer $l$ scores all $l-1$ earlier outputs, 48 layers compute $48\times47/2=1128$ scores per token. This count excludes the initial embedding. The work grows quadratically with depth at fixed context length.
+
+      For 4,096 tokens at width 2,048 and two bytes per element, one layer output takes 16 MiB. Keeping 48 outputs takes 768 MiB. Another design sums each group of six writes. Each layer can read the completed sums and the partial sum of its own group. Eight completed groups need 128 MiB for their summaries, plus any space for a partial sum. Later layers lose separate access to the six writes inside a completed group. Measure actual peak memory because training may already save some of these tensors for gradients.
+  - title: Carry several streams through each block
+    text: |
+      Hyper-connections keep several residual vectors per token. A branch reads a weighted mix of them, computes one update and sends it back with a separate coefficient for each stream. In parallel, a small matrix mixes the streams on the skip path. Four streams at width 2,048 hold 8,192 numbers per token. The branch can still operate on 2,048. The extra storage and memory traffic affect every layer.
+
+      Repeated mixing can change the signal even when the branch writes nothing. A skip matrix equal to $1.05I$ multiplies lengths by $1.05^{48}$, about 10.4, after 48 steps. One design constrains the matrix to have nonnegative entries and row and column sums of 1. With one stream per row, the row sums make each output a weighted average. The column sums preserve the sum of the streams. A fixed number of alternating row and column normalizations may only approximate these constraints.
+
+      That constraint cannot preserve every distinction. A two-by-two matrix with every entry 0.5 turns streams 3 and 7 into 5 and 5. The sum survives and the difference vanishes. Track the RMS difference between streams and the largest error in each set of sums. Test the skip path alone first. Branch updates can still change the total. Compare with a single stream at the same time budget. A gain at equal steps can disappear if each step takes longer.
+worked:
+  problem: |
+    A model has 50 sequential blocks with two residual additions each. Initial stream RMS is 2. Each unscaled branch has RMS 3. You want final RMS 2.5 under the assumption of perpendicular writes. Find a positive constant multiplier. Then compute the final RMS if each write points along the stream.
+  steps:
+    - Count $N=2 \times 50=100$ additions.
+    - The allowed increase in mean square is $2.5^2-2^2=2.25$.
+    - Each perpendicular write adds $9\alpha^2$ to mean square. Set $100 \times 9\alpha^2=2.25$.
+    - Take the positive root. $\alpha=\sqrt{2.25/900}=0.05$.
+    - Each scaled write has RMS $3 \times 0.05=0.15$. If it points along the stream, the RMS values add directly.
+    - The aligned case gives $2+100 \times 0.15=17$.
+  answer: A scale of 0.05 gives RMS 2.5 for perpendicular writes and 17 for aligned writes. The direction assumption determines the result.
+exercise:
+  prompt: |
+    An engineer proposes to run each of 12 distinct blocks twice with shared weights. Compare this with 24 distinct blocks of the same shape. During generation, each application uses a full KV cache. During training, it saves one input for the backward pass. Which costs change? How would you test whether the second applications help?
+  hint: Separate the number of stored matrices from the number of distinct hidden states.
+  solution: |
+    The repeated design stores half as many block weights and corresponding optimizer entries. Both designs execute 24 block applications. Both need 24 sets of keys and values because the inputs can differ on each use. They also retain 24 input states under the stated policy. Gradients from both uses add into each shared parameter.
+
+    Compare validation loss with the second applications active and bypassed, first one pair at a time, then as a group. For each use, measure the ratio of write RMS to stream RMS and the cosine between the two vectors. Compare trained alternatives at equal time as well. Skipping a trained layer changes the inputs to later layers, so a bypass test alone cannot rank two training designs.
+questions:
+  - id: width
+    kind: number
+    prompt: A decoder has 20 blocks of width 3,840. The count of block weights is proportional to depth times width squared. What width gives 45 blocks at the same count?
+    answer: 2560
+    unit: coordinates
+    tolerance: 0
+    check: 3840 * sqrt(20 / 45)
+    difficulty: 2
+    why: Width enters twice in each matrix. A linear reduction by 20 over 45 would remove too many weights.
+  - id: cross
+    kind: number
+    prompt: The stream length is 5. A scaled write has length 2 and cosine minus 0.4 with the stream. What is the squared length after addition?
+    answer: 21
+    tolerance: 0
+    check: 5^2 + 2^2 - 2 * 5 * 2 * 0.4
+    difficulty: 2
+    why: The cross term is minus 8. A result of 29 assumes perpendicular vectors.
+  - id: scale
+    kind: number
+    prompt: A 72-block decoder makes two residual additions per block. Each unscaled write has expected mean square 1 and zero expected dot product with the stream. What positive constant scale adds 1 to the expected mean square over all updates?
+    answer: 0.0833333
+    tolerance: 0.001
+    check: 1 / sqrt(72 * 2)
+    difficulty: 2
+    why: The squared scale enters 144 times. Counting blocks alone misses the second addition.
+  - id: pair-work
+    kind: choice
+    prompt: You quadruple depth and halve width at fixed sequence length. Total head width in each layer equals model width. What happens to the work of the two dense attention pair products across the model?
+    choices:
+      - It stays the same as the block weight count
+      - It doubles with the product of depth and width
+      - It falls by half with the model width
+      - It increases fourfold with the depth
+    answer: 1
+    difficulty: 2
+    why: Pair work scales with depth times width. Matrix weight count scales with depth times width squared.
+  - id: norm-growth
+    kind: choice
+    prompt: Branch RMS stays fixed as you add blocks. The stream mean square grows faster than the independent-write estimate. What should you measure next to test the missing term directly?
+    choices:
+      - The number of distinct projection matrices
+      - The entropy of the final vocabulary distribution
+      - The dot product of the stream and each write
+      - The total training token count per device
+    answer: 2
+    difficulty: 3
+    why: The cross term can remain positive even at fixed branch RMS. A count of matrices cannot tell which directions the writes take.
+  - id: mixing
+    kind: choice
+    prompt: A skip matrix has nonnegative entries and each row and column sums to 1. With zero branch writes, which quantity must survive mixing?
+    choices:
+      - The sum of the vectors across all streams
+      - The difference between each pair of streams
+      - The squared length of each individual stream
+      - The rank of the array of stream vectors
+    answer: 0
+    difficulty: 3
+    why: Each input has total coefficient 1 across outputs because the columns sum to 1. Uniform averaging can erase differences and reduce rank.
+  - id: states
+    kind: number
+    prompt: Keep one vector of width 3,072 per token for each of 10 completed groups. Each coordinate takes two bytes. A batch has 2,048 tokens in total. How many MiB hold the group summaries alone?
+    answer: 120
+    unit: MiB
+    tolerance: 0
+    check: 3072 * 2048 * 2 * 10 / 2^20
+    difficulty: 2
+    why: Each group needs 12 MiB. Counting each layer inside a completed group would size the uncompressed history.
+  - id: budget
+    kind: choice
+    prompt: A model with attention over depth has better validation loss after 5,000 steps. Its steps cost 30 percent more time. The training deadline is fixed. Which comparison answers the deployment decision most directly if inference costs already pass?
+    choices:
+      - Compare both runs after 5,000 more steps each
+      - Compare the number of trainable parameters alone
+      - Divide each final loss by the mean step duration
+      - Compare validation loss at the same elapsed time
+    answer: 3
+    difficulty: 3
+    why: In the time for 5,000 baseline steps, the slower run completes only $\lfloor5000/1.3\rfloor=3846$ steps at constant step time. Dividing loss by time cannot predict the loss after those steps.
+cards:
+  - id: iso
+    kind: basic
+    front: How does width scale with depth at fixed dense block weight count?
+    back: In proportion to $1/\sqrt L$ for depth $L$ and fixed expansion ratios.
+  - id: cross
+    kind: basic
+    front: Which term measures alignment in the squared length of $x+\alpha f$?
+    back: $2\alpha x^\top f$.
+  - id: scale
+    kind: basic
+    front: N independent writes have zero mean and unit mean square. What scale gives their sum an expected mean square of 1?
+    back: $1/\sqrt N$.
+  - id: direct
+    kind: basic
+    front: What is the local Jacobian of $x+\alpha f(x)$?
+    back: $I+\alpha J_f$.
+  - id: attend
+    kind: basic
+    front: Which axis does attention over depth normalize for a single token?
+    back: The earlier layer outputs or groups of outputs for that token.
+  - id: summaries
+    kind: basic
+    front: What do you give up by storing only the sum of a group of layer outputs?
+    back: Later layers cannot assign a separate weight to each write in the completed group.
+  - id: shared
+    kind: basic
+    front: Why do two uses of a shared block generally need different cached keys?
+    back: They receive different hidden states even though the matrix weights match.
+  - id: collapse
+    kind: basic
+    front: What can a uniform average of all residual streams destroy?
+    back: The differences between streams.
+interview:
+  - id: deeper
+    level: staff
+    prompt: A deeper model has the same block parameter count and worse loss at a fixed time. Its last blocks make small writes. How do you decide whether to change the residual path?
+    strong:
+      - Checks tokens processed, attention work at the training length and sequential communication costs.
+      - Separates a slow step from poor progress per token.
+      - Measures stream RMS, write ratios, cosines and backward gradients by branch. Checks for both an initial weight scale and a runtime multiplier.
+      - Tests the loss effect of bypassing selected writes alone and together.
+      - Compares a scaled baseline with attention over layers at the same time and memory limits. Includes the cost of reading earlier outputs.
+    weak:
+      - Removes all late blocks on the basis of small write norms.
+      - Assumes equal weights imply equal attention cost.
+    followUps:
+      - How would you check for collapse of several residual streams?
+      - How does sharing weights across depth change your memory estimate?

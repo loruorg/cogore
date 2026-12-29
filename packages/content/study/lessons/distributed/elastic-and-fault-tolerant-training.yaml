@@ -1,0 +1,198 @@
+id: elastic-and-fault-tolerant-training
+track: distributed
+title: Elastic and fault-tolerant training
+minutes: 23
+depth: frontier
+summary: Detect a stalled worker, replace a failed rank or resize the job, and measure time until training makes new progress.
+requires: [probability-and-expectation, data-parallelism, distributed-checkpoints]
+outcomes:
+  - Separate loss of contact from loss of training progress.
+  - Decide which failures an in-memory checkpoint and a hot spare can cover.
+  - Replace a worker without restarting healthy processes when the runtime permits it.
+  - Preserve a global batch after a resize and calculate recovery time including replay.
+sections:
+  - title: Detect a stop in progress
+    text: |
+      A rank sends a heartbeat every 2 s. Its supervisor sees one at time zero and declares a timeout after three missed reports. Detection occurs at 6 s from the last report. A worker that failed 1.9 s after that report has already been down for 4.1 s. A host that pauses for 7 s can trigger the same alarm and then return. Measure false alarms under load before you shorten the timeout. Repeated group setup can add load to an already slow system.
+
+      Track a second signal from the training loop. Include the last completed update, the current phase and the last collective that finished on the device. A heartbeat thread can run while every GPU waits for a missing peer. For example, 63 ranks have entered collective 418 and one rank still reports the input phase before call 418. Inspect that rank and its input path first. The first timeout can come from a healthy rank.
+
+      Set progress limits by phase. Suppose a normal step takes 0.8 s and a scheduled validation pass takes 45 s. A 10 s limit on the time between updates would interrupt each validation. Give validation its own progress counter and a bound for one batch. Keep the supervisor on a path that does not need the stalled collective.
+  - title: Size the spare pool for a specific failure
+    text: |
+      A hot spare is a reserved worker ready to take a logical rank. Prepare its runtime and check its links before a failure. It still needs the failed worker's state. A second GPU in the same host can cover a single device loss only if the host stays usable. To cover a host loss, reserve enough slots on other hosts to replace all of its ranks. Check that its tensor partners remain reachable at the required rate.
+
+      Suppose each of 128 active hosts has a 0.2% chance of failure during a maintenance window. Failures are independent. Assume no repairs and a healthy spare that can replace any one host. The probability of zero losses is $0.998^{128}=0.77394$. Exactly one loss has probability $128 \cdot 0.002 \cdot 0.998^{127}=0.19853$. Together those cases cover 97.25% of windows. The spare adds $1/128=0.78\%$ to the active host count.
+
+      A switch failure can remove 16 hosts together. The estimate excludes such shared failures. Specify the fallback for a lost rack and a limit on repeated retries. If the same input stops the run on two healthy replacements, inspect the input and code before spending another spare.
+  - title: Keep a recoverable copy in memory
+    text: |
+      At an update boundary, stage each host's training shard in RAM. Send a second copy to a peer on a different host. Include the optimizer and the data and random state that belong to that step. Check the step and checksum on each copy. A coordinator marks the step ready for single-host recovery only after all peers confirm their copies. Preserve the previous complete set through this transfer.
+
+      Suppose each host owns 36 GB and holds one peer copy. One complete generation needs 72 GB of RAM per host. Keeping two during a save can require 144 GB. At 12 GB/s per sender the new peer copy takes at least 3 s. At 0.6 s per update, five updates can finish during one transfer. A snapshot every four updates would demand $36/2.4=15$ GB/s per sender. At 12 GB/s, each interval adds 7.2 GB to the queue. Limit pending copies and track the age of the newest usable set.
+
+      If a failed host held both its own data and its neighbor's backup, the neighbor still has its original. Restore the failed shard from its surviving peer. Rebuild the missing backup too. Until then, a second loss may remove the only copy of a shard. Keep periodic checkpoints in independent durable storage. A job restart that removes all worker processes can erase all copies in process memory.
+  - title: Replace a rank at a common boundary
+    text: |
+      Suppose rank 11 disappears as the optimizer applies update 8,043. Some ranks have already changed weights. The last complete memory snapshot is 8,040. Stop new work and let the controller assign a new membership generation. Reject further commits from the old generation even if rank 11 responds again.
+
+      With a runtime that supports recovery inside surviving processes, stop the affected communication and discard incomplete results. Confirm that old device work cannot write into reused buffers. The spare takes logical slot 11. Rebuild every affected communication group in an agreed order, including tensor and data groups. A new group of 64 must contain exactly one owner for each logical slot. Keep healthy processes and their initialized resources when safe.
+
+      Restore every participant to 8,040. Survivors can use their local snapshots, while the spare reads the peer copy. Gather slot IDs and step counters to check that slots 0 through 63 appear once each at step 8,040. Resume at 8,041. If a device error leaves a process unsafe to reuse, replace that process too.
+
+      With elastic `torchrun`, a membership change stops all workers and starts a new group. Rank numbers can change. Map each new rank to its data and model slices before loading. Test the actual runtime before you count on local recovery.
+  - title: Resize when no spare remains
+    text: |
+      Elastic training permits a change in worker count. Suppose 16 data replicas use eight GPUs each. Every replica starts two rows per microbatch and runs six microbatches. An update covers $16 \cdot 2 \cdot 6=192$ rows. After a loss, 15 complete replicas remain. At two rows each, $192/30=6.4$ microbatches cannot give an equal schedule.
+
+      If the job permits 12 replicas, use eight microbatches on each. This keeps $12 \cdot 2 \cdot 8=192$ rows. Three healthy replicas can stand by. Another option keeps 15 and uses seven rounds with 18 masked row slots. Keep padding out of routing and batch statistics. Sum loss contributions across replicas and divide by the global count of valid targets. Equal weights for local means can bias this update. Measure which plan returns more useful tokens per second.
+
+      Rebuild the sampler from the global consumed position. Repartition optimizer state and keep the learning rate on its intended step or token schedule. A smaller collective group alone cannot restore a missing tensor slice. Admit repaired workers at a later boundary after a health check.
+  - title: Time the first new update
+    text: |
+      Record the failure time, detection, completion of group setup, state restore and the first update beyond the old high point. For example, detection takes 6 s and isolation takes 2 s. Group setup takes 9 s and runs in parallel with an independent state copy that takes 12 s. Validation takes another 3 s. Training can resume after $6+2+\max(9,12)+3=23$ s.
+
+      If the job must redo 20 completed updates at 0.7 s each, it reaches its old position after 37 s and completes the first new update after 37.7 s. Report both times. Test a worker loss during an update and a host loss during a peer copy. Compare committed sample IDs with a continuous run. At 256 GPUs the 14 s of replay alone costs $256 \cdot 14/3600$, about 1 GPU hour. Count each applied batch once in the token schedule.
+worked:
+  problem: |
+    A worker fails immediately after update 12,480. Surviving peers hold a complete copy of 12,464. A durable checkpoint exists at 12,400. Detection takes 8 s. A hot spare needs 4 s to join, then 10 s for group setup and 15 s for state transfer in parallel. A full restart loses all copies in RAM. After detection it takes 55 s to launch and 40 s to load the durable checkpoint. Each update takes 0.5 s. Compare time to finish 12,481.
+  steps:
+    - The spare path starts training after $8+4+\max(10,15)=27$ s.
+    - It repeats $12480-12464=16$ updates. Include one new update for $17 \cdot 0.5=8.5$ s.
+    - The spare finishes 12,481 after $27+8.5=35.5$ s.
+    - The full restart starts training after $8+55+40=103$ s.
+    - It needs $12481-12400=81$ updates, or 40.5 s. Total time is 143.5 s.
+  answer: The spare saves 108 s if the memory snapshot survives. Of that saving, 76 s comes from earlier readiness and 32 s from less replay.
+exercise:
+  prompt: |
+    Eight hosts each hold their own shard and a copy from the preceding host in a ring. Host 0 follows host 7. Hosts 2 and 3 fail together during an update. Two spares are ready. Can the run restore the last memory snapshot? Describe the safe next step and a placement that covers this pair of losses.
+  hint: List the two locations of shard 2.
+  solution: |
+    Shard 2 was on hosts 2 and 3. Neither copy survives. Spare capacity cannot recover those bytes. Restore a complete durable generation for the whole job and replay from its consumed input position.
+
+    For this failure pattern, send each backup four hosts ahead. Shards 2 and 3 then have copies on 6 and 7. Check physical placement. The new rule still loses a shard if two hosts four positions apart fail together.
+questions:
+  - id: timeout
+    kind: number
+    prompt: The last heartbeat arrives at time zero. A supervisor declares failure exactly 12 s later. The process failed at 3.5 s. How many seconds pass from failure to detection?
+    answer: 8.5
+    unit: s
+    tolerance: 0.001
+    check: 12 - 3.5
+    difficulty: 1
+    why: The timeout starts at the last contact. The process stayed alive for the first 3.5 s of that interval.
+  - id: memory
+    kind: number
+    prompt: A host keeps its own 28 GB snapshot and two different peer snapshots of 28 GB each. It holds two complete generations during a save. How many GB are necessary before temporary buffers?
+    answer: 168
+    unit: GB
+    tolerance: 0
+    check: (1 + 2) * 28 * 2
+    difficulty: 2
+    why: Each generation has three shards totaling 84 GB. The older generation must remain available while the new one arrives.
+  - id: resize
+    kind: number
+    prompt: A job starts with 24 data replicas, 3 rows per microbatch and 5 microbatches per update. It shrinks to 15 replicas at the same local row count. How many equal microbatches now preserve the batch?
+    answer: 8
+    unit: microbatches
+    tolerance: 0
+    check: 24 * 3 * 5 / (15 * 3)
+    difficulty: 2
+    why: The batch stays at 360 rows. Each new round covers 45 rows. Five rounds would reduce the batch to 225.
+  - id: progress
+    kind: choice
+    prompt: All heartbeat threads answer. One rank has reported the same input offset for 90 s. Its peers wait for a reduction. What evidence best distinguishes this from a slow collective?
+    choices:
+      - Each rank's last input completion and collective ID
+      - The slowest heartbeat response over those 90 s
+      - The total time peers have spent inside the reduction
+      - The transfer rate on a spare host on the same switch
+    answer: 0
+    difficulty: 3
+    why: If one rank never finishes input, it may never enter the reduction. The time its peers spend in that call includes the wait for the missing rank.
+  - id: failed-update
+    kind: choice
+    prompt: A failure interrupts update 301. Some ranks have applied it. The latest common recoverable state is 298 and no later update log exists. What is safe?
+    choices:
+      - Restore only the spare to 298 and rejoin at 301
+      - Restore every rank to 298 and replay from 299
+      - Keep each local state and repeat update 301 once
+      - Copy the latest surviving weights to the spare
+    answer: 1
+    difficulty: 3
+    why: All participants need a consistent state. A spare at 298 would contribute gradients from different weights. Repeating a partial update can apply it twice.
+  - id: two-losses
+    kind: choice
+    prompt: Each training shard has two RAM copies in different hosts of the same rack. A rack loses power. Replacement GPUs need both weights and optimizer state. Which recovery source covers the failure?
+    choices:
+      - A second copy on a different host in that rack
+      - A replacement process with the same logical rank
+      - A spare host with only the latest model weights
+      - A complete checkpoint outside the failed rack
+    answer: 3
+    difficulty: 2
+    why: Loss of power can erase both RAM copies. A spare with only weights has no optimizer history for the next update.
+  - id: old-writer
+    kind: choice
+    prompt: A worker returns after a timeout. A spare already owns its slot. Which rule prevents two workers from publishing conflicting updates?
+    choices:
+      - Reject late commits by host clock time
+      - Give the spare a new transport address
+      - Require the current generation at commit
+      - Check for duplicate ranks at startup
+    answer: 2
+    difficulty: 3
+    why: The controller changes the generation before the spare takes over. A startup check cannot stop a previous worker that returns later. Local clocks do not establish ownership.
+  - id: recovery
+    kind: number
+    prompt: Detection takes 5 s. Then setup takes 14 s while a transfer takes 9 s in parallel. After both finish, replay 12 completed updates at 0.8 s each. How many seconds from failure until the first new update finishes at the same rate?
+    answer: 29.4
+    unit: s
+    tolerance: 0.001
+    check: 5 + max(14, 9) + (12 + 1) * 0.8
+    difficulty: 2
+    why: Setup determines the end of the parallel work. Include the thirteenth update to pass the old position.
+cards:
+  - id: heartbeat
+    kind: basic
+    front: What can a live heartbeat miss in a training job?
+    back: The training loop can be stuck while a separate heartbeat thread still runs.
+  - id: spare
+    kind: basic
+    front: What must a hot spare acquire before it can take a failed rank's role?
+    back: The logical slot, membership in the new groups and state from the common recovery point.
+  - id: copy
+    kind: basic
+    front: Where must a backup shard live to survive loss of its host?
+    back: On a different host that can still supply the shard after the failure.
+  - id: ready
+    kind: basic
+    front: When is a peer snapshot ready for recovery from any single host loss?
+    back: When every required shard has a verified surviving copy for that same step after any one host fails.
+  - id: old-worker
+    kind: basic
+    front: How do you stop a late worker from publishing after replacement?
+    back: Require the active membership generation on each commit.
+  - id: resize
+    kind: basic
+    front: At fixed rows per microbatch and global batch, how does accumulation change after a resize?
+    back: It varies inversely with the number of data replicas when the counts divide evenly.
+  - id: replay
+    kind: basic
+    front: What does time to the first new update include beyond restart time?
+    back: Replay through the last completed update and one more update.
+interview:
+  - id: replace-one
+    level: staff
+    prompt: You have one hot spare per 64 hosts. The job must survive a host loss without launching all workers again. Specify what the runtime must support and how to test the claim.
+    strong:
+      - Separates heartbeat and progress checks. Explains how a controller excludes an old worker that returns.
+      - Places recoverable state outside each host and budgets memory for two generations.
+      - Accounts for every rank on the lost host. Shows how to stop old device writes, rebuild affected groups and restore one step on all ranks.
+      - Tests a failure during reduction and another during a save. Times replay and verifies the sequence of applied updates.
+    weak:
+      - Assumes that a spare inherits the failed process's device state.
+      - Treats a smaller group as sufficient to finish a partial reduction.
+    followUps:
+      - What if the runtime terminates all workers on a communication error?
+      - How would you change the plan for loss of two hosts on the same switch?

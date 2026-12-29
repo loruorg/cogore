@@ -1,0 +1,220 @@
+id: vectors-and-similarity
+track: math
+title: Vectors and similarity
+minutes: 15
+depth: foundation
+summary: Compute dot products, norms and cosines, and know what a similarity score means in hundreds of dimensions.
+requires: []
+outcomes:
+  - Choose between dot product, cosine and distance, and say when they give the same ranking.
+  - Predict how large a cosine two unrelated vectors have in a given dimension.
+  - Find the common direction that makes every similarity look high, and remove it.
+sections:
+  - title: A dot product measures alignment and length
+    text: |
+      A vector is a list of numbers. The dot product multiplies matching entries and adds the results:
+
+      $$a \cdot b = \sum_{i=1}^{d} a_i b_i = \lVert a \rVert \, \lVert b \rVert \cos\theta$$
+
+      Use the left side to compute the dot product. The right side gives its geometric meaning as the product of the two lengths and the cosine of the angle between the vectors. With $a = (3, 4)$ and $b = (4, 3)$ the dot product is 24. Both lengths are 5, so the cosine is $24/25 = 0.96$.
+
+      Matching signs increase the sum. Opposite signs decrease it. A single large entry can decide the result alone. In trained models a few coordinates often hold values tens of times larger than the rest, so inspect the largest products before you explain a score.
+
+      A dot product of two vectors with $d$ entries costs $d$ multiplications and $d-1$ additions. The convention is to count $2d$ floating-point operations. For $d = 4096$ that is 8,192 FLOPs.
+  - title: Length, direction and distance
+    text: |
+      The norm $\lVert a \rVert = \sqrt{a \cdot a}$ is the length. Cosine similarity divides it out: $\cos(a,b) = a \cdot b / (\lVert a \rVert \lVert b \rVert)$. The squared distance contains the same pieces:
+
+      $$\lVert a - b \rVert^2 = \lVert a \rVert^2 + \lVert b \rVert^2 - 2\, a \cdot b$$
+
+      If all vectors have length 1, then the distance squared is $2 - 2\cos\theta$. Dot product, cosine and distance now give exactly the same ranking. So normalize once when you store a vector, and use the cheapest operation at search time.
+
+      If the lengths differ, the three can disagree. At equal positive cosine, the dot product favors longer vectors. That is useful when length carries information, for example how popular an item is or how sure a feature is. It is harmful when length only reflects document size.
+
+      Start with the score used in training. A dot-product loss can use vector length, while a cosine loss gives it no direct reward. Test recall both ways on the same labeled queries, for example 500 queries from your search traffic.
+  - title: Random directions are almost orthogonal
+    text: |
+      In two dimensions a random pair of directions often has a large cosine. In many dimensions it does not. For two independent directions drawn uniformly on the unit sphere in $d$ dimensions the cosine has mean 0 and a standard deviation of
+
+      $$\sigma = \frac{1}{\sqrt{d}}$$
+
+      The reason: the dot product is a sum of $d$ small random terms, and they mostly cancel. For $d = 768$ the deviation is 0.036. For $d = 4096$ it is 0.016.
+
+      A cosine of 0.2 is therefore less than one standard deviation from zero in 16 dimensions, where $\sigma = 0.25$. In 768 dimensions it is 5.5 standard deviations away from chance, if the vectors use all directions equally.
+
+      Search changes the threshold. When you compare one query with $N$ independent uniform directions at high dimension, the best match by luck alone is near $\sqrt{2 \ln N / d}$. For $N = 10^9$ and $d = 768$ that is 0.23. Use this estimate only when $\ln N$ is small compared with $d$. A larger index can need a higher cutoff for the same quality.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        for d in (16, 768, 4096):
+            a = rng.standard_normal((4000, d))
+            b = rng.standard_normal((4000, d))
+            a /= np.linalg.norm(a, axis=1, keepdims=True)
+            b /= np.linalg.norm(b, axis=1, keepdims=True)
+            cos = (a * b).sum(axis=1)
+            print(d, f"{cos.std():.2f}", f"{d ** -0.5:.2f}")
+      output: |
+        16 0.25 0.25
+        768 0.04 0.04
+        4096 0.02 0.02
+  - title: Room for more directions than dimensions
+    text: |
+      Only $d$ vectors can be exactly orthogonal in $d$ dimensions. If you accept small overlaps, far more fit. For a rough estimate, use a normal tail of order $e^{-d\epsilon^2/2}$ for one pair. Multiply by about $N^2/2$ pairs. The expected count of pairs above the absolute cosine limit becomes small below this scale
+
+      $$N \approx e^{\,d \epsilon^2 / 4}$$
+
+      For $d = 4096$ and $\epsilon = 0.1$ that is 28,000 directions. For $\epsilon = 0.2$ it is about $6 \times 10^{17}$. The exponent grows with $\epsilon^2$, so a small increase in accepted interference buys a very large amount of room.
+
+      This is why a hidden state with a few thousand entries can carry many more features than entries. The price is interference: when $k$ random features are active at once with equal size, a reader of one feature sees noise of about $\sqrt{k/d}$. With $d = 4096$ and $k = 40$ the noise is 0.1. With $k = 4096$ it is as large as the signal. Capacity depends on how few features are active together.
+  - title: When every cosine is 0.8
+    text: |
+      Real embeddings are rarely spread evenly. Often all vectors share one large common part $m$, and the rest $r$ can carry useful differences: $x = m + r$. If the residuals are nearly orthogonal to each other and to $m$, and the common part holds a share $s$ of the squared length, then two unrelated vectors have a cosine near $s$. A model with $s = 0.8$ gives 0.8 to a recipe and a tax form.
+
+      With a constant common part and equal residual lengths, the ranking stays the same. With variable lengths it can change. Small rounding errors matter more when scores occupy a narrow range.
+
+      Measure it first: take 10,000 random pairs and look at the mean and the spread of the cosine. For uniform directions the mean is near 0 and the spread near $1/\sqrt{d}$. If the mean is far from 0, subtract the mean vector of the corpus, normalize again and measure again. For centered unit directions the spread also gives an effective dimension, $1/\sigma^2$. A spread of 0.1 in 768 dimensions means that the data uses about 100 directions.
+
+      Then you can decide whether to cut dimensions. One billion vectors with 768 32-bit floats take 3.07 TB. At 256 dimensions they take 1.02 TB. If the effective dimension is 100, the cut may cost little recall. Test it on labeled queries, because the discarded directions can be the ones that separate close documents.
+worked:
+  problem: |
+    An embedding model gives vectors with $d = 1024$. On random pairs of documents the mean cosine is 0.70 and the standard deviation is 0.05. A colleague wants to call two documents duplicates when the cosine is above 0.80. The corpus has 10 million documents. Find how surprising 0.80 is for a random pair, the number of false duplicates for one document, and a better procedure.
+  steps:
+    - The score 0.80 is $(0.80 - 0.70)/0.05 = 2$ standard deviations above a random pair.
+    - If the scores are close to normal, about 2.3 percent of random pairs are above 2 standard deviations.
+    - One document is compared with 10 million others, so about $0.023 \cdot 10^7 = 230{,}000$ unrelated documents pass the cutoff.
+    - A mean of 0.70 is consistent with a common direction. Test centering and normalization on both documents and queries.
+    - If the common part accounts for 70 percent of each squared length and each residual is orthogonal to it, centering gives a spread of $0.05/0.30$. The effective dimension is then $(0.30/0.05)^2 = 36$. Measure it. The two input statistics alone cannot establish these assumptions.
+    - Test the tail on labeled candidates. Compare precision and recall with and without centering. Related documents can change the tail.
+  answer: The normal model predicts about 230,000 false matches per document. Use a representative labeled sample to set the cutoff. Test on separate data. A sample near the boundary alone cannot estimate overall precision.
+exercise:
+  prompt: |
+    You move a search index from dot product to cosine, to use a faster library. Offline recall at 10 falls from 0.86 to 0.79. The model was trained with a dot-product loss. Explain the loss of recall, and give two ways to keep the faster library.
+  hint: Write the dot product as length times length times cosine, and ask which of the factors can change the order of documents for one query.
+  solution: |
+    For one query the query length is a constant and cannot change the order. The document length can change the order. Cosine removes this possible signal. Check exact search first to separate scoring from index error.
+
+    First way: keep the length as an extra dimension. Let $M$ be the largest document length. Divide each document by $M$, and append $\sqrt{1 - \lVert x \rVert^2 / M^2}$. Each document now has length exactly 1. Normalize the nonzero query $q$ and append 0. The dot product is the old score divided by $M\lVert q\rVert$, and the ranking is the same as before, now with unit vectors.
+
+    Second way: retrieve more candidates with cosine, for example 200, and score them again with the exact dot product. This costs $200 \cdot 2d$ FLOPs, about 0.3 million for $d = 768$, which is negligible. It only works if the true results are among the 200, so measure recall at 200 first.
+
+    A third way is to train the model again with a cosine loss. That is right only if you must rebuild the index anyway.
+questions:
+  - id: cosine-by-hand
+    kind: number
+    prompt: "What is the cosine similarity of $(1, 2, 2)$ and $(2, 0, 0)$?"
+    answer: 0.3333
+    tolerance: 0.01
+    check: (1*2 + 2*0 + 2*0) / (sqrt(1 + 4 + 4) * 2)
+    difficulty: 1
+    why: The dot product is 2 and the lengths are 3 and 2, so the cosine is $2/6$. The value 2 is the dot product before you divide by the lengths.
+  - id: random-spread
+    kind: number
+    prompt: Two independent uniform random directions live in 1,600 dimensions. What is the standard deviation of their cosine?
+    answer: 0.025
+    tolerance: 0.01
+    check: 1 / sqrt(1600)
+    difficulty: 1
+    why: The spread is $1/\sqrt{d} = 1/40$. The value $1/d$ is the variance, not the standard deviation.
+  - id: unit-distance
+    kind: number
+    prompt: Two vectors of length 1 have a cosine of 0.68. What is the distance between them?
+    answer: 0.8
+    tolerance: 0.01
+    check: sqrt(2 - 2 * 0.68)
+    difficulty: 2
+    why: For unit vectors the squared distance is $2 - 2\cos\theta = 0.64$, so the distance is 0.8. The value 0.64 is the squared distance and 0.32 is one minus the cosine.
+  - id: same-ranking
+    kind: choice
+    prompt: For nonzero vectors and one fixed query you rank a set of documents by dot product, by cosine and by increasing Euclidean distance. When must the three rankings be equal?
+    choices:
+      - When the query has length 1
+      - When all documents have the same length
+      - When the vectors have more than a few hundred dimensions
+      - When all entries of all vectors are positive
+    answer: 1
+    difficulty: 2
+    why: Only the document length can reorder documents for a fixed query. With equal document lengths, higher dot products give larger cosines and shorter distances. A unit query still leaves different document lengths in the dot products and distances.
+  - id: lucky-match
+    kind: number
+    prompt: "A query is compared with $10^8$ unrelated random unit vectors in 1,024 dimensions. Use $\\sqrt{2 \\ln N / d}$ to estimate the best cosine that luck alone gives."
+    answer: 0.19
+    tolerance: 0.02
+    check: sqrt(2 * ln(1e8) / 1024)
+    difficulty: 2
+    why: "$\\ln 10^8 = 18.4$, so the estimate is $\\sqrt{36.8/1024} = 0.19$. That is 6 times the spread of one pair, which is 0.031. A larger index raises the level of lucky matches."
+  - id: high-cosine-everywhere
+    kind: choice
+    prompt: Random pairs from your corpus have a mean cosine of 0.75 with a small spread. Ranking quality is good. Which test isolates the effect of a common direction on duplicate detection?
+    choices:
+      - Train a new embedding model with more dimensions
+      - Replace cosine with Euclidean distance on the same normalized vectors
+      - Raise the threshold to 0.95 and ship it
+      - Test centering and normalization on labeled pairs
+    answer: 3
+    difficulty: 3
+    why: A mean of 0.75 suggests a common direction. Centering can change the ranking, so check labeled pairs. Euclidean distance on unit vectors gives the same information as cosine. A threshold of 0.95 with no measurement only moves the guess.
+  - id: feature-interference
+    kind: number
+    prompt: A hidden state has 2,500 dimensions. 100 random unit-length feature directions are active at once with equal size 1. About how large is the noise when you read one of them with a dot product?
+    answer: 0.2
+    tolerance: 0.03
+    check: sqrt(100 / 2500)
+    difficulty: 2
+    why: Each other feature adds a random overlap with spread $1/\sqrt{2500} = 0.02$. About 100 such terms add in quadrature, so the noise is $0.02 \cdot \sqrt{100} = 0.2$. Adding them linearly gives 2, which ignores that the signs are random.
+  - id: cut-dimensions
+    kind: choice
+    prompt: An index has 2 billion vectors with 1,536 32-bit floats. Memory is the main cost. The measured spread of the cosine on independent pairs of centered unit vectors is 0.09. Which plan do you defend?
+    choices:
+      - Keep all dimensions, because each one was trained and holds unique information
+      - Keep 123 dimensions, because the effective dimension proves that the rest is noise
+      - Test 512 and 256 dimensions on the same labeled queries before choosing
+      - Switch to 16-bit floats only, because cutting dimensions always destroys the ranking
+    answer: 2
+    difficulty: 3
+    why: "The effective dimension $1/0.09^2 = 123$ says that a cut is promising. It is an average over the corpus, so it proves nothing about close documents, which can differ in weak directions. Labeled queries decide. The full index takes 12.3 TB, so a cut to 512 saves 8.2 TB."
+cards:
+  - id: dot-meaning
+    kind: basic
+    front: "Write the dot product as a function of lengths and angle."
+    back: "$a \\cdot b = \\lVert a \\rVert \\lVert b \\rVert \\cos\\theta$"
+  - id: unit-distance
+    kind: cloze
+    front: "For unit vectors the squared distance is {{$2 - 2\\cos\\theta$}}, so distance, cosine and dot product give {{the same ranking}}."
+  - id: random-cosine
+    kind: cloze
+    front: "The cosine of two independent uniform directions in $d$ dimensions has mean 0 and standard deviation {{$1/\\sqrt d$}}, which is {{0.036}} for 768."
+  - id: lucky-best
+    kind: basic
+    front: "What is the best cosine by luck among $N$ unrelated vectors in $d$ dimensions?"
+    back: "About $\\sqrt{2 \\ln N / d}$. It grows with the size of the index."
+  - id: shared-direction
+    kind: basic
+    front: "Unrelated documents all have a cosine near 0.8. What is one possible cause and test?"
+    back: "A common vector may hold about 80 percent of the squared length. Subtract the corpus mean and normalize again. Check recall."
+  - id: effective-dimension
+    kind: basic
+    front: "How do you estimate the effective dimension of centered embeddings?"
+    back: "One divided by the variance of the cosine of random pairs."
+  - id: which-score
+    kind: basic
+    front: "How do you choose between dot product and cosine for an embedding model?"
+    back: "Use the score of its training loss. If you do not know it, measure recall both ways."
+interview:
+  - id: threshold-moves
+    level: senior
+    prompt: Your team flags near-duplicate documents with a cosine above 0.85. After an update of the embedding model, the number of flagged pairs grows by 50 times. What happened, and how do you prevent it next time?
+    strong:
+      - Looks at the distribution of cosines on random pairs for both models before anything else.
+      - Separates a shift in mean cosine from a wider spread. Either can raise the count above a fixed threshold.
+      - Sets the cutoff from labeled pairs at a target precision, and stores it with the model version.
+      - Notes that the number of lucky matches also grows with the size of the corpus.
+    weak:
+      - Raises the threshold until the count looks like before.
+      - Assumes that a cosine of 0.85 means the same thing in every model.
+    followUps:
+      - You have no labeled pairs. What is the cheapest way to get useful ones?
+      - When would you use the dot product in this pipeline?

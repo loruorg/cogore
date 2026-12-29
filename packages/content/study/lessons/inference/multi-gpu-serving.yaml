@@ -1,0 +1,232 @@
+id: multi-gpu-serving
+track: inference
+title: Multi-GPU serving
+minutes: 17
+depth: advanced
+summary: Split a model over GPUs for memory and latency, find the point where splits stop paying and choose between shards and replicas.
+requires: [tensor-parallelism, pipeline-parallelism, kv-cache-memory]
+outcomes:
+  - Predict the step time for a tensor split from memory and message costs.
+  - Compare replicas and shards at a fixed GPU count.
+  - Choose a layout for a latency target and name its failure domain.
+sections:
+  - title: Two reasons to split
+    text: |
+      You split a model for two reasons. It does not fit on one GPU, or one GPU is too slow for the latency target. Compare throughput with independent replicas. If the model fits and is fast enough, two replicas serve twice the traffic with no communication and fail one at a time.
+
+      The weights of a 70B model in FP8 take 70 GB. Assume an 80 GB H100 SXM with 72 GB usable, so 2 GB remain for the cache. That is 6,000 tokens for all users together. The model fits but cannot serve two 4,000-token contexts.
+
+      Training and serving want different splits. Training moves large messages and counts throughput. Decode sends tiny messages, thousands of times per second, and counts latency. A layout that is good for one can be poor for the other.
+  - title: Tensor splits and tiny messages
+    text: |
+      Tensor parallelism gives each GPU a slice of each matrix and some of the attention heads with their cache. Memory reads fall in proportion to the GPU count. The price is two all-reduce operations per layer, one after attention and one after the feed-forward part.
+
+      In decode the message is small: 32 sequences × 8,192 numbers × 2 bytes = 524 KB. At 450 GB/s per direction this takes 1 to 2 µs of pure transfer. The cost is the fixed part: launch, synchronization and hops, for example 10 µs inside a node. With 80 layers there are 160 operations, so 1.6 ms per step.
+
+      Assume 70 percent of 3.35 TB/s, or 2.345 TB/s per H100 SXM. Use 10 µs total per small operation and no overlap. For the 70B model with 32 sequences of 4,000 tokens (112 GB per step):
+
+      | GPUs | Memory | Messages | Step | Tokens/s per GPU |
+      |---|---|---|---|---|
+      | 2 | 23.9 ms | 1.6 ms | 25.5 ms | 630 |
+      | 4 | 11.9 ms | 1.6 ms | 13.5 ms | 590 |
+      | 8 | 6.0 ms | 1.6 ms | 7.6 ms | 530 |
+      | 16, two nodes | 3.0 ms | 4.0 ms | 7.0 ms | 290 |
+
+      The last row assumes 25 µs per operation across nodes. Eight more GPUs buy 8 percent. The floor of a step is the number of operations times their fixed cost. No amount of hardware goes below it. To move it, you need faster small messages, fewer synchronization points or fewer layers.
+    code:
+      lang: python
+      text: |
+        def step(gpus, sync_us, bytes_read=111.9e9, layers=80, read=2.345e12):
+            memory = bytes_read / (gpus * read)
+            messages = 2 * layers * sync_us * 1e-6
+            return memory + messages
+
+        for gpus, sync in ((2, 10), (4, 10), (8, 10), (16, 25)):
+            t = step(gpus, sync)
+            print(gpus, round(t * 1e3, 1), round(32 / t / gpus))
+      output: |
+        2 25.5 628
+        4 13.5 591
+        8 7.6 529
+        16 7.0 286
+  - title: Prefill sends real data
+    text: |
+      A prefill of 4,000 tokens sends $4{,}000 \times 16{,}384$ bytes = 65.5 MB per all-reduce. In a ring over 8 GPUs each GPU sends $2 \cdot 7/8$ of it, 115 MB, which takes 0.25 ms at 450 GB/s. Over 160 operations this is 41 ms, next to about 89 ms of arithmetic at 40 percent of peak. So prefill cares about bandwidth, and decode cares about latency.
+
+      Over a network of 50 GB/s per GPU the same messages take 9 times longer. This is why a tensor split should stay inside one fast link domain. Eight GPUs share one in common servers. In rack-scale systems 72 do.
+
+      Head counts also set a limit. A model with 8 key-value heads splits cleanly over 1, 2, 4 or 8 GPUs. With 16, two GPUs hold a copy of the same head. The cache per GPU stops shrinking, and the group pays for the copy in memory and in reads. The table above ignores this, so 16 GPUs are even worse than it shows.
+  - title: Pipelines add capacity and no speed
+    text: |
+      Pipeline parallelism gives each group of GPUs some of the layers. Each stage sends activations once per micro-batch. Check transfer time on the slowest link.
+
+      It does not make a token faster. The token still passes every layer in order. With two groups of 8 GPUs, a step for one batch takes the same 6.0 ms of memory time as one group, plus a hop. While group 2 works on batch 1, group 1 works on batch 2. You need as many batches in flight as groups, and each batch has the full latency.
+
+      So a pipeline is a way to fit a huge model across nodes. A model of 1.2 TB in FP8 does not fit in a node with 1.1 TB of memory. Two nodes in a pipeline, with a tensor split inside each, hold it with room for a cache.
+
+      Prefill likes pipelines more than decode does. Pieces of one long prompt can follow each other through the groups, because piece 2 needs the cache of piece 1 only in the same layers.
+  - title: Shards or replicas
+    text: |
+      You have 16 H100 GPUs in two nodes and the 70B model. Usable memory is 72 GB per GPU.
+
+      | Layout | Copies of the weights | Cache in total | Step at 32 sequences |
+      |---|---|---|---|
+      | 8 replicas of 2 | 560 GB | 592 GB | 25.5 ms |
+      | 4 replicas of 4 | 280 GB | 872 GB | 13.5 ms |
+      | 2 replicas of 8 | 140 GB | 1,012 GB | 7.6 ms |
+
+      Large groups waste less memory on copies and have a lower latency. Small groups have a better rate per GPU at equal batch, as long as their cache can hold the batch. Here 2 GPUs hold 74 GB of cache, or 56 sequences of 1.31 GB.
+
+      Start with the step time target. If TPOT must stay below 20 ms, exclude groups of 2. If 50 ms is acceptable, these groups have the lowest cost per token at 32 sequences.
+
+      Then look at failure. A dead GPU takes down its whole group: 12.5 percent of the capacity with 8 replicas, 50 percent with 2. With 2 replicas you must keep each one below half load to survive a failure, which doubles the cost. Prefix caches pull the other way: each group has its own cache, so more groups need better routing.
+
+      At a small scale, choose the smallest group that meets the latency target with room for the cache. At larger scale, compare goodput per GPU and the spare capacity for a full node failure.
+worked:
+  problem: |
+    A 200B model in FP8 (200 GB) has 60 layers and 120,000 bytes of cache per token. GPUs have 141 GB and 4.8 TB/s. Use 90 percent of memory and 70 percent of bandwidth. An all-reduce costs 10 µs. The batch is 40 sequences with 10,000 tokens. The TPOT target is 15 ms. What is the smallest group from 2, 4 and 8 GPUs that works?
+  steps:
+    - "Bytes per step: the cache is $40 \\times 10{,}000 \\times 120{,}000 = 48$ GB. With the weights the step reads 248 GB."
+    - "Memory: 2 GPUs give $2 \\times 0.9 \\times 141 = 253.8$ GB. 248 GB fits, with 5.8 GB of room."
+    - "Messages: $2 \\times 60 \\times 10$ µs = 1.2 ms."
+    - "2 GPUs read $2 \\times 3.36 = 6.72$ TB/s. The step takes $36.9 + 1.2 = 38.1$ ms. This misses the target."
+    - "4 GPUs read 13.44 TB/s. The step takes $18.5 + 1.2 = 19.7$ ms. This misses it too."
+    - "8 GPUs read 26.88 TB/s. The step takes $9.2 + 1.2 = 10.4$ ms. This meets it."
+  answer: Groups of 8 are needed. The room up to 15 ms permits a larger batch, about 142 sequences for memory reads alone, since $13.8$ ms × 26.88 TB/s = 371 GB. Prefill work in the same steps lowers this number.
+exercise:
+  prompt: |
+    A team runs 4 replicas of 2 GPUs for the 70B model with contexts of 4,000 tokens. TPOT is 40 ms at the peak. They plan to join the 8 GPUs to one group to get 10 ms. Each replica has demand for 60 sequences at peak. Some requests are preempted. Predict TPOT for one group of 8 with all 240 sequences. Is the plan good?
+  hint: The weight read is shared by more sequences, but the cache read adds up.
+  solution: |
+    To run all 60 at once, one replica would read $70 + 60 \times 1.31 = 148.6$ GB with 4.69 TB/s. That is 31.7 ms plus 1.6 ms of messages, or 33 ms. This batch does not fit. Measure prefill and preemption separately. The cache needs 78.6 GB and only 74 GB exist, so preemption is expected.
+
+    One group of 8: it reads $70 + 240 \times 1.31 = 384.4$ GB with 18.76 TB/s. That is 20.5 ms plus 1.6 ms, or 22 ms. The cache needs 314 GB of 506 GB, so preemption stops.
+
+    Decode alone takes about 22 ms. If prefill adds 3 ms, expect 25 ms. Ten milliseconds would need a batch near 67 sequences, because $8.4$ ms × 18.76 TB/s = 158 GB.
+
+    The plan is good for latency and memory. It has a price: one dead GPU now stops the full service, and before it stopped a quarter. With only 8 GPUs, get a second group or accept the outage in writing.
+questions:
+  - id: message-floor
+    kind: number
+    prompt: A model has 64 layers with two all-reduce operations each. One operation costs 12 µs. What is the lowest possible step time of a tensor split, in ms, with unlimited memory bandwidth?
+    answer: 1.536
+    unit: ms
+    tolerance: 0.01
+    check: 64 * 2 * 12 / 1000
+    difficulty: 1
+    why: 128 operations of 12 µs run one after another. More GPUs lower the memory time but never this part.
+  - id: step-on-four
+    kind: number
+    prompt: A step reads 160 GB. Each GPU reads 4 TB/s in practice. A tensor split over 8 GPUs has 100 all-reduce operations of 10 µs. Assume no overlap. What is the step time?
+    answer: 6
+    unit: ms
+    tolerance: 0.02
+    check: 160 / (8 * 4000) * 1000 + 100 * 10 / 1000
+    difficulty: 2
+    why: The memory part is $160 / 32{,}000$ s = 5 ms. The messages add 1 ms.
+  - id: pooled-cache
+    kind: number
+    prompt: You have 16 GPUs with 90 GB of usable memory each. The weights take 150 GB. How much more cache in total do 2 groups of 8 have than 4 groups of 4?
+    answer: 300
+    unit: GB
+    tolerance: 0.01
+    check: (16 * 90 - 2 * 150) - (16 * 90 - 4 * 150)
+    difficulty: 2
+    why: The total memory is equal. Two fewer copies of the weights free $2 \times 150 = 300$ GB.
+  - id: pipeline-latency
+    kind: choice
+    prompt: A model runs on one node with a step of 8 ms. You add a second node as a second pipeline stage and keep the batch size per micro-batch. What happens?
+    choices:
+      - TPOT halves, because each node has half of the layers
+      - TPOT stays near 8 ms, and total throughput can double with two micro-batches in flight
+      - TPOT doubles, because each token must pass two nodes
+      - TPOT stays near 8 ms, and total throughput stays equal, because one node waits
+    answer: 1
+    difficulty: 2
+    why: Each stage takes about 4 ms and a token passes both, so the sum is 8 ms plus a hop. Two micro-batches in flight keep both nodes busy. The last choice is true only if you run a single micro-batch.
+  - id: sixteen-heads
+    kind: choice
+    prompt: A model has 8 key-value heads. A team moves from 8 to 16 GPUs with a tensor split. The same contexts remain active. Each split uses whole heads. Live KV bytes per GPU do not change. Why?
+    choices:
+      - The allocator reserves the same number of blocks on each GPU
+      - The cache is always copied in full to each GPU, whatever the size of the group
+      - Longer contexts filled the memory that the split made free
+      - Two GPUs now share each key-value head, so both keep a copy of it
+    answer: 3
+    difficulty: 2
+    why: Heads are the unit of the split. With 16 GPUs and 8 heads, each head exists twice. A full copy on each GPU would mean that the split from 1 to 8 GPUs also saved nothing, which is false.
+  - id: why-not-sixteen
+    kind: choice
+    prompt: TPOT is 7.6 ms on 8 GPUs, of which 1.6 ms are messages. The target is 5 ms. A test on the original node gives 2 tokens per 9 ms with speculation. A second node is free. Its link gives 25 µs per operation in place of 10. Which plan can reach the target?
+    choices:
+      - Speculative decoding on the original 8 GPUs
+      - A tensor split over 16 GPUs in two nodes
+      - Two pipeline stages with 8 GPUs each
+      - A second replica on the other node with half of the requests, at the same batch size
+    answer: 0
+    difficulty: 3
+    why: The split over 16 GPUs has 4 ms of messages plus 3 ms of memory, or 7 ms. A pipeline keeps the latency. A replica helps only if the batch falls. The tested rate gives 9 / 2 = 4.5 ms per token. Even batch 1 could miss the target.
+  - id: small-fleet
+    kind: choice
+    prompt: A product needs TPOT below 30 ms for the 70B model. Groups of 2 GPUs reach 25 ms and groups of 8 reach 8 ms. You have 8 GPUs, and an outage of the full service costs USD 50,000 per hour. At least 2 GPUs are needed for the cache. Three small groups can carry the peak. Assume a single GPU failure. Which layout do you choose?
+    choices:
+      - One group of 8, because it has the lowest latency
+      - One group of 8, because it has the most cache in total and the fewest weight copies
+      - Four groups of 2, because one failure leaves 75 percent of the service
+      - Eight groups of 1, because they need no communication
+    answer: 2
+    difficulty: 3
+    why: Both layouts meet the target, so extra speed has no value here. Failure decides, and four groups lose a quarter at a time. A single GPU has almost no room for the cache after 70 GB of weights.
+  - id: phase-link
+    kind: choice
+    prompt: You replace the link between GPUs with one that has twice the bandwidth and the same latency for small messages. Which time changes most in a tensor split?
+    choices:
+      - The decode step, because it sends messages most often
+      - Prefill of long prompts, because its messages are tens of MB
+      - Both equally, because both run two all-reduce operations per layer
+      - Neither, because memory bandwidth limits both phases
+    answer: 1
+    difficulty: 2
+    why: A decode message of 0.5 MB takes 1 to 2 µs of transfer and 10 µs of fixed cost, so bandwidth hardly matters. A prefill message of 65 MB is almost all transfer.
+cards:
+  - id: split-reasons
+    kind: basic
+    front: "What are the two good reasons to split a model over GPUs for serving?"
+    back: "It does not fit with enough room for the cache, or one GPU misses the latency target."
+  - id: decode-floor
+    kind: cloze
+    front: "A tensor split has a step floor of {{2 × layers × fixed cost of one all-reduce}}. With 80 layers and 10 µs this is {{1.6 ms}}."
+  - id: pipeline-rule
+    kind: cloze
+    front: "Pipeline stages raise {{throughput and memory}} and do not lower {{latency per token}}."
+  - id: message-sizes
+    kind: basic
+    front: "What do prefill and decode need from the link between GPUs?"
+    back: "Prefill needs bandwidth (messages of tens of MB). Decode needs low latency (messages below 1 MB)."
+  - id: head-limit
+    kind: basic
+    front: "What happens when a tensor split has more GPUs than key-value heads?"
+    back: "Heads are copied. The cache per GPU stops shrinking."
+  - id: group-tradeoff
+    kind: basic
+    front: "Large groups or small groups at a fixed GPU count?"
+    back: "Large: fewer weight copies, more cache, lower latency. Small: better rate per GPU and a smaller loss per failure."
+  - id: failure-domain
+    kind: cloze
+    front: "One dead GPU stops {{its whole group}}. With 2 groups you lose {{50 percent}} of the capacity."
+interview:
+  - id: layout-for-target
+    level: staff
+    prompt: You get 64 GPUs in 8 nodes and a dense 400B model. Choose the serving layout.
+    strong:
+      - Asks for the latency targets, the context length and the traffic before a layout.
+      - Checks fit with the cache included and tests whether a group can stay inside one node.
+      - Estimates the step as memory time plus a fixed cost per message.
+      - Compares groups with failure, spare capacity and prefix routing in mind.
+      - Names the first measurement, such as the time of a small all-reduce on the real machines.
+    weak:
+      - Splits over all 64 GPUs to get the lowest latency.
+      - Copies the layout of the training run.
+    followUps:
+      - The model grows and no longer fits in a node. What changes?
+      - Which part of your estimate do you trust least?

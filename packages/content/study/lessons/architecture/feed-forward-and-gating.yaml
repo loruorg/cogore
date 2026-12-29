@@ -1,0 +1,210 @@
+id: feed-forward-and-gating
+track: architecture
+title: Feed-forward layers and gates
+minutes: 18
+depth: core
+summary: Trace a token through GELU and SwiGLU, match the parameter budgets and measure how individual features change the residual stream.
+requires: [tokens-to-logits, backpropagation]
+outcomes:
+  - Compute the output of a gated unit and the gradients on its two inputs.
+  - Choose a gated width to match a two-matrix layer within a parameter limit.
+  - Use the key and value view to test which hidden features affect a prediction.
+sections:
+  - title: Expand one token at a time
+    text: |
+      A dense feed-forward layer expands one row $x$ of width $D$ to $F$ features. It applies a nonlinear function and projects the result back to width $D$. For row vectors without biases, the result is
+
+      $$f(x)=\operatorname{GELU}(xW_1)W_2.$$
+
+      The two matrices have shapes $[D,F]$ and $[F,D]$. Every position uses the same weights. For 512 tokens of width 1,536, a fourfold expansion produces an intermediate array with 512 rows and 6,144 columns. The down projection returns 512 rows of width 1,536 for the residual addition.
+
+      The rows can belong to different documents. If you change only row 17 at the input of this isolated layer, no other row should change. In a full decoder an earlier attention operation can already have mixed information from many tokens into row 17. The feed-forward layer can therefore respond to a pattern in the context even though it reads one row.
+
+      Without the activation, the two matrices collapse into $W_1W_2$. For example, let the first map expand a scalar $x$ to $(3x,-x)$. Let the second add twice the first coordinate to the second. The result is $6x-x=5x$. With biases, the same calculation gives a single affine map. Its bias is $b_1W_2+b_2$.
+  - title: Compute a smooth activation
+    text: |
+      The exact Gaussian error linear unit uses the cumulative probability $\Phi$ of a standard normal variable. For input $u$, $\operatorname{GELU}(u)=u\Phi(u)$. At 1 the result is about 0.8413, while at $-1$ it is about $-0.1587$. A ReLU would give 1 and 0. A test with only large positive inputs makes the two functions look nearly identical.
+
+      For a scalar output gradient of 1, the gradient at the activation input is $\Phi(u)+u\phi(u)$, where $\phi$ is the standard normal density. At zero this is 0.5. At $-1$ it is about $0.1587-0.2420=-0.0833$. A negative slope here is consistent with the exact function. The output approaches zero from below as the input becomes very negative.
+
+      A checkpoint may use an approximation to GELU. Before comparing two kernels, match the formula and the precision. Test negative inputs, values around zero and large positive inputs separately. Compare both outputs and derivatives. At $u=-1$, a result of zero suggests a hard cutoff. The common tanh approximation gives about $-0.15881$ there, versus $-0.15866$ for exact GELU. Compare in FP32 if rounding hides the difference.
+  - title: Give the gate and the content separate inputs
+    text: |
+      A SwiGLU layer makes two projections of the same token, $g=xW_g$ and $u=xW_u$. Both have width $H$. Define $\sigma(g)=1/(1+e^{-g})$ and $\operatorname{SiLU}(g)=g\sigma(g)$. Multiply corresponding coordinates, then project down.
+
+      $$f(x)=(\operatorname{SiLU}(g)\odot u)W_d.$$
+
+      For $g=2$ and $u=-3$, the feature is about $1.7616 \times (-3)=-5.285$. The gate can exceed 1. At $g=-1$ it is about $-0.269$ and reverses the sign of a positive $u$. A sigmoid alone cannot do either. Swapping the two projections can change the result because only one input goes through SiLU.
+
+      For one feature $a=\operatorname{SiLU}(g)u$, the slope with respect to $u$ is $\operatorname{SiLU}(g)$. The slope with respect to $g$ is $u\sigma(g)[1+g(1-\sigma(g))]$. At $g=0$ and $u=6$, the feature and its content slope are zero. The gate slope is 3. A zero feature can still train the gate.
+
+      A fused input projection can return $2H$ columns. Split it according to the checkpoint layout. A contiguous half split and alternating gate and content columns give the same shapes. Test with distinct inputs on each side.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        def feature(g, u):
+            return g * u / (1 + exp(-g))
+
+        step = 1e-5
+        for g, u in [(2, -3), (-3, 2), (0, 6)]:
+            diff = feature(g + step, u) - feature(g - step, u)
+            print(f"{feature(g, u):.4f} {diff / (2 * step):.4f}")
+      output: |
+        -5.2848 -3.2724
+        -0.2846 -0.1762
+        0.0000 3.0000
+      caption: The second column estimates the gate slope by a central difference.
+  - title: Match weights before comparing results
+    text: |
+      A GELU layer has $2DF$ weights. The gate adds a third matrix, so SwiGLU has $3DH$. Equating the counts gives $H=2F/3$. For $F=4D$, choose $H=8D/3$. At $D=1536$ this gives 4,096 hidden features and 18,874,368 weights in either design. Keeping the original 6,144 features with a gate would add 50 percent more weights.
+
+      A kernel may run best at a multiple of 256. At $D=2048$ the width for equal counts would be about 5,461.33. Choosing 5,376 gives 33,030,144 weights, about 1.56 percent below the GELU count. Choosing 5,632 gives 34,603,008, about 3.13 percent above it. Use the lower multiple for a hard ceiling. Otherwise measure both and report the actual counts.
+
+      Count two FLOPs per multiply-add. Both matched layers at width 1,536 cost about 37.75 million matrix FLOPs per token in the forward pass. SwiGLU also needs 4,096 products after SiLU. Time each shape at the intended batch size. A batch of 32 tokens can reuse weights across rows, while a single token cannot.
+
+      Compare peak memory separately. At width 1,536 the separate gate and content arrays together have 8,192 elements per token. The GELU input has 6,144. For 512 tokens at two bytes per element these arrays take 8 MiB and 6 MiB. A fused kernel may avoid storing some intermediates. Measure peak bytes and step time with the backward pass included.
+
+      To test the activation alone, replace SiLU with GELU in the gated model. To test multiplication, compare $\operatorname{SiLU}(g)\odot u$ with $\operatorname{SiLU}(g)+u$ at the same width. Both paths now use all three matrices. Match the initial output RMS and train each design on the same tokens. This test compares two ways to combine the projections. The two-matrix baseline also changes the width.
+  - title: Treat a feature as a key and a write
+    text: |
+      Let $k_j$ be column $j$ of $W_1$ and $v_j$ row $j$ of $W_2$. Then $f(x)=\sum_j\operatorname{GELU}(x\cdot k_j)v_j$. Each key tests a direction in the input. Its coefficient sets the amount of a learned vector to add. In SwiGLU the coefficient also depends on a second dot product. These keys and values are parameters. Attention instead constructs keys and values from the current sequence.
+
+      Coefficients can be negative and need not sum to 1. For example, SwiGLU coefficients 2 and $-0.5$ on writes $(1,3)$ and $(4,2)$ give $(0,5)$. The contributions to the first coordinate cancel. A large activation alone tells you little without the magnitude and direction of the write.
+
+      To test a feature, zero its coefficient at one token and compare a target logit gap on matched inputs. Include unrelated prompts and a control feature with a similar write norm. If two features compensate for each other, test them together. Measure scores before sampling. Two different random draws can change a completion even with identical logits. It cannot establish that one unit stores the entire fact.
+worked:
+  problem: |
+    A decoder has 28 blocks of width 1,920. Each block has a GELU layer with inner width 7,680. Replace it with SwiGLU at the same matrix weight count. Find the new inner width, the output width of the fused input projection and the total feed-forward weight count. At 1,024 tokens, compare the input projection outputs in BF16 for one block.
+  steps:
+    - Count the old weights per layer. $2 \times 1920 \times 7680=29{,}491{,}200$.
+    - Solve $3 \times 1920 \times H=29{,}491{,}200$ to get $H=5120$.
+    - The fused gate and content projection returns $2H=10240$ columns. The down projection reads 5,120.
+    - Across the stack the count is $28 \times 29{,}491{,}200=825{,}753{,}600$.
+    - The old input projection produces $1024 \times 7680 \times 2=15{,}728{,}640$ bytes, or 15 MiB.
+    - The new one produces $1024 \times 10240 \times 2=20{,}971{,}520$ bytes, or 20 MiB.
+  answer: Use width 5,120 and a fused output of 10,240. Both stacks have 825,753,600 feed-forward weights. The new intermediate takes 5 MiB more per block if stored in full.
+exercise:
+  prompt: |
+    A fused SwiGLU kernel passes a test where both projections are identical. It fails on a checkpoint. Design a two-coordinate input that detects a swap of the two halves. Give the correct result and the swapped result before the down projection.
+  hint: Choose a different nonzero number on each side. A zero on either side makes the product zero in both orders.
+  solution: |
+    Use $g=(1,-1)$ and $u=(2,3)$. The correct features are $(2\operatorname{SiLU}(1),3\operatorname{SiLU}(-1))$, about $(1.462,-0.807)$. The swapped result is $(\operatorname{SiLU}(2),-\operatorname{SiLU}(3))$, about $(1.762,-2.858)$.
+
+    Check the fused projection output before the split, then compare these two coordinates after the product. If both match, compare the row order in the down projection.
+questions:
+  - id: width
+    kind: number
+    prompt: A two-matrix feed-forward layer expands from width 3,456 to four times that width. What SwiGLU inner width gives the same number of weights with no biases?
+    answer: 9216
+    unit: features
+    tolerance: 0
+    check: 8 * 3456 / 3
+    difficulty: 2
+    why: Three matrices must share the original budget of two. Keeping 13,824 hidden features would increase the cost by half.
+  - id: local
+    kind: choice
+    prompt: You change only input row 5 of an isolated dense feed-forward layer. There is no dropout or cross-row reduction. Which output rows can change?
+    choices:
+      - Rows up to and including row 5
+      - The output at row 5 alone
+      - Row 5 and all later rows
+      - All copies of the original row
+    answer: 1
+    difficulty: 1
+    why: The matrices act on each token separately. A causal attention operation could carry the change to later tokens.
+  - id: gate
+    kind: number
+    prompt: A SwiGLU feature has gate input ln(3) and content 4. What is its value before the down projection?
+    answer: 3.29584
+    tolerance: 0.001
+    check: 4 * ln(3) / (1 + exp(-ln(3)))
+    difficulty: 2
+    why: The sigmoid is 0.75. SiLU also multiplies by ln(3). Using the sigmoid alone would give 3.
+  - id: gradient
+    kind: choice
+    prompt: One feature is SiLU(g) times u. At g = 0 and u = 8 the incoming gradient is 1. Which gradients reach g and u in that order?
+    choices: ["0 and 0", "0 and 4", "8 and 0", "4 and 0"]
+    answer: 3
+    difficulty: 2
+    why: The gate slope at zero is 0.5 times the content. The content slope equals the gate output, which is zero.
+  - id: alignment
+    kind: number
+    prompt: A SwiGLU layer of model width 2,560 must have no more than 50,000,000 matrix weights. Its inner width must be a multiple of 256. What is the largest allowed width?
+    answer: 6400
+    tolerance: 0
+    check: floor(50000000 / (3 * 2560 * 256)) * 256
+    difficulty: 3
+    why: The budget permits about 6,510 features. A width of 6,400 uses 49,152,000 weights. Rounding up to 6,656 would require 51,118,080.
+  - id: ordering
+    kind: choice
+    prompt: A kernel passes a SwiGLU test with identical gate and content inputs. Which input pair can expose a swap of the projections before the down projection?
+    choices: ["2 and -1", "3 and 3", "0 and -4", "5 and 0"]
+    answer: 0
+    difficulty: 3
+    why: Different nonzero inputs have different sigmoid factors. With a zero on either side, both orders give zero. Equal inputs also hide the swap.
+  - id: features
+    kind: choice
+    prompt: A large hidden coefficient has little effect on a target logit when removed. What should you measure before deciding the feature is unused?
+    choices:
+      - Its mean rank across the validation examples
+      - Its share of the sum of absolute coefficients
+      - Its write vector and joint effects with other units
+      - Its activation frequency across all training domains
+    answer: 2
+    difficulty: 3
+    why: The write can be small or have little effect in the target direction. Another unit can also supply the same signal. Ranking coefficients or measuring their share ignores the learned output vectors.
+  - id: intermediate
+    kind: number
+    prompt: A fused input projection stores gate and content arrays for 2,048 tokens at inner width 3,072. Each entry takes two bytes. How many MiB do both arrays need?
+    answer: 24
+    unit: MiB
+    tolerance: 0
+    check: 2 * 2048 * 3072 * 2 / 2^20
+    difficulty: 2
+    why: The split has two sides of width 3,072 each. The product alone would take 12 MiB.
+cards:
+  - id: gelu
+    kind: basic
+    front: What is the exact GELU function?
+    back: $u\Phi(u)$ where $\Phi$ is the standard normal cumulative distribution.
+  - id: silu
+    kind: basic
+    front: How does SiLU differ from a sigmoid?
+    back: It multiplies the sigmoid by its input, $g\sigma(g)$.
+  - id: split
+    kind: basic
+    front: How many columns does a fused SwiGLU input projection return at inner width H?
+    back: $2H$, split into gate and content.
+  - id: equal
+    kind: basic
+    front: Which gated width matches a two-matrix layer of inner width F without biases?
+    back: $2F/3$.
+  - id: sign
+    kind: basic
+    front: Can a SwiGLU gate reverse the sign of its content?
+    back: Yes. SiLU is negative for negative inputs.
+  - id: key
+    kind: basic
+    front: In a two-matrix GELU layer with row inputs, where is feature j's write vector?
+    back: Row j of the down projection.
+  - id: slope
+    kind: basic
+    front: What is the slope of $\operatorname{SiLU}(g)u$ with respect to g at zero?
+    back: $u/2$.
+interview:
+  - id: compare
+    level: staff
+    prompt: A SwiGLU model beats a GELU model at the same inner width. How would you isolate the effect of the gate?
+    strong:
+      - Counts the third matrix and derives the equal-budget width.
+      - Reports rounding, parameter differences, actual step time and saved intermediates.
+      - Holds the data and token budget fixed and checks more than one training seed.
+      - Changes only the gate activation in one comparison. Tests a product against a sum with three projections in another. Checks the starting scale in both runs.
+    weak:
+      - Compares identical inner widths without counting the additional projection.
+      - Assumes equal matrix FLOPs give equal memory and time.
+    followUps:
+      - What inputs would expose a gate and content swap?
+      - How would you test whether a particular feature contributes to a completion?

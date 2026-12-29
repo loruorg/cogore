@@ -1,0 +1,69 @@
+{
+  "title": "Uber: dispatch",
+  "brief": "Run the live core of a ride service. Take a million location pings, find the nearest drivers, give each ride one driver even when the network splits, and survive a stadium crowd.",
+  "focus": "Geospatial updates and matching",
+  "burnIn": "A city-wide spike: pings x1.4 and nearby queries x2 for 15 s, on top of the stage events. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "A million pings",
+      "brief": "1,000,000 drivers send their position every 4 s: 250,000 updates/s. At 0:20 they sync together, x1.5 for 10 s. Keep the latest positions in the search index. p99 under 150 ms, errors under 0.1 percent, queue age under 5 s. Budget: 130 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the part that takes the writes. Its disk or its CPU runs out first.",
+        "A position is overwritten every 4 s. As database rows, 250,000 pings/s need 500,000 IOPS; one node has 50,000.",
+        "Connect the drivers to the search index, split it into shards, and keep room for the x1.5 sync. A log in front can absorb it too."
+      ],
+      "explanation": "As database rows, 250,000 pings/s need 2 IOPS each, 500,000 IOPS, and one node gives 50,000. A search index spreads each write over its shards: 4 shards keep a 16 vCPU index near 40 percent, and 60 percent in the x1.5 sync. A log in front absorbs a burst, for 3 more nodes.",
+      "concept_card": "A position is overwritten, so it needs no durable row per ping. 250,000 pings/s need 500,000 IOPS as database rows, and about 6 vCPU in a sharded index.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Nearby search",
+      "brief": "Riders ask for the 10 nearest of 1,000,000 drivers: 20,000 queries/s with 12 filters. A position may be at most 3 s old. Pings go on. Keep nearby p99 under 80 ms and errors under 0.1 percent. Budget: 180 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the index when the riders ask. How many drivers does each query read?",
+        "Without a spatial index, one query reads about 100,000 rows for 10 results. A new position is also hidden until the next refresh.",
+        "Turn on the spatial index of the search part, and refresh at least every 3 s."
+      ],
+      "explanation": "On a plain index, a nearby query compares 1,000,000 drivers to return 10: 100,000 units of work, so 20,000 queries/s cannot run. A spatial index reads only the cells around the rider. A new position shows after the next refresh: 30 s in the given board, so freshness fails; 2 s passes.",
+      "concept_card": "A spatial index reads cells, not every driver. Without it, 1,000,000 drivers for 10 results cost 100,000 units per query. The refresh sets freshness: 2 s means a position is at most 2 s old.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "One driver per ride",
+      "brief": "A concert ends: 600 ride requests arrive at once. Two dispatch nodes share them, and each assignment holds a worker for 10 s. At 0:02 dispatch A loses contact with B for 12 s but keeps running. No ride may get two drivers. Assign all within 38 s. Budget: 240 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the split-brain counter. Who assigned the same rides twice?",
+        "A cut-off dispatcher still believes it holds the lease. Its late assignments need a way to be refused.",
+        "Turn on fencing on both dispatchers, send both to one assign worker, and give it enough slots for 600 waiting assignments."
+      ],
+      "explanation": "A cut-off dispatcher keeps assigning for up to 12 s: 400 double assignments. A fencing token grows with each new lease owner, and the assign worker refuses older tokens, so the stale dispatcher fails. 600 requests that wait 10 s each need worker slots: 400 slots finish in 31 s, 200 slots need 41 s.",
+      "concept_card": "A lease alone does not stop an old owner. Without fencing, a 12 s split gave 400 double assignments. A token that only grows lets the worker refuse the stale owner.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Hot cell",
+      "brief": "At 0:30 a stadium empties: nearby queries x5 for 20 s, and 90 percent ask for one cell. Keep nearby p99 under 80 ms and errors under 0.1 percent, with the earlier targets. Budget: 320 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Watch the index during the surge. Which part saturates first?",
+        "Most queries ask for the same cell. A cache absorbs them, but one hot key lives on one cache node.",
+        "Put a cell cache in front of the index. Keep a local copy of the hot key, and coalesce the misses."
+      ],
+      "explanation": "100,000 queries/s overload the index disk. A cache by cell answers the repeats, and the hot cell takes 90 percent of the traffic. That key lives on one cache node, which then needs about 4 times its share of CPU: 4 nodes of 0.5 vCPU saturate. A local copy of the hot key spreads the reads. Coalescing sends 1 miss per cell to the index when the 2 s TTL ends.",
+      "concept_card": "A hot key has one owner. 90 percent of 100,000 queries/s on one cell loads one cache node 3.7 times its fair share. A local copy of the hot key spreads it, and coalescing keeps misses to 1 per TTL.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

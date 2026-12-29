@@ -1,0 +1,219 @@
+id: supervised-fine-tuning
+track: post-training
+title: Supervised fine-tuning
+minutes: 16
+depth: core
+summary: Plan how to train a base model as an assistant with example answers, check for lost skills and identify when further training stops helping.
+requires: [next-token-loss, learning-rate-schedules]
+outcomes:
+  - Plan tokens, steps and GPU time of a fine-tuning run.
+  - Choose the loss average, the learning rate and the number of epochs from evidence.
+  - Decide if more examples, reinforcement learning or a prompt is the right next step.
+sections:
+  - title: The same loss on other data
+    text: |
+      Supervised fine-tuning (SFT) trains on pairs of a prompt and a good answer. The loss is next-token cross-entropy, as in pretraining, but in this recipe only the answer tokens count. The prompt goes in as context and has weight 0.
+
+      A base model may continue a list of questions instead of answering the first one. If it already has the skill, a small set of demonstrations can change which behavior it uses. For example, start with 1,000 checked answers and compare with a prompt-only baseline.
+
+      For a general assistant, include chat, code, math, tool use, refusals and long documents. Filter model outputs and ask people to check weak areas. Count repeated openings. If 5,000 of 50,000 answers start the same way, inspect that 10 percent for a style the model could copy.
+  - title: Plan the run
+    text: |
+      Count target tokens and total tokens separately. Take 200,000 examples with 400 prompt tokens and 600 answer tokens. One epoch is 200 million tokens in the model, and 120 million of them carry loss. Two epochs are 400 million.
+
+      A forward and backward pass costs about 6 FLOPs per parameter and token. For a dense 70B model that is $6 \cdot 7 \cdot 10^{10} \cdot 4 \cdot 10^8 = 1.7 \cdot 10^{20}$ FLOPs. With 64 GPUs that each reach $4 \cdot 10^{14}$ FLOPs per second in practice, the run takes 6,600 s, less than 2 hours. At the same cost per token, 15 trillion pretraining tokens need 37,500 times as many FLOPs. So SFT is cheap in compute. The cost is in the data and in the evaluation.
+
+      One trial range is a learning rate of $10^{-5}$ to $5 \cdot 10^{-5}$ for full tuning with AdamW, a short warmup, a cosine or linear decay and 1 to 3 epochs. With packed rows of 8,192 tokens and 64 rows per step, one epoch above is about 380 steps. If examples must stay whole, check row occupancy. Eight 1,000-token examples use 8,000 tokens of a row. That leaves 192 positions empty. With 64 rows you now fit 512 examples per step. One epoch needs 391 steps if you keep the last partial step.
+
+      Count only valid targets in the denominator. A 600-token answer in a row of 8,192 positions still contributes 600 labels. If each example has its own conversation, mask attention across examples. Verify the first assistant target and the final stop token after shifting the labels.
+  - title: How the mean weights each answer
+    text: |
+      Answers in a batch vary in length. Averaging over tokens gives a 2,000-token answer 100 times the weight of a 20-token answer. If you average within each example and then across examples, both answers get equal weight. Each token in the short answer then gets 100 times the weight.
+
+      With the token mean, 5 percent of examples can have more than half the loss weight. The gradient also depends on the errors and their directions. With the example mean, a one-word label has the same total weight as a long answer.
+
+      Compute the share of target tokens per source before the run, as you do for a pretraining mix. Then set the mix in tokens. A common fix is to keep the token mean and to resample sources until each has the share you want. Report the loss per source, because the total mean moves with the mix.
+    code:
+      lang: python
+      text: |
+        sources = {  # examples, target tokens per example
+            "chat": (60_000, 400),
+            "reasoning": (5_000, 6_000),
+            "tool calls": (30_000, 60),
+        }
+        tokens = {name: n * size for name, (n, size) in sources.items()}
+        for name, (n, _) in sources.items():
+            by_example = n / sum(count for count, _ in sources.values())
+            print(f"{name:<11}{by_example:.0%} of examples, {tokens[name] / sum(tokens.values()):.0%} of target tokens")
+      output: |
+        chat       63% of examples, 43% of target tokens
+        reasoning  5% of examples, 54% of target tokens
+        tool calls 32% of examples, 3% of target tokens
+  - title: What it breaks
+    text: |
+      Skills outside the new set can decline. Test general skills before and after tuning. Compare fewer steps, a lower rate, a mix with 10 percent general data or a separate adapter. Use the same evaluation prompts.
+
+      SFT can teach a model to guess. If the answers state facts that the base model does not know, the loss rewards confident sentences without knowledge behind them. Check factual accuracy on new phrasings. Use retrieval for changing facts and include examples that require the model to say it lacks information.
+
+      As examples repeat in epoch 2, training loss can fall even if the model overfits. Compare sampled answers on held-out prompts and watch for a growing validation gap.
+
+      To compare close checkpoints, reuse the same prompts. For example, on 400 prompts a change from 60 to 61 percent is only four extra successes. Count wins and losses on the prompts where the results differ. Repeat training with several seeds to measure variation from the run itself. Do not assign a fixed number of points to seed noise.
+  - title: When it is enough, and when it is not
+    text: |
+      In standard SFT, each target follows the supplied prefix. At inference the model continues its own prefix. Include corrections after sampled errors if the model needs to recover from them.
+
+      Use SFT for format, tone, tool syntax, a narrow task with clear answers, and as the start for everything else. Reinforcement learning needs a start policy that succeeds at least sometimes, and SFT gives it.
+
+      Move on when one of three things is true. You can check an answer but not write a better one: use verifiable rewards. People can rank answers but not write them: use preferences. Errors come from the model's own prefixes: train on its own samples.
+
+      Before any of this, try the prompt. If 20 examples in the context reach 90 percent of the target, a tuned model must earn its upkeep: a new run and evaluation for each base model. Save the data and recipe with their versions.
+worked:
+  problem: |
+    You tune a dense 8B model on 50,000 examples with 300 prompt tokens and 500 answer tokens, for 3 epochs, on 8 GPUs. Each GPU reaches $3 \cdot 10^{14}$ FLOPs per second in practice and costs USD 3 per hour. Pack all epochs together. Count the final partial step. Rows hold 4,096 tokens and a step has 32 rows. Find the time, the price and the number of steps.
+  steps:
+    - "Tokens per epoch: $50000 \\cdot 800 = 40$ million. Three epochs: 120 million."
+    - "FLOPs: $6 \\cdot 8 \\cdot 10^9 \\cdot 1.2 \\cdot 10^8 = 5.76 \\cdot 10^{18}$."
+    - "Rate: $8 \\cdot 3 \\cdot 10^{14} = 2.4 \\cdot 10^{15}$ per second, so the time is 2,400 s, or 40 minutes."
+    - "Price: $8 \\cdot 3 \\cdot (2/3) = 16$ USD."
+    - "Tokens per step: $32 \\cdot 4096 = 131072$. Steps: $1.2 \\cdot 10^8 / 131072 = 915.53$, so round up to 916."
+  answer: The run takes 40 minutes, costs about USD 16 and has about 916 steps. This price excludes evaluation and data review.
+exercise:
+  prompt: |
+    After SFT on 20,000 examples your assistant writes well, but 4 percent of its answers never stop and run into the token limit. The base model did not have this problem in the same evaluation, because a stop string was used. Name the cause that you check first, how you prove it, and one more possible cause.
+  hint: Which token ends an answer, and does it carry loss?
+  solution: |
+    First check the end token. If the template puts the end-of-turn token after the answer but the mask excludes it, there is no direct signal to write it. Decode one training row, print each token with its mask, and look at the last token of the answer. It must be the token that the inference engine uses as its stop.
+
+    Compare the stop settings first. On 100 training prompts, measure the end-token probability after the reference answer. A low value is a clue. Inspect the actual mask and shifted targets to confirm a missing label.
+
+    If only 4 percent fail, the mask is perhaps right for most sources and wrong for one. Split the failures by type of prompt. Another cause is truncation: answers that were cut at the row length have no end token, and they teach the model that long answers do not end. Drop these rows or keep them whole.
+questions:
+  - id: sft-steps
+    kind: number
+    prompt: A set holds 100,000 examples of 1,000 tokens in total each. Rows of 8,192 tokens are packed without waste, and a step has 32 rows. How many updates cover one epoch if you keep the last partial batch?
+    answer: 382
+    unit: steps
+    tolerance: 0
+    check: "ceil(100000 * 1000 / (32 * 8192))"
+    difficulty: 2
+    why: The quotient is 381.47. You need 382 steps to include the last tokens. Without packing, with one example per row, it is 3,125 steps and 88 percent of the compute is padding.
+  - id: token-share
+    kind: number
+    figure:
+      kind: share
+    prompt: "A mix has 90,000 short examples with 100 targets each and 10,000 long ones with 3,000 each. With mean loss per target, what percent of the weight goes to long examples?"
+    answer: 76.9
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 10000 * 3000 / (10000 * 3000 + 90000 * 100)
+    difficulty: 2
+    why: 30 million of 39 million target tokens. The long examples are 10 percent of the set by count, and this is the number people look at.
+  - id: sft-time
+    kind: number
+    prompt: You tune a dense 32B model on 500 million tokens. 32 GPUs reach 4e14 FLOPs per second each in practice. How many hours does it take with 6 FLOPs per parameter and token?
+    answer: 2.08
+    unit: hours
+    tolerance: 0.02
+    check: 6 * 32e9 * 500e6 / (32 * 4e14) / 3600
+    difficulty: 2
+    why: 9.6e19 FLOPs over 1.28e16 per second is 7,500 s. If you count only the forward pass (2 FLOPs) you get a third of this.
+  - id: validation-up
+    kind: choice
+    prompt: In epoch 2 the validation loss rises by 3 percent, but blind raters prefer the answers of epoch 2 over epoch 1 in 61 percent of 400 independent pairs without ties. Which checkpoint do you choose for answer quality if both pass regression checks?
+    choices:
+      - Epoch 1, because a higher validation loss proves overfitting
+      - Epoch 2, after a check of the general evaluations
+      - The average of both, because the signals conflict
+      - Neither, because the learning rate must be wrong
+    answer: 1
+    difficulty: 3
+    why: "Under a 50 percent null rate, 244 wins exceed 200 by 4.4 standard errors. The blind ratings measure answer preference directly. A higher loss on one reference does not establish a fall in preference."
+  - id: new-facts
+    kind: choice
+    prompt: A team wants the model to know 5,000 internal product facts. They write 5,000 question and answer pairs and plan SFT. What is the main risk?
+    choices:
+      - "The small set prevents any change to the model weights"
+      - "Answer-only masking excludes the factual targets"
+      - "The model may learn to guess with confidence"
+      - "The new examples remove all previous product knowledge"
+    answer: 2
+    difficulty: 2
+    why: An answer target trains a response even if the prompt provides too little evidence. The mask still scores those tokens. Test paraphrases and unknown questions before assuming reliable recall.
+  - id: when-not-sft
+    kind: choice
+    prompt: "A model solves 35 percent of SQL tasks. Reliable checks run each query on multiple databases. SFT on 10,000 expert answers raised success to 41 percent. Another 10,000 raised it to 42. Which trial uses feedback on the current policy at each update?"
+    choices:
+      - Train on its own queries, with the check as the reward
+      - Buy 100,000 expert answers, because the curve still rises
+      - Train 5 more epochs on the 20,000 answers
+      - Raise the learning rate, because the model learns too slowly
+    answer: 0
+    difficulty: 3
+    why: The curve is flat, and a reliable check exists. At 42 percent there are enough successes to learn from. More demonstrations show perfect paths and never the model's own errors.
+  - id: forgetting-remedies
+    kind: multi
+    prompt: Which changes directly limit movement from the base weights or restore training on old skills?
+    choices:
+      - A share of general data in the mix
+      - Fewer steps or a lower learning rate
+      - A larger batch at the same number of epochs and a rate that grows with it
+      - An average of the weights before and after tuning
+      - More epochs on the new data
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: Replay, small movement and weight averaging keep the model near its old skills. A larger batch with a scaled rate moves the weights about as far. More epochs move them further.
+  - id: missing-end
+    kind: choice
+    prompt: After SFT most answers go on after their natural end and start a new user question. What do you check first?
+    choices:
+      - The sampling temperature of the engine
+      - The number of epochs, because the model is undertrained
+      - The share of long answers in the data
+      - That the end-of-turn token carries loss
+    answer: 3
+    difficulty: 2
+    why: The model writes the next turn, so it knows the format but not where its turn ends. The end token must be a target and the stop token of the engine. More training with the same mask never fixes it.
+cards:
+  - id: sft-loss
+    kind: cloze
+    front: "Answer-only SFT uses next-token cross-entropy on {{the answer tokens}}. The prompt tokens have weight {{0}}."
+  - id: sft-start-values
+    kind: basic
+    front: "Example trial values for full SFT?"
+    back: "AdamW, learning rate 1e-5 to 5e-5, 1 to 3 epochs, short warmup, decay to near zero."
+  - id: mix-in-tokens
+    kind: basic
+    front: "In which unit do you set an SFT mix, and why?"
+    back: "Target tokens. With a token mean, a few long examples can carry most of the loss weight."
+  - id: sft-limit
+    kind: basic
+    front: "What can clean demonstrations fail to teach?"
+    back: "Recovery from the model's own mistakes. Include examples that continue from such mistakes."
+  - id: unknown-facts
+    kind: basic
+    front: "What happens when SFT answers contain facts that the model does not know?"
+    back: "It may learn to guess. Test recall on new phrasings. Use retrieval or continued pretraining for facts."
+  - id: forgetting
+    kind: basic
+    front: "First remedies for forgetting after SFT?"
+    back: "Lower rate or fewer steps, a mix with general data, an adapter, or weight averaging. Measure general evaluations before and after."
+  - id: choose-checkpoint
+    kind: basic
+    front: "How do you pick an SFT checkpoint?"
+    back: "By the quality of sampled answers plus general evaluations. Validation loss is only an alarm."
+interview:
+  - id: assistant-from-base
+    level: staff
+    prompt: You have a new base model and four weeks to make a coding assistant. What do you do with supervised data, and what do you leave to later stages?
+    strong:
+      - Starts with the evaluation and with a prompt-only baseline.
+      - Sets a mix in tokens over skills, with sources, filters and an owner for each.
+      - Uses SFT for format, tool syntax and a start policy, and leaves correctness to rewards from tests.
+      - Plans for forgetting, stop tokens and template bugs with cheap tests.
+      - Keeps data and recipe versioned, because the base model will change.
+    weak:
+      - Talks only about the number of examples and epochs.
+      - Has no plan to measure what gets worse.
+    followUps:
+      - Half of your examples come from another model. What can go wrong?
+      - The next base model comes in week three. What do you keep?

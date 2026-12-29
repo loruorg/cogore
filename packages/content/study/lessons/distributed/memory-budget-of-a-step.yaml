@@ -1,0 +1,238 @@
+id: memory-budget-of-a-step
+track: distributed
+title: Memory budget of a training step
+minutes: 22
+depth: advanced
+summary: Build a per-GPU memory budget for a 70B model, find the peak in a step and separate live tensors from allocator fragmentation.
+requires: [sharded-optimizers, attention-kernels, mixed-precision-training]
+outcomes:
+  - Count unique bytes for model state, saved activations and temporary buffers.
+  - Find the largest set of allocations that must coexist on one rank.
+  - Use a memory trace to choose between a smaller batch, a different layout and an allocator change.
+sections:
+  - title: Count the arrays that the optimizer uses
+    text: |
+      Start with exactly 70 billion trainable parameters. Count shared weights once. Assume BF16 working weights and gradient buffers, an FP32 master copy for updates and two FP32 Adam moments. BF16 has 16 bits, or 2 bytes. Each FP32 array needs 4 bytes per entry. Use decimal GB throughout the budget. One GiB is $2^{30}$ bytes, or about 1.074 GB.
+
+      | Array | Bytes per parameter | Full GB | GB per rank on 16 equal shards |
+      |---|---|---|---|
+      | Working weights | 2 | 140 | 8.75 |
+      | Gradients | 2 | 140 | 8.75 |
+      | Master weights | 4 | 280 | 17.5 |
+      | First moment | 4 | 280 | 17.5 |
+      | Second moment | 4 | 280 | 17.5 |
+      | Total | 16 | 1,120 | 70 |
+
+      The last column assumes full sharding and storage for all gradient shards. Check when those buffers appear. An optimizer may first allocate its moments at the first update. A run that passes one forward and backward can fail when it asks for 35 GB of moments per rank.
+
+      Verify the storage types separately from the compute type. An FP32 gradient accumulator in place of BF16 adds 8.75 GB per rank. If the original FP32 parameters already supply the master values, a second master array would count them twice.
+
+      Count frozen parameters separately. For example, freeze 68B of the 70B parameters and store only BF16 weights for them. The full state falls to $68\cdot2+2\cdot16=168$ GB. If a trainable layer feeds a frozen block, backward still needs the block's input gradient. Check which activations it saves.
+  - title: Size an activation from its shape
+    text: |
+      One saved hidden state for $b$ sequences of length $L$, width $h$ and $q$ bytes per entry costs $bLhq$. Take one sequence of 4,096 positions, width 8,192 and BF16. The result is 67,108,864 bytes, or 64 MiB. If you save only the input of each of 80 blocks, those inputs occupy 5,120 MiB, or 5.369 GB. Recompute the internal activations during backward.
+
+      This estimate assumes each data rank has all features and positions of its own sequence. Dividing model state across 16 ranks did not divide those 5.369 GB. Two sequences per rank double the saved inputs. Four sequential microbatches need only one set at a time if each backward releases its graph before the next forward. A pipeline with four outstanding forwards can hold four sets.
+
+      Count the internal tensors that your kernels actually save. For example, one BF16 intermediate of width 28,672 at 4,096 positions needs 224 MiB. Keeping one per block for 80 blocks would add 17.5 GiB. Two views of the same storage add no bytes. A small view can keep its entire original allocation live.
+  - title: Account for attention and the loss
+    text: |
+      Ordinary teacher-forced training processes known tokens together. It has no persistent decode KV cache to extend on later steps. The layer still computes keys and values. With eight KV heads of width 128, 4,096 positions and BF16, one layer produces $2 \cdot 4096 \cdot 8 \cdot 128 \cdot 2 / 2^{20}=16$ MiB of keys and values. Count them if backward retains them. Under full block recomputation, include the temporary copies in the active block instead.
+
+      A dense BF16 score array with 64 heads would cost $64 \cdot 4096^2 \cdot 2/2^{30}=2$ GiB for one sequence in one layer. A tiled attention kernel can avoid that full array. Check the actual kernel for the chosen mask and data type. A fallback that stores all scores changes how memory grows with length.
+
+      The output projection can set another peak. For 128,000 vocabulary entries, 4,096 positions and FP32 logits, the full array takes 2.097 GB. A loss that processes 512 positions at a time needs 0.262 GB for one such tile. Verify that it releases each tile or recomputes it for backward.
+  - title: Build the peak for one rank
+    text: |
+      For full training, use 16 shards and 80 saved block inputs. Suppose the first block in backward keeps all 80 inputs live while it writes a full gradient bucket. It holds its own weights and has prefetched the next block. All five sharded arrays stay allocated. Check these example sizes on the target machine.
+
+      | Item | Basis | GB per rank |
+      |---|---|---|
+      | Model state | Five sharded arrays | 70 |
+      | Saved inputs | 80 at 64 MiB each | 5.369 |
+      | Gathered weights | Two full buffers at 1.8 GB | 3.6 |
+      | Full gradient bucket | Before reduce-scatter | 1.8 |
+      | Active block and kernel workspace | Extra live storage | 2.2 |
+      | Runtime and communication | Outside the tensor pool | 1 |
+      | Subtotal | Concurrent allocations | 83.969 |
+      | Planning allowance | Unusable space and variation | 2 |
+      | Budget | Subtotal plus allowance | 85.969 |
+
+      A 90 GB limit leaves 4.031 GB beyond this budget. Two sequences need 10.737 GB for saved inputs. With the other terms fixed, the plan exceeds the limit by 1.337 GB. Try two sequential microbatches to preserve the global batch. Check that the accumulation method still stores sharded gradients.
+
+      Compare this peak with the loss and optimizer peaks. Omit any logit tile that the loss frees before the backward gather. If two streams still use separate 0.4 GB workspaces at the peak, include both for 0.8 GB. An optimizer that builds a full temporary copy can move the peak to a later time.
+    code:
+      lang: python
+      text: |
+        state = 70_000_000_000 * 16 / 16
+        fixed = state + (2 * 1.8 + 1.8 + 2.2 + 1 + 2) * 1e9
+        for batch in (1, 2):
+            saved = batch * 80 * 4096 * 8192 * 2
+            budget = (fixed + saved) / 1e9
+            print(batch, round(budget, 3), round(90 - budget, 3))
+      output: |
+        1 85.969 4.031
+        2 91.337 -1.337
+  - title: Diagnose an allocation failure
+    text: |
+      Record the failed request size, rank and operation. Compare a fresh first update with several later steps at the longest input. At each candidate peak, record live tensor bytes, reserved bytes and total device use together. Separate peak counters can refer to different times. A communication library can allocate memory outside the tensor pool. Do not add live bytes to reserved bytes. The reserved total already includes them.
+
+      Suppose a 90 GB device holds 81 GB of live tensors, 6 GB of idle pool storage and 2 GB outside the pool. A 4 GB request might fit. Inspect the free blocks and pending uses on other streams. Six 1 GB holes between live allocations may be unusable for a single 4 GB request. One reusable 6 GB block would serve it.
+
+      If live tensors already occupy 87 GB and the next request needs 4 GB, clearing cached blocks cannot make it fit. Halve the local row count and measure the change in peak memory. If the live baseline grows by 64 MiB every step, inspect stored outputs and references to old graphs. If only mixed sequence lengths fail, replay them in a fresh process and compare allocation histories with a fixed length run. Group similar lengths and compare the peak again.
+
+      In a PyTorch memory snapshot, distinguish `inactive` blocks from `active_awaiting_free` blocks because another stream can still use the latter. Check which allocator you use before tuning it. You can limit block splitting with `max_split_size_mb` in the native allocator, but the `cudaMallocAsync` backend ignores that setting.
+worked:
+  problem: |
+    A fully sharded 70B job has 32 equal ranks. It uses 2-byte weights, 4-byte gradients, a 4-byte master copy and two 4-byte moments. All five arrays stay allocated. Other concurrent costs are 21 GB during forward, 27 GB during backward and 12 GB at the update. Add 3 GB outside the pool in each phase. The device limit is 72 GB. Find the peak and test a further 4 GB prefetch during backward.
+  steps:
+    - Each parameter costs $2+4+4+4+4=18$ bytes. The full state needs $70 \cdot 18=1260$ GB.
+    - Divide by 32 to get 39.375 GB per rank. Add 3 GB of outside allocations to get a base of 42.375 GB.
+    - Forward needs $42.375+21=63.375$ GB.
+    - Backward needs $42.375+27=69.375$ GB. The optimizer needs $42.375+12=54.375$ GB.
+    - The largest value leaves $72-69.375=2.625$ GB free.
+    - The extra buffer raises backward to 73.375 GB, which exceeds the limit by 1.375 GB.
+  answer: Backward sets the 69.375 GB peak. Delay the prefetch or use a smaller group. Even an allocator with no waste cannot fit the extra 4 GB at this point.
+exercise:
+  prompt: |
+    A 64 GB device fails on a 5 GB allocation. At failure the tensor pool reserves 60 GB and holds 52 GB of live tensors. The runtime uses another 2 GB. A fresh process runs the same final shape successfully. Give two possible causes and a test to distinguish them.
+  hint: Find which parts of the 8 GB difference can serve this request now.
+  solution: |
+    Only 2 GB lie outside both the pool and the runtime. The pool holds another 8 GB beyond the live tensors. It could have small inactive pieces between long-lived tensors. It could also have buffers that a communication stream still reads.
+
+    Replay the original sequence of shapes. Inspect a snapshot for inactive split blocks and blocks awaiting completion. In a diagnostic run, wait for the outstanding transfers before the allocation. If that frees a large block, fix the buffer lifetime or limit prefetch. If inactive pieces remain, test a smaller set of allocation sizes. The fresh process alone cannot prove fragmentation.
+questions:
+  - id: state
+    kind: number
+    figure:
+      kind: blocks
+      max: 80
+      step: 1
+    prompt: "A 40B model splits all state across 16 ranks. Each weight needs 2 bytes, its gradient 4 and each of two moments 4. No master copy. How many decimal GB per rank?"
+    answer: 35
+    unit: GB
+    tolerance: 0
+    check: 40 * (2 + 4 + 2 * 4) / 16
+    difficulty: 2
+    why: The arrays total 14 bytes per parameter. A separate master would raise the result to 45 GB, but the job has no such allocation.
+  - id: saved-rows
+    kind: number
+    prompt: Save one BF16 input per block for 48 blocks. Each has 2 sequences of length 2,048 and width 4,096 at 2 bytes per entry. All saved inputs coexist on one rank. How many MiB do they take?
+    answer: 1536
+    unit: MiB
+    tolerance: 0
+    check: 48 * 2 * 2048 * 4096 * 2 / 2^20
+    difficulty: 2
+    why: One input costs 32 MiB. All 48 remain live, so a single active block is too small an estimate.
+  - id: peak-over-time
+    kind: number
+    figure:
+      kind: blocks
+      max: 100
+      step: 1
+    prompt: "State takes 44 GB and the runtime takes 2 GB throughout a step. Three separate phases add 13, 19 and 8 GB. What is the peak in GB?"
+    answer: 65
+    unit: GB
+    tolerance: 0
+    check: 44 + 19 + 2
+    difficulty: 2
+    why: Only the largest phase adds to the common 46 GB. Summing the three peaks would count buffers after their release.
+  - id: cache
+    kind: choice
+    prompt: What belongs in a memory budget for ordinary teacher-forced training with full block recomputation?
+    choices:
+      - A decode cache for all future generated tokens
+      - Temporary keys and values for the active block
+      - A permanent copy of every layer's attention scores
+      - Two complete copies of all saved block inputs
+    answer: 1
+    difficulty: 1
+    why: Attention still uses keys and values while the block runs. The next training step has new inputs and does not extend a decode cache.
+  - id: reserved
+    kind: choice
+    prompt: The tensor allocator reserves 70 GB and reports 58 GB live. A separate library holds 3 GB outside it. What do these readings establish?
+    choices:
+      - The allocator and library hold 73 GB in total
+      - Fragmentation has made 12 GB unusable
+      - The process holds at least 131 GB of memory
+      - Any request up to 12 GB fits in the tensor pool
+    answer: 0
+    difficulty: 2
+    why: The 58 GB are part of the 70 GB. The remaining 12 GB can include reusable storage or blocks that cannot serve the next request. The difference alone cannot distinguish them.
+  - id: lazy-state
+    kind: choice
+    prompt: A 12B model splits all state over 8 ranks. Forward and backward finish. At the first Adam update each rank requests two new FP32 arrays totaling 12 GB. Which explanation matches both timing and size?
+    choices:
+      - The model gathered every BF16 weight for the loss
+      - The input loader kept a second copy of the labels
+      - Adam created one shard for each of its two moments
+      - The optimizer created one FP32 master weight shard
+    answer: 2
+    difficulty: 3
+    why: Each FP32 shard costs $12 \cdot 4/8=6$ GB. Two moments need 12 GB. A single master shard accounts for only half.
+  - id: prefetch
+    kind: choice
+    prompt: A backward prefetch needs 3 GB. Only 2 GB are free while the current block uses a 3 GB weight buffer. Which test most directly checks the cause while keeping the batch fixed?
+    choices:
+      - Change the optimizer to one with fewer states
+      - Double the accumulation count and shrink the local rows
+      - Move the largest embedding layer to a different GPU
+      - Delay the next gather until the first buffer is free
+    answer: 3
+    difficulty: 3
+    why: Waiting for the first buffer to expire lowers the requested peak by 3 GB. A different optimizer could free enough memory without showing why prefetch failed.
+  - id: leak
+    kind: choice
+    prompt: At a fixed shape, the live tensors include one more 32 MiB output after every update. All streams have finished. Reserved memory rises in larger jumps. What should you inspect first?
+    choices:
+      - The size limit for splitting free allocator blocks
+      - References to outputs kept for metric calculation
+      - The throughput of the backward communication link
+      - The number of blocks in the initial weight gather
+    answer: 1
+    difficulty: 3
+    why: A retained output adds live storage each step. Fragmentation can raise the reserved count but does not by itself create another live output.
+cards:
+  - id: adam-bytes
+    kind: basic
+    front: How many bytes per parameter for BF16 weights and gradients, one FP32 master and two FP32 moments?
+    back: $2+2+4+8=16$ bytes before activations and temporary storage.
+  - id: seventy
+    kind: basic
+    front: At 16 bytes per parameter, what is the full state for 70 billion parameters?
+    back: 1,120 decimal GB.
+  - id: activation-size
+    kind: basic
+    front: How large is one saved hidden state for $b$ rows of length $L$, width $h$ and $q$ bytes per entry?
+    back: $bLhq$ bytes before any split of positions or features.
+  - id: live-peak
+    kind: basic
+    front: How do you combine allocation sizes into a peak?
+    back: Sum the distinct buffers live at each instant. Take the largest sum over time and ranks.
+  - id: kv
+    kind: basic
+    front: Why does teacher-forced training have no persistent decode KV cache?
+    back: It processes the known positions together. Later steps do not append generated tokens to that sequence.
+  - id: reserved-gap
+    kind: basic
+    front: Why does a large gap between reserved and live bytes fail to prove fragmentation?
+    back: The pool may hold large reusable blocks. Check their sizes and pending uses.
+  - id: first-update
+    kind: basic
+    front: Which allocations can first appear at the first Adam update?
+    back: The two moment arrays if the optimizer creates them on first use.
+interview:
+  - id: seventy-fit
+    level: staff
+    prompt: A team budgets 70 GB of state per GPU for a fully sharded 70B model on 16 GPUs. Each has 80 decimal GB available. Each rank saves one BF16 input per block for 80 blocks, two sequences of 4,096 tokens each and width 8,192. All inputs and state coexist. Can the job fit? What would you test?
+    strong:
+      - Derives the 16-byte assumption, checks master and gradient storage and accounts for the first update.
+      - Gets 10.737 GB of inputs. Rejects the plan at 80.737 GB before any temporary buffers. Tests one sequence with twice the accumulation and verifies the gradient shards still fit.
+      - Builds separate peaks for the gather, backward and update. Includes runtime allocations and space for variation.
+      - Tests the worst rank and longest shape and uses allocation history to distinguish live demand from fragmentation.
+    weak:
+      - Treats the 10 GB difference as sufficient without a shape calculation.
+      - Adds an inference cache or divides all local activations by the number of data ranks.
+    followUps:
+      - How much space remains for activations if gradients accumulate in FP32?
+      - What would you change first if only the first backward gather fails?

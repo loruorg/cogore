@@ -1,0 +1,258 @@
+id: block-scaled-formats
+track: inference
+title: Block-scaled formats
+minutes: 18
+depth: frontier
+summary: Compare power-of-two and FP8 block scales, trace the effect of an outlier, choose a block direction and calculate the bits a model needs.
+requires: [low-precision-formats, quantized-inference]
+outcomes:
+  - Compute the real bits per weight of a model with block scales and unquantized layers.
+  - Say why a small FP8 scale can need a second scale, and what a power-of-two scale costs in error.
+  - Lay out blocks for weights and for a KV cache so that kernels, appends and tensor splits work.
+sections:
+  - title: Two numbers for each value
+    text: |
+      A block format stores a small code $q$ per value and one scale $s$ for a run of neighbors. The value is $s\,q$. Count complete blocks first. Exclude tensor scales, padding and headers from the table.
+
+      $$\text{bits per value} = \text{code bits} + \frac{\text{scale bits}}{\text{values per block}}$$
+
+      | Format | Code | Block | Scale | Bits |
+      |---|---|---|---|---|
+      | MXFP8 | FP8 | 32 | 8-bit power of two | 8.25 |
+      | NVFP4 | FP4 E2M1 | 16 | FP8 E4M3, plus one FP32 per tensor | 4.5 |
+      | MXFP4 | FP4 E2M1 | 32 | 8-bit power of two | 4.25 |
+
+      A real checkpoint is larger again. Embeddings, the output layer, norms and routers often stay in bf16. If 5 percent of the weights of a 200B model stay there and the rest is NVFP4, the mean is $0.95 \times 4.5 + 0.05 \times 16 = 5.08$ bits. The payload takes about 127 GB. Counting codes alone gives 100 GB. More than half of the excess comes from the 5 percent.
+
+      The same arithmetic holds for a cache. With complete blocks, a cache of 327,680 bytes per token in bf16 takes 92,160 bytes in NVFP4. That is 3.6 times smaller. A capacity plan with a factor of 4 runs out of memory at 89 percent of the planned load.
+  - title: Power of two or FP8
+    text: |
+      E2M1 magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6. To map the largest magnitude of a nonzero block to 6, divide that magnitude by 6 to get the scale. The stored scale must be a number that the format can hold.
+
+      Multiplication by a power of two shifts the exponent. In this example, round the scale up to avoid clipping. Within range, the factor over the ideal scale is at least 1 and less than 2. If the fractional part of the base-2 log is uniform, the mean factor is $1/\ln 2$, about 1.44. Other rounding rules and other distributions give different results.
+
+      A normal E4M3 scale has 8 steps per power of two. Rounding to nearest within the normal range gives at most about 6 percent relative error. The code shows the result for normal random values: the error falls from 11.4 to 9.4 percent of the signal. The scale factor is not an error ratio. E2M1 is a float. Its steps grow with the value, so a scale that is too large hurts mostly the small values.
+
+      The price of FP8 is range. E4M3 has full precision only down to 0.0156, and its smallest positive value is 0.00195. A weight tensor with a standard deviation of 0.001 needs scales near 0.0003, which E4M3 cannot hold. The code shows the damage: without a second scale the error grows from 9.4 to 28 percent. The NVFP4 recipe here uses an FP32 scale per tensor. It moves the block scales into the range where FP8 is precise. If your values are known to be near 1, for example in some caches, you can fix this second scale at 1 and save the work. Check the smallest and largest scales first. The code clamps tiny scales to the smallest positive value. It omits overflow and zero blocks because the example has neither.
+
+      The E8M0 scale uses 8 exponent bits. It covers these examples without a second scale.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        GRID = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])     # E2M1 magnitudes
+
+        def e4m3(x):
+            """Round a small positive scale to nonzero E4M3."""
+            power = 2.0 ** np.maximum(np.floor(np.log2(x)), -6)
+            return np.maximum(np.round(x / power * 8) / 8 * power, 2.0 ** -9)
+
+        def error(values, block, kind):
+            rows = values.reshape(-1, block)
+            ideal = np.abs(rows).max(1, keepdims=True) / 6
+            if kind == "power of two":
+                scale = 2.0 ** np.ceil(np.log2(ideal))
+            else:
+                tensor = np.abs(values).max() / 6 if kind == "fp8 + tensor" else 1.0
+                scale = e4m3(ideal / tensor) * tensor
+            code = np.abs(np.abs(rows)[..., None] / scale[..., None] - GRID).argmin(-1)
+            back = np.sign(rows) * GRID[code] * scale
+            return np.sqrt(((back - rows) ** 2).mean() / (rows ** 2).mean())
+
+        normal = np.random.RandomState(0).randn(65_536)
+        for block, kind in ((32, "power of two"), (16, "power of two"),
+                            (16, "fp8"), (16, "fp8 + tensor")):
+            row = [error(normal * spread, block, kind) for spread in (1.0, 0.01, 0.001)]
+            print(block, kind, *(f"{e:.1%}" for e in row))
+      output: |
+        32 power of two 11.6% 11.8% 11.6%
+        16 power of two 11.4% 11.3% 11.4%
+        16 fp8 9.4% 12.7% 28.3%
+        16 fp8 + tensor 9.4% 9.4% 9.4%
+      caption: Error over signal for normal values with a spread of 1, 0.01 and 0.001
+  - title: An outlier harms its neighbors
+    text: |
+      For a block with maximum magnitude 60, use an exact scale of 10. With rounding to nearest, every magnitude below 2.5 becomes zero. With a fixed tensor scale, this effect stops at the edge of the block.
+
+      Compare the reach. Assume each value independently has a 1 in 1,000 chance of being an outlier. With one scale per channel of 4,096 values, $1 - 0.999^{4{,}096} = 98$ percent of the channels hold at least one, so almost all channels share a scale with an outlier. In blocks of 32 the share is 3.2 percent, and in blocks of 16 it is 1.6 percent.
+
+      Real outliers are not at random places. In activations and in caches they often sit in a few fixed channels. Then the same blocks are hit in every token, and the same 15 neighbors in a block of 16 can lose precision each time. A small mean error can hide large errors in those channels.
+
+      Check the error per channel as well as per tensor. If a few channels have large errors, you can store them in 8 bits beside the 4-bit data. You can also rotate the vector so that a spike spreads out, as with other formats. Or change the order of the channels so that the outliers share one block. Reordering costs nothing at run time if you permute the weights on both sides in the same way.
+  - title: Which way the blocks run
+    text: |
+      A kernel computes a sum over an inner dimension $k$. If the blocks of both inputs line up along $k$, the scales in a 16-value format are constant for 16 terms and leave the sum:
+
+      $$\sum_{k \in \text{block}} (s_w q_w)(s_a q_a) = s_w s_a \sum_{k \in \text{block}} q_w q_a$$
+
+      This identity explains the layout. Actual rounding depends on the kernel. If the blocks of the weights run along the output dimension, each term has another scale and this path is closed. So check the axis before you export a checkpoint. A format with the right bits and the wrong axis runs through a slow path or not at all.
+
+      For a KV cache the axis has a second reason. A key of 128 numbers per head has 8 blocks of 16. Each token brings its own scales, and you can append it without a look at older tokens. If the blocks run along the token axis, token 9 can change the largest value of a block that holds tokens 1 to 8. You must then wait for 16 tokens or round the old ones again.
+
+      For independent packed shards, cut between blocks. A width of 5,120 over 8 GPUs gives 640 values, or 40 blocks of 16. A width of 3,000 over 8 GPUs gives 375 values, so the first boundary cuts a block. Pad the matrix, or choose another split.
+  - title: Choose and check
+    text: |
+      Check the exact GPU, kernel and layout. For example, SM100 supports block-scaled FP4 matrix operations with E8M0 scales for 32 values or E4M3 scales for 16. A runtime can support only some shapes. Check the selected kernel and time it. A loader that expands weights to bf16 can read the checkpoint without a native FP4 product.
+
+      MXFP4 uses about 5.6 percent fewer payload bytes than the 16-value recipe. Measure quality for both. Test the KV cache separately from weights. Native support for a matrix product does not imply a fast attention kernel. Compare 4-bit and 8-bit caches on the same prompts at short and maximum context lengths. Measure retrieval, decoding time and actual memory.
+
+      Before you trust a converted model, check five things:
+
+      1. Eight times the file size in bytes divided by the parameter count. Compare the bits with your formula.
+      2. The share of block scales at the smallest or the largest code. For example, investigate a share above 0.1 percent. Separate zero blocks before you change the tensor scale.
+      3. The error per channel, and the worst 10 channels of each layer.
+      4. A block of zeros. A scale of 0 must not give a division by zero in the conversion.
+      5. One matrix product against bf16 on real activations.
+
+      Then run the paired task test that any quantized model needs.
+worked:
+  problem: |
+    A 120B model must fit on 2 GPUs with 48 GB each. A plan says 4 bits, so 60 GB of weights and 36 GB for cache and buffers. In the real recipe 92 percent of the weights are in a block format and 8 percent stay in bf16. Buffers need 6 GB. The cache takes 40,000 bytes per token. Assume decimal GB and an even split. Ignore tensor scales, padding and headers. Find the room for the cache with NVFP4 and with MXFP4, and how many tokens fit. Then find what the plan promised.
+  steps:
+    - "NVFP4: $0.92 \\times 4.5 + 0.08 \\times 16 = 5.42$ bits. The weights take $120 \\times 5.42 / 8 = 81.3$ GB."
+    - "MXFP4: $0.92 \\times 4.25 + 1.28 = 5.19$ bits, or 77.85 GB."
+    - "Room with NVFP4: $96 - 81.3 - 6 = 8.7$ GB, which is 217,500 tokens."
+    - "Room with MXFP4: $96 - 77.85 - 6 = 12.15$ GB, or 303,750 tokens."
+    - "The plan promised $96 - 60 - 6 = 30$ GB, or 750,000 tokens."
+  answer: NVFP4 leaves room for 217,500 tokens and MXFP4 for 303,750, against 750,000 in the plan. The 8 percent in bf16 cost 19.2 GB, more than the choice between the formats. If that part can use FP8, it saves up to 9.6 GB before scales. Check accuracy first.
+exercise:
+  prompt: |
+    A team converts a model to a 4-bit block format with 16 values per block and E4M3 scales clamped to a positive minimum, but leaves out the scale per tensor to save time. Most layers are fine. The feed-forward output matrices of 6 layers have an error of 30 percent. Their weights have a standard deviation of 0.001. Then the team also stores the KV cache in this format. Short tests pass, and retrieval at 100,000 tokens falls by 5 points. Give one hypothesis and a test for each fault. Start with changes that need no training.
+  hint: Compute the ideal block scale for a spread of 0.001. For the cache, ask where the large values sit.
+  solution: |
+    For example, take a block with a maximum magnitude of 0.002. Its scale should be $0.002/6$, about 0.00033. The smallest positive E4M3 scale is 0.001953125, about 5.86 times larger. With this scale, magnitudes below 0.000488 round to zero. Count scales at the minimum in the 6 layers.
+
+    Restore the tensor scale and compare the same matrix products against bf16. If the errors remain high, inspect the worst channels.
+
+    For the cache, compare the old and new formats with weights fixed. Check for scales at the minimum and look for persistent outliers in keys and values. A 5-point retrieval loss alone does not identify the cause.
+
+    Try 8-bit keys with 4-bit values, then the reverse if the kernel permits. If the error follows a few channels, test higher precision for their blocks. Another option is to rotate queries and keys together after position encoding. An orthogonal rotation preserves dot products before rounding.
+
+    Repeat both short and 100,000-token tests after each change.
+questions:
+  - id: real-bits
+    kind: number
+    prompt: A model stores 90 percent of its weights in 4-bit codes with one 8-bit scale per 32 values. The rest stays in 16 bits. How many bits per weight does it have on average?
+    answer: 5.425
+    unit: bits
+    tolerance: 0.005
+    check: 0.9 * (4 + 8 / 32) + 0.1 * 16
+    difficulty: 1
+    why: "The packed part contributes $0.9 \\times 4.25 = 3.825$ bits per weight. The remaining 10 percent add 1.6 bits. Ignoring scales gives only 5.2 bits."
+  - id: cache-plan
+    kind: number
+    prompt: A KV cache takes 160,000 bytes per token in bf16. You store it with 4-bit codes and one FP8 scale per 16 values. How many tokens fit into 90 decimal GB with no padding or other metadata?
+    answer: 2000000
+    unit: tokens
+    tolerance: 0.01
+    check: 90e9 / (160000 * 4.5 / 16)
+    difficulty: 2
+    why: "The factor is $16 / 4.5 = 3.56$, so a token takes 45,000 bytes. A factor of 4 promises 2.25 million tokens, which do not fit."
+  - id: outlier-share
+    kind: number
+    prompt: Each value independently has a 1 in 500 chance of being an outlier. What percent of the blocks of 16 values hold at least one?
+    answer: 3.15
+    unit: percent
+    tolerance: 0.003
+    check: (1 - (1 - 1 / 500) ^ 16) * 100
+    difficulty: 2
+    why: "$1 - 0.998^{16} = 3.15$ percent. Multiplying 16 by 0.2 percent counts two outliers in a block twice."
+  - id: second-scale
+    kind: choice
+    prompt: A format has FP8 E4M3 scales per block and also one FP32 scale per tensor. What is the second scale for?
+    choices:
+      - It corrects the rounding error of each block scale after the matrix product is done
+      - It moves small or large tensors into the range where the FP8 scales are precise
+      - It lets the kernel skip blocks that hold only zeros
+      - It replaces the block scales when a block has an outlier
+    answer: 1
+    difficulty: 2
+    why: "E4M3 loses precision below 0.0156. Its smallest positive value is about 0.00195. Small weights need smaller block scales than that. One factor per tensor shifts all of them. It is one number for the full tensor, so it cannot correct single blocks."
+  - id: power-of-two-cost
+    kind: choice
+    prompt: You move from FP8 scales to power-of-two scales with the same block size and E2M1 codes. Assume the ideal scale is 10. Round it up within range and round values to nearest. What changes?
+    choices:
+      - Large values clip, because the scale is often too small
+      - Nothing, because the codes are floats and do not depend on the scale
+      - The zero threshold rises and the top code goes unused
+      - The error doubles in each block, because the scale is 2 times too large
+    answer: 2
+    difficulty: 2
+    why: The scale rises from 10 to 16. The zero threshold rises from 2.5 to 4. The largest input, 60, maps to 3.75 before rounding. Rounding the scale up prevents clipping here. It does not double each error.
+  - id: cache-axis
+    kind: choice
+    prompt: An engineer stores a KV cache in blocks of 16 consecutive tokens for each channel, with one scale from the maximum magnitude. The engine stores partial blocks immediately. What extra work can an append cause?
+    choices:
+      - A new maximum can force the engine to encode old values again
+      - The attention kernel can no longer mask single tokens
+      - The scales take more memory than with blocks along the channels
+      - Sharing even full blocks across requests becomes impossible
+    answer: 0
+    difficulty: 2
+    why: "Decode appends one token at a time. A larger value needs a larger scale, and the older codes must be rounded again. With full blocks, both directions use one scale per 16 values. Full blocks of 16 tokens could still be shared."
+  - id: same-channels
+    kind: choice
+    prompt: The mean error of a 4-bit cache is lower than in the last release, but long-context retrieval got worse. The outliers of the keys sit in 3 fixed channels of 128. Each scale covers 16 channels. What do you measure and try first?
+    choices:
+      - The error per tensor on more prompts, and a larger calibration set for the keys
+      - The perplexity on short text, and a block size of 32
+      - The decode rate, and a move of the cache to host memory
+      - The error per channel, and 8 bits for the blocks with these channels
+    answer: 3
+    difficulty: 3
+    why: An outlier can reduce precision in the same neighbors on each token. A tensor mean hides this. At most 3 of 8 blocks contain the outliers. If those blocks cost 8 bits per value in total and the others cost 4.5, the mean is at most 5.8125 bits before metadata. Larger blocks expose more channels.
+  - id: two-vendors
+    kind: choice
+    prompt: You serve a model on GPUs of two vendors. Both multiply MXFP4 fast, and only one of them NVFP4. In your paired test MXFP4 loses 0.3 points against NVFP4, with a 95 percent interval for the loss from -0.2 to 0.8 points on both systems. The allowed loss is 1 point. Both systems must run native 4-bit products. Minimize the number of checkpoints. Which plan fits?
+    choices:
+      - NVFP4 on both, with expansion to bf16 where it has no fast kernel
+      - Two checkpoints and two release tests, to have the lowest error on each vendor
+      - One MXFP4 checkpoint and a quality test on each system
+      - FP8 on both until the uncertainty is below 0.1 points
+    answer: 2
+    difficulty: 3
+    why: The upper limit of 0.8 is inside the 1-point budget. One checkpoint meets both requirements. Expansion to bf16 fails the native product requirement. Different systems still need separate tests.
+cards:
+  - id: bits-formula
+    kind: cloze
+    front: "Bits per value of a block format = {{code bits + scale bits / values per block}}. NVFP4 has {{4.5}} and MXFP4 has {{4.25}}."
+  - id: file-bits
+    kind: basic
+    front: "Why does a 4-bit model often take 5 bits per weight or more?"
+    back: "Block scales add 0.25 to 0.5 bits, and each percent of the weights that stays in bf16 adds about 0.12 bits."
+  - id: ceil-factor
+    kind: cloze
+    front: "For scales uniform on a log scale within an octave, rounding up to a power of two gives a factor of {{$1/\\ln 2 = 1.44$}} on average."
+  - id: tensor-scale
+    kind: basic
+    front: "Why does NVFP4 have one FP32 scale per tensor?"
+    back: "FP8 E4M3 scales lose precision below 0.0156. The tensor scale moves small tensors into the precise range."
+  - id: axis-rule
+    kind: basic
+    front: "Along which axis do the blocks of a weight matrix run?"
+    back: "Along the inner dimension of the product, so that the scales are constant for each partial sum."
+  - id: cache-blocks
+    kind: basic
+    front: "Why do KV cache blocks run along the channels and not along the tokens?"
+    back: "Each token has its own scales, so you can append it without rounding older tokens again."
+  - id: neighbor-loss
+    kind: cloze
+    front: "With exact maximum-based scaling and rounding to nearest in E2M1, each magnitude below {{1/24}} of the maximum magnitude becomes zero."
+interview:
+  - id: four-bit-rollout
+    level: staff
+    prompt: We want to serve our 400B model in 4 bits, weights and cache. Plan the work and name the risks.
+    strong:
+      - Computes real bits with scales and with the layers that stay in higher precision.
+      - Checks the selected kernel on each GPU, including conversion, alignment and fallback costs.
+      - Checks block axis, tensor split and append of the cache.
+      - Looks for fixed outlier channels and has a remedy.
+      - Tests weights and cache separately on paired long prompts. Sets quality and latency limits for rollback.
+    weak:
+      - Plans memory with exactly 4 bits.
+      - Reports only the mean error.
+    followUps:
+      - The hardware team offers blocks of 128 with the same codes. What do you ask?
+      - Which part would you move back to 8 bits first if quality fails?

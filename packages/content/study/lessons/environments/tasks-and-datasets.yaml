@@ -1,0 +1,287 @@
+id: tasks-and-datasets
+track: environments
+title: Tasks and task sets
+minutes: 21
+depth: core
+summary: Write tasks as data with a seed, a template and a source, split them without leaks and find the ones that nobody can solve.
+requires: [what-an-environment-is, splits-and-leakage]
+outcomes:
+  - Specify a task so that anybody can rebuild its start state years later.
+  - Split by template and explain the gap to a random split.
+  - Compute how many failed attempts it takes before a broken task is more likely than a hard one.
+  - Judge if a larger, dirtier task set is worth more than a small clean one.
+sections:
+  - title: A task is a record
+    text: |
+      A task holds everything that differs between two episodes. The world code holds everything that is the same. Keep the task small enough to read in one screen:
+
+      | Field | Example | Used for |
+      |---|---|---|
+      | `id` | refund-0412 | Logs, retries, statistics per task |
+      | `template` | broken, in time, too expensive | Splits and balance |
+      | `seed` | 412 | Rebuild the start state |
+      | `goal` | the ticket text | First observation |
+      | `limits` | 18 turns, 6,000 tokens | Loop |
+      | `want` | status escalated, no payment | Grader only |
+      | `source` | generator v3, no personal data | Rights and audits |
+      | `versions` | world 5, grader 2 | Meaning of the reward |
+
+      Store the seed and the generator version, or store the full start state. An example 64-bit seed takes 8 bytes. It can give a different result when somebody edits the generator. The state is 5 KB for a help desk task, so 10,000 tasks are 50 MB. Store the state and keep the seed as a note.
+
+      `want` never travels to the agent side. Put it in another file or service, so that one wrong print cannot leak it.
+  - title: Templates multiply rows, not skills
+    text: |
+      A generator with 3 faults, 2 age classes and 2 price classes has 12 templates. With 300 prices, 90 ages and 50 ticket texts it can print 1.35 million different tickets per fault. The agent still learns 12 cases.
+
+      Count templates first and rows second. A useful check is the balance of the right actions. In the code below 66 percent of the tasks end in a refusal, because an old order and a late delivery both lead there. An agent that always refuses passes two thirds of this set without reading a word. Sample the action first and then the facts that lead to it, so that each action has an equal share.
+
+      The reference in the code is written apart from the generator, from the policy text. If one function creates the wanted state and also checks it, an error in the policy is invisible.
+    code:
+      lang: python
+      text: |
+        import random
+
+        LIMIT_CENTS, LIMIT_DAYS = 10_000, 30
+        FAULTS = {"broken": True, "wrong color": True, "late": False}
+
+        def make_task(seed):
+            """One seed gives one task, for ever."""
+            rng = random.Random(seed)
+            fault = rng.choice(sorted(FAULTS))
+            age = rng.choice([rng.randint(1, 30), rng.randint(31, 90)])
+            cents = rng.choice([rng.randrange(500, 10_001, 100), rng.randrange(10_100, 40_000, 100)])
+            return {
+                "id": f"refund-{seed}",
+                "template": (fault, age <= LIMIT_DAYS, cents <= LIMIT_CENTS),
+                "text": f"My order of {cents / 100:.2f} USD came {age} days ago. Problem: {fault}.",
+                "order": {"cents": cents, "age_days": age, "fault": fault},
+            }
+
+        def right_action(order):
+            """The reference: the policy as code, written apart from the generator."""
+            if not FAULTS[order["fault"]] or order["age_days"] > LIMIT_DAYS:
+                return "refuse"
+            return "refund" if order["cents"] <= LIMIT_CENTS else "escalate"
+
+        tasks = [make_task(seed) for seed in range(4000)]
+        templates = sorted({task["template"] for task in tasks})
+        held_out = set(random.Random(1).sample(templates, 3))
+        train = [task for task in tasks if task["template"] not in held_out]
+        test = [task for task in tasks if task["template"] in held_out]
+        print(len(templates), "templates,", len(train), "train,", len(test), "test")
+
+        counts = {}
+        for task in tasks:
+            action = right_action(task["order"])
+            counts[action] = counts.get(action, 0) + 1
+        print({action: round(n / len(tasks), 2) for action, n in sorted(counts.items())})
+      output: |
+        12 templates, 3000 train, 1000 test
+        {'escalate': 0.17, 'refund': 0.18, 'refuse': 0.66}
+  - title: Split by what must generalize
+    text: |
+      A random split puts the same template on both sides. The test then asks if the agent can handle another price, and the answer is yes after a few steps. For example, a random test split may show 88 percent and a split by template 61 percent for the same weights. The second number is the one that predicts new kinds of tickets.
+
+      Hold out whole groups, and choose the group from the claim you want to make:
+
+      - "It handles new situations": hold out templates.
+      - "It handles new shops": hold out companies with their policies and catalogs.
+      - "It handles new tools": hold out tool schemas.
+
+      Keep three sets: training tasks, a validation set for daily decisions, and a test set that you open for a release. In the example the held-out quarter has 3 templates of 12, which is a thin sample. The error of the test is set by the number of templates more than by the number of rows. With 3 templates you cannot tell a gain of 5 points from the choice of templates, so build at least 20 to 30 before you trust such a split.
+  - title: Hard or broken
+    text: |
+      A task with no pass may be hard or impossible. Statistics alone separate them slowly. If the true pass rate is 5 percent, the chance of no pass in 16 attempts is $0.95^{16} = 0.44$. To see a pass with 95 percent confidence you need
+
+      $$k = \frac{\ln 0.05}{\ln (1 - p)}$$
+
+      attempts, which is 59 for $p = 0.05$ and 299 for $p = 0.01$.
+
+      A reference solution is the better proof. Run it for each task and require reward 1. Without a reference, use a stronger model with many attempts and let a person read the tasks that it never solves.
+
+      Filters for hard tasks collect the broken ones. Take 10,000 tasks: 800 are broken, 1,000 have a pass rate of 5 percent and 8,200 have 50 percent. After 8 attempts each, the group with no pass holds all 800 broken tasks, $1000 \cdot 0.95^8 = 663$ hard ones and 32 of the others. Broken tasks are 8 percent of the set and about 53.5 percent of the group that you wanted to train on. An audit selected 138 frequently missed tasks from a set of 500. Tests rejected valid solutions on at least 82 of the 138 tasks (59.4 percent). This estimate applies to the selected subset.
+  - title: Two kinds of bad tasks
+    text: |
+      A task that can never pass wastes its share of the compute. All attempts get 0, the group has no contrast, and the update is zero. With 5 percent such tasks you lose 5 percent of the run.
+
+      A task with a wrong key is worse. If the policy requires a refusal but the key requires a refund, each pass rewards the agent for breaking the policy. When 2 percent of the keys are wrong, the pass rate of an honest agent stops at 98 percent. To earn the remaining points, the agent must learn the wrong behavior.
+
+      To check the answer keys, have two people solve 200 random tasks without seeing the answers. At 3 minutes per task and person this is 20 hours. If you find 6 wrong keys, the rate is 3 percent with a 95 percent interval of about 1.4 to 6.4.
+
+      This settles the choice between 500 checked tasks and 10,000 unchecked ones. In a run of 500 steps with 64 tasks per step, 500 tasks get 64 visits each and the agent may memorize them. The 10,000 get 3 visits. Take the large set if its wrong-key rate is below 1 percent. At 5 percent, clean it by template first, because one faulty template usually explains most of the errors.
+  - title: Rights and personal data
+    text: |
+      Real tickets are good material and a legal risk. They hold names, addresses and order histories. A model trained on them can repeat them. Generate the people and the orders, and use real tickets only to learn the mix of problems and the style.
+
+      For each source write down the license, the date, the steps that changed it and who approved the use. Two sources are often forgotten: the license of code in repository tasks, and the terms of the model that wrote your synthetic tasks, which may limit training of other models.
+
+      Keep the training tasks and the public benchmarks apart. Compare the 13-word sequences of your tasks with the text of the benchmarks, and also compare the start states, because a paraphrase has other words and the same database. Do it when a task enters the set. After training, a match can require a new evaluation set.
+worked:
+  problem: |
+    You have 6,000 generated tasks. A run of 8 attempts per task with the current model gives no pass on 1,500 of them. You estimate that 300 tasks are broken and never pass, and that 1,600 tasks have a pass rate of 5 percent. The rest have a pass rate high enough to show a pass. How many of the 1,500 do these two groups explain? What share of the group with no pass is broken? How many attempts per task leave only 5 percent of the hard tasks without a pass?
+  steps:
+    - "Hard tasks with no pass after 8 attempts: $1600 \\cdot 0.95^8 = 1600 \\cdot 0.663 = 1{,}061$."
+    - "Explained: $300 + 1{,}061 = 1{,}361$ of 1,500. The difference of about 139 calls for a check of the assumed rates and task counts."
+    - "Share under the initial estimate: $300 / 1{,}500 = 20$ percent, or about $439 / 1{,}500 = 29$ percent if the other 139 are broken too."
+    - "Attempts: $\\ln 0.05 / \\ln 0.95 = 58.4$, so 59 attempts per task."
+    - "Cost: 51 more attempts on 1,500 tasks are 76,500 episodes, as many as 149 training steps of 512 episodes."
+  answer: The initial estimate gives 20 percent broken. Assigning the full difference to broken tasks gives about 29 percent. These are scenarios, not bounds. More attempts would cost as much as 149 training steps, so write a reference solution or read the tasks by template.
+exercise:
+  prompt: |
+    A vendor offers 20,000 help desk tasks with keys and says that a strong model passes 74 percent of them. You can spend three days before you decide. Plan the checks, in order, with the size of each sample and the number at which you walk away.
+  hint: One of the checks needs no model at all.
+  solution: |
+    Day 1, no model. Load the tasks, count templates by the order of tool calls in the reference, and count the right actions. Run the blind policies: do nothing, always refuse, first order. I walk away or ask for a new version when a blind policy passes more than about 10 points above chance, or when fewer than 20 templates hold 90 percent of the tasks. Check for personal data, the license and 13-word overlaps with public benchmarks.
+
+    Day 2, the keys. Draw 200 tasks at random. Check rare templates separately. Two people solve them without the key. More than 6 wrong keys (over 3 percent) means a clean-up by the vendor. Of the tasks that the strong model fails, draw 60 more and read them. The 26 percent of failures are where broken tasks collect.
+
+    Day 3, the value. Run my own model 8 times on 300 tasks. I want at least half of the tasks to have both passes and fails. If the model passes 90 percent, the set is a regression test for me and is worth much less.
+
+    The quoted 74 percent says little alone. A set with 26 percent wrong keys would also show it.
+questions:
+  - id: no-pass-chance
+    kind: number
+    prompt: "A task has a true pass rate of 8 percent. You run it independently 20 times. What is the chance, in percent, that you see no pass?"
+    answer: 18.9
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 0.92 ^ 20
+    difficulty: 1
+    why: Each attempt fails with 0.92 and $0.92^{20} = 0.189$. About one in five such tasks looks impossible after 20 attempts.
+  - id: attempts-to-see
+    kind: number
+    prompt: "How many independent attempts do you need to see at least one pass with a chance of 95 percent, when the true pass rate is 3 percent? Round up."
+    answer: 99
+    unit: attempts
+    tolerance: 0.01
+    check: ceil(ln(0.05) / ln(0.97))
+    difficulty: 2
+    why: You need $0.97^k \le 0.05$, so $k = 98.4$ and you round up. Dividing 1 by 0.03 gives 33 attempts, which show a pass only 63 percent of the time.
+  - id: broken-in-zero-group
+    kind: number
+    prompt: "Of 5,000 tasks, 250 are impossible. Another 500 have a 10 percent chance per independent attempt. The rest always pass within 8 attempts. Use expected counts. After 8 attempts per task, what percent of tasks with no pass are impossible?"
+    answer: 53.7
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 250 / (250 + 500 * 0.9 ^ 8)
+    difficulty: 2
+    why: Of the hard tasks $500 \cdot 0.9^8 = 215$ show no pass. The group has 465 tasks and 250 are broken. The set has 5 percent broken tasks, but a filter for hard tasks finds mostly these.
+  - id: split-choice
+    kind: choice
+    prompt: You want to claim that the agent will handle a new customer company with its own policy text. Which split supports the claim?
+    choices:
+      - A random 10 percent of all tasks
+      - All tasks of 8 of the 60 companies
+      - The 10 percent of tasks with the newest date
+      - One template out of 12, across all companies
+    answer: 1
+    difficulty: 2
+    why: The held-out group must match the claim. A random split shares each policy between training and test. Holding out a template tests new situations under policies that the agent already knows.
+  - id: always-refuse
+    kind: choice
+    prompt: "The training plan requires equal practice on refund, escalation and refusal. An agent that always refuses passes 58 percent. How do you fix sampling without changing rewards?"
+    choices:
+      - "Nothing, because a trained agent will pass more than 58 percent"
+      - "Remove all tasks where the right action is to refuse"
+      - "Lower the reward for refusals to 0.5"
+      - "Sample the action uniformly, then generate matching facts"
+    answer: 3
+    difficulty: 2
+    why: The balance of the set is the fault, so repair the sampler. A lower reward teaches the agent to avoid correct refusals. Without any refusal tasks the agent never learns to say no.
+  - id: worst-bad-task
+    kind: choice
+    prompt: Set A has 6 percent of tasks that can never pass. Set B has 2 percent of tasks with a wrong key that a rule-breaking agent can satisfy. Otherwise they are equal. Which one do you repair first, and why?
+    choices:
+      - Set B, because its bad tasks reward the wrong habit and Set A only wastes compute
+      - Set A, because it has three times as many bad tasks
+      - Set A, because groups with no pass push the policy away from actions that were right
+      - Neither, because the effect of both is below the noise of training
+    answer: 0
+    difficulty: 3
+    why: A group in which all attempts fail has no contrast and gives no update, so set A loses about 6 percent of the budget. Each pass on a wrong key in set B is a lesson in breaking the policy, repeated on each visit.
+  - id: task-record
+    kind: multi
+    prompt: A deterministic generator changed last month. Its old self-contained image is available by digest. Which stored items let you rebuild the exact start state of an old task?
+    choices:
+      - The seed alone
+      - The seed and the digest of the generator image
+      - The full start state as a file
+      - The ticket text and the wanted end state
+      - The transcript of one episode
+    answers: [1, 2]
+    difficulty: 2
+    why: The seed gives the same state only with the same generator code. The ticket and the wanted state leave out the other orders and the clock, and a transcript shows only what one agent looked at.
+  - id: large-or-clean
+    kind: choice
+    prompt: You can train on 600 checked tasks or on 12,000 unchecked ones. A sample of 200 from the large set shows 11 wrong keys, and 9 of them share one template. What do you do?
+    choices:
+      - "Mix both sets and give the checked tasks a double weight"
+      - "Use the 600, because 5.5 percent wrong keys are too many"
+      - "Repair the template and audit a fresh sample before choosing"
+      - "Use the 12,000 as they are, because the agent sees each task only a few times"
+    answer: 2
+    difficulty: 3
+    why: Fixing 9 of 11 errors leaves 2 in 200 in this sample. Check a fresh sample before choosing the larger set. Giving extra weight to checked tasks still rewards wrong keys. Weights do not stop the wrong keys from paying the wrong habit.
+cards:
+  - id: attempts-formula
+    kind: basic
+    front: "How many attempts show at least one pass with 95 percent confidence at pass rate $p$?"
+    back: "$\\ln 0.05 / \\ln(1-p)$, about $3/p$. For 5 percent it is 59."
+  - id: hard-filter
+    kind: basic
+    front: "Why is it dangerous to keep only tasks that the model never passes?"
+    back: "Broken tasks collect there. 8 percent broken in the set can be more than 50 percent of this group."
+  - id: split-by-claim
+    kind: basic
+    front: "How do you choose the group to hold out?"
+    back: "From the claim: templates for new situations, companies for new policies, tool schemas for new tools."
+  - id: wrong-key
+    kind: cloze
+    front: "A task that can never pass {{wastes compute}}. A task with a wrong key {{rewards the wrong habit}}."
+  - id: independent-reference
+    kind: basic
+    front: "Why write the reference solution apart from the generator?"
+    back: "If one function makes and checks the wanted state, an error in the policy is invisible."
+  - id: balance-actions
+    kind: basic
+    front: "How do you stop an agent that always refuses from passing most tasks?"
+    back: "Sample the right action first with equal shares, then the facts that lead to it."
+  - id: store-state
+    kind: basic
+    front: "Seed or full start state: what do you store?"
+    back: "The state, with the seed as a note. A seed breaks when the generator changes. 10,000 states of 5 KB are 50 MB."
+  - id: thin-test
+    kind: basic
+    front: "What sets the error of a test on held-out templates?"
+    back: "The number of templates more than the number of rows. Aim for at least 20 to 30."
+interview:
+  - id: buy-tasks
+    level: staff
+    prompt: You have USD 300,000 to get tasks for a customer service agent. Vendors, your own experts and synthetic generation are all possible. How do you spend it?
+    strong:
+      - Starts with a small sample from each source and measures wrong keys, template count and the pass rate of the current model.
+      - Computes a price per accepted and useful task, not per delivered task.
+      - Uses experts for templates, policies and keys, and generation for variation.
+      - Holds back money for audits and for tasks that target the failures found after the first run.
+      - Asks for rights, data sources and exclusivity in the contract.
+    weak:
+      - Buys the largest number of rows.
+      - Accepts the pass rate that the vendor reports as proof of quality.
+    followUps:
+      - The vendor sells the same tasks to two competitors. Does it matter?
+      - What would make you stop buying after the first 1,000?
+  - id: zero-pass-group
+    level: senior
+    prompt: A fifth of your training tasks never get a pass. What do you do with them?
+    strong:
+      - Splits hard from broken with reference solutions, a stronger model and a sample that a person reads.
+      - Knows how many attempts are needed for a claim about a low pass rate.
+      - Looks at the group by template, because faults cluster.
+      - Removes them from the mix for now, since they give no signal, and brings the hard ones back later.
+    weak:
+      - Deletes all of them, or keeps all of them for exploration.
+    followUps:
+      - A stronger model passes 3 percent of them. Are these good training tasks for your model today?
+related:
+  levels: [model-04]
+  concepts: [offline-evaluation]

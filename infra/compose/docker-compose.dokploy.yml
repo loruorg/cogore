@@ -1,0 +1,320 @@
+# Production stack for the Dokploy Compose service "cogore" (docs/deploy.md, "Dokploy").
+# The workflow .github/workflows/deploy.yml builds the two public images, moves their tag
+# `latest` and starts the Dokploy deploy. The server only pulls. The release image holds the
+# API, the worker, the site files and the content packs (infra/compose/Dockerfile); the tools
+# image is infra/postgres.
+# Postgres and Redis are Dokploy database services in the same Dokploy project. Every
+# service that uses them joins the external network dokploy-network.
+# Order on each deploy: db-bootstrap (roles and grants), predeploy-backup (a dump), migrate
+# (owner role), adopt-content (leaderboard version), api and worker (runtime role), then release-done. A failure stops the deploy;
+# the old api and worker keep running. The workflow deploys the site on Cloudflare Workers
+# after the new API answers.
+# Settings: infra/compose/.env.dokploy.example.
+name: cogore-dokploy
+# Logs: the local driver rotates by size. Each long-running service writes a fixed minimum
+# volume, so these caps keep at most 14 days of lines. More
+# traffic keeps fewer days. The numbers are in docs/deploy.md, "Logs".
+x-logging: &logging
+  driver: local
+  options:
+    max-size: 8m
+    max-file: '3'
+x-worker-logging: &worker-logging
+  driver: local
+  options:
+    max-size: 3m
+    max-file: '2'
+x-small-logging: &small-logging
+  driver: local
+  options:
+    max-size: 100k
+    max-file: '2'
+# Each deploy pulls the images that the last build pushed.
+x-image: &image
+  image: ghcr.io/loruorg/cogore:latest
+  pull_policy: always
+x-tools-image: &tools-image
+  # The official Postgres 18 image plus the backup tools (infra/postgres).
+  image: ghcr.io/loruorg/cogore-postgres:latest
+  pull_policy: always
+x-app: &app
+  <<: *image
+  restart: unless-stopped
+  logging: *logging
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  # The API drains requests and the worker ends its job in 25 seconds after SIGTERM.
+  stop_grace_period: 30s
+  networks: [default, dokploy-network]
+  environment: &environment
+    APP_ENV: prod
+    API_BIND: 0.0.0.0:8080
+    # Prometheus text on the internal networks only. Traefik routes only port 8080.
+    METRICS_BIND: 0.0.0.0:9090
+    PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:?required}
+    PUBLIC_API_URL: ${PUBLIC_API_URL:?required}
+    PUBLIC_CDN_URL: ${PUBLIC_CDN_URL:?required}
+    WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:?required}
+    WEBAUTHN_RP_ORIGIN: ${PUBLIC_SITE_URL:?required}
+    # The runtime role cogore_app: rows only, no schema change (db-bootstrap).
+    DATABASE_URL: postgres://cogore_app:${POSTGRES_APP_PASSWORD:?required}@${POSTGRES_HOST:?required}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-cogore}
+    REDIS_URL: redis://:${REDIS_PASSWORD:?required}@${REDIS_HOST:?required}:${REDIS_PORT:-6379}
+    REDIS_NAMESPACE: cogore-${COGORE_STAGE:-prod}
+    # The subnet of dokploy-network, where Traefik runs. Only Cloudflare reaches Traefik
+    # (docs/runbooks/origin-protection.md).
+    TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:?required}
+    # App email goes to the Cloudflare email Worker (infra/cloudflare/email, docs/deploy.md).
+    EMAIL_PROVIDER: cloudflare
+    EMAIL_FROM: ${EMAIL_FROM:?required}
+    EMAIL_WORKER_URL: ${EMAIL_WORKER_URL:?required}
+    EMAIL_WORKER_SECRET: ${EMAIL_WORKER_SECRET:?required}
+    SESSION_PEPPER: ${SESSION_PEPPER:?required}
+    EMAIL_CODE_PEPPER: ${EMAIL_CODE_PEPPER:?required}
+    DOC_TOKEN_KEY: ${DOC_TOKEN_KEY:?required}
+    TOTP_ENC_KEY: ${TOTP_ENC_KEY:?required}
+    UNSUBSCRIBE_CURRENT_KEY_ID: ${UNSUBSCRIBE_CURRENT_KEY_ID:?required}
+    UNSUBSCRIBE_KEYRING: ${UNSUBSCRIBE_KEYRING:?required}
+    SESSION_PEPPER_KEY_ID: ${SESSION_PEPPER_KEY_ID:-1}
+    SESSION_PEPPER_PREVIOUS: ${SESSION_PEPPER_PREVIOUS:-}
+    SESSION_PEPPER_PREVIOUS_KEY_ID: ${SESSION_PEPPER_PREVIOUS_KEY_ID:-}
+    EMAIL_CODE_PEPPER_KEY_ID: ${EMAIL_CODE_PEPPER_KEY_ID:-1}
+    EMAIL_CODE_PEPPER_PREVIOUS: ${EMAIL_CODE_PEPPER_PREVIOUS:-}
+    EMAIL_CODE_PEPPER_PREVIOUS_KEY_ID: ${EMAIL_CODE_PEPPER_PREVIOUS_KEY_ID:-}
+    TOTP_ENC_KEY_KEY_ID: ${TOTP_ENC_KEY_KEY_ID:-1}
+    TOTP_ENC_KEY_PREVIOUS: ${TOTP_ENC_KEY_PREVIOUS:-}
+    TOTP_ENC_KEY_PREVIOUS_KEY_ID: ${TOTP_ENC_KEY_PREVIOUS_KEY_ID:-}
+    DOC_TOKEN_KEY_KEY_ID: ${DOC_TOKEN_KEY_KEY_ID:-1}
+    DOC_TOKEN_KEY_PREVIOUS: ${DOC_TOKEN_KEY_PREVIOUS:-}
+    DOC_TOKEN_KEY_PREVIOUS_KEY_ID: ${DOC_TOKEN_KEY_PREVIOUS_KEY_ID:-}
+    TURNSTILE_SECRET: ${TURNSTILE_SECRET:?required}
+    # GitHub sign-in is off until both are set (docs/deploy.md, "Dokploy").
+    GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+    GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+    R2_ENDPOINT: ${R2_ENDPOINT:?required}
+    R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?required}
+    R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?required}
+    R2_PUBLIC_BUCKET: ${R2_PUBLIC_BUCKET:?required}
+    R2_PRIVATE_BUCKET: ${R2_PRIVATE_BUCKET:?required}
+    # Baked into the release image (Dockerfile, target release).
+    WEB_DIST_PATH: /app/web
+    CONTENT_PACK_PATH: /app/web/packs/manifest.json
+    DAILY_SOURCE_PATH: /app/content-source
+    GLOSSARY_PATH: /app/glossary.json
+    OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+    JEV_API_KEY: ${JEV_API_KEY:-}
+    JEV_BASE_URL: ${JEV_BASE_URL:-https://openrouter.ai/api/alpha/decisions}
+    JEV_MODEL: ${JEV_MODEL:-typesafe/jev-1.13}
+    LLM_MODEL_GENERATE: ${LLM_MODEL_GENERATE:-}
+    LLM_MODEL_TRANSLATE: ${LLM_MODEL_TRANSLATE:-}
+    LLM_MODEL_HINT: ${LLM_MODEL_HINT:-}
+    LLM_FALLBACK_MODELS_GENERATE: ${LLM_FALLBACK_MODELS_GENERATE:-}
+    LLM_FALLBACK_MODELS_TRANSLATE: ${LLM_FALLBACK_MODELS_TRANSLATE:-}
+    LLM_FALLBACK_MODELS_HINT: ${LLM_FALLBACK_MODELS_HINT:-}
+    LLM_DAILY_BUDGET_USD: ${LLM_DAILY_BUDGET_USD:-0}
+    LLM_BUDGET_SLICES: ${LLM_BUDGET_SLICES:-daily=0,jev=0}
+    RUST_LOG: ${RUST_LOG:-info}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+x-backup-environment: &backup-environment
+  PGHOST: ${POSTGRES_HOST:?required}
+  PGPORT: ${POSTGRES_PORT:-5432}
+  PGDATABASE: ${POSTGRES_DB:-cogore}
+  PGUSER: cogore_backup
+  PGPASSWORD: ${POSTGRES_BACKUP_PASSWORD:?required}
+  BACKUP_S3_PROVIDER: ${BACKUP_S3_PROVIDER:-Other}
+  BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:?required}
+  BACKUP_S3_REGION: ${BACKUP_S3_REGION:?required}
+  BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:?required}
+  BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:?required}
+  BACKUP_BUCKET: ${BACKUP_BUCKET:-cogore-backups}
+  BACKUP_PREFIX: ${COGORE_STAGE:-prod}
+  # Fixed: the privacy notice promises 30 days (docs/privacy/retention.md).
+  BACKUP_RETENTION_DAYS: '30'
+  # The Dokploy Postgres service copies each finished WAL file into the shared volume
+  # cogore-wal-spool (its command arguments, docs/deploy.md "Database services"). The backup
+  # service uploads it every minute and takes a base backup every 7 days: RPO 5 minutes.
+  BACKUP_WAL: 'on'
+  # Only public age keys are on the server. The private key stays offline.
+  BACKUP_AGE_RECIPIENTS: ${BACKUP_AGE_RECIPIENTS:?required}
+  BACKUP_HEARTBEAT_URL: ${BACKUP_HEARTBEAT_URL:-}
+  # Failure alerts go through the email Worker, signed like the API mail
+  # (cogore-backup-lib, alert), from play@mail.cogore.com.
+  BACKUP_ALERT_EMAIL: ${BACKUP_ALERT_EMAIL:-contact@cogore.com}
+  EMAIL_WORKER_URL: ${EMAIL_WORKER_URL:?required}
+  EMAIL_WORKER_SECRET: ${EMAIL_WORKER_SECRET:?required}
+services:
+  # Roles, database owner and grants on the Dokploy Postgres. Only this service gets the
+  # administrator password. It runs on each deploy and changes nothing when all is current.
+  db-bootstrap:
+    <<: *tools-image
+    restart: 'no'
+    logging: *small-logging
+    user: postgres
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: [cogore-db-bootstrap]
+    networks: [dokploy-network]
+    environment:
+      PGHOST: ${POSTGRES_HOST:?required}
+      PGPORT: ${POSTGRES_PORT:-5432}
+      PGUSER: ${POSTGRES_ADMIN_USER:?required}
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD:?required}
+      COGORE_DATABASE: ${POSTGRES_DB:-cogore}
+      # Base backups stream over the replication protocol (pg_hba.conf file mount).
+      COGORE_BACKUP_REPLICATION: 'on'
+      POSTGRES_OWNER_PASSWORD: ${POSTGRES_OWNER_PASSWORD:?required}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?required}
+      POSTGRES_BACKUP_PASSWORD: ${POSTGRES_BACKUP_PASSWORD:?required}
+  # A dump before each migration, so a failed migration can go back (docs/runbooks/rollback.md).
+  predeploy-backup:
+    <<: *tools-image
+    restart: 'no'
+    logging: *small-logging
+    user: postgres
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: [cogore-dump, predeploy]
+    networks: [dokploy-network]
+    environment: *backup-environment
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+  migrate:
+    <<: *app
+    restart: 'no'
+    logging: *small-logging
+    command: [cogore-api, migrate]
+    networks: [dokploy-network]
+    environment:
+      <<: *environment
+      # The owner role cogore_owner. Only this one-shot service can change the schema.
+      DATABASE_URL: postgres://cogore_owner:${POSTGRES_OWNER_PASSWORD:?required}@${POSTGRES_HOST:?required}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-cogore}
+    depends_on:
+      predeploy-backup:
+        condition: service_completed_successfully
+  api:
+    <<: *app
+    environment:
+      <<: *environment
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+    # No host port. Dokploy's Traefik reaches port 8080 on dokploy-network. These labels make
+    # the route for api.cogore.com (do not add a Dokploy domain as well). Only Cloudflare edge
+    # addresses may use it: the API trusts CF-Connecting-IP, so a direct visitor must not
+    # reach it. Update the ranges from https://www.cloudflare.com/ips-v4 and ips-v6
+    # (docs/runbooks/origin-protection.md).
+    expose: ['8080']
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      - traefik.http.routers.cogore-api.rule=Host(`api.cogore.com`)
+      - traefik.http.routers.cogore-api.entrypoints=websecure
+      - traefik.http.routers.cogore-api.tls=true
+      - traefik.http.routers.cogore-api.middlewares=cogore-cloudflare-only
+      - traefik.http.routers.cogore-api.service=cogore-api
+      - traefik.http.services.cogore-api.loadbalancer.server.port=8080
+      - traefik.http.middlewares.cogore-cloudflare-only.ipallowlist.sourcerange=173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://localhost:8080/readyz]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+  # The leaderboards show the results of one content version. This one-shot tells the database
+  # which version this release has. Without it the worker refuses to refresh them.
+  adopt-content:
+    <<: *app
+    restart: 'no'
+    logging: *small-logging
+    command: [cogore-worker, --set-leaderboard-source-version]
+  worker:
+    <<: *app
+    environment:
+      <<: *environment
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    logging: *worker-logging
+    command: [cogore-worker]
+    depends_on:
+      adopt-content:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, cogore-worker, health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+  # The spool volume is new and owned by root when the Dokploy Postgres service makes it.
+  # This one-shot gives it to the postgres user (uid 999 in the official image).
+  wal-spool-init:
+    <<: *tools-image
+    restart: 'no'
+    logging: *small-logging
+    user: root
+    network_mode: none
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    entrypoint: [/bin/sh, -ec]
+    command: ['chown postgres:postgres /var/lib/cogore/wal-spool && chmod 0700 /var/lib/cogore/wal-spool']
+    volumes:
+      - wal-spool:/var/lib/cogore/wal-spool
+  # WAL upload every minute, base backup every 7 days, nightly dump, expiry after 30 days.
+  backup:
+    <<: *tools-image
+    restart: unless-stopped
+    logging: *small-logging
+    user: postgres
+    init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: [cogore-backup-run]
+    networks: [dokploy-network]
+    environment: *backup-environment
+    volumes:
+      - wal-spool:/var/lib/cogore/wal-spool
+      - backup-state:/var/lib/cogore/backup-state
+    stop_grace_period: 120s
+    healthcheck:
+      test: [CMD, cogore-backup-check]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+      wal-spool-init:
+        condition: service_completed_successfully
+  # Ends the deploy. `docker compose up` waits for it, so an unhealthy api or worker makes the
+  # Dokploy deploy fail.
+  release-done:
+    <<: *image
+    restart: 'no'
+    logging: *small-logging
+    read_only: true
+    network_mode: none
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    entrypoint: ['true']
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+networks:
+  # Made by Dokploy. Traefik, the Postgres service and the Redis service are on it.
+  dokploy-network:
+    external: true
+volumes:
+  backup-state:
+  # Shared with the Dokploy Postgres service, which makes it (volume mount, name as typed).
+  wal-spool:
+    external: true
+    name: cogore-wal-spool

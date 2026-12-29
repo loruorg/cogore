@@ -1,0 +1,305 @@
+id: environment-quality-control
+track: environments
+title: Quality control and release
+minutes: 21
+depth: advanced
+summary: Use a series of baselines, error limits and a short training run to verify that an environment is ready, then sign the release with the results.
+requires: [write-a-grader, determinism-and-replay, sample-size-and-power]
+outcomes:
+  - Compute the highest pass rate that a perfect agent can reach in a flawed environment.
+  - Read a ladder of baselines and name the fault behind each wrong order.
+  - Turn error counts into release decisions with an upper limit.
+  - Plan ablations and a short training run that show what the environment teaches.
+sections:
+  - title: The noise ceiling
+    text: |
+      A perfect agent does not reach 100 percent. Broken tasks, false fails and flakes stand in its way:
+
+      $$\text{ceiling} = (1 - b)(1 - f)(1 - r)$$
+
+      Here $b$ is the share of broken tasks, $f$ the rate of false fails and $r$ the rate of flakes and faults that end as 0. With 3, 2 and 0.5 percent the ceiling is $0.97 \cdot 0.98 \cdot 0.995 = 94.6$ percent.
+
+      Use rates conditional on passing earlier checks, or assume independent failures. A score near this estimate calls for a review of remaining errors. Above it, check uncertainty, overlap of faults and false passes before suspecting a shortcut.
+
+      In one review, simulated users prevented completion in 13 of 100 airline conversations and 6 of 50 retail conversations. These rates depend on the agent and simulator. Read each failure of your reference agent before you assign a cause.
+  - title: A ladder of baselines
+    text: |
+      Run a set of agents from weak to strong and look at the order. These are example targets for one project.
+
+      | Agent | Expected | A wrong result means |
+      |---|---|---|
+      | Null | under 2 percent | Tasks where nothing must happen, or a weak grader |
+      | Random valid calls | under 2 percent | A state that is easy to hit, a loop in the reward |
+      | Best constant answer | chance | Imbalance of the right actions |
+      | Small model | low | Above a large model: a shortcut or a parser problem |
+      | Current model | 5 to 70 percent | Outside: wrong difficulty for training |
+      | Strong model, 32 attempts, best of | 80 percent and more | Broken tasks in what is left |
+      | Reference solution | over 99 percent | Broken world or grader |
+      | A person with the same tools | near the reference | Missing information or a bad tool |
+
+      The order counts more than each value. When a strong model scores below a weak one, read ten transcripts before you explain it. The usual reason is the harness: another tool format, a token limit that cuts long reasoning, or refusals.
+
+      The person is the rung that teams skip. One hour with the raw tools and 5 tasks shows unclear texts and missing pages that no metric shows.
+  - title: From counts to a decision
+    text: |
+      A sample with 1 error in 100 does not prove an error rate of 2 percent or less. The upper limit with 95 percent confidence is 4.4 percent. Use a one-sided Wilson estimate for sampled errors. The reference gate uses the observed rate on the complete task set. Count false passes among verified wrong attempts and false fails among verified correct attempts.
+
+      Only two of the five checks pass, although each count looks fine. Two of the stops are close to the limit. With 1 flaky task, the gate for flakes needs 446 tested tasks. The false passes need 222 labels with no second error, or a stricter check.
+
+      With 0 errors the limit is $z^2 / (n + z^2)$ for $z = 1.645$. Round only at the end. For a gate of 2 percent you need 133 clean labels, for 1 percent 268.
+
+      Set the release criteria for the project before you measure. A threshold you choose after you see the result always passes.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        GATES = {                        # name: (limit, "max" or "min")
+            "null agent pass rate": (0.02, "max"),
+            "reference pass rate": (0.99, "min"),
+            "flaky tasks": (0.01, "max"),
+            "false pass rate": (0.02, "max"),
+            "false fail rate": (0.05, "max"),
+        }
+
+        def upper(bad, n, z=1.645):
+            """Wilson upper bound, one-sided 95 percent."""
+            p, square = bad / n, z * z
+            middle = p + square / (2 * n)
+            return (middle + z * sqrt(p * (1 - p) / n + square / (4 * n * n))) / (1 + square / n)
+
+        def check(results):
+            if type(results) is not dict or results.keys() != GATES.keys():
+                return False
+            ok = True
+            for name, counts in results.items():
+                if type(counts) not in (tuple, list) or len(counts) != 2:
+                    return False
+                bad, n = counts
+                if type(n) is not int or type(bad) is not int or not 0 <= bad <= n or n == 0:
+                    return False
+                limit, kind = GATES[name]
+                if kind == "max":
+                    value, passed = upper(bad, n), upper(bad, n) <= limit
+                else:
+                    value = 1 - bad / n
+                    passed = value >= limit
+                ok = ok and passed
+                print(f"{'ok  ' if passed else 'STOP'} {name}: {bad} of {n}, {value:.3f} against {limit}")
+            return ok
+
+        print(check({
+            "null agent pass rate": (0, 400),
+            "reference pass rate": (3, 400),
+            "flaky tasks": (1, 400),
+            "false pass rate": (1, 100),
+            "false fail rate": (2, 100),
+        }))
+      output: |
+        ok   null agent pass rate: 0 of 400, 0.007 against 0.02
+        ok   reference pass rate: 3 of 400, 0.993 against 0.99
+        STOP flaky tasks: 1 of 400, 0.011 against 0.01
+        STOP false pass rate: 1 of 100, 0.044 against 0.02
+        STOP false fail rate: 2 of 100, 0.059 against 0.05
+        False
+      caption: Each line shows the count, then the upper limit or the pass rate, then the gate.
+  - title: What does it teach
+    text: |
+      A sound environment can still teach the wrong thing. Ablations show what a pass depends on. Remove one part and measure the current model on the same 200 tasks:
+
+      - Remove the policy text. If the score holds, vary the policy and check whether the correct action changes.
+      - Replace the results of one tool by "not available". If nothing changes, check for another source of the same facts.
+      - Remove the ticket text. If the agent still passes, the state gives the answer away.
+      - Shuffle the order of rows and the IDs. A drop suggests a shortcut. Check that the new IDs and labels still match.
+
+      With 200 paired tasks and 10 percent disagreements, a net change of 6 points is about 2.7 standard errors. Smaller changes need more tasks.
+
+      A short training run with a small model shows if training here helps elsewhere. Take 100 steps on 8 GPUs with 2 minutes per step. That is 27 GPU hours, about USD 93 at USD 3.50. Measure three sets before and after: held-out tasks of this world, another world with similar skills, and a general set that must not fall. A gain on the first set alone shows no clear transfer. A small model does not predict a large one with certainty, so repeat the test with the real model at the start of the real run.
+  - title: Read transcripts
+    text: |
+      Read transcripts to find faults your metrics miss. Budget for the review. At 50 transcripts and 6 minutes each, it takes 5 hours per reviewer. Use two independent reviewers.
+
+      Select distinct cases. Take 15 passes with the fewest turns, 15 failures with the most turns, 10 more passes where the strong model fails, and 10 random failures. For each one write a single line: the result, whether you agree, and what decided it.
+
+      Stop the release when more than 1 of the 25 selected passes is false, or when two readers disagree about what the task wants in more than 3 of 50. The second case is a fault of the task text and no grader can repair it.
+  - title: The release record
+    text: |
+      A release is one page that another team can check:
+
+      1. Versions of world, tools, tasks, grader and image digest.
+      2. Number of tasks, skeletons and held-out groups.
+      3. The ladder with intervals.
+      4. The gates with counts, and the noise ceiling.
+      5. Ablations and the result of the short run.
+      6. Known defects with their size and their owner.
+      7. Rights: source, license, personal data, overlap with benchmarks.
+      8. Cost per episode in seconds, tokens and USD, and the largest load tested.
+
+      Known defects are normal. The decision is whether to ship with them. A defect that lowers the ceiling by 2 points for all tasks costs signal and can wait. A false pass with a rate of 0.5 percent that a policy can repeat at will cannot wait, because its rate in training is not 0.5 percent. Ask of each defect: does it grow when somebody optimizes against it?
+worked:
+  problem: |
+    A new environment has 1,000 tasks. The reference passes 985. Review confirms that the other 15 are impossible and are among the tasks the strong model misses. Of the 985, 10 tasks fail in at least one of 50 repeated runs, and each of them fails in 10 percent of the runs. Reading 150 correct end states finds 3 that the grader rejects. The current model passes 55 percent, and a strong model with 32 attempts solves 905 tasks at least once. Compute the noise ceiling, the number of tasks that need a person, and the reading of a policy that reaches 97 percent.
+  steps:
+    - "Broken by the reference: $b = 15 / 1{,}000 = 1.5$ percent."
+    - "Flakes: 10 of 985 tasks with a rate of 10 percent give a mean $r = 0.1$ percent."
+    - "False fails: $3 / 150 = 2.0$ percent, with an upper limit of about 5 percent."
+    - "Ceiling: $0.985 \\cdot 0.980 \\cdot 0.999 = 96.4$ percent. With the upper limit for false fails it is about 94."
+    - "Tasks for a person: the 95 that the strong model never solved. The 15 impossible tasks are among them, so 80 are hard tasks or have a fault that the reference does not show."
+  answer: The ceiling is 96.4 percent, or about 94 with the pessimistic rate of false fails. A policy at 97 percent is at or above it, so inspect all passes on the 15 impossible tasks. If none passed, revisit the estimated rates and their uncertainty.
+exercise:
+  prompt: |
+    You get the release page of a team. Null agent 0 of 50. Reference 100 percent on 50 tasks chosen by the team. Current model 34 percent, strong model 31 percent. Grader accuracy "98 percent" from 50 labels. Training gain: from 34 to 71 percent on the training tasks in 150 steps. Write your review: what is missing, what is suspicious, and the three requests that you send back.
+  hint: Two of the numbers describe the wrong sample.
+  solution: |
+    Suspicious: the strong model is not better than the current one. The difference of 3 points may be noise, but a strong model should win clearly. I suspect the harness or a shortcut that the current model has learned already. Ten transcripts of tasks where only the weaker model passes will show it.
+
+    Wrong samples: the reference ran on 50 tasks that the team chose, so it says nothing about the other tasks. The training gain is measured on training tasks, so it can be memory, a shortcut or a hack.
+
+    Weak: 0 of 50 for the null agent gives an upper limit of 5.1 percent. 98 percent from 50 labels is one error, and the page does not say if it was a false pass. The upper limit is above 8 percent.
+
+    Missing: flake rate, ablations, held-out templates, known defects, versions.
+
+    My three requests. First, run the reference and the null agent on all tasks, because this costs only CPU time. Second, give the pass rate before and after training on held-out templates and on a second world. Third, sample both outcomes and label enough verified wrong and correct attempts to bound both error rates. Audit a separate sample of 150 passes for the share of wrong rewards. I approve a small run in the meantime, with a limit of 50 steps and a held-out grader.
+questions:
+  - id: ceiling
+    kind: number
+    prompt: "Four percent of tasks are impossible. The grader rejects 3 percent of correct work on the rest. Faults then remove 1 percent of the remaining passes. What percent of all tasks can a perfect agent expect to pass?"
+    answer: 92.2
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.96 * 0.97 * 0.99
+    difficulty: 2
+    why: The three survive in a chain, $0.96 \cdot 0.97 \cdot 0.99 = 0.922$. Adding the rates gives 92.0, which is close only because they are small.
+  - id: clean-for-gate
+    kind: number
+    prompt: "Your gate says: the upper 95 percent limit of false passes must be at most 1.5 percent. With 0 errors the limit is 2.71 / (n + 2.71). How many clean labels do you need? Round up."
+    answer: 178
+    unit: labels
+    tolerance: 0.01
+    check: ceil(2.71 / 0.015 - 2.71)
+    difficulty: 2
+    why: "The cutoff is about 177.96. At 177 labels the bound still exceeds the limit. Round up to 178."
+  - id: above-ceiling
+    kind: choice
+    prompt: "You estimate a 95 percent ceiling from the reference runs and grader errors. After 400 training steps the policy scores 98 percent. What do you check first?"
+    choices:
+      - Read passes on the tasks that the reference cannot solve
+      - Train on, since 2 percent are still missing
+      - Retire this environment and move to harder tasks
+      - Raise the ceiling to 98 percent, since it was measured with an error
+    answer: 0
+    difficulty: 3
+    why: The ceiling is an estimate. Check surprising passes and the uncertainty of both rates. A valid solution can expose a bad reference. Raising the ceiling first hides the signal.
+  - id: strong-below-weak
+    kind: choice
+    prompt: "A stronger model scores 12 points below yours. Its log shows valid calls that the parser rejects before they reach the tools. What do you check first?"
+    choices:
+      - The tasks are too easy for the strong model
+      - The harness fits your model, for example its tool format
+      - The strong model was never trained on tasks of this domain
+      - The grader has too many false passes
+    answer: 1
+    difficulty: 2
+    why: "Compare the rendered format and parser with the model template. The grader cannot explain a rejection before a tool runs. Check domain knowledge after the calls work."
+  - id: policy-removed
+    kind: choice
+    prompt: "Removing the refund policy changes the score from 58 to 57 percent on 300 paired tasks. What test would show whether agents use the policy?"
+    choices:
+      - "Increase the number of attempts with the original text"
+      - "Compare prompt length with the time to first token"
+      - "Change one rule so the same facts require another action"
+      - "Collect more tickets that use the same common rules"
+    answer: 2
+    difficulty: 3
+    why: "A small net change can hide changes in both directions. Test paired cases where the required action reverses. More examples under the same rule may still reward a fixed default."
+  - id: defect-that-waits
+    kind: choice
+    prompt: Which known defect must be repaired before a large training run?
+    choices:
+      - Two percent of the tasks have an unclear text and always fail
+      - A tool returns its rows slowly in 3 percent of the calls
+      - The log misses the name of the host
+      - An empty reply passes the tone check in all cases
+    answer: 3
+    difficulty: 2
+    why: The empty reply is a false pass that the policy can produce at will, so its share grows under training. The unclear tasks and the slow tool cost signal and time, at a rate that stays the same.
+  - id: gain-on-training-tasks
+    kind: choice
+    prompt: A team shows a pass rate that rises from 30 to 75 percent on the training tasks. Which second number do you ask for first?
+    choices:
+      - "The pass rate of a larger model on the training tasks"
+      - "The change on held-out templates with an interval"
+      - "The mean number of turns per episode"
+      - "The training loss of the same steps"
+    answer: 1
+    difficulty: 2
+    why: Only a set that did not train the policy separates skill from memory and shortcuts. Turns and loss help to explain a gain later. They cannot show that it transfers.
+  - id: test-run-cost
+    kind: number
+    prompt: A transfer test trains a small model for 150 steps of 100 s on 16 GPUs at USD 3.00 per hour. What does it cost, in USD?
+    answer: 200
+    unit: USD
+    tolerance: 0.01
+    check: 150 * 100 / 3600 * 16 * 3.00
+    difficulty: 2
+    why: 4.17 hours on 16 GPUs are 66.7 GPU hours. Compared with weeks of work on a world that teaches nothing, this is the cheapest check on the page.
+cards:
+  - id: ceiling-formula
+    kind: basic
+    front: "What is the noise ceiling of an environment?"
+    back: "(1 - broken tasks) times (1 - false fails) times (1 - flakes). Use conditional rates. Check for estimation error or false passes above it."
+  - id: ladder-order
+    kind: basic
+    front: "Name the rungs of a baseline ladder."
+    back: "Null, random, best constant, small model, current model, strong model with many attempts, reference, person."
+  - id: one-in-hundred
+    kind: cloze
+    front: "1 error in 100 labels gives a one-sided 95 percent Wilson upper limit of {{4.4}} percent."
+  - id: clean-labels-gate
+    kind: cloze
+    front: "A one-sided 95 percent Wilson gate of 2 percent needs {{133}} labels without an error."
+  - id: grows-under-optimization
+    kind: basic
+    front: "Which question decides if a known defect may ship?"
+    back: "Does it grow when somebody optimizes against it? If yes, repair it first."
+  - id: ablation-policy
+    kind: basic
+    front: "You remove the policy text and the pass rate stays. What did you learn?"
+    back: "The tasks do not test the policy. Add rules that differ from common sense and pairs that flip on a rule."
+  - id: three-sets
+    kind: basic
+    front: "Which three sets do you measure around a short test run?"
+    back: "Held-out tasks of this world, another world with similar skills, and a general set that must not fall."
+  - id: gates-first
+    kind: basic
+    front: "When do you choose the release gates?"
+    back: "Before you measure. A gate chosen after the number always passes."
+interview:
+  - id: approve-or-block
+    level: staff
+    prompt: You approve environments for a frontier training run. A senior researcher wants theirs in by tonight and has no quality page. What happens?
+    strong:
+      - Offers the cheapest checks that fit in hours, which are null agent, reference on all tasks, replay and 30 transcripts.
+      - Limits the exposure with a small share of the mix, a held-out grader and a stop rule.
+      - Is clear about what would block it, such as a false pass that can be repeated.
+      - Fixes the process afterwards, so that the page comes out of a tool and not from a request.
+    weak:
+      - Blocks it on principle, or approves it because of the person.
+    followUps:
+      - The checks find a null pass rate of 9 percent. Tonight or not?
+      - How large a share of the mix would you allow, and why?
+  - id: first-look
+    level: senior
+    prompt: You get an unknown environment and one day. How do you find out if it is good?
+    strong:
+      - Solves five tasks by hand with the raw tools first.
+      - Runs the ladder and compares the order with what is expected.
+      - Tests the grader with broken end states and reads the shortest passes.
+      - Ends with a short list of faults, each with a size.
+    weak:
+      - Starts a training run and watches the reward.
+    followUps:
+      - Which of these checks would you automate first?
+related:
+  levels: [agent-21, model-09]
+  concepts: [offline-evaluation]

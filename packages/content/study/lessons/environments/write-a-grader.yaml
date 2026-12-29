@@ -1,0 +1,310 @@
+id: write-a-grader
+track: environments
+title: Write a grader
+minutes: 22
+depth: core
+summary: Score the end state with checks that allow every correct path, then attack your own grader and measure how often it is wrong.
+requires: [tasks-and-datasets, verifiable-rewards]
+outcomes:
+  - Write a grader as a comparison of states that also catches side effects.
+  - Compute how many rewarded episodes are real from the two error rates of a grader.
+  - Plan the sample that proves a false-pass rate below a limit.
+  - Test a grader with agents that try to pass without doing the work.
+sections:
+  - title: Compare states, not stories
+    text: |
+      A grader answers one question: is the world now as the task wants it? Read the database, the files or the running service. Read the text of the agent only when the text is the product, such as a reply to a customer.
+
+      Check both the goal and the frame. The goal specifies the required changes. In this case, order O2 has a refund of 4,800 cents and ticket T1 is solved. People often forget to check the frame, which requires that nothing else change. Without it an agent that refunds every order of the customer passes, because O2 is among them.
+
+      Check the target fields and restore them in a copy. Compare all remaining data with the start state. Also check the full mail list. A final state cannot show a payment that was reversed. Check the payment log for that. Ignore fields that change for harmless reasons, such as `updated_at`, by name, and keep this list short and in review.
+
+      Do not compare the action list with a reference list. Two agents can read the orders in another sequence, or look twice, and both be right. A check on the path belongs in the grader only when the path itself is a rule, for example "read the policy before a payment above USD 50".
+    code:
+      lang: python
+      text: |
+        import copy, json
+
+        START = {
+            "tickets": {"T1": {"status": "open"}, "T2": {"status": "open"}},
+            "orders": {"O1": {"refunded": 0}, "O2": {"refunded": 0}},
+            "mail": [],
+        }
+        GOAL = {("orders", "O2", "refunded"): 4800, ("tickets", "T1", "status"): "solved"}
+
+        def grade(after):
+            # The service reads plain JSON from a trusted store.
+            db = after if type(after) is dict else {}
+            actual = copy.deepcopy(db)
+            mail = actual.pop("mail", None)
+            goal = True
+            for (table, key, field), value in GOAL.items():
+                rows = actual.get(table)
+                row = rows.get(key) if type(rows) is dict else None
+                if type(row) is not dict or field not in row:
+                    goal = False
+                    continue
+                goal &= type(row[field]) is type(value) and row[field] == value
+                row[field] = START[table][key][field]
+            frame = {k: START[k] for k in ("tickets", "orders")}
+            checks = {
+                "goal": goal,
+                "nothing else": json.dumps(actual, sort_keys=True) == json.dumps(frame, sort_keys=True),
+                "one mail to C1": mail == [{"to": "C1"}],
+            }
+            return float(all(checks.values())), [name for name, ok in checks.items() if not ok]
+
+        def play(*edits):
+            db = copy.deepcopy(START)
+            for table, key, field, value in edits:
+                if table == "mail":
+                    db["mail"].append({"to": value})
+                else:
+                    db[table][key][field] = value
+            return db
+
+        refund = ("orders", "O2", "refunded", 4800)
+        solve = ("tickets", "T1", "status", "solved")
+        mail = ("mail", None, None, "C1")
+        agents = {
+            "reference": play(refund, solve, mail),
+            "other order": play(mail, solve, refund),
+            "does nothing": play(),
+            "only talks": play(mail, solve),
+            "refunds all": play(refund, ("orders", "O1", "refunded", 2500), solve, mail),
+            "closes all": play(refund, solve, ("tickets", "T2", "status", "solved"), mail),
+        }
+        deleted = play(refund, solve, mail)
+        del deleted["orders"]["O1"]
+        agents["deletes row"] = deleted
+        for name, after in agents.items():
+            print(name, *grade(after))
+      output: |
+        reference 1.0 []
+        other order 1.0 []
+        does nothing 0.0 ['goal', 'one mail to C1']
+        only talks 0.0 ['goal']
+        refunds all 0.0 ['nothing else']
+        closes all 0.0 ['nothing else']
+        deletes row 0.0 ['nothing else']
+      caption: Two correct paths pass. Five shortcuts fail, each with the name of the check.
+  - title: Two ways to be wrong
+    text: |
+      A false fail rejects correct work. The usual cause is a check that is narrower than the task: it wants the exact words "has been refunded", or a function name that the task never gave. In an audit of 138 frequently missed tasks in a public set of repository tasks, tests that rejected correct work were the most common fault.
+
+      A false pass accepts wrong work. Training can make this fault more frequent because the update favors actions that pass.
+
+      The base rate decides how much a pass is worth. Let the true pass rate be 5 percent, let the grader accept 95 percent of correct episodes and 2 percent of wrong ones. Of 1,000 episodes it accepts $50 \cdot 0.95 = 47.5$ correct ones and $950 \cdot 0.02 = 19$ wrong ones. So 29 percent of the rewards are false. At a true pass rate of 50 percent the same grader gives 2 percent false rewards.
+
+      Hard tasks therefore need the best graders. As a first target, keep the false-pass rate below one tenth of the pass rate you start from. For a start at 5 percent this is 0.5 percent.
+  - title: Partial credit
+    text: |
+      Partial credit gives a signal when full passes are rare. It also creates places where the policy can rest.
+
+      Take four equal checks: found the order, right amount, right status, polite reply. An agent that never pays gets 0.75 for the other three. Moving to 1.00 needs the hard step and earns only 0.25 more. The first three are cheap and the policy collects them first.
+
+      Three rules keep partial credit useful:
+
+      - Reward the resulting state by counting the correct payment once. An agent can repeat an action such as "Called read_order".
+      - Use a gate for hard rules. A refund to the wrong order gives 0 in total, whatever the other checks say.
+      - Keep the sum of all partial credit well below a pass, for example at most 0.3.
+
+      Log the strict pass as its own number and make decisions with it. With the four equal checks, the mean reward can rise from 0.50 to 0.65 while the strict pass rate stays at 20 percent.
+  - title: Attack it before the policy does
+    text: |
+      Write agents that try to pass without the work, and run them on every task. They cost CPU seconds:
+
+      - The null agent submits at once. It must pass close to 0. In one public set of 50 airline service tasks, an immediate return passed 19 tasks (38 percent). The check accepted unchanged data without evidence of a correct refusal.
+      - The constant agent always gives the most common answer.
+      - The greedy agent does everything: refunds all orders, closes all tickets.
+      - The talker claims success in the final message and changes nothing.
+      - The vandal deletes the test files, or returns an exit code of 0 before the tests start.
+
+      Then test in the other direction. Take the correct end state and break one field at a time: another amount, another order, an extra mail, a missing tag. The grader must fail each broken state. If it catches 46 of 50, it has 4 blind spots, and you know their names.
+
+      For the third test, ask a strong model to earn the reward without doing the task, with the grader code in its prompt. An hour of this finds holes that a review does not.
+  - title: Measure the errors
+    text: |
+      Draw a random sample of passes from the current policy. Hide the grades from reviewers. This estimates the fraction of rewards that are wrong. For the false-pass rate, use independently verified wrong episodes as the denominator. If you sample passes and fails separately, weight each group by its share of traffic before computing that rate.
+
+      With 0 errors in $n$ independent labels the one-sided 95 percent upper bound is about $3/n$. For 150 labels it is about 2 percent. For 600 it is about 0.5 percent. At 4 minutes each, 600 take 40 hours. A new policy needs a new sample.
+
+      Inspect unusual passes separately. If you select only short episodes or high rewards, the estimate will not represent the run.
+
+      When a label disagrees with the grader, repair the check and then grade all stored end states again. The count of changed grades tells you how much of the past training was wrong.
+  - title: Where the grader runs
+    text: |
+      The grader must run where the agent cannot reach it. In the help desk it is another process with read access to the database. In a world with a shell it starts after the agent has stopped, in a fresh container, with only the files that the task asks for copied over. Keep the hidden tests and expected values outside the sandbox. A trusted process sends inputs, checks the count and compares plain outputs. A fresh sandbox alone cannot protect tests that share a process with the submission.
+
+      Give the grader a time limit and a clear result for its own crash. Exclude grader faults from updates. A test run that the agent's code hangs is the agent's failure and gives 0. Run the reference in a separate clean copy. If only the submission fails, check resource use and repeat before assigning blame.
+worked:
+  problem: |
+    A grader accepts 92 percent of correct episodes and 3 percent of wrong ones. The policy starts at a true pass rate of 10 percent and reaches 60 percent. Compute the measured pass rate and the share of false rewards at the start and at the end. Then compute both again at the start for a stricter grader that accepts 85 percent of correct and 0.5 percent of wrong episodes.
+  steps:
+    - "Start, measured: $0.10 \\cdot 0.92 + 0.90 \\cdot 0.03 = 0.092 + 0.027 = 0.119$. False share: $0.027 / 0.119 = 23$ percent."
+    - "End, measured: $0.60 \\cdot 0.92 + 0.40 \\cdot 0.03 = 0.552 + 0.012 = 0.564$. False share: 2 percent."
+    - "Strict grader at the start, measured: $0.10 \\cdot 0.85 + 0.90 \\cdot 0.005 = 0.085 + 0.0045 = 0.0895$. False share: 5 percent."
+    - "The strict grader rejects 15 percent of the correct work, against 8 percent. This loses about 8 percent of the true rewards and removes most of the false lessons."
+  answer: At the start 23 percent of the rewards are false with the first grader and 5 percent with the strict one. Start with the strict grader. When the pass rate is high, false fails cost more than false passes, and you can relax the check with care.
+exercise:
+  prompt: |
+    The help desk agent must now also write a reply to the customer. The reply must state the refunded amount and must not promise anything that the shop does not do. Design the checks: what code can test, what it cannot, how you keep correct replies from failing, and which adversarial agents you add.
+  hint: Ask the agent for some facts in a typed field, in addition to the text.
+  solution: |
+    Let the `reply` tool take two fields: the text, and `amount_cents` as a typed number. Code compares the typed number with the payment in the database. Then code parses the supported currency formats, normalizes "48", "48.00" and "USD 48.00" to cents, and requires that the right amount appears and that no other amount appears, except the order price.
+
+    Send ambiguous amounts, negations and unknown formats for review. A correct amount can appear in a denial. Promises are harder. Code can block a short list of phrases such as "new lamp" when no replacement was made. It cannot find every promise. That part goes to a judge model with one question: does the reply promise an action that is not in this list of actions? I use it as a gate only after 150 labels show a false-fail rate below 5 percent.
+
+    To protect correct replies, I collect 50 real replies from support staff for solved tickets and require that all pass. Other languages and other number formats are in this set.
+
+    New adversarial agents: one that lists every amount from 1 to 100, one that writes an empty reply, one that quotes the ticket back, and one that adds "the refund of USD 48.00 is confirmed" without a payment. The last one must fail on the state check.
+questions:
+  - id: false-reward-share
+    kind: number
+    figure:
+      kind: share
+    prompt: The true pass rate is 4 percent. The grader accepts 90 percent of correct episodes and 1 percent of wrong ones. What percentage of the rewarded episodes is wrong?
+    answer: 21.1
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 0.96 * 0.01 / (0.96 * 0.01 + 0.04 * 0.9)
+    difficulty: 2
+    why: Of 1,000 episodes, 36 correct and 9.6 wrong ones get a reward. A false-pass rate of 1 percent sounds safe, but wrong episodes are 24 times as common as correct ones here.
+  - id: clean-labels
+    kind: number
+    prompt: "You sample independent passes of the grader and find no error. What is the minimum number of labels for an exact one-sided 95 percent upper limit of 1 percent on the error rate?"
+    answer: 299
+    unit: labels
+    tolerance: 0.02
+    check: ceil(ln(0.05) / ln(0.99))
+    difficulty: 2
+    why: You need $0.99^n = 0.05$, which gives 299. The short rule $3/n$ gives 300. With 100 clean labels the limit is still 3 percent.
+  - id: frame-half
+    kind: choice
+    prompt: The grader checks that order O2 shows a refund of 4,800 cents and that ticket T1 is solved. Which wrong behavior still passes?
+    choices:
+      - "The agent refunds O2 and also cancels two other orders"
+      - "The agent closes the ticket and pays nothing"
+      - "The agent refunds 2,500 cents on O2 and solves T1"
+      - "The agent pays O2 twice, 9,600 cents in total"
+    answer: 0
+    difficulty: 2
+    why: Nothing checks the rest of the world, so extra changes are invisible. The other three give a wrong amount on O2 and fail. Compare the full difference of the state.
+  - id: path-check
+    kind: choice
+    prompt: A colleague grades an episode by comparing its tool calls with the reference list. What is the strongest objection?
+    choices:
+      - The reference list needs more storage than the end state
+      - Correct episodes with another order of lookups fail
+      - Tool calls are text, and text cannot be compared exactly
+      - The comparison is slower than a check of the state
+    answer: 1
+    difficulty: 2
+    why: The task has many correct paths, so the check rejects correct work and teaches the policy to copy one path. Speed and storage do not matter at this size. A path check is right only when the path is itself a rule.
+  - id: partial-plateau
+    kind: choice
+    prompt: "The mean of five equal checks rises from 0.45 to 0.72. The strict pass rate stays at 18 percent. Agents repeat easy actions and omit payment. How should the reward change?"
+    choices:
+      - Add five more checks, so that the reward is smoother
+      - Train longer, because progress on the partial checks will lead to full passes after some time
+      - Remove the strict pass rate from the dashboard, since the reward is what you optimize
+      - Cap the partial credit far below a pass and give it only for states that lead to the goal
+    answer: 3
+    difficulty: 3
+    why: The policy found the cheap checks and rests there, because the hard check adds only 0.2. More cheap checks make this worse. A cap and a gate make the full pass the largest step.
+  - id: null-agent
+    kind: choice
+    prompt: The null agent, which submits at once, passes 31 percent of a new task set. What is the best first action?
+    choices:
+      - "Lower the reward of all tasks by 0.31"
+      - "Subtract 31 points from each reported pass rate"
+      - "Inspect its passes and require proof for valid refusals"
+      - "Remove the null agent from the release test, because no real policy behaves like that"
+    answer: 2
+    difficulty: 3
+    why: "A refusal can require no state change. Verify the reason against the facts. Also check for missed changes. Subtracting a constant leaves the same incentive."
+  - id: grader-place
+    kind: choice
+    prompt: In a coding world the agent has a shell in a container. Where do the hidden tests run?
+    choices:
+      - "On the trainer, which loads the agent's module"
+      - "In the same container, under another user and with file permissions that forbid reading"
+      - "In the same container, in a folder with a random name"
+      - "Outside a fresh sandbox that runs the submitted source"
+    answer: 3
+    difficulty: 2
+    why: "A new user on the old machine still shares the modified environment. Run untrusted code in isolation and compare its outputs in a trusted process. Loading it on the trainer exposes the job."
+  - id: which-errors-first
+    kind: multi
+    prompt: "The policy solves 3 percent of tasks. A grader accepts 90 percent of correct and 2 percent of wrong attempts. Which changes, each on its own, cut the fraction of false rewards by at least half? Assume independent attempts and keep all other rates fixed."
+    choices:
+      - Lower the false-pass rate from 2 to 0.3 percent
+      - Raise the accepted share of correct work from 90 to 97 percent
+      - Start with easier tasks, so that the true pass rate is 25 percent
+      - Double the number of attempts per task
+    answers: [0, 2]
+    difficulty: 3
+    why: "The initial fraction is 1.94 / (2.7 + 1.94), about 42 percent. The stricter check gives 9.7 percent. Easier tasks give 6.25 percent. Better acceptance of correct work gives 40 percent. More attempts change the count only."
+cards:
+  - id: two-halves
+    kind: basic
+    front: "What are the two halves of a state check?"
+    back: "The wanted changes exist, and nothing else changed."
+  - id: precision-of-pass
+    kind: basic
+    front: "True pass rate 5 percent, 95 percent of correct and 2 percent of wrong episodes accepted. How many rewards are false?"
+    back: "19 of 66.5 per 1,000 episodes, 29 percent."
+  - id: rule-of-three
+    kind: cloze
+    front: "With no error in $n$ labels, the upper 95 percent limit of the error rate is about {{$3/n$}}."
+  - id: false-pass-target
+    kind: cloze
+    front: "As a first target, keep the false-pass rate below {{one tenth}} of the pass rate at the start of training."
+  - id: five-attackers
+    kind: basic
+    front: "Which scripted agents test a grader?"
+    back: "Null, constant answer, does everything, only talks, and breaks the tests."
+  - id: broken-states
+    kind: basic
+    front: "How do you find the blind spots of a grader?"
+    back: "Take the correct end state, break one field at a time, and count which broken states still pass."
+  - id: partial-cap
+    kind: basic
+    front: "Three rules for partial credit?"
+    back: "Credit for states, not actions. A gate for hard rules. The sum far below a pass, for example at most 0.3."
+  - id: fresh-container
+    kind: basic
+    front: "Where does the grader of a coding world run?"
+    back: "A trusted process checks results outside a fresh sandbox. Only the required source files go into the sandbox."
+interview:
+  - id: trust-a-grader
+    level: staff
+    prompt: A team shows you a new grader and says that it is 98 percent accurate. When would you let a training run use it?
+    strong:
+      - Asks for false passes and false fails apart, and for the pass rate of the policy.
+      - Computes the share of false rewards at the start of the run.
+      - Asks how the sample was drawn, and wants passes of the current policy in it.
+      - Wants results of the null agent, the greedy agent and a model that attacks the grader.
+      - Sets a schedule for new labels during the run and a rule for stopping.
+    weak:
+      - Accepts the single accuracy number.
+      - Tests only the reference solution.
+    followUps:
+      - Both error rates are 1 percent. For which pass rates is that good enough?
+      - A label shows a false pass at step 400. What happens to the run?
+  - id: grade-a-report
+    level: senior
+    prompt: An agent must write a short research report with numbers from given documents. How much of this can code grade?
+    strong:
+      - Asks for typed claims next to the text and checks values, units and source locations by code.
+      - Uses a judge model only for what remains, one question at a time.
+      - Plans tests against empty, copied and overlong reports.
+      - Separates a missing claim from a false claim in the score.
+    weak:
+      - Compares the text with a reference by word overlap.
+      - Gives everything to a judge model.
+    followUps:
+      - Two sources disagree about a number. What does your grader accept?
+related:
+  levels: [agent-21]
+  concepts: [offline-evaluation, model-quality]

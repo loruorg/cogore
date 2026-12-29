@@ -1,0 +1,248 @@
+id: goodput-and-failure-math
+track: cluster
+title: Goodput and failure math
+minutes: 24
+depth: advanced
+summary: Use failure rates, checkpoint cost and restart time to estimate how much time goes to training and decide what to repair first.
+requires: [checkpoint-storage, probability-and-expectation]
+outcomes:
+  - Scale the mean time between failures from one node to a cluster.
+  - Compute the best checkpoint interval and the total overhead.
+  - Split goodput into factors and rank repairs by the points that each returns.
+sections:
+  - title: Failures add up
+    text: |
+      The mean time between failures (MTBF) of one node is long. A job stops when any of its nodes fails. With $N$ independent nodes at constant failure rates the rates add:
+
+      $$M = \frac{m}{N}$$
+
+      Suppose a job on 16,384 GPUs stops every 3.1 hours on average. With 2,048 nodes, the equivalent node MTBF is of 6,350 hours, or 8.7 months. Each node looks reliable. The job stops 8 times per day.
+
+      The chance to run for a time $t$ without a stop is $e^{-t/M}$. For one full day with $M = 3.1$ h it is $e^{-7.7}$, about 1 in 2,300. No plan may depend on a quiet day. For a one hour window it is 72 percent, so a tool that needs one quiet hour works on most tries.
+
+      If the observed rate includes software or shared network faults, the equivalent rate can mislead. Software faults do not scale with $N$ in the same way, and a bad driver can dominate. Measure the MTBF of your own job by cause and do not take it from a data sheet.
+  - title: The best interval
+    text: |
+      A save costs $\delta$ of stopped training. A failure costs on average half an interval of work, plus a restart time $R$. With an interval $T$ the lost share of time is about
+
+      $$\text{overhead} = \frac{\delta}{T} + \frac{T}{2M} + \frac{R}{M}$$
+
+      The first term falls with $T$, the second grows. They are equal at the best point:
+
+      $$T^* = \sqrt{2 \delta M}$$
+
+      With $\delta = 30$ s and $M = 11{,}160$ s (3.1 h), $T^* = 818$ s. Each of the two terms is 3.7 percent. A restart of 10 minutes adds 5.4 percent, so the total is 12.7 percent.
+
+      The curve is flat near the best point. Half or twice the best interval raises the first two terms together by only 25 percent, from 7.3 to 9.2 points. Focus your tuning effort on $\delta$, $R$ and $M$.
+    lab: failure-goodput
+  - title: What to repair first
+    text: |
+      Change one input at a time and compute the best interval again. For asynchronous saves, assume negligible delay between staging and commit.
+
+      | Change | Overhead |
+      |---|---|
+      | Base: save 30 s, restart 600 s | 12.7 percent |
+      | Save in 15 s | 10.6 |
+      | Restart in 300 s | 10.0 |
+      | Save in 5 s (asynchronous) | 8.4 |
+      | Failures half as frequent | 7.9 |
+
+      Fewer failures improve both parts: the restart term halves and the interval terms fall by $\sqrt 2$. Compare the engineering time for each repair. The restart term has no square root, so it becomes the largest part once saves are cheap. At $\delta = 5$ s it is 5.4 of 8.4 points.
+
+      Restart time is a sum: detect the failure, stop the old processes, get a spare, start containers, build communicators, load the state, compile, warm the loader. Measure each part. Detection alone can take 10 minutes with default timeouts.
+  - title: When the formula breaks
+    text: |
+      The formula assumes that $T$ and $R$ are much smaller than $M$. Take 8 times as many nodes: $M = 1{,}395$ s. Now $T^* = 289$ s and the terms are 20.7 and 43 percent. A sum of 64 percent is no longer exact. Assume a constant failure rate even during saves and restarts. Each failed restart starts again from zero. For $T$ seconds of useful work per interval, the exact share is
+
+      $$\frac{T}{M \, e^{R/M} \left(e^{(T+\delta)/M} - 1\right)}$$
+
+      which is 52 percent here. The formula says 36 percent, so it is too pessimistic, and both say that the job is in trouble. At this scale you must stop paying the full restart for each fault: hot spares, state in the memory of peers, and replacement of one node while the others keep their processes.
+
+      The model has a second weak point. Real failures come in groups. A bad node that returns to the pool can fail again within an hour, and a failed restart follows a failure. Plot the times between failures. Compare short intervals with the exponential model. If they occur too often, look for repeat offenders before you change the interval.
+    code:
+      lang: python
+      text: |
+        from math import exp, sqrt
+
+        def useful(interval, save, restart, mtbf):
+            cycle = exp((interval + save) / mtbf) - 1
+            return interval / (mtbf * exp(restart / mtbf) * cycle)
+
+        for mtbf in (11160, 1395):
+            best = sqrt(2 * 30 * mtbf)
+            simple = 1 - 30 / best - best / 2 / mtbf - 600 / mtbf
+            print(round(best), round(simple, 3), round(useful(best, 30, 600, mtbf), 3))
+      output: |
+        818 0.873 0.88
+        289 0.363 0.524
+      caption: Best interval, simple estimate and exact share of useful time
+  - title: The goodput tree
+    text: |
+      Goodput is the useful training done, divided by the training that the hardware could do in the calendar time. Split it into factors that multiply:
+
+      $$\text{goodput} = A \cdot U \cdot S$$
+
+      $A$ is the share of calendar time in which the job holds its nodes. $U$ is the share of this time that adds steps which are kept. $S$ is the speed of a step against the healthy target. Some teams also multiply by the efficiency of the kernels and get useful FLOPs over peak. Say which one you report, because 90 and 35 percent can describe the same run.
+
+      Example: $A = 0.97$, $U = 0.88$, $S = 0.93$ gives 0.79. The loss of 21 points equals 3,380 of 16,384 GPUs. Every lost hour must land in exactly one leaf: waiting for nodes, detection, restart, lost work, saves, evaluation stops, slow steps, rewinds. A leaf called "other" above 1 percent is the first thing to repair.
+
+      One more check keeps the number honest. Multiply the kept steps by the tokens per step and compare them with the tokens that the run plan expected by this date. If the tree says 0.79 and the tokens say 0.72, then 7 points are missing from your accounting. Typical holes are a warmup after each restart, steps that ran twice after a rewind, and hours in which half of the nodes trained a debug job.
+
+      A stop is visible and a slow step is not. In this example the 7 percent speed loss applies to 0.97 x 0.88 of a day. It costs about 86 minutes per day, close to 12 stops of 7 minutes each. Teams count failures and forget the first number.
+worked:
+  problem: |
+    A run uses 1,024 nodes. The node MTBF is 5,000 hours. A synchronous save takes 40 s and a restart takes 12 minutes. The team can finish one project: asynchronous saves (4 s stall and negligible commit delay) or a fast restart (4 minutes). Which one gives more, and what is it worth at USD 24 per node-hour over 60 days?
+  steps:
+    - "Job MTBF: 5,000 / 1,024 = 4.88 h = 17,580 s. That is 4.9 stops per day."
+    - "Base: $T^* = \\sqrt{2 \\cdot 40 \\cdot 17580} = 1{,}186$ s. The save and lost work cost 40/1186 + 1186/35160 = 6.7 percent. The restart costs 720/17,580 = 4.1 percent. The total is 10.8 percent."
+    - "Asynchronous: $T^* = \\sqrt{2 \\cdot 4 \\cdot 17580} = 375$ s. The first part falls to 2.1 percent, and the total is 6.2 percent."
+    - "Fast restart: 240/17,580 = 1.4 percent, and the total is 8.1 percent."
+    - "The run costs 1,024 x 24 x 1,440 h = USD 35.4 million. The projects return 4.6 and 2.7 points, which are USD 1.6 million and USD 1.0 million."
+  answer: Asynchronous saves come first, with 4.6 points or about USD 1.6 million. The store must then accept a state every 375 s. If it cannot, the gain shrinks, so check the write bandwidth before you choose.
+exercise:
+  prompt: |
+    A run of 30 days on 2,048 nodes reports these losses: 6 h waiting for nodes, 110 stops with a mean detection time of 9 minutes, a mean restart of 11 minutes after detection and 7 minutes of lost work each, saves that take 1.5 percent of allocated time, and steps that take 2.15 s against a healthy 2.00 s. Compute the goodput and rank the repairs.
+  hint: Put each loss in hours of the 720 hours. The slow step acts only on the hours in which the job trains.
+  solution: |
+    Calendar time is 720 h. Waiting takes 6 h, so $A = 714/720 = 0.992$.
+
+    Stops: 110 x (9 + 11 + 7) minutes = 49.5 h. Of this, detection is 16.5 h, restart 20.2 h and lost work 12.8 h. Saves take 1.5 percent of 714 h = 10.7 h. So $U = (714 - 49.5 - 10.7)/714 = 0.916$.
+
+    Slow steps: $S = 2.00/2.15 = 0.930$. Goodput is $0.992 \cdot 0.916 \cdot 0.930 = 0.845$.
+
+    In hours, the slow step costs 7 percent of 654 h = 46 h. That is as much as all stops together, and it is the largest single leaf. Look for a slow node, thermal limits or a changed rank order. Restart accounts for 20.2 h and detection for 16.5 h. A 1 minute watchdog could save 110 x 8 minutes = 14.7 h. Test its false alarm rate and compare the cost with a faster restart. Save cost and waiting are small.
+
+    A report that shows only "110 failures" would have sent the team to the hardware vendor.
+questions:
+  - id: job-mtbf
+    kind: number
+    prompt: One node fails every 8,000 hours on average, and failures are independent. How many hours pass on average between failures of a job on 3,200 nodes?
+    answer: 2.5
+    unit: hours
+    tolerance: 0.01
+    check: 8000 / 3200
+    difficulty: 1
+    why: The rates of all nodes add, so the mean time divides by the node count. The job stops almost 10 times per day although each node runs for 11 months.
+  - id: best-interval
+    kind: number
+    prompt: A save stops training for 20 s. The job fails every 4 hours on average. What checkpoint interval is best by the square-root formula, in seconds?
+    answer: 758.9
+    unit: s
+    tolerance: 0.02
+    check: sqrt(2 * 20 * 4 * 3600)
+    difficulty: 2
+    why: "$\\sqrt{2 \\cdot 20 \\cdot 14400} = 759$ s. Without the factor 2 you get 537 s, which costs only a little more, because the curve is flat near its minimum."
+  - id: total-overhead
+    kind: number
+    prompt: A save costs 10 s, the interval is 10 minutes, the job MTBF is 5 hours and a restart takes 15 minutes. What share of time is lost, in percent, by the simple formula?
+    answer: 8.33
+    unit: percent
+    tolerance: 0.02
+    check: (10 / 600 + 600 / (2 * 18000) + 900 / 18000) * 100
+    difficulty: 2
+    why: The parts are 1.67 for saves, 1.67 for lost work and 5 for restarts. The first two are equal, so the interval is already best. Restart is the largest term. A cheaper save would also help.
+  - id: goodput-product
+    kind: number
+    figure:
+      kind: share
+    prompt: A job holds its nodes for 96 percent of the calendar time. 90 percent of that time adds steps that are kept. A step takes 1.10 s against a healthy 1.00 s. What is the goodput in percent?
+    answer: 78.5
+    unit: percent
+    tolerance: 0.01
+    check: 0.96 * 0.90 / 1.10 * 100
+    difficulty: 2
+    why: "$0.96 \\cdot 0.90 \\cdot 0.909 = 0.785$. The factors multiply. Multiplying by 1.10 would reward slower steps. Use the inverse time ratio."
+  - id: larger-cluster
+    kind: choice
+    prompt: You double the node count of a job. The node MTBF, the save time and the restart time stay the same. How do the parts of the overhead change if you always use the best interval?
+    choices:
+      - Both parts double
+      - Saves and lost work double, the restart part grows by 1.41
+      - Saves and lost work grow by 1.41, the restart part doubles
+      - The parts stay the same, because the interval adapts
+    answer: 2
+    difficulty: 2
+    why: "The job MTBF halves. The first part is $\\sqrt{2\\delta/M}$ and grows with the square root. The restart part is $R/M$ and doubles. At large scale the restart therefore dominates."
+  - id: next-project
+    kind: choice
+    prompt: Stops cost 9 points of goodput. Saves cost 0.3 points, lost work 0.7, detection 3.5, restart 4.5. The team can double the save rate or halve detection time for the same cost. Which gives the larger gain?
+    choices:
+      - Yes, because less work is lost at each failure
+      - No, cut detection and restart first
+      - Yes, but only with a faster store
+      - No, save half as often to win back the save cost
+    answer: 1
+    difficulty: 3
+    why: Twice as many saves gain 0.35 points and cost 0.3. Detection and restart hold 8 of the 9 points. A watchdog and a warm spare act on them. The interval is near its best point already.
+  - id: clustered-failures
+    kind: choice
+    prompt: The job MTBF is 4 hours. A plot shows that 45 percent of the stops come within 20 minutes of the previous one. A constant failure rate would give 8 percent. This pattern persists across thousands of stops. What do you investigate first?
+    choices:
+      - The checkpoint interval is too long
+      - The average is biased by a small sample of stops
+      - The failures are independent, but the cluster is too large
+      - Check for linked failures or a changing rate
+    answer: 3
+    difficulty: 3
+    why: "With independent failures at a constant rate the share below 20 minutes is $1 - e^{-1/12} = 8$ percent. The excess suggests a common cause or a changing rate. Check repeat nodes and the time of each change. Keep suspect nodes out and test before the restart. A shorter interval would treat the symptom."
+  - id: report-goodput
+    kind: choice
+    prompt: Two teams report 91 percent and 38 percent for the same run. Active steps reach 42 percent of peak. Which definitions explain the gap?
+    choices:
+      - The first counts training time, the second FLOPs against peak
+      - The second team loses more than half of its time to node failures
+      - The first team has a better checkpoint interval
+      - The second team counts planned maintenance as a loss
+    answer: 0
+    difficulty: 2
+    why: Kernels reach perhaps 40 percent of peak even in a perfect run, so 0.91 x 0.42 = 0.38. Losses from failures or maintenance of 50 points would be visible to everybody. Compare numbers only with the same definition.
+cards:
+  - id: mtbf-scale
+    kind: cloze
+    front: "Job MTBF = {{node MTBF / number of nodes}}."
+  - id: interval-formula
+    kind: basic
+    front: "What is the best checkpoint interval for a save cost $\\delta$ and a job MTBF $M$?"
+    back: "About $\\sqrt{2 \\delta M}$."
+  - id: overhead-parts
+    kind: basic
+    front: "Name the three terms of the failure overhead."
+    back: "$\\delta/T$ for saves, $T/(2M)$ for lost work, $R/M$ for restarts."
+  - id: flat-minimum
+    kind: basic
+    front: "What does an interval of half or twice the best value cost?"
+    back: "Saves plus lost work rise by 25 percent. The curve is flat, so the exact value matters little."
+  - id: scale-effect
+    kind: basic
+    front: "Which overhead term dominates when the cluster grows?"
+    back: "The restart term. It grows with $N$, the other two with $\\sqrt N$."
+  - id: goodput-factors
+    kind: basic
+    front: "Into which factors do you split goodput?"
+    back: "Share of time with nodes, share of that time with kept steps, step speed against the healthy target."
+  - id: reference-mtbf
+    kind: cloze
+    front: "In the example, a run on 16,384 GPUs stops about every {{3}} hours, or {{8}} times per day."
+  - id: formula-limit
+    kind: basic
+    front: "When does the square-root formula fail?"
+    back: "When the interval or the restart time is not small against the job MTBF, or when failures come in groups."
+interview:
+  - id: raise-goodput
+    level: staff
+    prompt: A run on 24,000 GPUs has a goodput of 71 percent. You have one quarter and six engineers to reach 85. How do you plan?
+    strong:
+      - Asks for the definition and builds the tree of losses in hours before any project.
+      - Computes what each repair returns, with the interval formula and the restart term.
+      - Checks step speed as well as stops.
+      - Puts quick gains such as detection timeouts and removal of repeat offenders first.
+      - States when the simple model is wrong at this scale and moves to replacement without a full restart.
+    weak:
+      - Tunes the checkpoint interval without measuring the cost of saves.
+      - Counts failures and does not measure slow steps.
+    followUps:
+      - Goodput rose to 84 percent, but the loss curve in calendar time did not improve. How is this possible?
+      - Which part of the plan would you drop for a run of only 10 days?
+related:
+  levels: [fabric-09, fabric-10]
+  concepts: [availability, recovery]

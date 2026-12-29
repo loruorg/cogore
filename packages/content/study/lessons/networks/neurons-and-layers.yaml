@@ -1,0 +1,200 @@
+id: neurons-and-layers
+track: networks
+title: Neurons and layers
+minutes: 15
+depth: foundation
+summary: Build a network from linear maps and a nonlinearity, count its parameters, and choose between width and depth.
+requires: [matrices-as-maps]
+outcomes:
+  - Compute the output of a small network by hand and show why it needs a nonlinearity.
+  - Count parameters, FLOPs and memory for a stack of layers.
+  - Decide whether to spend a parameter budget on width or on depth.
+sections:
+  - title: A dense layer and its activation
+    text: |
+      A neuron computes a weighted sum of its inputs, adds a bias and applies a nonlinear function. A layer does this for many neurons at once:
+
+      $$h = \phi(Wx + b)$$
+
+      $W$ has one row for each neuron. $\phi$ acts on each entry alone. The most common choices are ReLU, $\max(0, z)$, and its smooth relatives GELU and SiLU. The bias moves the point where the neuron switches on. Without it, every boundary passes through the origin.
+
+      A ReLU neuron splits its input space by a flat boundary. On one side it is silent and on the other it grows in a straight line. For $w = (2, -1)$, $b = -1$ and $x = (3, 1)$ the sum is $6 - 1 - 1 = 4$ and the output is 4. For $x = (0, 1)$ the sum is $-2$ and the output is 0. A silent neuron also passes no gradient for that example.
+  - title: Why linear layers collapse
+    text: |
+      Two linear layers in a row give $W_2(W_1 x) = (W_2 W_1)x$. This is one linear layer. A stack of 100 linear layers has the parameters of 100 and can express no more than one. It can express less, if one of them is narrow.
+
+      The smallest case that shows the limit is XOR: output 1 when exactly one of two inputs is 1. No single linear score separates the cases. Suppose the score is $s(a, b) = w_1 a + w_2 b + c$. Then $s(0,0) + s(1,1) = s(0,1) + s(1,0)$ for any weights. The left side should be low and the right side high, which is impossible.
+
+      Two ReLU neurons solve it:
+
+      $$h_1 = \max(0, a + b), \quad h_2 = \max(0, a + b - 1), \quad y = h_1 - 2h_2$$
+
+      The input $(1, 1)$ gives $h_1 = 2$, $h_2 = 1$ and $y = 0$. The inputs with a single 1 give $h_1 = 1$, $h_2 = 0$ and $y = 1$. The hidden layer has moved the points to new places where one line can separate them.
+    code:
+      lang: python
+      text: |
+        def relu(z):
+            return max(0, z)
+
+        for a, b in [(0, 0), (0, 1), (1, 0), (1, 1)]:
+            h1 = relu(a + b)
+            h2 = relu(a + b - 1)
+            print(a, b, "->", h1 - 2 * h2)
+      output: |
+        0 0 -> 0
+        0 1 -> 1
+        1 0 -> 1
+        1 1 -> 0
+  - title: Count parameters and cost
+    text: |
+      A dense layer from $n$ inputs to $m$ outputs has $nm$ weights and $m$ biases. A network with sizes 784, 256 and 10 has $784 \cdot 256 + 256 = 200{,}960$ parameters in the first layer and $2{,}570$ in the second, 203,530 in total. The first layer holds 99 percent. Compare the products before you select a layer to reduce.
+
+      The forward cost is about 2 FLOPs for each weight and example. ReLU costs one comparison for each neuron, so it is almost free in FLOPs. It can still cost time, because it reads and writes all activations once.
+
+      For training, memory holds more than the weights. With the Adam optimizer in 32-bit floats, each parameter needs 4 bytes for the weight, 4 for the gradient and 8 for two moments. That is 16 bytes. A model with 1 billion parameters needs 16 GB before the first activation is stored.
+  - title: Width or depth
+    text: |
+      One hidden layer can approximate any continuous function on a closed, bounded region, if it is wide enough. The statement says nothing about how wide, or whether training finds the weights.
+
+      A layer with 2 ReLU neurons can fold the interval from 0 to 1 onto itself. Stack $L$ such layers and the result is a zigzag with $2^L$ straight pieces from about $2L$ neurons. One hidden layer with $m$ ReLU neurons has at most $m + 1$ pieces on a line. For 1,024 pieces, 10 layers can use 20 hidden neurons in total, while a single hidden layer needs at least 1,023. This is an extreme example, and most real functions gain less.
+
+      In the square hidden matrices, weight counts grow with the square of the width and in proportion to depth. Doubling the width costs 4 times the parameters. Doubling the depth costs 2 times. The hardware sees them differently. Wide matrix products run in parallel. Layers must wait for each other, so depth sets a floor under the latency and lengthens the chain that gradients pass through.
+
+      Start from a width and depth that train reliably. For a latency limit, compare a wider, shallower model at equal FLOPs. Measure wall time on the target device. Retune each learning rate before you compare quality.
+  - title: Neurons that never fire
+    text: |
+      A ReLU neuron whose sum is negative for every example has zero output and zero gradient. Its own data gradient cannot change those incoming weights. An earlier layer can still move the inputs. A large update can push the bias too far down.
+
+      Measure each unit on the same 4,096 representative examples at several checkpoints. A unit can be silent on one batch and active on rare inputs. Check its largest input sum on other batches too.
+
+      For example, if the silent share rises from 5 to 15 percent after a rate increase, inspect the biases. Repeat from the last checkpoint with a lower rate. Compare the silent share and validation loss at the same step. GELU and SiLU can pass gradients at negative inputs.
+worked:
+  problem: |
+    You have a budget of at most 1 million weights, apart from biases, for a network with 100 inputs, 10 outputs and hidden layers of equal width. Compare one hidden layer with five. Find the largest allowed width of each, the exact number of weights and biases, and the longest chain of dependent matrix products.
+  steps:
+    - "One hidden layer of width $w$ has $100w + 10w = 110w$ weights. Round down to stay within budget. The maximum width is 9,090. That gives 999,900 weights and 9,100 biases."
+    - "Its parameters are $110 \\cdot 9090 + 9090 + 10 = 1{,}009{,}000$."
+    - "Five hidden layers have $100w + 4w^2 + 10w$ weights. Solve $4w^2 + 110w = 10^6$, and round down to $w = 486$."
+    - "Its weights are $4 \\cdot 486^2 + 110 \\cdot 486 = 998{,}244$. The biases are $5 \\cdot 486 + 10 = 2{,}440$. The total is 1,000,684."
+    - "The first network needs 2 matrix products in sequence, the second needs 6. The FLOPs for one example are almost the same, about 2 million."
+  answer: The shallow network has width 9,090 and the deep one 486, with similar parameter counts and FLOPs. The deep one can compose features five times, but its chain is three times longer. Try the deep one first for quality and the shallow one if single-request latency is the hard limit.
+exercise:
+  prompt: |
+    A colleague trains a network with 6 layers and gets exactly the same loss as logistic regression, to three decimals. The code runs with no error. Give the most likely cause, a test that takes a minute, and a second cause that the test also separates.
+  hint: Which kind of deep network has the same power as one linear layer?
+  solution: |
+    First check for a missing nonlinearity. The six layers collapse into one linear map, which can match logistic regression if the hidden layers have enough rank.
+
+    The test: check for linearity. Take two random inputs $x$ and $y$ and compute $f(x) + f(y) - f(x + y) - f(0)$ on the scores before the softmax. A linear map with biases gives zero up to rounding. A large difference relative to the scores rules it out. A small difference on one pair proves little.
+
+    A second cause: the nonlinearity is there, but all sums stay on the positive side of the ReLU, for example because of a large positive bias. The network is then linear on the data. If all test points stay in the same region, the difference is zero. Try larger inputs of both signs. Inspect the graph and the signs before each ReLU if the result stays near zero.
+questions:
+  - id: count-small-network
+    kind: number
+    prompt: A dense network has layer sizes 512, 1,024, 1,024 and 20, with biases. How many parameters does it have?
+    answer: 1595412
+    tolerance: 0
+    check: (512*1024 + 1024) + (1024*1024 + 1024) + (1024*20 + 20)
+    difficulty: 2
+    why: "Each layer has inputs times outputs plus one bias for each output. The middle layer holds two thirds of the total. The biases add only 2,068."
+  - id: relu-by-hand
+    kind: number
+    prompt: "A network computes $h_1 = \\max(0, 2x - 1)$, $h_2 = \\max(0, -x + 2)$ and $y = 3h_1 - h_2$. What is $y$ at $x = 3$?"
+    answer: 15
+    tolerance: 0.001
+    check: 3 * max(0, 2*3 - 1) - max(0, -3 + 2)
+    difficulty: 2
+    why: The first unit gives 5 and the second has a sum of -1, so it gives 0. If you forget the second ReLU you subtract -1 and get 16.
+  - id: collapse
+    kind: choice
+    prompt: A network has 8 dense layers of width 2,048 and no nonlinearity. Its input has width 2,048. Only layer 4 has 100 outputs. What can it express?
+    choices:
+      - Any function that a network with 8 ReLU layers can
+      - Any linear map with biases, because the widths before and after are 2,048
+      - Only linear maps of rank at most 100, plus a constant
+      - Any function with up to 8 straight pieces
+    answer: 2
+    difficulty: 2
+    why: The product of all matrices is one matrix, and its rank is at most the narrowest size. Wide layers around the narrow one do not restore the lost directions.
+  - id: width-price
+    kind: number
+    prompt: A stack of equal hidden layers has width 1,000 and 10 layer-to-layer matrices. You raise the width to 1,500 and keep the depth. By what factor do the weights of these matrices grow?
+    answer: 2.25
+    unit: times
+    tolerance: 0.01
+    check: (1500 / 1000) ^ 2
+    difficulty: 2
+    why: Each matrix has width times width weights, so the count grows with the square. A factor of 1.5 would be right for a growth in depth.
+  - id: training-memory
+    kind: number
+    prompt: A model has 3 billion parameters. You train in 32-bit floats with Adam, which stores two moments for each parameter. How many GB do weights, gradients and moments take (1 GB is $10^9$ bytes)?
+    answer: 48
+    unit: GB
+    tolerance: 0.01
+    check: 3e9 * (4 + 4 + 8) / 1e9
+    difficulty: 2
+    why: Each parameter needs 16 bytes. The weights alone are 12 GB, which is the number for loading the model and not for training it. Activations come on top.
+  - id: dead-units
+    kind: choice
+    prompt: "The share of silent ReLU units on the same 8,192 examples rises from 4 to 22 percent after warmup. Their biases fell sharply. Loss still falls. Which test best isolates the effect of the peak rate?"
+    choices:
+      - "Continue at the same rate and sample more batches"
+      - "Replay with a lower peak rate on the same data"
+      - "Double the width and keep the peak rate fixed"
+      - "Switch to GELU and compare validation loss"
+    answer: 1
+    difficulty: 3
+    why: "Replay from the same checkpoint and measure silence and loss. A different activation changes the function too. Silence on one batch does not prove that a unit never fires."
+  - id: latency-budget
+    kind: choice
+    prompt: A ranking model must answer one request in 2 ms. The current network has 24 thin layers and takes 3 ms, and the profiler shows that each layer waits for the start of a tiny kernel. Which change do you try first at equal FLOPs?
+    choices:
+      - "Add more narrow layers and keep total FLOPs fixed"
+      - "Batch 64 requests and measure throughput per GPU"
+      - "Replace activations with a less expensive function"
+      - "Use fewer, wider layers and retest quality"
+    answer: 3
+    difficulty: 3
+    why: Kernel starts are paid for each layer, and thin layers do not fill the hardware. With fewer and wider layers the same FLOPs run in parallel. A batch raises throughput and does not lower the time of one request. Quality can change, so it must be measured.
+cards:
+  - id: layer-formula
+    kind: basic
+    front: "Write a dense layer and its parameter count for $n$ inputs and $m$ outputs."
+    back: "$h = \\phi(Wx + b)$ with $nm + m$ parameters."
+  - id: linear-stack
+    kind: basic
+    front: "What can a stack of linear layers express?"
+    back: "One linear map. Its rank is at most the narrowest layer."
+  - id: xor-solution
+    kind: basic
+    front: "Solve XOR with two ReLU units."
+    back: "$h_1 = \\max(0, a+b)$, $h_2 = \\max(0, a+b-1)$, $y = h_1 - 2h_2$."
+  - id: width-depth-price
+    kind: cloze
+    front: "For square hidden matrices, twice the width costs {{4}} times the parameters. Twice the depth costs {{2}} times."
+  - id: adam-bytes
+    kind: cloze
+    front: "Training with Adam in fp32 needs {{16}} bytes for each parameter, before activations."
+  - id: dead-relu
+    kind: basic
+    front: "What is a dead ReLU unit, and what can cause it?"
+    back: "It is silent on every example, so it gets no gradient. One large update can push the bias far below zero."
+  - id: linearity-test
+    kind: basic
+    front: "How do you test whether a network is linear?"
+    back: "Compute $f(x) + f(y) - f(x+y) - f(0)$. It is zero up to rounding for a linear map with biases."
+interview:
+  - id: width-against-depth
+    level: senior
+    prompt: You may double the parameters of a dense network. Do you spend them on width or on depth, and how do you decide?
+    strong:
+      - When square hidden matrices dominate, estimates that twice the parameters allow 1.4 times the width or 2 times the depth.
+      - Compares latency, memory for activations and training stability of both options.
+      - Proposes a small experiment at equal FLOPs with the learning rate tuned for each option.
+      - Mentions what a deeper network needs, such as residual paths and normalization.
+    weak:
+      - Says that deeper is always better.
+      - Compares the two with one learning rate that was tuned for the old network.
+    followUps:
+      - The deeper network wins by 0.3 percent with one seed. Do you ship it?
+      - Which option is easier to split over several GPUs?

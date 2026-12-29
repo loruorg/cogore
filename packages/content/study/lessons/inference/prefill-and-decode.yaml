@@ -1,0 +1,239 @@
+id: prefill-and-decode
+track: inference
+title: Prefill and decode
+minutes: 18
+depth: core
+summary: Split a request into its two phases, find which resource limits each one, and predict the first-token time and the token rate.
+requires: [tokens-to-logits, count-parameters-and-flops, roofline-model]
+outcomes:
+  - Estimate time to first token and time per output token from FLOPs, bytes and hardware limits.
+  - Say when a decode batch is limited by weights, by KV reads or by compute.
+  - Choose the first measurement when a service is slow.
+sections:
+  - title: One request, two workloads
+    text: |
+      A request brings a prompt of $P$ tokens and leaves with $N$ output tokens. The server does two different jobs.
+
+      Prefill runs all $P$ tokens through the model in one pass, or in a few large pieces. It stores the keys and values of each layer in the KV cache and gives the first output token. Decode then makes one token per step. Each step reads the full cache, adds one entry to it and samples the next token.
+
+      Two numbers describe what a user sees. TTFT is the time to the first token. TPOT is the mean time per output token after the first. The model time of the full answer is
+
+      $$T = \text{TTFT} + (N-1)\cdot\text{TPOT}$$
+
+      With a TTFT of 0.4 s, a TPOT of 20 ms and 500 output tokens, the answer takes $0.4 + 499 \cdot 0.02 = 10.4$ s. Prefill is 4 percent of it. With 10 output tokens the same service takes 0.58 s, and TTFT is 69 percent. Look at the token counts before you decide which phase to improve.
+  - title: When compute limits prefill
+    text: |
+      A dense model needs about 2 FLOPs per parameter per token, one multiply and one add. A 70B model needs 140 GFLOP per token. In prefill, thousands of tokens share each read of the weights, so the arithmetic takes longer than the memory reads.
+
+      Take a server with eight H100 SXM GPUs. Each one has a dense FP8 peak of 1,979 TFLOP/s, so the server has 15.8 PFLOP/s. Real prefill reaches a part of this, for example 40 percent, which is 6.3 PFLOP/s. The prefill rate is
+
+      $$R_p = \frac{6.3 \times 10^{15}}{1.4 \times 10^{11}} \approx 45{,}000 \text{ tokens/s}$$
+
+      One prompt token costs 22 µs of the whole server. A prompt of 4,000 tokens takes 89 ms and one of 32,000 takes at least 0.7 s.
+
+      The rule of 2 FLOPs per parameter leaves out attention between tokens, which grows with $P^2$. With 80 layers, width 8,192 and causal attention, add about $2 \times 80 \times 8192 P$ FLOPs per token. This adds 4 percent at 4,000 tokens and 30 percent at 32,000. Near 100,000 tokens it is as large as the rest, so measure long prompts and do not scale up the short ones.
+  - title: When memory reads limit decode
+    text: |
+      A decode step makes one token for each sequence in the batch. Assume one read of all dense weights and one read of each sequence cache. In FP8 the weights of the 70B model are 70 GB. With 80 layers and 8 key-value heads of size 128 in 16 bits, the cache holds 327,680 bytes per token, so a context of 4,000 tokens is 1.31 GB.
+
+      Eight H100 GPUs read 26.8 TB/s at peak. Say the kernels reach 70 percent, 18.8 TB/s. For a batch of $B$ sequences:
+
+      $$t_{\text{step}} \approx \frac{70 + 1.31\,B}{18{,}800 \text{ GB/s}}$$
+
+      | Batch | Bytes read | Step | Tokens per second |
+      |---|---|---|---|
+      | 1 | 71 GB | 3.8 ms | 263 |
+      | 32 | 112 GB | 6.0 ms | 5,360 |
+      | 128 | 238 GB | 12.7 ms | 10,100 |
+
+      The code ignores capacity. At 4,000 tokens, batch 512 needs 741 GB and cannot run on this server. The arithmetic for one sequence takes 22 µs per step. At batch 1 the compute units work for less than 1 percent of the step. Batching pays because all sequences share one read of the weights: from 1 to 32 the total rate grows 20 times, and each user waits only 1.6 times longer per token.
+    code:
+      lang: python
+      text: |
+        WEIGHTS = 70e9            # bytes, FP8
+        KV = 327_680              # bytes per token of context
+        READ = 0.7 * 8 * 3.35e12  # bytes per second
+        COMPUTE = 0.4 * 8 * 1979e12 / 140e9  # tokens per second
+
+        def step(batch, context):
+            memory = (WEIGHTS + batch * context * KV) / READ
+            return max(memory, batch / COMPUTE)
+
+        for context in (500, 4000):
+            for batch in (1, 32, 512):
+                t = step(batch, context)
+                print(context, batch, round(t * 1e3, 1), "ms", round(batch / t))
+      output: |
+        500 1 3.7 ms 267
+        500 32 4.0 ms 7978
+        500 512 11.3 ms 45234
+        4000 1 3.8 ms 263
+        4000 32 6.0 ms 5363
+        4000 512 39.5 ms 12961
+  - title: When a larger batch stops helping
+    text: |
+      With a long context, decode can remain memory bound even for large batches. Each additional sequence needs its own KV read, which other sequences cannot share.
+
+      Compare the two costs of one more sequence. Compute is 22 µs. The KV read is the context times 327,680 bytes divided by 18.8 TB/s, or 17.5 ns per token of context. The two are equal near $22{,}100 / 17.5 \approx 1{,}270$ tokens. Above this context, decode stays memory bound at every batch size, and the rate can never pass $18{,}800 / 1.31 \approx 14{,}300$ tokens per second at 4,000 tokens. Below it, a large enough batch does reach the compute limit.
+
+      The limit moves with the architecture. Fewer key-value heads, a latent cache or an 8-bit cache raise it. That is why the cache layout of a model decides its serving price as much as its parameter count.
+  - title: Measure in this order
+    text: |
+      Split the time of a slow request before you change anything:
+
+      1. Queue time, from arrival to the first scheduled step. If it is most of TTFT, you need capacity or a better scheduler. Faster kernels help only through a higher rate.
+      2. Prefill time per uncached token. Compare it with your $R_p$. If this time is 5 times the estimate at low load, check chunk size and attention cost. A cache miss increases the uncached count.
+      3. Step time against batch size and total cached tokens. Fit a line. The intercept is the weight read plus fixed overhead. The slope is the KV read.
+      4. The gap between steps, when the GPU waits for the CPU. Sampling, detokenizing and scheduling on the host might take 1 to 5 ms in this example. A 2 ms gap adds 50 percent to a 4 ms step.
+
+      This model omits communication between GPUs and launch overhead, so an 8B model on one GPU seldom reaches its memory floor. Accelerators that keep weights in on-chip SRAM move the bottleneck again. In each case, divide the FLOP count and byte count by the respective rates the hardware achieves.
+worked:
+  problem: |
+    An 8B model runs on one H200 SXM GPU (4.8 TB/s memory, 989 TFLOP/s dense in bf16). Weights are 16 GB in bf16. The cache holds 131,072 bytes per token. Assume 70 percent of memory bandwidth and 40 percent of peak FLOPs. Prefill one prompt of 2,000 tokens alone. Then decode its 300-token answer in a batch of 64. Find TTFT without a queue, TPOT and the total decode rate. Use a mean context of 2,150 tokens.
+  steps:
+    - "Prefill: $2 \\times 8 \\times 10^9 = 16$ GFLOP per token. The GPU reaches $0.4 \\times 989 = 396$ TFLOP/s, so the rate is $396{,}000 / 16 = 24{,}700$ tokens/s."
+    - "TTFT is $2{,}000 / 24{,}700 = 81$ ms for one prompt alone."
+    - "Memory reads: the cache of one sequence is $2{,}150 \\times 131{,}072 = 282$ MB. For 64 sequences it is 18.0 GB. With the weights it is 34.0 GB."
+    - "The GPU reads $0.7 \\times 4.8 = 3.36$ TB/s, so the step takes $34.0 / 3{,}360 = 10.1$ ms."
+    - "Compute check: $64 / 24{,}700 = 2.6$ ms. This is less than 10.1 ms, so the step is memory bound."
+    - "The decode rate is $64 / 0.0101 = 6{,}300$ tokens/s. One answer takes $0.081 + 299 \\times 0.0101 = 3.1$ s."
+  answer: TTFT is about 81 ms, TPOT about 10 ms and the server makes about 6,300 output tokens per second. More than half of each step reads KV, so a smaller cache helps more than smaller weights.
+exercise:
+  prompt: |
+    A team serves the 70B model of this page on eight H100 GPUs. Their traffic has contexts of 16,000 tokens and a batch of 64. They want to halve TPOT. Option A quantizes the weights from 8 to 4 bits. Option B stores the KV cache in 8 bits. Compute the step time today and with each option, and choose. Use 18.8 TB/s.
+  hint: Count the bytes for weights and for KV separately.
+  solution: |
+    One context is $16{,}000 \times 327{,}680 = 5.24$ GB. For 64 sequences the KV read is 335.5 GB. With 70 GB of weights the step reads 405.5 GB and takes 21.6 ms.
+
+    Option A saves 35 GB. The step reads 370.5 GB and takes 19.7 ms, 9 percent better.
+
+    Option B halves the KV read to 167.8 GB. The step reads 237.8 GB and takes 12.6 ms, 41 percent better.
+
+    Choose B. It does not reach half, so add a cap on the batch or on the context for the rest. Test quality on long contexts first, because the error of the cache acts there. Option A also has a quality risk and brings almost nothing for this traffic.
+questions:
+  - id: total-latency
+    kind: number
+    prompt: TTFT is 0.35 s and TPOT is 25 ms. How long does an answer of 401 tokens take from arrival to the last token?
+    answer: 10.35
+    unit: s
+    tolerance: 0.0001
+    check: 0.35 + 400 * 0.025
+    difficulty: 1
+    why: The first token arrives at 0.35 s. The other 400 tokens take 25 ms each, which is 10 s. TTFT already contains the first token.
+  - id: prefill-rate
+    kind: number
+    prompt: A dense 30B model runs on 4 GPUs. Each GPU has a peak of 2,000 TFLOP/s and prefill reaches 45 percent of it. Use 2 FLOPs per parameter per token. How many prompt tokens per second can the group prefill?
+    answer: 60000
+    unit: tokens/s
+    tolerance: 0.02
+    check: 0.45 * 4 * 2000e12 / (2 * 30e9)
+    difficulty: 2
+    why: The group reaches 3.6 PFLOP/s and one token needs 60 GFLOP. The quotient is 60,000. If you forget the factor 2 you get 120,000.
+  - id: decode-step
+    kind: number
+    prompt: Weights are 40 GB, the cache holds 200 KB (200,000 bytes) per token, and the server reads 10 TB/s in practice. What is the step time for a batch of 50 with contexts of 6,000 tokens, if memory is the limit?
+    answer: 10
+    unit: ms
+    tolerance: 0.02
+    check: (40e9 + 50 * 6000 * 200000) / 10e12 * 1000
+    difficulty: 2
+    why: The KV read is $50 \times 1.2 = 60$ GB and the weights add 40 GB. 100 GB at 10 TB/s takes 10 ms. With the weights alone you get 4 ms, which holds only for tiny contexts.
+  - id: why-batch-helps
+    kind: choice
+    prompt: Why can the total decode rate of a dense model grow almost in proportion to a small batch with short contexts?
+    choices:
+      - The sequences share the KV cache, so one read serves all of them
+      - A larger batch raises the clock of the tensor cores
+      - All sequences share one read of the weights, which is most of the step
+      - The prefill of new prompts runs in parallel with decode, so no compute is idle
+    answer: 2
+    difficulty: 1
+    why: At a small batch with short contexts the weight read dominates and its cost does not depend on the batch. KV caches belong to single sequences, so each one adds its own read.
+  - id: never-compute-bound
+    kind: choice
+    prompt: A model spends 20 µs of compute per output token. Reading the KV cache costs 15 ns per token of context for each sequence. Contexts are 8,000 tokens. Assume full overlap of compute and reads. The service needs 10,000 tokens/s. Can a larger decode batch meet this target?
+    choices:
+      - No. Add the 20 µs of compute to each KV read for a limit near 7,100 tokens/s
+      - No. KV reads alone limit the rate to about 8,300 tokens per second
+      - Yes. The step stays memory bound but twice the batch doubles the rate
+      - Yes. The step becomes compute bound near 50,000 tokens per second
+    answer: 1
+    difficulty: 3
+    why: "Each sequence adds $8{,}000 \\times 15$ ns = 120 µs of KV read and 20 µs of compute. Memory grows faster, so compute never catches up. The limit is $1/(120 \\times 10^{-6})$ = 8,300 tokens/s. Adding both times ignores overlap. The value 50,000 holds only when KV reads are negligible."
+  - id: ttft-doubles
+    kind: choice
+    prompt: At noon the p95 TTFT rises from 0.5 s to 4 s. Prompt lengths, prefill time per uncached token and the cache hit ratio did not change. What do you look at next?
+    choices:
+      - The attention kernel, because prefill is compute bound
+      - The memory bandwidth, because decode reads more KV at a large batch
+      - The time that requests wait before their first scheduled step
+      - The tokenizer, because prompts have more tokens per byte
+    answer: 2
+    difficulty: 2
+    why: Check the queue first. The same mean prefill time does not rule out a slower tail. A faster attention kernel would change the prefill time, and that did not move.
+  - id: which-phase
+    kind: choice
+    prompt: "Product X sends 12,000 uncached prompt tokens and gets 20 output tokens. The first 9,000 tokens repeat. Prefill time scales with uncached tokens. The fastest tested decode takes 6 ms per step. TTFT without a queue is 300 ms and TPOT is 12 ms. The target is a total time of 350 ms. What do you do first?"
+    choices:
+      - Quantize the weights to 4 bits for a faster memory read in each step
+      - Cache the shared part of the prompts, or add compute for prefill
+      - Lower the decode batch from 32 to 8, so that TPOT falls
+      - Add speculative decoding with a draft of 4 tokens
+    answer: 1
+    difficulty: 3
+    why: The total is $300 + 19 \times 12 = 528$ ms. Even a TPOT near zero leaves 300 ms, so decode work alone needs a cut from 228 to 50 ms. Prefill is the larger part and a prefix hit removes it directly. Even at 6 ms per step the total is 414 ms. A prefix hit cuts the estimate to 75 + 228 = 303 ms.
+  - id: fit-the-line
+    kind: multi
+    prompt: With 16-bit KV, separate caches and fixed bandwidth, you fit memory time against total cached tokens. Which changes lower the slope of the line?
+    choices:
+      - Store the KV cache in 8 bits
+      - Quantize the weights from 8 to 4 bits
+      - Use a model with fewer key-value heads
+      - Remove 2 ms of work on the CPU between steps
+    answers: [0, 2]
+    difficulty: 2
+    why: The slope is the cost to read one cached token, so it depends on KV bytes per token. Weights and host overhead do not depend on the context. They move the intercept.
+cards:
+  - id: latency-formula
+    kind: cloze
+    front: "Answer time = {{TTFT}} + {{$(N-1)$}} × {{TPOT}} for $N$ output tokens."
+  - id: phase-limits
+    kind: basic
+    front: "Which resource limits prefill, and which limits decode?"
+    back: "Long dense prefill often needs more compute because many tokens share one read of the weights. Small decode batches often need more bandwidth because each step reads all weights and all KV for one token per sequence."
+  - id: flops-per-token
+    kind: cloze
+    front: "A dense model needs about {{2}} FLOPs per parameter per token. A 70B model needs {{140 GFLOP}}."
+  - id: decode-step-formula
+    kind: basic
+    front: "What is the memory floor of a decode step for batch $B$?"
+    back: "(weight bytes + $B$ × context × KV bytes per token) / reachable memory bandwidth."
+  - id: h100-numbers
+    kind: cloze
+    front: "An H100 SXM reads {{3.35 TB/s}} from HBM and has a dense FP8 peak of about {{2 PFLOP/s}}."
+  - id: long-context-batch
+    kind: basic
+    front: "Why can decode stay memory bound at any batch size?"
+    back: "Each sequence reads its own KV. When that read takes longer than the compute of one token, more sequences never reach the compute limit."
+  - id: ttft-parts
+    kind: basic
+    front: "TTFT rises and prefill time per token is constant. What grew?"
+    back: "The queue before the first scheduled step, or the count of uncached prompt tokens."
+interview:
+  - id: estimate-a-server
+    level: staff
+    prompt: Estimate on the whiteboard how many users one eight-GPU server can stream to with a 70B model. State your assumptions.
+    strong:
+      - Asks for prompt length, output length, context growth and the TPOT target before any arithmetic.
+      - Separates prefill (FLOPs) from decode (bytes), and gives a reachable fraction of peak for each.
+      - Finds the batch from the TPOT target, then checks that the KV of that batch fits in memory.
+      - Sees that prefill of new requests takes time away from decode and includes it.
+      - Names the measurement that would replace each assumption.
+    weak:
+      - Divides peak FLOPs by FLOPs per token and calls it the decode rate.
+      - Gives one number with no context length.
+    followUps:
+      - Contexts grow from 4,000 to 60,000 tokens. Which limit do you hit first, memory size or bandwidth?
+      - Would you rather have twice the FLOPs or twice the bandwidth for this traffic?
+related:
+  concepts: []

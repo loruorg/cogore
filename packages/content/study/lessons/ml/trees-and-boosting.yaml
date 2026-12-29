@@ -1,0 +1,235 @@
+id: trees-and-boosting
+track: ml
+title: Trees and boosting
+minutes: 18
+depth: core
+summary: Compute a split and a boosting step by hand, tune the model and decide when to use a network.
+requires: [linear-and-logistic-models, splits-and-leakage]
+outcomes:
+  - Compute the gain of a split and the value of a leaf from gradients.
+  - Explain why a forest lowers variance and boosting lowers bias.
+  - Choose between boosted trees, a tabular foundation model and a custom network.
+sections:
+  - title: A tree cuts the table
+    text: |
+      A decision tree asks one question about one feature at each node, such as "amount > 120". Each leaf gives a constant. Training is greedy: at each node try every feature and threshold, and keep the split that lowers impurity most.
+
+      For classes a common impurity is Gini, $1 - \sum_k p_k^2$. A node with 100 rows and 40 positives has $1 - 0.4^2 - 0.6^2 = 0.48$. Split it into 50 rows with 35 positives and 50 rows with 5. The parts have 0.42 and 0.18, with a weighted mean of 0.30. The gain is 0.18.
+
+      An exact threshold split uses only the order of the values. A log, a scale or any other increasing transform of a feature gives the same tree on the training rows. Trees also accept outliers and mixed units with no preparation.
+
+      A tree with constant leaf values cannot extrapolate. If the training prices end at 500, every larger price gets the value of the last leaf. For a trend over time, predict the change or the ratio, and leave the level out of the target.
+  - title: Forests average away variance
+    text: |
+      A deep tree fits its rows almost perfectly, and a small change of the data gives another tree. This is high variance. A random forest trains $B$ deep trees, each on a bootstrap sample, and each split sees only a random subset of the features. It then averages them. If one tree has variance $\sigma^2$ and two trees have correlation $\rho$, the mean has
+
+      $$\rho\sigma^2 + \frac{1-\rho}{B}\sigma^2$$
+
+      With $\rho = 0.3$ and 100 trees the variance is 0.307 of one tree. Increasing the forest to 1,000 trees reduces the variance only to 0.301. The reduction in variance diminishes as the forest grows. Classification accuracy can change in either direction. The random subset of features is what lowers $\rho$.
+
+      A bootstrap sample holds about 63 percent of the distinct rows. The other 37 percent give a free test for that tree, the out-of-bag score. It has the same blind spot as a random split: with grouped rows it is too good.
+  - title: Boosting adds small corrections
+    text: |
+      Boosting builds shallow trees one after the other. Each new tree fits the errors that remain. In general, take the gradient $g_i$ and the second derivative $h_i$ of the loss at the current score of row $i$. For log loss these are $g = p - y$ and $h = p(1-p)$. With $G$ and $H$ as the sums in a leaf and an L2 penalty $\lambda$, the second-order approximation gives the following leaf value and split gain
+
+      $$w = -\frac{G}{H+\lambda}, \qquad \text{gain} = \frac{1}{2}\left[\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{(G_L+G_R)^2}{H_L+H_R+\lambda}\right] - \gamma$$
+
+      The model adds $\eta w$, where $\eta$ is the learning rate. $\gamma$ is the price of one more leaf.
+
+      Note that $H$ acts as a count of uncertain rows. In log loss a row with $p = 0.5$ counts 0.25 and a row with $p = 0.99$ counts 0.01. A minimum on $H$ per leaf (often called `min_child_weight`) therefore can block a leaf of confident predictions, even when they are wrong.
+    code:
+      lang: python
+      text: |
+        from math import exp
+
+        def leaf(labels, lam=1.0):
+            g = sum(0.5 - y for y in labels)
+            h = 0.25 * len(labels)
+            return g, h, -g / (h + lam)
+
+        left, right = [1] * 5 + [0], [1] + [0] * 3
+        gl, hl, wl = leaf(left)
+        gr, hr, wr = leaf(right)
+        gain = (gl**2 / (hl + 1) + gr**2 / (hr + 1) - (gl + gr) ** 2 / (hl + hr + 1)) / 2
+        print(round(wl, 2), round(wr, 2), round(gain, 3))
+        print([round(1 / (1 + exp(-0.3 * w)), 3) for w in (wl, wr)])
+      output: |
+        0.8 -0.5 0.907
+        [0.56, 0.463]
+  - title: The settings that matter
+    text: |
+      Suppose a histogram method uses 256 bins per feature. To find a split they add up $G$ and $H$ per bin, so the work per level is rows times features with no sorting. One bin index needs 1 byte. A table of 10 million rows and 100 features needs 1 GB in this form, against 8 GB as 64-bit floats.
+
+      A practical order of work for XGBoost, LightGBM or CatBoost:
+
+      1. Set the learning rate to 0.05 and stop early on a validation set that copies real use. Let the number of trees follow.
+      2. Tune the size of a tree: 31 to 255 leaves, or a depth of 4 to 10.
+      3. Tune the minimum weight of a leaf and the fraction of rows and columns per tree (0.5 to 1.0).
+      4. At the end, halve the learning rate and expect about twice the trees. The gain is often small, and inference costs twice as much.
+
+      Boosting can fit noise in later rounds. A forest averages trees trained with the same rule. The early-stopping set is therefore part of training. Do not report its score as the test score.
+
+      Default feature importance (total gain) favors features with many distinct values, because they offer more thresholds. Permute one column on held-out rows and measure the loss instead. With two strongly correlated columns even this test shows a low value for both.
+  - title: When trees win and when they lose
+    text: |
+      On tables with mixed columns and 1,000 to several million rows, tuned boosting is still the baseline to beat. Measure training time and latency at the intended batch size. The target often depends on sharp thresholds and on a few useful columns among many weak ones. Greedy splits suit both.
+
+      Use a network when the input is text, images, audio or a long event sequence, when you want one embedding for many tasks, or when many high-cardinality IDs interact, as in recommendations. A common strong design feeds embeddings from a network into boosted trees as extra columns.
+
+      A third option is a pretrained model. Tabular foundation models such as TabPFN read the labeled table as context and predict without training on it. Check context limits, memory use and latency for your model version. Compare both methods on the same split.
+
+      Suppose the foundation model wins by 0.4 points of AUC. If only boosting meets 5,000 rows per second within 5 ms, use boosting. If an analyst scores 20,000 rows once a month, the better model ships.
+worked:
+  problem: |
+    Ten rows start with a score of 0 (log loss, so $p = 0.5$). A split sends 6 rows with 5 positives to the left and 4 rows with 1 positive to the right. Use $\lambda = 1$, $\gamma = 0$ and a learning rate of 0.3. Compute the leaf values, the gain, the new probabilities and the new mean loss.
+  steps:
+    - "Each row has $h = 0.25$. A positive has $g = -0.5$ and a negative $g = 0.5$."
+    - "Left: $G = 6 \\cdot 0.5 - 5 = -2$ and $H = 1.5$. The value is $2/2.5 = 0.8$."
+    - "Right: $G = 4 \\cdot 0.5 - 1 = 1$ and $H = 1$. The value is $-1/2 = -0.5$."
+    - "The gain is $\\frac{1}{2}(4/2.5 + 1/2 - 1/3.5) = \\frac{1}{2}(1.6 + 0.5 - 0.286) = 0.907$."
+    - "The new scores are $0.3 \\cdot 0.8 = 0.24$ and $0.3 \\cdot (-0.5) = -0.15$. The probabilities are 0.560 and 0.463."
+    - "The loss is $(5 \\cdot 0.580 + 0.820 + 0.771 + 3 \\cdot 0.621)/10 = 0.636$. It was 0.693."
+  answer: The leaves are 0.8 and -0.5 with a gain of 0.907. One tree moves the probabilities to 56.0 and 46.3 percent and lowers the loss from 0.693 to 0.636. The raw rates are 83 and 25 percent, so many more trees follow.
+exercise:
+  prompt: |
+    A boosted model forecasts daily orders of a shop that grows 5 percent per month. Validation on random days has an error of 4 percent. In the first live month the error is 9 percent, and every forecast is too low. Explain the failure and give two fixes. Say which you try first.
+  hint: What value does a leaf return for a day that is larger than every training day?
+  solution: |
+    The random split mixes days, so each validation day has neighbors in training. Live days lie after the training period and at a higher level. At fixed values of the other features, future dates follow the same branches as the last training date. The sum of trees can exceed the training maximum but cannot extend the slope. Check for underprediction.
+
+    First fix: change the target. Predict the ratio of the orders to the mean of the last 28 days, then multiply. The ratio stays in the range the model saw. This is a small code change and usually removes most of the bias.
+
+    Second fix: remove the trend with a simple model (a linear or exponential fit) and let the trees predict the residual. It extrapolates further, but it brings the risk that the trend itself breaks.
+
+    In both cases, validate on later periods. Train up to month $k$ and test on month $k+1$ for several $k$. This can expose the bias before launch.
+questions:
+  - id: gini-gain
+    kind: number
+    prompt: A node has 80 rows with 20 positives. A split gives a left part with 40 rows and 18 positives and a right part with 40 rows and 2 positives. What is the Gini gain?
+    answer: 0.08
+    tolerance: 0.01
+    check: 2 * 0.25 * 0.75 - (0.5 * 2 * 0.45 * 0.55 + 0.5 * 2 * 0.05 * 0.95)
+    difficulty: 2
+    why: The parent has 0.375. The parts have 0.495 and 0.095, with a mean of 0.295. The gain is 0.08. The left part alone is less pure than the parent, so a good split can make one side worse.
+  - id: leaf-value
+    kind: number
+    prompt: In log-loss boosting, a leaf holds 8 rows that all have a current probability of 0.2. Three are positive. With an L2 penalty of 1, what is the leaf value before the learning rate?
+    answer: 0.614
+    tolerance: 0.01
+    check: -(8 * 0.2 - 3) / (8 * 0.2 * 0.8 + 1)
+    difficulty: 2
+    why: $G = 8 \cdot 0.2 - 3 = -1.4$ and $H = 8 \cdot 0.16 = 1.28$, so the value is $1.4/2.28 = 0.614$. If you forget the penalty you get 1.09, which trusts eight rows too much.
+  - id: forest-variance
+    kind: number
+    prompt: Single trees have a variance of 4.0 and a pairwise correlation of 0.25. What is the variance of the mean of 50 trees?
+    answer: 1.06
+    tolerance: 0.01
+    check: 0.25 * 4 + (1 - 0.25) / 50 * 4
+    difficulty: 2
+    why: The correlated part 1.0 stays for any number of trees. The rest is 3.0/50 = 0.06. The formula for independent trees gives 0.08 and is far too hopeful.
+  - id: log-transform
+    kind: choice
+    prompt: A colleague wants to take the log of a skewed positive feature before training boosted trees. What effect do you expect?
+    choices:
+      - A large gain, because trees assume a symmetric feature
+      - Almost none, because splits use only the order
+      - A loss, because the log hides outliers that trees need
+      - Faster training, because the values get smaller
+    answer: 1
+    difficulty: 1
+    why: An increasing transform keeps the order, so the same row sets can be split. Small changes can come from the placement of bins and thresholds. A log transform can help linear models and networks, and a log of the target does change the result.
+  - id: more-trees
+    kind: choice
+    prompt: |
+      A boosted model has its best validation loss at 480 trees with a learning rate of 0.1. The latency limit allows 500 trees. A teammate proposes a learning rate of 0.02 for better accuracy. What is the main objection?
+    choices:
+      - A learning rate below 0.05 makes boosting diverge
+      - A lower learning rate always overfits more at the same loss
+      - It may need about 2,400 trees, above the limit
+      - The validation set would need to be five times larger
+    answer: 2
+    difficulty: 3
+    why: A first estimate is 480 × 0.1 / 0.02 = 2,400 trees. Test at the 500-tree limit. A smaller rate can underfit there. It does not imply divergence.
+  - id: pick-a-model
+    kind: choice
+    prompt: |
+      You have 8,000 labeled rows with 60 numeric and category columns. A nightly batch scores 5,000 rows. A GPU is free at night. You have two days. What do you do?
+    choices:
+      - Train a custom transformer on the 8,000 rows
+      - Compare tuned boosting with a tabular foundation model on the same time split
+      - Ship a random forest with default settings, since no tuning can matter at this size
+      - Collect ten times more rows before you train anything
+    answer: 1
+    difficulty: 3
+    why: The table is small, latency does not matter and a GPU is free, so a pretrained tabular model is a serious candidate. Boosting is the reference. A custom transformer from scratch has too few rows. More data may help later, but two models in two days cost almost nothing.
+  - id: forest-or-boosting
+    kind: multi
+    prompt: Which statements are correct?
+    choices:
+      - For fixed tree variance and correlation, a larger forest cannot raise the variance of the mean
+      - Adding trees to a boosted model can raise the test loss
+      - Both methods can predict values above the training maximum for squared loss by averaging leaves
+      - The out-of-bag score tests new people even when each person has several rows
+      - Column sampling can lower the correlation between the trees of a forest
+    answers: [0, 1, 4]
+    difficulty: 2
+    why: A forest converges to a limit as trees are added, while boosting continues to fit noise. An average of leaves stays inside the range of the targets, so a forest cannot extrapolate. Rows for the same person can occur inside and outside the sample. Column sampling can reduce shared errors. With fixed correlation, the unshared part of variance falls as the tree count grows.
+  - id: importance-trap
+    kind: choice
+    prompt: |
+      Gain importance ranks `user_id_hash` (a random number per user) third of 50 features. Permutation on held-out users shows no change in loss. What do you conclude?
+    choices:
+      - The feature is useful, and permutation is too noisy to show it
+      - The feature leaks the label through the hash function
+      - The feature interacts with others, so permutation cannot see it
+      - Suspect noise and test a fit without the ID
+    answer: 3
+    difficulty: 3
+    why: A column with many distinct values offers many thresholds, so it collects gain on training rows by chance. Held-out loss shows no value. Permutation does break interactions as well, so it would show a useful interaction. Remove it and confirm that the held-out loss does not rise.
+cards:
+  - id: gini
+    kind: cloze
+    front: "Gini impurity of a node is {{$1 - \\sum_k p_k^2$}}. For 40 percent positives it is {{0.48}}."
+  - id: leaf-weight
+    kind: basic
+    front: What is the best leaf value in gradient boosting?
+    back: "$-G/(H+\\lambda)$, with $G$ and $H$ the sums of first and second derivatives in the leaf."
+  - id: log-loss-derivatives
+    kind: basic
+    front: What are g and h for log loss?
+    back: "$g = p - y$ and $h = p(1-p)$."
+  - id: forest-limit
+    kind: basic
+    front: What limits the variance of a random forest with endless trees?
+    back: "The correlation between trees: $\\rho\\sigma^2$ stays."
+  - id: bootstrap-share
+    kind: cloze
+    front: "A bootstrap sample holds about {{63}} percent of the distinct rows."
+  - id: no-extrapolation
+    kind: basic
+    front: A tree model forecasts a growing series and is always too low. Why?
+    back: Past the last date split, a later date takes the same branch. Summing trees does not extend the trend. Predict a ratio or a difference.
+  - id: rate-and-trees
+    kind: basic
+    front: You halve the boosting learning rate. What happens to the best number of trees?
+    back: Try twice as many trees. Check validation loss and inference cost.
+  - id: fair-importance
+    kind: basic
+    front: How do you measure feature importance without a bias to columns with many values?
+    back: Permute the column on held-out rows and measure the loss. Permute correlated columns as a group.
+interview:
+  - id: why-not-deep
+    level: senior
+    prompt: Your manager wants to replace a boosted-tree credit model with a deep network because the company is an AI company. What do you do?
+    strong:
+      - Asks what outcome should improve and estimates the possible gain.
+      - Runs a fair comparison on a time split with equal tuning budgets and paired error bars.
+      - Includes latency, audit, retraining and staff cost in the decision.
+      - Names cases where the network would win, such as raw transaction sequences or free text.
+      - Proposes sequence embeddings as extra columns for the trees as a cheap step.
+    weak:
+      - Says that trees always win on tables.
+      - Compares a tuned network with default trees, or the reverse.
+    followUps:
+      - The network wins by 0.3 points of AUC. What evidence do you need before you switch?
+      - How would you detect that the trees fail on a new customer segment?

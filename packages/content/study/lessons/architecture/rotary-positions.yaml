@@ -1,0 +1,234 @@
+id: rotary-positions
+track: architecture
+title: Rotary position embeddings
+minutes: 18
+depth: core
+summary: Rotate query and key pairs with real arithmetic, derive the relative angle and detect a wrong pairing or cache offset.
+requires: [attention-math, vectors-and-similarity]
+outcomes:
+  - Rotate one pair and calculate the angular rate for any pair in a head.
+  - Prove which position changes leave a dot product unchanged.
+  - Test a rotary implementation against a checkpoint and a cached run.
+sections:
+  - title: Rotate a pair after projection
+    text: |
+      A dot product of two fixed vectors has no position input. Rotary position embeddings (RoPE) give it one. Split the projected query and key of each head into pairs. For a pair $(x,y)$ at position $p$, choose an angular rate $\omega$ in radians per token. Set $a=p\omega$ and compute
+
+      $$R(a)(x,y)=(x\cos a-y\sin a,\ x\sin a+y\cos a).$$
+
+      At position 0 the pair stays unchanged. At an angle of $\pi/2$, the pair $(4,-3)$ becomes $(3,4)$. Both have length 5. The direct calculation needs two old coordinates for each new one. If you overwrite $x$ before computing the second coordinate, the example gives $(3,3)$ and the length check fails.
+
+      Apply the rotation inside attention, after projection and before the score product. In this design the values stay in their original coordinates. The angle changes how much of each value reaches the query. It does not turn the value itself. A head can rotate only part of its width. For example, a 96-wide head with rotary width 64 rotates 32 pairs and passes the last 32 coordinates through unchanged.
+  - title: The score uses a signed distance
+    text: |
+      Treat each pair as a column vector. Let $q$ belong to position $m$ and $k$ to position $n$. Both use the same rate. A rotation's transpose is its inverse. Successive rotations add their angles, so
+
+      $$(R(m\omega)q)^\top R(n\omega)k=q^\top R((n-m)\omega)k.$$
+
+      A common shift of 80 positions cancels. The two rotated vectors generally change, while their dot product stays fixed. Moving text can change its context, so its projected vectors may also change.
+
+      Adding a sinusoid to each vector gives a different result. With $q=k=(1,0)$, add $(1,0)$ to both. The dot product is 4. Shift both positions by a quarter turn and add $(0,1)$ instead. The dot product is now 2 at the same gap. The products between content and position depend on the absolute angles.
+
+      Suppose both projections double the first coordinate and keep the second. Start with two copies of $(1,0)$ at the same position. If you rotate before projection, a common quarter turn changes the projected vectors from $(2,0)$ to $(0,1)$. Their dot product drops from 4 to 1. Rotating after projection keeps it at 4.
+
+      To test the sign of the relative angle, take $q=(1,0)$ and $k=(0,1)$. The dot product is $-\sin((n-m)\omega)$. It is $-1$ at a relative angle of $\pi/2$ and $+1$ at $-\pi/2$. If both inputs are $(1,0)$, the result is a cosine. That test alone cannot catch a reversal of both rotation signs.
+
+      The lab starts with identical unit pairs and a rate of 0.1. Set a gap of 31 tokens. The score is $\cos(3.1)$, about $-0.9991$. Shift both positions by 10. The same gap gives the same score. A stretch of 4 changes the angle to 0.775 and the score to about 0.714.
+    lab: rotary-dial
+  - title: Use a range of angular rates
+    text: |
+      For even rotary width $r$ and base $b>1$, one common schedule assigns pair $i$ the rate
+
+      $$\omega_i=b^{-2i/r},\qquad 0\le i<r/2.$$
+
+      At $r=8$ and $b=10000$, the rates are 1, 0.1, 0.01 and 0.001 radians per token. A full turn covers $2\pi/\omega_i$ token intervals. The fastest pair completes a turn in about 6.28 intervals. The slowest takes about 6,283. A gap of 63 tokens gives 6.3 radians at rate 0.1, slightly more than one turn. At rate 0.01 it turns only 0.63 radians.
+
+      The head sums contributions from these pairs before it divides by the square root of the query width. A large distance need not give a small score. Each pair repeats with angle, and the query and key decide which pairs contribute. A learned head could put nearly all its weight on one band of rates.
+
+      Use the rotary width in the exponent when the checkpoint uses this schedule. For a 128-wide head with only 32 rotary coordinates, pair 8 has rate $10000^{-16/32}=0.01$. Substituting 128 gives about 0.316. A test of pair 0 alone misses the error because its rate stays at 1.
+  - title: Match the coordinate layout
+    text: |
+      At rotary width 8, one layout uses adjacent pairs $(0,1),(2,3),(4,5),(6,7)$. Another pairs the two halves, so the first two pairs are $(0,4)$ and $(1,5)$. Either works when the query and key projections place their features in the matching order. Switching only the rotation code changes which coordinates interact.
+
+      Test with a vector that has a 1 at coordinate 0 and zeros elsewhere. At position 1 the sine term must land in coordinate 1 for adjacent pairs or 4 for split halves. Compare against the intended layout. Both layouts preserve length and both pass a common-shift test. To convert a checkpoint, permute the query and key output coordinates within each head to match the new order. Include their biases and any per-coordinate gains.
+
+      A sine and cosine table can serve many heads with the same rates. For 8,192 positions and rotary width 64, storing one pair of 32-bit numbers per angle costs $8192 \times 32 \times 2 \times 4=2{,}097{,}152$ bytes, or 2 MiB. Keep integer position IDs. Compute the angles, sines and cosines in FP32 before casting the results to a smaller format. In BF16, the spacing at 256 is 2. Rounding to nearest with ties to even maps both 256 and 257 to 256. Casting back to FP32 cannot recover the lost step.
+    code:
+      lang: python
+      text: |
+        from math import cos, sin
+
+        def rotate(row, position, base):
+            width = len(row)
+            if width % 2:
+                raise ValueError("Use an even rotary width")
+            result = []
+            for j in range(0, width, 2):
+                angle = position * base ** (-j / width)
+                c, s = cos(angle), sin(angle)
+                x, y = row[j:j + 2]
+                result.extend((x*c - y*s, x*s + y*c))
+            return result
+
+        def dot(m, n):
+            q = rotate([0, 0, 1, 2], m, 100)
+            k = rotate([0, 0, 3, -1], n, 100)
+            return sum(a*b for a, b in zip(q, k))
+
+        for m, n in [(5, 2), (80, 77), (80, 2)]:
+            print(round(dot(m, n), 5))
+      output: |
+        -1.1133
+        -1.1133
+        -6.93585
+      caption: Only the second pair is nonzero. Its rate is 0.1 radians per token.
+  - title: Reuse keys at their logical positions
+    text: |
+      A cache can store keys after rotation. When you append a token at position 600, rotate its query and key at 600. Keep the existing keys unchanged. The last cached key at 599 then has a relative offset of $-1$. Resetting the query to 0 at the start of this call changes the offset to 599.
+
+      With a rolling cache of 512 slots, position 600 can occupy slot $600\bmod512=88$. The physical slot gives the address for storage. The logical position gives the angle. If you change the position origin for the query, apply the same shift to all retained keys at fixed rates. Moving the data to another slot alone needs no rotation.
+
+      Compare a full pass with a cached run at the first token after a split. Repeat after the cache wraps, with the same visible history on both paths. Check projected queries, rotated keys and scores separately. If the projected inputs differ, check their weights and the preceding block. If only the rotations differ after the split, check for wrong offsets or repeated rotation.
+worked:
+  problem: |
+    One active pair has rate $\pi/6$ radians per token. Its unrotated query at position 7 is $(2,1)$. Its key at position 4 is $(-1,3)$. All other coordinates are zero. The head width is 16. Find the scaled score, then move both positions forward by 12.
+  steps:
+    - The signed key offset is $4-7=-3$ tokens.
+    - The relative angle is $-3\pi/6=-\pi/2$. Its cosine is zero and its sine is $-1$.
+    - Rotate the key by this angle to get $(3,1)$.
+    - Take the dot product with the unrotated query. The result is $2 \times 3+1 \times 1=7$.
+    - Divide by $\sqrt{16}=4$ to get 1.75.
+    - The shifted key and query have positions 16 and 19. Their difference is still $-3$.
+  answer: Both scaled scores are 1.75. The full head width sets the divisor even though one pair supplies the entire dot product.
+exercise:
+  prompt: |
+    Two rotary implementations agree on vector lengths and on a cosine test with a single pair. They disagree for general inputs. Give a signed test for a reversed rotation and a separate test for a split-half layout. State the expected outputs.
+  hint: Use perpendicular inputs to expose the sine term. Use a basis vector to locate its paired coordinate.
+  solution: |
+    For one pair use query $(1,0)$ at position 1 and key $(0,1)$ at position 0. Set the rate to 1 radian per token. The dot product should be $\sin(1)$, about 0.8415. Reversing both rotations gives about $-0.8415$.
+
+    At rotary width 6 rotate $(1,0,0,0,0,0)$ at position 1. With adjacent pairs the second coordinate is about 0.8415. With split halves the fourth coordinate gets that value. Confirm the expected layout from the projection order before changing it.
+questions:
+  - id: rate
+    kind: number
+    prompt: Use rate $b^{-2i/r}$ with base 10,000 and rotary width 64. What is the rate for zero-based pair 24?
+    answer: 0.001
+    unit: rad/token
+    tolerance: 0.001
+    check: 10000^(-2 * 24 / 64)
+    difficulty: 2
+    why: The exponent is $-0.75$. Using 24 as a coordinate index instead of a pair index would halve its magnitude.
+  - id: direction
+    kind: choice
+    prompt: Rotate the pair (5, 2) by a positive quarter turn using the counterclockwise convention. What is the result?
+    choices: ["(2, -5)", "(-5, -2)", "(-2, 5)", "(2, 5)"]
+    answer: 2
+    difficulty: 1
+    why: Cosine is zero and sine is 1. The first coordinate becomes minus the old second. The pair (2, -5) is a clockwise turn.
+  - id: signed
+    kind: number
+    prompt: With column vectors, reduce the rotated dot product to a rotation on the key alone. The query position is 28, the key position is 13 and the rate is 0.04 radians per token. What signed angle acts on the key before wrapping?
+    answer: -0.6
+    unit: radians
+    tolerance: 0.001
+    check: (13 - 28) * 0.04
+    difficulty: 2
+    why: The transpose cancels the query angle. Subtracting the key position from the query position would give the angle for a rotation on the query instead.
+  - id: fixed
+    kind: choice
+    prompt: The query and key use the same fixed rates. Which change preserves the rotary dot product for every choice of rates, input vectors and positions in exact arithmetic?
+    choices:
+      - Increase both position indices by 17
+      - Double both position indices
+      - Exchange query and key positions only
+      - Round both positions down to multiples of 8
+    answer: 0
+    difficulty: 2
+    why: Adding the same offset preserves the signed difference. Exchanging positions can reverse a nonzero sine term.
+  - id: cache-table
+    kind: number
+    prompt: Store one sine and one cosine per pair per position at rotary width 128 for 32,768 positions. All heads share the table. Each number takes four bytes. How many MiB does it need?
+    answer: 16
+    unit: MiB
+    tolerance: 0
+    check: 32768 * (128 / 2) * 2 * 4 / 2^20
+    difficulty: 2
+    why: There are 64 pairs per position. Counting 128 angles doubles the table.
+  - id: layout
+    kind: choice
+    prompt: A converted model uses 64 rotary coordinates. It preserves norms and scores under a common shift. A basis vector at coordinate 0 sends its sine term to coordinate 32. The checkpoint expects coordinate 1. What should you inspect?
+    choices:
+      - The precision of the sine table at high positions
+      - The sign convention of the position difference
+      - The scale applied after the score product
+      - The pairing of query and key coordinates per head
+    answer: 3
+    difficulty: 3
+    why: This is a pairing error. A reversed sign negates a sine term but cannot move it to another coordinate.
+  - id: wrap
+    kind: choice
+    prompt: Full and cached runs agree until position 512 enters slot 0 in a cache of 512 slots. Both use the same visible history and a fixed position origin. Which check is most specific to the failure?
+    choices:
+      - Compare the mean norm across vocabulary rows
+      - Check whether slot 0 supplied angle index 0
+      - Replace the output projection with an identity
+      - Compare the length of the first unrotated key
+    answer: 1
+    difficulty: 3
+    why: Position 512 needs its logical angle even in slot 0. A wrong position preserves the length of a vector and can escape a norm check.
+  - id: before-projection
+    kind: choice
+    prompt: A refactor rotates the input before arbitrary square query and key projections. Why can the relative-angle proof fail?
+    choices:
+      - The matrices need not commute with the rotations
+      - Each rotation must also change the value vectors
+      - The query and key projections must have equal weights
+      - The rotations now require a complex number format
+    answer: 0
+    difficulty: 3
+    why: With projections between the two rotation matrices, the common shift need not cancel. The original proof allows different projections before rotation.
+cards:
+  - id: transform
+    kind: basic
+    front: How do you rotate $(x,y)$ with cosine c and sine s?
+    back: $(xc-ys,xs+yc)$. Use both original coordinates.
+  - id: relative
+    kind: basic
+    front: What angle acts on the key alone for query position m, key position n and rate $\omega$?
+    back: $(n-m)\omega$.
+  - id: rate
+    kind: basic
+    front: What is the geometric RoPE rate at zero-based pair i, base b and rotary width r?
+    back: $b^{-2i/r}$ radians per token.
+  - id: period
+    kind: basic
+    front: How many token intervals make a full turn at rate $\omega$?
+    back: $2\pi/\omega$.
+  - id: sign
+    kind: basic
+    front: Why can identical unit pairs miss a wrong rotation sign?
+    back: Their dot product is a cosine, which is even.
+  - id: slot
+    kind: basic
+    front: Which index sets the angle when a cache wraps?
+    back: The logical position of the token.
+  - id: layout
+    kind: basic
+    front: What quick test distinguishes adjacent from split-half rotary pairs?
+    back: Rotate a basis vector and find the coordinate that receives the sine term.
+interview:
+  - id: port
+    level: staff
+    prompt: A new rotary kernel passes a norm test and fails after a checkpoint conversion. How do you test the math, the layout and the cache separately?
+    strong:
+      - Derives the signed angle and tests asymmetric pairs at nonzero offsets.
+      - Checks basis vectors for the expected pair layout and rates beyond pair zero.
+      - Compares the projected and rotated vectors with the original implementation.
+      - Compares full and cached scores with the same visible keys before and after a slot wraps.
+      - Checks adjacent high positions against a higher precision reference to detect lost steps.
+    weak:
+      - Relies only on the dot product of two identical vectors at the same position.
+      - Treats the physical cache slot as a position ID.
+    followUps:
+      - How do you convert the projections if the layout changes?
+      - Which invariants still hold if you rotate half the head?

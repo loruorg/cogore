@@ -1,0 +1,262 @@
+id: replay-a-stale-rollout
+track: post-training
+title: Replay a stale rollout
+minutes: 22
+depth: advanced
+summary: Check a recorded batch against its behavior policy and final state, then compute which samples can enter a policy update.
+requires: [inference-for-rl, off-policy-corrections, verifiable-rewards, asynchronous-rl]
+outcomes:
+  - Find the first false probability or reward in a rollout trace.
+  - Separate a policy age limit from an importance weight cap.
+  - Recompute a signed update after excluding bad samples.
+sections:
+  - title: Read the trace in time order
+    text: |
+      A queue supplies five independent attempts to place a part in bin 4. The learner runs policy 12. Each attempt has two sampled actions. Between the actions a tool reports the bin state. That observation conditions the second action. The model did not sample the observation.
+
+      The example log gives the probabilities of the actions that actually ran. The behavior policy generated the attempt. A separate replay uses the saved policy version, the same histories and the same sampling rules. For each row compare the log with the replay before you use the reward. Treat the replay and the final bin as independent checks. Only the committed bin determines success.
+
+      | Row | Version | Logged | Replay | Policy 12 | Final bin | Reward |
+      |---|---|---|---|---|---|---|
+      | A | 11 | .5 .8 | .5 .8 | .6 .8 | 4 | 1 |
+      | B | 9 | .5 .5 | .5 .5 | .5 .5 | 4 | 1 |
+      | C | 12 | .4 .5 | .4 .5 | .4 .5 | 3 | 1 |
+      | D | 11 | .5 .4 | .5 .8 | .6 .8 | 4 | 1 |
+      | E | 10 | .8 .5 | .8 .5 | .4 .5 | 2 | 0 |
+
+      Use exact decimal inputs. Subtract the behavior version from 12. Accept ages 0 through 2. A reward is 1 exactly when the final bin is 4. The grader must read the committed bin. A tool reply that says "accepted" is insufficient.
+  - title: Locate the first invalid value
+    text: |
+      Work through the rows in order. A passes. B has age $12-9=3$. Both probabilities match and the reward is right. The learner must drop B under the age rule. A worker can start with old weights, or a fresh attempt can wait in the queue. Record the learner version at dispatch and at use to separate these causes.
+
+      C uses version 12. Both probabilities match the replay. Its final bin is 3, so its reward must be zero. This is the first false value in the record. Check whether the grader gave credit for an accepted request before it checked the final state. Hold C and inspect other results from that grader version. The example provides independent final states for all five attempts.
+
+      For D the first probability agrees. The second is 0.4 in the log and 0.8 on replay. Reject D before you use its ratio. Compare the tool observation, action ID and sampling mask at that step. For example, a sampler that keeps half the probability mass turns an allowed action with probability 0.4 into one with probability 0.8. Check whether the log used the value before this change. A new grade cannot repair a false denominator. E is a valid failure at the age limit. Keep it. Dropping every failure would remove the evidence against bad actions.
+  - title: Recompute the weight on the sampled actions
+    text: |
+      Assume the same initial state distribution and tool behavior under both policies. The common environment factors cancel. For a complete attempt divide the product of current action probabilities by the product of behavior probabilities. Both products condition on the same recorded histories. In a long trace subtract log probabilities at each sampled action and sum the differences before taking the exponential. Exclude tool text and prompt tokens.
+
+      | Row | Behavior product | Current product | Ratio | Decision |
+      |---|---|---|---|---|
+      | A | 0.40 | 0.48 | 1.2 | keep |
+      | B | 0.25 | 0.25 | 1 | too old |
+      | C | 0.20 | 0.20 | 1 | hold grade |
+      | D | invalid | 0.48 | unknown | reject log |
+      | E | 0.40 | 0.20 | 0.5 | keep |
+
+      A ratio of 1 does not clear either B or C. Conversely, A has a ratio above 1 with a sound trace. Cap valid ratios at 1.5 for this run. Neither accepted attempt hits the cap. For long traces, cap the log ratio at $\ln(1.5)$ before taking the exponential to avoid overflow. The cap limits the weight of one sample and can bias the estimate. It cannot correct missing actions if the behavior sampler gave them zero probability.
+  - title: Check the sign of the learner step
+    text: |
+      Use a fixed baseline of 0.5. The learner takes a policy gradient ascent step. It treats the capped ratio and the advantage as constants during differentiation. Let $r$ be the ratio and $R$ the reward. For a parameter $u$ and current action probabilities $p_1$ and $p_2$, each attempt contributes
+
+      $\min(r,1.5)(R-0.5)\frac{\partial}{\partial u}\ln(p_1 p_2)$
+
+      Each attempt starts in a distinct state. Let $u$ add to the sampled first action's logit in each of those states. Use softmax with temperature 1 and a fixed set of allowed actions. The second action distribution stays fixed. The derivative of the first log probability is 1 minus its current probability. For A this is 0.4. For E it is 0.6.
+
+      Compute A's contribution as $1.2(1-0.5)0.4=0.24$. E contributes $0.5(0-0.5)0.6=-0.15$. Average over two accepted attempts to get 0.045. At rate 0.2 the parameter increases by 0.009. Dividing that sum by all five rows would give only $0.2(0.09)/5=0.0036$. Skip the update if no row passes. The last output line shows the step if the learner accepts a corrected grade for C.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        rows = [
+            ("A",11,[.5,.8],[.5,.8],[.6,.8],4,1),
+            ("B", 9,[.5,.5],[.5,.5],[.5,.5],4,1),
+            ("C",12,[.4,.5],[.4,.5],[.4,.5],3,1),
+            ("D",11,[.5,.4],[.5,.8],[.6,.8],4,1),
+            ("E",10,[.8,.5],[.8,.5],[.4,.5],2,0)]
+        terms = []
+        corrected = []
+        rejected = {"age": set(), "grade": set(), "log": set()}
+        for key,version,old,replay,now,final,reward in rows:
+            assert len(old) == len(replay) == len(now) == 2
+            if not 0 <= 12-version <= 2:
+                rejected["age"].add(key)
+            if reward != int(final == 4):
+                rejected["grade"].add(key)
+            if old != replay:
+                rejected["log"].add(key)
+                bad = next(i for i in range(2) if old[i] != replay[i])
+                print(key, "bad action", bad+1)
+                continue
+            log_ratio = sum(log(p)-log(q) for p,q in zip(now,old))
+            weight = exp(min(log_ratio,log(1.5)))
+            status = [k for k,ids in rejected.items() if key in ids]
+            if not status:
+                terms.append(weight*(reward-.5)*(1-now[0]))
+            elif status == ["grade"]:
+                corrected.append(weight*(int(final == 4)-.5)*(1-now[0]))
+            print(key, round(weight,3), status or ["keep"])
+        print([len(s) for s in rejected.values()], len(set.union(*rejected.values())))
+        print([round(t,4) for t in terms])
+        if terms:
+            g = sum(terms)/len(terms)
+            print(round(g,4), round(.2*g,4))
+        repaired = terms + corrected
+        if repaired:
+            print("after regrading", round(.2*sum(repaired)/len(repaired),4))
+      output: |
+        A 1.2 ['keep']
+        B 1.0 ['age']
+        C 1.0 ['grade']
+        D bad action 2
+        E 0.5 ['keep']
+        [1, 1, 1] 3
+        [0.24, -0.15]
+        0.045 0.009
+        after regrading -0.014
+  - title: Choose a repair for each cause
+    text: |
+      Start a second replay with a corrected grader. Keep the saved final state and policy version fixed. If C now receives zero, the repair changes its advantage from +0.5 to -0.5. Only admit C if the run permits a verified new grade. Keep both grades and the grader versions. At the same learner version, C now contributes $1(-0.5)(1-0.4)=-0.30$. The mean becomes $(0.24-0.15-0.30)/3=-0.07$. The step changes direction from +0.009 to -0.014.
+
+      Regrading B still leaves a gap of three versions. Reduce queue depth or refresh the workers if age exclusions recur. Compare accepted attempts per second before and after that change. More frequent refreshes cost time. They cannot fix the grade on C. For D, collect another attempt if you cannot recover a reliable action log.
+
+      Count age, probability and grade faults separately. One attempt can fail more than one check. Report the number of unique rejections separately. Here three of five attempts fail and each fails a different check. The first error alone would give an incomplete repair plan.
+worked:
+  problem: |
+    The learner has reached version 20. Keep the age limit of two and the bin 4 rule. All behavior probabilities match replay. J used version 17 and ended in 4 with reward 1. K used version 20 and ended in 2 with reward 1. M used version 19 and ended in 4 with reward 1. Its old probabilities are 0.2 and 0.5. Its current probabilities are 0.4 and 0.6. Compute the step with the same cap, baseline, derivative and rate.
+  steps:
+    - Ages are 3, 0 and 1. Reject J for age.
+    - K has a false reward. Hold K. M has the right reward and is young enough.
+    - The behavior product for M is 0.1. The current product is 0.24. Divide to get 2.4 and cap at 1.5.
+    - The advantage is 0.5. The derivative is 1 - 0.4 = 0.6. Multiply 1.5 by 0.5 and 0.6 to get 0.45.
+    - Only M remains. Multiply its contribution by 0.2.
+  answer: Increase the parameter by 0.09. The cap changes M's weight without changing its eligibility.
+exercise:
+  prompt: |
+    A verified new grade is allowed for K. Its old and current probabilities are both [0.4, 0.5]. Recompute the step after the repair. Decide whether to recover J by the same method.
+  hint: Use the corrected zero reward and count K in the new denominator.
+  solution: |
+    K contributes -0.3. M still contributes 0.45. Their mean is 0.075, so the change is +0.015. J still exceeds the age limit. Its original grade was already correct.
+  code:
+    lang: python
+    text: |
+      rows = [(17,4,1), (20,2,1), (19,4,1)]
+      print([(20-v, reward == int(place == 4)) for v,place,reward in rows])
+      ratio = .4*.6/(.2*.5)
+      m = min(ratio,1.5)*.5*(1-.4)
+      k = (.4*.5)/(.4*.5)*(0-.5)*(1-.4)
+      print(round(ratio,2), round(.2*m,4), round(.2*(m+k)/2,4))
+    output: |
+      [(3, True), (0, False), (1, True)]
+      2.4 0.09 0.015
+questions:
+  - id: age
+    kind: multi
+    prompt: Current version is 31. Accept ages 0 to 2. Reward must equal the final success bit. Each option gives version, success, reward and replay status. Which rows may enter?
+    choices:
+      - "29, 0, 0, match"
+      - "28, 1, 1, match"
+      - "31, 0, 1, match"
+      - "30, 1, 1, mismatch"
+      - "30, 1, 1, match"
+    answers: [0, 4]
+    difficulty: 3
+    why: A verified failure at age two is valid. A correct old grade cannot override the age limit, and a fresh policy cannot validate a false grade.
+  - id: product
+    kind: number
+    prompt: The behavior probabilities of two sampled actions are 0.25 and 0.8. The current probabilities are 0.5 and 0.6. What is the uncapped trajectory ratio?
+    answer: 1.5
+    tolerance: 0.001
+    check: 0.5*0.6/(0.25*0.8)
+    difficulty: 2
+    why: Divide the two joint probabilities. A mean of the two step ratios does not give the probability ratio of the whole attempt.
+  - id: shift
+    kind: number
+    prompt: One valid failure has reward 0, baseline 0.4, ratio 3, cap 1.25 and log probability derivative 0.8. Use ascent with rate 0.1 and a fixed capped weight. What is the signed change?
+    answer: -0.04
+    tolerance: 0.001
+    check: 0.1*min(3,1.25)*(0-0.4)*0.8
+    difficulty: 2
+    why: The advantage is negative. Cap the ratio before multiplying. Using the full ratio gives an excessive negative step.
+  - id: first-error
+    kind: choice
+    prompt: Action 1 agrees on replay. A tool observation differs before action 2. The probability of action 2 and final grade also differ. What should you restore first?
+    choices:
+      - The tool result that action 2 saw
+      - The reward from the original attempt
+      - The newest sampler's probability for action 2
+      - A lower ratio cap for the entire batch
+    answer: 0
+    difficulty: 3
+    why: The second action used a different history. A probability comparison on that history cannot establish a logging fault. Regrading leaves the mismatch in place.
+  - id: repair
+    kind: choice
+    prompt: Recent rows agree with exact policy replay. The grader credits an accepted move even when the part stays in the wrong bin. Stored final states are reliable. What repair tests this cause?
+    choices:
+      - Refresh policy weights before every new move
+      - Reduce the cap on high probability ratios
+      - Check each reward against the saved final bin
+      - Remove the oldest half of the queue
+    answer: 2
+    difficulty: 3
+    why: The final bin determines success. A policy refresh changes future actions and cannot explain a false reward on a fixed state.
+  - id: before-update
+    kind: order
+    prompt: The learner scores only traces that pass a behavior replay. It caps whole-attempt ratios. Order the operations for an attempt with a verified grade and age.
+    items:
+      - Restore the saved behavior version and recorded histories
+      - Compare replayed action probabilities with the log
+      - Compute the joint ratio for the verified actions
+      - Apply the cap to that ratio
+      - Weight the signed gradient contribution
+    difficulty: 2
+    why: The denominator must be reliable before division. A cap on each factor can give a different product from one cap on the whole ratio.
+  - id: zero
+    kind: choice
+    prompt: A behavior sampler excluded an action that the current policy can take. You need an estimate that includes that action. Which change can supply the missing observations?
+    choices:
+      - Increase the cap on existing importance weights
+      - Replay the recorded actions with a newer grader
+      - Duplicate each observed failure once in the batch
+      - Collect new samples with support for that action
+    answer: 3
+    difficulty: 3
+    why: A zero behavior probability leaves no sample of that action. Reweighting or copying observed actions cannot supply its outcome.
+  - id: overlap
+    kind: number
+    prompt: Of 30 attempts, 7 exceed the age limit and 5 have false grades. Three fail both. All probability logs pass. How many attempts remain before any repair?
+    answer: 21
+    unit: attempts
+    tolerance: 0
+    check: 30-7-5+3
+    difficulty: 2
+    why: Reject nine distinct attempts. Subtracting both counts without the overlap removes the same three twice.
+cards:
+  - id: denominator
+    kind: basic
+    front: Which probability belongs in the denominator of an action ratio?
+    back: The probability under the sampler that generated the action, given its recorded history.
+  - id: tool
+    kind: basic
+    front: How does a tool observation enter a policy ratio?
+    back: It conditions later actions. It has no sampled policy factor of its own.
+  - id: age
+    kind: basic
+    front: How do you measure version lag for one fixed behavior policy?
+    back: Subtract the behavior version number from the learner version number.
+  - id: reward
+    kind: basic
+    front: Which evidence tests a grader that rewards a state change?
+    back: Compare the stored final state with the required state.
+  - id: cap
+    kind: basic
+    front: What is the cost of clipping large importance weights?
+    back: It can bias the estimate by reducing the influence of rare samples.
+  - id: empty
+    kind: basic
+    front: What should the learner do when a batch has no eligible samples?
+    back: Skip the update and report the rejection causes.
+interview:
+  - id: mixed
+    level: staff
+    prompt: Reward rose after a queue change. A fixed task suite got worse. How would you distinguish old samples from a grader error?
+    strong:
+      - Checks policy versions at dispatch and use. Replays the recorded actions with the original tool observations and sampling rules.
+      - Checks the same final states with an independent success rule.
+      - Counts unique rejections and computes the effect of regrading on a signed update. Compares accepted attempts per second at two queue depths.
+    weak:
+      - Drops old samples and assumes all current rewards are correct.
+    followUps:
+      - What if a worker refreshed weights halfway through an attempt?
+      - Which count exposes overlapping causes?

@@ -1,0 +1,275 @@
+id: qualify-a-quantized-release
+track: inference
+title: Qualify a quantized release
+minutes: 22
+depth: advanced
+summary: Replay the same requests on two builds and check quality, delay and cost per valid answer against the release limits.
+requires: [quantized-inference, latency-and-goodput, cost-per-token]
+outcomes:
+  - Keep calibration data separate from a paired release test.
+  - Compute long-input success, tail delay and cost per valid success.
+  - Find the first failed requirement and decide whether to release.
+sections:
+  - title: Freeze the quantizer and the limits
+    text: |
+      A service extracts a part code from a work order. Build F uses the original weights. Build Q stores a layer in signed 4-bit weights. Use this example qualification run to decide which build can serve the next group of requests. Compare them on the same device with the same arrival times and output limit.
+
+      Use two calibration families, J and K. Set aside families A through H for the test. Keep revised copies of one work order in the same family. A new request ID on a copy does not make it independent. Freeze all scales before you run A through H.
+
+      For one group use a symmetric grid from -7 to 7. Leave the code -8 unused. For scale $s$, divide each weight by $s$, round and clip to this grid. Multiply each code by $s$ to recover its weight. Try scales 0.1 and 0.2 on the weights $[0.3,1.2]$. Round to the nearest integer with ties to even. Use exact tenths. In J the input is $(2,0)$. In K it is $(0,1)$. Select the scale with the smaller sum of squared errors in the two dot products.
+
+      The original dot products are 0.6 for J and 1.2 for K. At scale 0.1 the codes are 3 and 7. The outputs are 0.6 and 0.7. The squared errors sum to 0.25. At scale 0.2, 1.5 rounds to 2. The codes are 2 and 6. The outputs are 0.8 and 1.2. Choose 0.2 because the squared errors sum to only 0.04. This comparison explains one scale. It cannot establish the task quality of the complete build.
+    code:
+      lang: python
+      text: |
+        from fractions import Fraction
+        calibration = {"J": (2,0), "K": (0,1)}
+        assert set(calibration).isdisjoint("ABCDEFGH")
+        weights = [3,12]
+        for step in (1,2):
+            q = [max(-7,min(7,round(Fraction(w,step)))) for w in weights]
+            restored = [step*v for v in q]
+            errors = [sum((v-w)*a for v,w,a in zip(restored,weights,x))
+                      for x in calibration.values()]
+            print(step/10, q, [v/10 for v in restored], sum(e*e for e in errors)/100)
+      output: |
+        0.1 [3, 7] [0.3, 0.7] 0.25
+        0.2 [2, 6] [0.4, 1.2] 0.04
+  - title: Pair the requests before you count successes
+    text: |
+      Set the limits in advance. Require at least 7 valid answers out of 8 and correct answers for both long inputs. Long means at least 4,000 input tokens. Require p90 time to first token at most 300 ms and p90 time to completion at most 900 ms. Q must also cost less per valid success than F. Every limit must pass.
+
+      The example log gives elapsed milliseconds from arrival, including queue time. Each time pair gives first token then completion. The result column gives the expected code followed by the outputs of F and Q. A valid answer must contain exactly the expected code. All eight requests finish on both builds.
+
+      | ID | Tokens | Expected, F, Q | F ms | Q ms |
+      |---|---|---|---|---|
+      | A | 120 | P P P | 80 400 | 60 330 |
+      | B | 210 | R R R | 90 430 | 65 350 |
+      | C | 340 | S T S | 100 450 | 75 370 |
+      | D | 410 | U U U | 110 500 | 80 410 |
+      | E | 620 | V V V | 120 530 | 90 440 |
+      | F | 900 | W W W | 140 580 | 100 450 |
+      | G | 4200 | X X X | 240 800 | 190 760 |
+      | H | 6100 | Y Y Z | 280 880 | 260 960 |
+
+      Start with the request list. Collect one final result per build and ID. A retry belongs to the same request. If a result is missing, count a failure and stop qualification until you can account for it. The program checks for missing and duplicate results before it computes the percentiles. An inner join that drops H would hide a failed long request.
+  - title: Find the first lost case
+    text: |
+      Mark each request as a shared pass, a gain, a loss or a shared failure. Six pass on both builds. Q fixes C and breaks H. Both totals are 7 of 8. The first new error is H. On long inputs F has 2 of 2 and Q has 1 of 2. Q already fails the release rule.
+
+      Keep H for diagnosis. Compare the token IDs, truncation point and output limit before you attribute the error to the weight grid. Replay the same input with only the suspect layer restored to full precision. A recovered answer makes the layer a candidate for a separate test. It does not prove that every long request will recover.
+
+      If you tune a scale on H, move the entire H family into development data. Select a new untouched set of work orders for the next qualification run. Keep H as a regression check. Using it for both tuning and approval gives the chosen scale an extra chance to pass.
+  - title: Keep the slow failure in the tail
+    text: |
+      Use nearest rank for each percentile. Sort the eight first-token times and take rank $\lceil0.9\times8\rceil=8$, counting from 1. Repeat for completion times. With eight requests, p90 is the maximum. It is a test of the supplied trace. It gives little information about the tail of future traffic.
+
+      First-token p90 falls from 280 to 260 ms. Completion p90 rises from 880 to 960 ms. H gets its first token 20 ms sooner and finishes 80 ms later. The interval after the first token grows from 600 to 700 ms. Inspect output length and gaps between tokens before you blame prefill. The end time alone does not identify the cause.
+
+      Include invalid completions in the latency distribution. If you remove H from Q, its slowest remaining completion is 760 ms. That would turn a failed delay check into a pass. For a timeout, record the deadline and the failure. Do not report a completion time that you did not observe.
+  - title: Price the work that passed
+    text: |
+      The example bills for active compute time are 112 cents for F and 84 cents for Q. Include the cost of all attempts, including errors. Divide by distinct valid successes. Each build has 7. F costs 16 cents per success and Q costs 12 cents. Q saves 25% per success on this batch.
+
+      Reject Q. It gives the wrong code on a required long input and exceeds the completion limit by 60 ms. No cost reduction can satisfy either limit. Keep F while you test a change on a separate development set. If both long inputs pass and the delay meets the limit, repeat the paired check at the intended load before you move traffic.
+
+      Use a fixed arrival schedule for that test. A client that waits for each completion sends fewer requests when Q slows down. That reduces queue pressure exactly where you need to measure it. Record the arrival and completion of every request, including retries under the original ID.
+    code:
+      lang: python
+      text: |
+        from fractions import Fraction
+        from math import ceil
+
+        requests = {
+            "A": (120,"P"), "B": (210,"R"), "C": (340,"S"), "D": (410,"U"),
+            "E": (620,"V"), "F": (900,"W"), "G": (4200,"X"), "H": (6100,"Y")}
+        builds = [
+            ("F",112,[
+                ("A","P",80,400), ("B","R",90,430), ("C","T",100,450),
+                ("D","U",110,500), ("E","V",120,530), ("F","W",140,580),
+                ("G","X",240,800), ("H","Y",280,880)]),
+            ("Q",84,[
+                ("C","S",75,370), ("A","P",60,330), ("B","R",65,350),
+                ("D","U",80,410), ("E","V",90,440), ("F","W",100,450),
+                ("G","X",190,760), ("H","Z",260,960)])]
+
+        def p90(times):
+            return sorted(times)[ceil(.9*len(times))-1]
+
+        results = {}
+        long = [i for i,(n,code) in requests.items() if n >= 4000]
+        for name,bill,rows in builds:
+            by_id = {i:(answer,t,end) for i,answer,t,end in rows}
+            if len(by_id) != len(rows):
+                raise ValueError(f"{name} has duplicate results. Resolve retries by ID.")
+            missing = requests.keys() - by_id.keys()
+            if missing:
+                raise ValueError(f"{name} failed {sorted(missing)}. Check missing results.")
+            if by_id.keys() - requests.keys():
+                raise ValueError(f"{name} has extra IDs. Check the request list.")
+            hits = {i for i,(n,code) in requests.items() if by_id[i][0] == code}
+            first = p90([t for _,t,end in by_id.values()])
+            tail = p90([end for _,t,end in by_id.values()])
+            cost = Fraction(bill,len(hits)) if hits else None
+            good = len(hits) >= 7 and hits.issuperset(long)
+            passed = good and first <= 300 and tail <= 900
+            results[name] = hits, first, tail, cost, passed, by_id
+            print(name,len(hits),len(hits.intersection(long)),first,tail,cost,passed)
+        f, ft, fe, fc, _, old = results["F"]
+        q, qt, qe, qc, passed, new = results["Q"]
+        print(sorted(q-f),sorted(f-q),len(f & q))
+        print(ft-qt,qe-fe,[r["H"][2]-r["H"][1] for r in (old,new)])
+        print(max(end for i,(_,t,end) in new.items() if i != "H"),qe-900)
+        if fc is None or qc is None:
+            print("No cost comparison. Check the failed requests.")
+        else:
+            print(100*(1-qc/fc), passed and qc < fc)
+      output: |
+        F 7 2 280 880 16 True
+        Q 7 1 260 960 12 False
+        ['C'] ['H'] 6
+        20 80 [600, 700]
+        760 60
+        25 False
+worked:
+  problem: |
+    On a new test of 10 requests, F gets 9 valid answers for 135 cents. Q gets 8 for 104 cents. Q passes both long cases and the new floor of 8. Its first-token p90 is 270 ms. Completion times in ms are 400, 890, 500, 720, 930, 460, 610, 540, 660 and 750. Use the same time and cost limits. Decide whether Q passes.
+  steps:
+    - Compute cost per success. F costs 135/9 = 15 cents. Q costs 104/8 = 13 cents.
+    - The nearest rank is the ceiling of 0.9 times 10, or 9.
+    - The two largest times are 890 and 930 ms. Rank 9 gives 890 ms.
+    - Compare 270 with 300 and 890 with 900. Both pass. The count and long-input checks also pass.
+  answer: Q qualifies for the next stage under these rules. A single request above 900 ms does not violate the stated p90 limit for 10 requests.
+exercise:
+  prompt: |
+    The 750 ms interval starts at the retry. Completion took 950 ms from the original arrival. The bill includes the retry. All answers and the first-token p90 stay the same. Recompute the decision.
+  hint: Keep one end time per request and find the second largest again.
+  solution: |
+    Replace 750 with 950. The largest two times are now 930 and 950. Rank 9 gives 930 ms. Reject Q for exceeding the completion limit by 30 ms. The cost per valid success stays at 13 cents.
+  code:
+    lang: python
+    text: |
+      from math import ceil
+      times = [400,890,500,720,930,460,610,540,660,750]
+      for last in (750,950):
+          times[-1] = last
+          rank = ceil(.9*len(times))
+          tail = sorted(times)[rank-1]
+          print(135//9, 104//8, rank, tail, max(0,tail-900),
+                270 <= 300 and tail <= 900 and 104*9 < 135*8)
+    output: |
+      15 13 9 890 0 True
+      15 13 9 930 30 False
+questions:
+  - id: leakage
+    kind: choice
+    prompt: A calibration order and a test order have different IDs. One is a revised copy of the other. The scales already use the first. How do you restore an independent release check?
+    choices:
+      - Give the revised copy another request ID
+      - Keep both and change the arrival order
+      - Replace the test family with an unused one
+      - Remove only the copied lines from the final report
+    answer: 2
+    difficulty: 3
+    why: Calibration already used that family. Renaming or reordering requests cannot remove that exposure.
+  - id: tail
+    kind: number
+    prompt: The first 9 sorted completion times start at 100 ms and increase by 10 ms each. The tenth time is 260 ms. What is nearest-rank p90 in ms?
+    answer: 180
+    unit: ms
+    tolerance: 0
+    check: 100+10*(ceil(0.9*10)-1)
+    difficulty: 2
+    why: Rank 9 is eight increments above 100, or 180. Returning 260 uses the maximum.
+  - id: cost
+    kind: number
+    prompt: A run costs 144 cents including retries. Of 15 distinct requests, 3 have invalid final answers. The bill includes 2 extra attempts. What is the cost per valid success?
+    answer: 12
+    unit: cents
+    tolerance: 0
+    check: 144/(15-3)
+    difficulty: 2
+    why: Divide all charges by 12 valid requests. A retry is another attempt on an existing request.
+  - id: defects
+    kind: multi
+    prompt: A candidate must pass all long cases, p90 first token at most 200 ms, p90 completion at most 800 ms and cost less than 10 cents per valid success. It passes 3 of 4 long cases, records 195 and 810 ms and costs 90 cents for 10 valid successes. Which limits fail?
+    choices: [Long cases, First token, Completion, Cost]
+    answers: [0, 2]
+    difficulty: 3
+    why: One long case fails and 810 exceeds 800. The first token passes. Nine cents per success is below the cost limit.
+  - id: pairing
+    kind: choice
+    prompt: Both builds pass 96 of 100 requests. The candidate fixes three baseline failures. How many baseline successes must it lose on those same requests?
+    choices: ["Three requests", "Zero requests", "One request", "Four requests"]
+    answer: 0
+    difficulty: 2
+    why: Three gains require three losses to keep the total fixed. Equal counts do not imply agreement on every request.
+  - id: release
+    kind: order
+    prompt: Order a paired test in which calibration selects the scales and the decision uses a frozen build.
+    items:
+      - Assign distinct families to calibration and test
+      - Select scales on the calibration families
+      - Freeze the selected build for replay
+      - Run both builds on the reserved arrival trace
+      - Join results by request and check every limit
+    difficulty: 2
+    why: The test must remain independent of scale selection. Joining before the final replay would mix builds.
+  - id: hidden
+    kind: choice
+    prompt: The candidate has lower first-token delay and higher completion delay on each long request. Which measurement best separates longer answers from slower decoding?
+    choices:
+      - The mean number of input bytes across both builds
+      - The scale range in the largest weight group
+      - The number of calibration families for each model
+      - Output counts and gaps between emitted tokens
+    answer: 3
+    difficulty: 3
+    why: More tokens and larger gaps can each lengthen completion after the first token. Weight ranges cannot distinguish these causes.
+  - id: break-even
+    kind: number
+    prompt: F costs 18 cents per valid success. Q costs 126 cents total. What is the minimum integer count of valid successes that makes Q strictly cheaper per success?
+    answer: 8
+    unit: successes
+    tolerance: 0
+    check: floor(126/18)+1
+    difficulty: 2
+    why: Seven gives exactly 18 cents. A strict saving requires at least eight.
+cards:
+  - id: family
+    kind: basic
+    front: What unit keeps calibration independent of revised test requests?
+    back: Assign the whole source family to one split.
+  - id: paired
+    kind: basic
+    front: What counts expose a change hidden by equal totals on a paired test?
+    back: Count baseline failures fixed and baseline successes lost.
+  - id: nearest
+    kind: basic
+    front: Which one-based rank gives a nearest-rank percentile at fraction p?
+    back: Round p times the sample count up to the next integer or keep it if already integral.
+  - id: clock
+    kind: basic
+    front: Where does the completion clock start after a retry?
+    back: At the original request arrival.
+  - id: bill
+    kind: basic
+    front: What is the cost per valid success?
+    back: Divide the whole bill by distinct valid successes.
+  - id: reuse
+    kind: basic
+    front: What happens to a test case after you tune a scale on it?
+    back: Keep it for development or regression tests. Replace its whole family for independent qualification.
+interview:
+  - id: decision
+    level: staff
+    prompt: A smaller build costs less and matches the total pass rate. What could still block release?
+    strong:
+      - Reserves independent families and compares paired gains and losses on long requests.
+      - Includes failures in the latency trace and charges all attempts to valid successes.
+      - Applies preset limits separately at fixed arrival times. Tests a suspect layer in full precision without changing the prompt or output limit.
+    weak:
+      - Treats the smaller weight file as proof of faster completion.
+    followUps:
+      - How do you handle a missing response in the paired log?
+      - Which data can still support approval after tuning on a failed case?

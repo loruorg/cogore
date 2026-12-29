@@ -1,0 +1,218 @@
+id: bellman-and-dynamic-programming
+track: rl
+title: Bellman equations and dynamic programming
+minutes: 17
+depth: core
+summary: Solve a small decision problem exactly with policy and value iteration, and bound the error when you stop early.
+requires: [returns-and-values, matrices-as-maps]
+outcomes:
+  - Write the Bellman equation of a policy and of the best policy, and solve a two-state case by hand.
+  - Compute how many sweeps value iteration needs for a given error.
+  - Say when an exact method is possible and what replaces it when it is not.
+sections:
+  - title: A value is one step plus the next value
+    text: |
+      The return obeys $G_t = r_t + \gamma G_{t+1}$. Take the expectation and you get the Bellman equation of a policy:
+
+      $$V^\pi(s) = \sum_a \pi(a \mid s) \Big[ r(s,a) + \gamma \sum_{s'} P(s' \mid s, a)\, V^\pi(s') \Big]$$
+
+      Assume a finite state space, bounded rewards and $0 \le \gamma < 1$. This is one linear equation for each state. With $n$ states you have $n$ equations and $n$ unknowns, so $V^\pi = (I - \gamma P^\pi)^{-1} r^\pi$. A direct solve costs about $\tfrac{2}{3} n^3$ operations. That is 0.7 billion for 1,000 states, before you count the cost of building the matrix. For one million states it is $7 \cdot 10^{17}$, plus 8 TB for the dense matrix, so you iterate in place of a solve.
+
+      The best policy obeys a similar equation with a max in place of the mean:
+
+      $$V^*(s) = \max_a \Big[ r(s,a) + \gamma \sum_{s'} P(s' \mid s, a)\, V^*(s') \Big]$$
+
+      The max makes it nonlinear, so there is no single solve. When you have $V^*$ and the model, the best action is the one that reaches the max.
+  - title: Value iteration
+    text: |
+      Start with any values, for example zero. Apply the right side of the optimal equation to all states. Repeat. Each pass is a sweep, and each sweep moves information one step further from the rewards.
+
+      Take a node that is healthy (H) or degraded (D), with $\gamma = 0.9$. Running in H gives 10 and leads to D with probability 0.1. In D you can run for 4 and stay in D, or repair for -6 and go to H.
+
+      Sweep 1 gives $V(H) = 10$ and $V(D) = \max(4, -6) = 4$. A greedy agent would not repair. Sweep 3 gives $V(H) = 25.6$ and $V(D) = 10.8$. Using unrounded values, in sweep 4 repair scores $-6 + 0.9 \cdot 25.6366 \approx 17.1$ and running scores $4 + 0.9 \cdot 10.84 \approx 13.8$, so the choice flips. The horizon must be long enough before the investment pays.
+    lab: value-iteration
+    code:
+      lang: python
+      text: |
+        gamma, h, d = 0.9, 0.0, 0.0
+        for sweep in range(1, 201):
+            run, repair = 4 + gamma * d, -6 + gamma * h
+            h, d = 10 + gamma * (0.9 * h + 0.1 * d), max(run, repair)
+            if sweep in (1, 3, 4, 200):
+                print(sweep, round(h, 1), round(d, 1), "repair" if repair > run else "run")
+      output: |
+        1 10.0 4.0 run
+        3 25.6 10.8 run
+        4 31.7 17.1 repair
+        200 86.8 72.1 repair
+  - title: Why it converges, and when to stop
+    text: |
+      One sweep $T$ brings any two value tables closer by the factor $\gamma$, measured by the largest difference over all states:
+
+      $$\|TV - TW\|_\infty \le \gamma \|V - W\|_\infty$$
+
+      Such a map is a contraction. It has exactly one fixed point, and the error after $k$ sweeps is at most $\gamma^k$ times the first error. To go from an error of 100 to 0.1 you need $\ln(1000)/(-\ln \gamma)$ sweeps. That is 66 at $\gamma = 0.9$ and 688 at 0.99. The number grows in proportion to the effective horizon.
+
+      You do not know the true error during the run, but you see the change $\delta$ of the last sweep. The error is then at most $\gamma \delta / (1 - \gamma)$. At $\gamma = 0.99$ a change of 0.01 still allows an error of 0.99. At a long horizon, a small change tells you little about the remaining error.
+
+      The policy is often right long before the values are. In the node example the best action is found in sweep 4, while $V(H)$ is still at 37 percent of its final value.
+  - title: Policy iteration
+    text: |
+      In policy iteration, evaluate the current policy exactly, then improve it by choosing the action with the highest $Q^\pi$ in each state. The policy improvement theorem says that the new policy is at least as good in every state. If no action changes, the policy is optimal.
+
+      Keep the current action in a tie. Each change then improves at least one state. A finite set of deterministic policies guarantees that the process stops, but the number of rounds can be large. Each round is expensive, because it solves a linear system. In between lies modified policy iteration: do $m$ cheap evaluation sweeps with the policy fixed, then improve once. With $m = 1$ it is value iteration.
+
+      This pair of steps, evaluate and improve, is the skeleton of almost all reinforcement learning. Actor-critic methods run both steps with samples and networks. They lose the guarantee, because the evaluation has an error. If the estimated values differ from the optimal values by at most $\epsilon$ everywhere, the greedy policy can lose up to $2\gamma\epsilon/(1-\gamma)$. At $\gamma = 0.99$ that is 198 times $\epsilon$. This is a worst case, but it explains why a small error in a value network can break a policy.
+  - title: When you can use it
+    text: |
+      Dynamic programming needs three things: a known model, a table that fits, and time for the sweeps. One sweep costs states times actions times successors. With $10^6$ states, 10 actions and 5 successors it is $5 \cdot 10^7$ successor terms. An agent with 30 binary features has $10^9$ states, and one sweep over a table of 4 GiB using 4 bytes per value is still possible. With 60 features, a sweep over $10^{18}$ states is no longer practical.
+
+      Real systems still use it. Inventory, admission control, spot capacity and checkpoint policies often reduce to a few thousand states. Solve such a problem exactly before you train a network. This gives the best score under the assumed model. Test it on held-out workloads. Compare the value of a 1 percent gain with the cost of deployment.
+
+      Check the model before you trust the solution. Estimated transitions are noisy, and the max picks the actions whose estimates are too good. An action that was tried 5 times and worked 5 times looks perfect. Put a prior on the counts, or subtract a margin that falls with the square root of the number of visits. Then the exact solution prefers actions with evidence.
+
+      When the model is unknown you replace the sum over $s'$ with samples. That gives temporal-difference learning. When the table is too big you replace it with a function. Both at once is where the guarantees end.
+worked:
+  problem: |
+    Use the node with $\gamma = 0.9$. Compare two policies exactly: "never repair" and "repair in D". Which is better in H, and by how much?
+  steps:
+    - "Never repair, state D: $V(D) = 4 + 0.9 V(D)$, so $V(D) = 4/0.1 = 40$."
+    - "Never repair, state H: $V(H) = 10 + 0.9(0.9 V(H) + 0.1 \\cdot 40) = 13.6 + 0.81 V(H)$, so $V(H) = 13.6/0.19 = 71.6$."
+    - "Repair in D: $V(D) = -6 + 0.9 V(H)$."
+    - "Put it into the equation of H: $V(H) = 10 + 0.81 V(H) + 0.09(-6 + 0.9 V(H)) = 9.46 + 0.891 V(H)$."
+    - "So $V(H) = 9.46/0.109 = 86.8$ and $V(D) = -6 + 0.9 \\cdot 86.8 = 72.1$."
+    - "Improvement test in D: run gives $4 + 0.9 \\cdot 72.1 = 68.9$, which is below 72.1. No action changes, so the policy is optimal."
+  answer: Repair in D is better in both states. In H it is worth 86.8 against 71.6, a gain of 21 percent.
+exercise:
+  prompt: |
+    A batch cluster can admit or reject each job that arrives. You observe the number of free nodes (0 to 500) and the hour of the day. Jobs come in 4 sizes. Estimate the size of the table and the cost of one sweep, and say how many sweeps you need for an error of 1 percent when one step is an hour and the effective horizon is a week.
+  hint: The type of the arriving job is part of the state, because the decision depends on it.
+  solution: |
+    States: 501 levels, 24 hours and 4 job sizes give 48,096. There are 2 actions. Suppose about 40 next states have a real probability (some nodes come free, and the next job has one of 4 sizes). One sweep is $48096 \cdot 2 \cdot 40 = 3.85$ million successor terms.
+
+    A week is 168 steps, so choose $\gamma = 167/168$. To guarantee at most 1 percent of the initial error, round $\ln(100)/(-\ln(167/168))$ up to 772 sweeps. That is about 2.97 billion successor terms.
+
+    The weak part is the model. Two clusters with the same free count may have different release times. Test whether you need the remaining durations of running jobs. Estimate arrivals and run times from logs. Test the policy in a replay of real logs against the current rule before you trust its value.
+questions:
+  - id: sweeps-needed
+    kind: number
+    prompt: Value iteration starts with an error of at most 50. The discount is 0.95. What is the smallest number of sweeps that guarantees an error of 0.5 or less?
+    answer: 90
+    unit: sweeps
+    tolerance: 0
+    check: ceil(ln(50 / 0.5) / -ln(0.95))
+    difficulty: 2
+    why: Each sweep leaves at most 0.95 times the previous error, and $\ln 100 / 0.0513 = 89.8$. After 89 sweeps the bound still exceeds 0.5. Round up to 90.
+  - id: solve-one-state
+    kind: number
+    prompt: In a state the only action gives 3 and leads back to the same state with probability 0.5, or to a final state with value 0. The discount is 0.8. What is the value of the state?
+    answer: 5
+    tolerance: 0.001
+    check: 3 / (1 - 0.8 * 0.5)
+    difficulty: 2
+    why: $V = 3 + 0.8 \cdot 0.5 V$, so $V = 3/0.6 = 5$. If you forget the end probability you get 15.
+  - id: stop-bound
+    kind: number
+    prompt: The last sweep changed no value by more than 0.02. The discount is 0.98. What is the upper bound on the remaining error?
+    answer: 0.98
+    tolerance: 0.01
+    check: 0.98 * 0.02 / (1 - 0.98)
+    difficulty: 2
+    why: The bound is $\gamma\delta/(1-\gamma)$. The change of one sweep is small because each sweep moves only one step of a horizon of 50.
+  - id: optimal-equation
+    kind: choice
+    prompt: Why can you not get the optimal values with one linear solve?
+    choices:
+      - A random policy cannot have a linear value function
+      - The discount makes the transition matrix singular
+      - The rewards are random, so the equations hold only on average
+      - The max makes the equations nonlinear in the values
+    answer: 3
+    difficulty: 1
+    why: For a fixed policy the system is linear and $I - \gamma P$ is always invertible for a discount below 1. The max over actions makes the equation nonlinear. Policy iteration solves a series of linear systems instead.
+  - id: early-greedy
+    kind: choice
+    prompt: Exact policy evaluation fits the budget. After 20 sweeps at a discount of 0.99 the greedy policy has not changed for 10 sweeps. The values still rise by 0.5 per sweep. You only need the policy. What do you do?
+    choices:
+      - Stop, because a greedy policy that is stable for 10 sweeps is optimal
+      - Evaluate it exactly, and stop if one improvement changes nothing
+      - Continue until the values change by less than 0.5 in total
+      - Lower the discount until the values stop moving
+    answer: 1
+    difficulty: 3
+    why: A late reward can still flip an action, because 20 sweeps see 20 steps of a horizon of 100. An unchanged policy after exact evaluation and greedy improvement proves optimality. A lower discount solves another problem.
+  - id: value-error-price
+    kind: choice
+    prompt: A learned table differs from the optimal values by at most 0.05 everywhere. You know the exact transition and reward model. The discount is 0.95. What is the upper bound on the loss of the policy that is greedy for it?
+    choices:
+      - "0.05, the same as the value error"
+      - "0.1, twice the value error"
+      - "1.9, because the error can add up over the horizon"
+      - "It has no limit, because a greedy choice can be arbitrarily bad"
+    answer: 2
+    difficulty: 2
+    why: The bound is $2\gamma\epsilon/(1-\gamma) = 2 \cdot 0.95 \cdot 0.05/0.05 = 1.9$. A wrong choice can repeat in every step, but the discount limits the sum.
+  - id: exact-or-learned
+    kind: choice
+    prompt: A team wants to train a deep policy for spot instance bids. The state has 3,000 values after sensible rounding, and two years of price logs exist. What do you propose?
+    choices:
+      - Fit the table from logs, solve it and replay it against the rule
+      - Train the deep policy online first, because prices are not stationary
+      - Use a deep policy with a long horizon, because a table cannot hold prices
+      - Skip the optimization, because a rule by hand is easier to explain
+    answer: 0
+    difficulty: 3
+    why: A table of 3,000 states gives a baseline under the fitted model. Validate on later logs and check that bids do not change the price process. If prices drift, you can solve again each day. A network adds training noise and removes the yardstick. The rule stays only if the exact solution shows no useful gain.
+  - id: policy-iteration-order
+    kind: order
+    prompt: Put one full run of policy iteration in order.
+    items:
+      - Start with any policy
+      - Solve the linear Bellman equations of the policy
+      - Compute the value of each action from the model and the state values
+      - Switch only when a better action exists
+      - Stop when no state changed its action
+    difficulty: 1
+    why: Evaluation comes before improvement, because the action values use the values of the current policy. The stop test compares the policy before and after the switch.
+cards:
+  - id: bellman-policy
+    kind: basic
+    front: "Write the Bellman equation for the value of a policy."
+    back: "$V^\\pi(s) = \\sum_a \\pi(a|s)[r(s,a) + \\gamma \\sum_{s'} P(s'|s,a) V^\\pi(s')]$. It is linear in V."
+  - id: contraction
+    kind: cloze
+    front: "After one sweep the largest error is at most {{$\\gamma$}} times the previous largest error."
+  - id: sweeps
+    kind: basic
+    front: "How many sweeps cut the error by 1,000 at $\\gamma = 0.99$?"
+    back: "$\\ln 1000 / -\\ln 0.99 \\approx 690$. It is about 7 effective horizons."
+  - id: stop-rule
+    kind: cloze
+    front: "If the last sweep changed values by at most $\\delta$, the error is at most {{$\\gamma\\delta/(1-\\gamma)$}}."
+  - id: two-steps
+    kind: basic
+    front: "What are the two steps of policy iteration?"
+    back: "Evaluate the policy exactly. Improve it by the greedy action in each state. Stop when no action changes."
+  - id: exact-first
+    kind: basic
+    front: "Why solve a rounded version of the problem exactly before you train a policy?"
+    back: "It gives a reference score for the rounded model. Test its assumptions before you use the score to make a decision."
+  - id: greedy-loss
+    kind: basic
+    front: "Values are wrong by at most $\\epsilon$. What can the greedy policy lose?"
+    back: "Up to $2\\gamma\\epsilon/(1-\\gamma)$, which is 198 $\\epsilon$ at $\\gamma = 0.99$."
+interview:
+  - id: when-exact
+    level: senior
+    prompt: When would you solve a control problem with dynamic programming and not with a learned policy?
+    strong:
+      - Asks for the number of states after rounding, the source of the transition model and the cost of one sweep.
+      - Computes a sweep count from the discount.
+      - Limits the optimality claim to the model solved. Tests the cost of rounding and missing state.
+      - Names model error as the main risk and tests with a replay of logs.
+    weak:
+      - Says that dynamic programming is only for toy problems.
+      - Has no estimate of the table size.
+    followUps:
+      - The state has one more feature with 100 values. What do you do?
+      - How do you notice in production that the transition model is out of date?

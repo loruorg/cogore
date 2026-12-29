@@ -1,0 +1,212 @@
+id: benchmark-decontamination
+track: data
+title: Remove benchmark data before training
+minutes: 19
+depth: advanced
+summary: Trace test questions through training data, detect exact and rewritten copies and report the limits of an overlap check.
+requires: [splits-and-leakage, exact-and-near-duplicates, semantic-dedup-and-selection]
+outcomes:
+  - Count matching windows and the fraction of a question that they cover.
+  - Find routes by which a test answer can enter a run after the first scan.
+  - Report overall and subgroup scores without attributing the gap to memory alone.
+sections:
+  - title: Freeze the test and trace its source
+    text: |
+      A benchmark tests a claim about unseen inputs. Define the unit that must be new. For a coding test it could be a file, a problem or a whole repository. If the test requires a new repository, hold out every file in it. Record whether the model saw the task format, labeled training examples or the actual test items. A model can learn the format from the training split without seeing a test item.
+
+      Freeze a version of the questions, reference answers, worked solutions and source IDs before you assemble training shards. Split by family before you translate or rewrite. Suppose you assign four versions of one item independently to training or test with a 90 percent chance of training. The chance that the family spans both sets is $1-0.9^4-0.1^4=0.3438$, or 34.38 percent. Keep test text out of the pool used to generate training examples. A generator can preserve a solution even if it changes every sentence of the question.
+
+      For example, a crawl ends on 1 March. A test appears on 1 June. Its authors wrote 30 of 200 questions from exercises available in February. Those 30 need the same checks as older questions. The release date tells you when the test package appeared, but the underlying tasks can be older.
+
+      Record the last included capture for each source and the date of every later training stage. Reserve fresh private problems from separate families. Use a development set to choose filters and prompts. Repeated decisions from test scores can bias the result even when no test text enters training.
+  - title: Search for contiguous matches
+    text: |
+      Choose a unit such as words or model tokens. Normalize both sides with the same version of the rules. For prose you might fold case and collapse spaces. For code, keep operators and indentation in a second exact check. A change from `<` to `<=` can change the answer.
+
+      An n-gram is a window of $n$ consecutive units. A field of length $L$ has $\max(0,L-n+1)$ starting positions. For example, a question of 40 words gives 29 windows of 12 words. One substituted word can break up to 12 of them. A question of 9 words gives none. Check short fields in full. For near matches, count insertions, deletions and substitutions. A one-word edit in a nine-word question can change a constraint. Inspect the original pair.
+
+      For a small test against a large crawl, index the test windows by hash with the item ID and position. Scan training documents one at a time. On a hit, verify the actual units and extend the match in both directions. Stop at the document boundary. If the reader splits one document into blocks, carry the last $n-1$ units to the next block for window detection. This catches windows that cross a cut. Keep offsets so you can recover the whole passage when extending a match.
+
+      For 50,000 questions of 40 words each you index 1.45 million window positions. At 16 bytes per entry that is 23.2 MB before table overhead.
+  - title: Separate overlap from an answer leak
+    text: |
+      Three 12-word matches that start at successive positions in one question cover 14 words. They do not give 36 independent words of evidence. Merge the matched intervals and divide their union length by the length of the field. Measure the longest verbatim run separately. Hits on adjacent words from different documents can give full coverage without one document containing the full question. Track which training record supports each interval.
+
+      A common instruction to round an answer can appear on thousands of items. A match to a rare error in a worked solution carries more evidence. Count how many documents contain the phrase. Review the context of frequent instructions before excluding them from the index. Search the question, answer and solution separately. A bare answer of `12` gives little evidence on its own.
+
+      For example, suppose 60 items match a template in training and 8 of them also share their full solution with training pages. Record both kinds of match and count only 60 distinct flagged items. Quarantine the confirmed copies and their derivatives. Keep the original test for score comparisons. If training already used those families, replace them in a new test version before you claim transfer to unseen problems. If you remove a span from an article, check that the remaining text cannot reveal the answer and that the cut leaves a coherent article.
+    code:
+      lang: python
+      text: |
+        def coverage(starts, width, length):
+            covered = set()
+            for start in starts:
+                covered.update(range(start, start + width))
+            return len(covered), len(covered) / length
+
+        for starts in ([0, 1, 2], [0, 12, 24]):
+            print(coverage(starts, 12, 40))
+      output: |
+        (14, 0.35)
+        (36, 0.9)
+      caption: Each case has three hits in one field. The starts are zero-based.
+  - title: Check paraphrases and the path into training
+    text: |
+      A translation can have zero shared 12-word sequences with its source. Search for neighbors of each question and solution with an encoder that covers both languages. Check the quantities, constraints and solution steps in each candidate. Two problems can use the same formula with different givens. Decide in advance whether a shared template counts for your claim.
+
+      Test the detector on copies that you place in a separate trial corpus. For example, if it finds 99 of 100 exact copies and 52 of 100 paraphrases, report both rates. Trace the missing exact copy through extraction and indexing. Measure recall again at the number of candidates you can review. Sample flags at random to estimate false alarms.
+
+      A canary is a distinctive string that you add to a controlled test release. Use a different marker for each version and keep it out of scored prompts. Search the final training input for it. A hit tells you to trace a copy of the marker. Inspect the surrounding text because a warning can quote the marker alone. A missing marker gives no assurance about pages that stripped the header.
+
+      Repeat the scan after rewriting and after each data addition. Match the manifest of scanned shard IDs and versions against the exact manifest the trainer reads. One stale index can hide a whole new crawl.
+  - title: Report exposure at the checkpoint
+    text: |
+      A hit in a source archive is a candidate for removal. Check that the matched positions reached the model as inputs or training targets. A loader can read a matching document and truncate it before the solution. Record the first update that used the text and each checkpoint that includes that update. If you discover a leak later, deleting the row from storage leaves the learned weights intact. To obtain an unexposed run, resume before the first exposure with corrected data and check later stages again.
+
+      Separate model training from access at test time. A retrieval index, an example in the prompt or a saved answer from a previous attempt can expose the solution. For a closed test, disable retrieval and clear memory. For an open test, freeze the index and audit the passages the model received. Report first attempts apart from retries. A system can adapt to a question from its own earlier attempts even if it never sees a grade.
+
+      Suppose 80 of 1,000 items have confirmed matches. The model solves 72 of those and 644 of the remaining 920. Report 8 percent flagged, 90 percent accuracy on flagged items, 70 percent on unflagged items and 71.6 percent overall. State the matching rules, versions, unscanned sources and unresolved cases. The 1.6 percentage point difference from the unflagged score can reflect easier questions. Use an independent test or matched training runs to investigate the cause.
+worked:
+  problem: A 2,000-item test has 150 items with exact matches and 90 with confirmed paraphrases. Both methods flag 40 of the same items. The model answers 1,460 items correctly, including 182 distinct flagged items. Find the flagged share and the three accuracy rates.
+  steps:
+    - The two sets cover 150 + 90 - 40 = 200 distinct items. The flagged share is 200 / 2,000 = 10 percent.
+    - The overall score is 1,460 / 2,000 = 73 percent.
+    - The flagged score is 182 / 200 = 91 percent.
+    - The other 1,800 items have 1,460 - 182 = 1,278 correct answers. Their score is 1,278 / 1,800 = 71 percent.
+    - Check the weighted mean. The two groups contribute 9.1 and 63.9 percentage points, or 73 percent in all.
+  answer: The scan flags 10 percent of items. Accuracy is 91 percent on those items, 71 percent on the rest and 73 percent overall. The gap of 2 percentage points between the full and unflagged scores does not isolate the effect of exposure.
+exercise:
+  prompt: A scan finds no 10-word matches. It reads a document in consecutive blocks of 100 words with no overlap. A known 10-word test phrase starts at word 97, counting from 1. Explain the miss, fix the reader and give two tests that prevent new errors.
+  hint: Count the words of the phrase on each side of the boundary. Also consider two unrelated documents.
+  solution: |
+    The first block has words 97 through 100 of the phrase. The second has words 101 through 106. Neither contains all 10. Keep the last 9 words when you advance within a document. Emit each window when its last word arrives.
+
+    Check that a phrase at 97 now matches exactly once. Then split the same phrase across two different documents. Reset the saved words at the boundary so the second test gives no match.
+questions:
+  - id: windows
+    kind: number
+    prompt: A solution has 67 tokens. How many starting positions can hold a contiguous 15-token window before you remove repeats?
+    answer: 53
+    unit: positions
+    tolerance: 0
+    check: 67 - 15 + 1
+    difficulty: 1
+    why: A window can start at tokens 1 through 53. Subtracting 15 alone omits the last valid start.
+  - id: covered
+    kind: number
+    prompt: A 50-word question has 8-word matches starting at words 3, 4 and 7. What percentage of question positions do they cover together?
+    answer: 24
+    unit: percent
+    tolerance: 0
+    check: 100 * (7 + 8 - 3) / 50
+    difficulty: 2
+    why: The intervals cover words 3 through 14, or 12 words. Adding the three lengths counts shared positions more than once.
+  - id: timing
+    kind: choice
+    prompt: A benchmark appeared six months after pretraining. It uses older public problems. Which fact gives the strongest direct evidence of exposure?
+    choices:
+      - The model assigns low loss to a repeated answer format
+      - An excluded archive contains the exact question text
+      - An update uses the problem and its solution
+      - The benchmark has a lower score on its newest section
+    answer: 2
+    difficulty: 2
+    why: The update ties the item to the model. An excluded archive shows availability without evidence that the trainer read it.
+  - id: canary
+    kind: choice
+    prompt: A test release has a unique marker in its first line. The training extractor removes all headers. A scan of extracted text finds no marker. What can you conclude?
+    choices:
+      - The training set has no complete question from this test
+      - Only translations could have entered the training set
+      - The extractor removed all documents with benchmark headers
+      - The scan cannot rule out copied questions
+    answer: 3
+    difficulty: 3
+    why: Removing the header can erase the only marker and keep every question. Test the body and solution fields separately.
+  - id: subtract
+    kind: number
+    prompt: Of 600 items, 60 have matches. The model solves 450 items in all and 54 of the matched items. What percentage of the unmatched items does it solve?
+    answer: 73.3333
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (450 - 54) / (600 - 60)
+    difficulty: 2
+    why: The remaining group has 396 successes in 540 trials. Removing only the 54 successes from the numerator leaves the wrong denominator.
+  - id: earlier-version
+    kind: choice
+    prompt: You find test solutions in step 8,500 of a run now at step 12,000. Step 8,500 was the first exposure. You need weights from a run without that exposure. What can meet the requirement?
+    choices:
+      - Resume at step 8,000 and replay with corrected data
+      - Remove the affected records from the next epoch only
+      - Clear the evaluation index and rescore the current weights
+      - Report the current score on the remaining questions alone
+    answer: 0
+    difficulty: 3
+    why: The earlier checkpoint predates the update. Deleting later copies prevents new exposure and leaves the earlier gradient in the run.
+  - id: gap
+    kind: choice
+    prompt: Matched items score 20 points higher than unmatched items. Most matched items are short recall questions. Which test best isolates a training effect?
+    choices:
+      - Compare short matched items with all long unmatched items
+      - Test the same items on matched runs with and without the copies
+      - Exclude all questions with fewer than ten words and rescore
+      - Attribute the difference to memory after checking the release date
+    answer: 1
+    difficulty: 3
+    why: The paired runs can hold item difficulty fixed and replace the copies with equal training tokens. Length filtering alone changes the question mix.
+  - id: late-rewrite
+    kind: choice
+    prompt: An exact scan passes before a teacher generates practice problems. Some teacher prompts use test questions. What is the strongest first action?
+    choices:
+      - Raise the minimum exact match length on the generated text
+      - Delete identical answers and keep all rewritten questions
+      - Accept any generated item with low token overlap
+      - Trace the parent IDs and exclude the affected families
+    answer: 3
+    difficulty: 3
+    why: The parent record gives direct evidence that the generator used a test item. Rewriting can remove the matching words while keeping the solution.
+cards:
+  - id: count
+    kind: basic
+    front: How many n-gram positions does a field of length $L$ have?
+    back: $\max(0,L-n+1)$ before you remove repeats.
+  - id: carry
+    kind: basic
+    front: How much context must an n-gram scanner carry between blocks of one document?
+    back: The last $n-1$ units. Reset at a document boundary.
+  - id: intervals
+    kind: basic
+    front: How do you count positions that several overlapping matches cover?
+    back: Merge the intervals and add their lengths once.
+  - id: paraphrase
+    kind: basic
+    front: Which search can propose a rewritten copy with no long shared phrase?
+    back: An embedding search. Verify the task and solution in the original passages.
+  - id: marker
+    kind: basic
+    front: What does a canary hit establish?
+    back: The scanned text contains the marker. Inspect its context to determine which test content came with it.
+  - id: checkpoint
+    kind: basic
+    front: What ties a training record to exposure at a checkpoint?
+    back: The input or target positions that contained the match and the first update that used them in that run.
+  - id: scores
+    kind: basic
+    front: Which item scores belong in an overlap report?
+    back: Scores and counts for the full test, flagged items and unflagged items.
+interview:
+  - id: audit
+    level: staff
+    prompt: The final training corpus has 400 shards. An overlap job scanned 396 and found no literal copies. A private test contains translations of older exercises. How do you prepare a defensible score?
+    strong:
+      - Checks all shard versions against the training manifest and scans the missing four. Reports initial coverage of 99 percent by shard count and computes coverage by tokens read.
+      - Traces source families and searches both questions and solutions across languages.
+      - Checks detection on known paraphrases and audits likely false matches.
+      - Audits later training and retrieved passages. Tests fresh families once with no prior attempts in memory.
+      - Reports counts and scores with limits and reserves independent problems.
+    weak:
+      - Treats the release date as proof that the problems are new.
+      - Describes every item without a matching string as clean.
+    followUps:
+      - How does the report change if the first checkpoint already contains a match?
+      - How do you measure the effect of saved answers from earlier attempts?

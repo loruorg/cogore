@@ -1,0 +1,103 @@
+---
+import { areas } from "@cogore/study/interview";
+import Companion from "../../components/Companion.astro";
+import SiteFooter from "../../components/SiteFooter.astro";
+import SiteHeader from "../../components/SiteHeader.astro";
+import Root from "../../layouts/Root.astro";
+import { messagesFor } from "../../lib/i18n";
+import { pageImage } from "../../lib/page-images";
+import { studyContent } from "../study/content";
+import { studyInline } from "../study/markup";
+import { crumbs, provider, site } from "../study/seo";
+import { clipsFor } from "./clips";
+import { scheduleFor } from "./day";
+import SpokenApp from "./SpokenApp";
+import { Figure } from "./Stage";
+import "../study/math.css";
+import "../study/study.css";
+import "./interview.css";
+import "./room.css";
+
+/** The interview page: cases by area with a filter by kind, and a mixed spoken round. */
+const { t } = await messagesFor("en");
+const { cases, lessons, tracks } = studyContent();
+const groups = areas
+  .map((area) => ({ area, items: cases.filter((item) => item.area === area) }))
+  .filter((group) => group.items.length > 0);
+const kinds = (["design", "debugging", "research", "estimation", "leadership"] as const).filter(
+  (kind) => cases.some((item) => item.kind === kind),
+);
+const spokenTracks = tracks
+  .filter((track) => lessons.some((lesson) => lesson.track === track.id))
+  .map(({ id, title }) => ({ id, title }));
+---
+<Root title={t("interview.room.title")} description={t("interview.room.description")} canonicalPath="/interview" indexPolicy="index" alternates={{ en: "/interview" }} image={pageImage("home")} structuredData={[
+  { "@context": "https://schema.org", "@type": "ItemList", name: t("interview.title"), itemListElement: cases.map((item, index) => ({ "@type": "ListItem", position: index + 1, name: item.title, url: `${site}/interview/${item.id}` })) },
+  crumbs([t("interview.title"), "/interview"]),
+]}>
+  <SiteHeader current="interview" />
+  <main id="main" class="page study interview">
+    <header class="case-head">
+      <h1>{t("interview.title")}</h1>
+      <p class="study-lead">{t("interview.room.intro")}</p>
+    </header>
+    <section class="case-spoken" aria-labelledby="spoken">
+      <Figure kind="spoken"/>
+      <h2 id="spoken">{t("interview.spoken.title")}</h2>
+      <p class="case-muted">{t("interview.room.lead")}</p>
+      <div class="case-live"><SpokenApp client:load tracks={spokenTracks} clips={clipsFor("spoken")} day={scheduleFor(cases)}><Companion state="sleep" size={96} /></SpokenApp></div>
+      <noscript><p>{t("interview.spoken.noscript")} <a href="/lessons">{t("interview.spoken.allLessons")}</a></p></noscript>
+    </section>
+    <section class="case-list" aria-labelledby="cases" data-last-label={t("interview.room.last")}>
+      <h2 id="cases">{t("interview.cases")}</h2>
+      {groups.length === 0 && <div class="study-empty"><Companion state="sleep" size={96} /><p>{t("interview.empty")}</p><a class="study-link" href="/paths">{t("review.choosePath")}</a></div>}
+      {kinds.length > 1 && (
+        <div class="case-filter case-live" role="group" aria-labelledby="cases">
+          <button type="button" data-kind="" aria-pressed="true">{t("interview.kind.all")}</button>
+          {kinds.map((kind) => <button type="button" data-kind={kind} aria-pressed="false">{t(`interview.kind.${kind}`)}</button>)}
+        </div>
+      )}
+      {groups.map(({ area, items }) => (
+        <section class="case-area" aria-labelledby={`area-${area}`}>
+          <h3 id={`area-${area}`}>{t(`interview.area.${area}`)}</h3>
+          <ul>
+            {items.map((item) => (
+              <li data-case={item.id} data-kind={item.kind}>
+                <Figure kind={item.kind}/>
+                <a href={`/interview/${item.id}`}>{item.title}</a>
+                <p set:html={studyInline(item.summary)} />
+                <p class="case-muted">{t(`interview.kind.${item.kind}`)}, {t("interview.minutes", { minutes: item.minutes })}<span data-last /></p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </section>
+  </main>
+  <SiteFooter />
+</Root>
+<script>
+  import { lastRounds } from "./results";
+
+  const list = document.querySelector<HTMLElement>(".case-list");
+  const rows = [...(list?.querySelectorAll<HTMLElement>("[data-case]") ?? [])];
+  const buttons = [...(list?.querySelectorAll<HTMLButtonElement>(".case-filter button") ?? [])];
+  for (const button of buttons)
+    button.addEventListener("click", () => {
+      for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
+      for (const row of rows)
+        row.hidden = Boolean(button.dataset.kind) && row.dataset.kind !== button.dataset.kind;
+      for (const area of list?.querySelectorAll<HTMLElement>(".case-area") ?? [])
+        area.hidden = !area.querySelector("[data-case]:not([hidden])");
+    });
+  if (rows.length)
+    void lastRounds()
+      .then((rounds) => {
+        for (const row of rows) {
+          const round = rounds.get(row.dataset.case ?? "");
+          const place = row.querySelector<HTMLElement>("[data-last]");
+          if (round && place) place.textContent = `. ${list?.dataset.lastLabel} ${Math.round(round.score*100)}/100`;
+        }
+      })
+      .catch(() => {});
+</script>

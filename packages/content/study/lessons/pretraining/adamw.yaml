@@ -1,0 +1,227 @@
+id: adamw
+track: pretraining
+title: AdamW
+minutes: 18
+depth: core
+summary: Calculate an AdamW update by hand, find which weights respond to a change in epsilon and size the optimizer state.
+requires: [gradient-descent-dynamics]
+outcomes:
+  - Compute both moments and correct their starting bias.
+  - Separate the effects of the gradient scale, epsilon and weight decay.
+  - Budget memory for a training step and test a restart.
+sections:
+  - title: Two records for each weight
+    text: |
+      Suppose two weights have gradients of 0.2 and 0.002 on every batch. With plain stochastic gradient descent (SGD) and a learning rate of 0.01, the first weight moves 0.002 per step. The second moves 0.00002. That factor of 100 can come from the units of the inputs to the layer. It need not tell you how far either weight should move.
+
+      AdamW keeps two exponential averages for each weight. Let $g_t$ be one entry of the gradient of the mean token loss on update $t$. Start with $m_0=v_0=0$.
+
+      $$m_t=\beta_1 m_{t-1}+(1-\beta_1)g_t$$
+
+      $$v_t=\beta_2 v_{t-1}+(1-\beta_2)g_t^2$$
+
+      The first moment averages signed values and the second averages their squares. A constant nonzero gradient has a positive second moment and zero variance. Square the gradient after you average over the batch. Two equal halves with gradients 3 and -3 give a mean of 0. Squaring each first would put 9 into the average of squares.
+
+      The two averages can forget at different speeds. With $\beta_1=0.9$, a contribution retains half its weight after $\ln(0.5)/\ln(0.9)=6.58$ updates. With $\beta_2=0.99$, the second average takes about 69 updates to halve it.
+  - title: Correct the first few steps
+    text: |
+      At step 1 the first average has only 10 percent of its eventual weight in this example. The second has 1 percent. At step $t$ the weights on the observed gradients sum to $1-\beta^t$ for each average. Divide by that sum.
+
+      $$\hat m_t=\frac{m_t}{1-\beta_1^t},\qquad \hat v_t=\frac{v_t}{1-\beta_2^t}$$
+
+      For $g_1=-0.4$ the raw values are $-0.04$ and $0.0016$. The corrected values are $-0.4$ and $0.16$. The correction accounts for the missing history, but one sample is still an unreliable estimate. Even a fully corrected first step can point the wrong way.
+
+      With this pair of betas the two corrections cancel in $m_1/\sqrt{v_1}$ when epsilon is zero. This makes a poor unit test. Change $\beta_2$ to 0.999 and omit both corrections. The first ratio now has magnitude $0.1/\sqrt{0.001}=3.16$ instead of 1. Check both raw arrays and the weight after a second gradient of the opposite sign.
+  - title: Read the scale of a step
+    text: |
+      Let $\eta$ be the learning rate, $\lambda$ the decay coefficient and $\epsilon$ a positive constant. Use the convention that adds epsilon outside the square root.
+
+      $$w_t=(1-\eta\lambda)w_{t-1}-\eta\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}$$
+
+      With a constant gradient the fraction is $g/(|g|+\epsilon)$. For the two weights with gradients 0.2 and 0.002, both fractions are close to 1 if $\epsilon=10^{-8}$. At a rate of 0.01 both move about 0.01 before decay. If signs cancel in the first average, the second can stay large and the weight moves less.
+
+      Scale the entire gradient history of one weight by a positive factor of 10. The numerator grows by 10 and the second moment grows by 100. The root grows by 10. The ratio barely changes when the root is large compared with epsilon. A sudden change on one batch has a different effect because the old history stays in both averages.
+
+      Check the fraction of entries where $\sqrt{\hat v_t}$ falls below epsilon. For a root of $10^{-8}$, raising epsilon from $10^{-8}$ to $10^{-6}$ changes the denominator from $2$ to $101$ in units of $10^{-8}$. The adaptive part of the step shrinks by a factor of 50.5. Decay stays the same. A layer average can hide those entries.
+
+      A kernel that computes $\sqrt{\hat v_t+\epsilon}$ behaves differently. With $\hat v_t=10^{-16}$ and $\epsilon=10^{-8}$, it divides by about $10^{-4}$ instead of $2\times10^{-8}$. That cuts the adaptive step by a factor of about 5,000.
+  - title: Keep decay out of the averages
+    text: |
+      AdamW multiplies the old weight by $1-\eta\lambda$ once per optimizer step. A penalty $\lambda w^2/2$ in the loss would instead add $\lambda w$ to the gradient. With plain SGD the two calculations give the same result. With Adam the extra term enters both averages. Its effect then depends on the gradient history of each weight.
+
+      For example, take $w=2$, $\eta=0.01$, $\lambda=0.1$ and a first task gradient of zero. Decoupled decay subtracts 0.002. A loss penalty gives a gradient of 0.2. With negligible epsilon the first Adam step subtracts about 0.01. Applying both would count the penalty and the separate shrinkage.
+
+      A zero gradient can still move a weight if the first moment retains a previous gradient. To test decay alone, clear the moments and supply an explicit zero gradient. Check that the optimizer visits the weight. For example, PyTorch AdamW skips a parameter when its gradient is `None`. That parameter gets no decay and its update count stays fixed.
+    code:
+      lang: python
+      text: |
+        from math import sqrt
+
+        w, m, v = 1.5, 0.0, 0.0
+        for t, g in enumerate([0.4, -0.2], start=1):
+            m = 0.9 * m + 0.1 * g
+            v = 0.999 * v + 0.001 * g * g
+            direction = (m / (1 - 0.9**t)) / (sqrt(v / (1 - 0.999**t)) + 1e-8)
+            w = 0.999 * w - 0.01 * direction
+            print(t, round(w, 6))
+      output: |
+        1 1.4885
+        2 1.484348
+  - title: Account for each copy
+    text: |
+      Consider 6 billion trainable weights. Two FP32 moments take $6 \times 10^9 \times 8 = 48$ GB in decimal units. Suppose each weight also has a BF16 working copy, a BF16 gradient and an FP32 master copy for updates. That adds $2+2+4=8$ bytes per weight. The total is 96 GB before activations or temporary buffers.
+
+      With 8 workers, splitting only the two moments evenly gives 6 GB of moments per worker. If the other arrays stay on each worker, each still needs $48+6=54$ GB. Inspect the actual buffers at the first update. The optimizer can allocate state then, after a forward and backward pass have fit in memory.
+
+      For a restart, save both averages with the step count used for their correction. Match state to the same weights and parameter groups. On a small run, save at step 40 and replay step 41 with identical data and random state. Compare the raw gradient first. If it matches, compare moments, applied rate and weight change in that order. Matching loss before the update proves little about the saved optimizer.
+
+      If the loop skips a step on overflow, replay that case too. Verify that the weights, moments and optimizer counter stay fixed on the skipped step. The next finite gradient should get the same correction as in a reference run that omitted the bad batch.
+
+      Test this with 2 workers. Supply a finite gradient on the first and an overflow on the second. A worker that starts the optimizer early needs a way to discard the provisional state. Restoring only the weights would leave the next step with moments from a rejected batch.
+worked:
+  problem: |
+    A weight starts at 1. Its first two gradients are 2 and -1. Use $\beta_1=0.5$, $\beta_2=0.75$, $\eta=0.02$, $\lambda=0.1$ and $\epsilon=0.01$. Both averages start at zero. Find the weight after each step.
+  steps:
+    - At step 1, $m_1=0.5(2)=1$ and $v_1=0.25(4)=1$.
+    - Divide by 0.5 and 0.25. The corrected values are 2 and 4.
+    - The decay factor is $1-0.02(0.1)=0.998$. Thus $w_1=0.998-0.02(2/2.01)=0.9780995$.
+    - At step 2, $m_2=0.5(1)+0.5(-1)=0$ and $v_2=0.75(1)+0.25(1)=1$.
+    - The corrected values are $0/0.75=0$ and $1/0.4375=2.2857$. Only decay acts on the weight.
+    - Multiply $0.9780995$ by $0.998$ to get $0.9761433$.
+  answer: The weights are 0.97810 and 0.97614. The negative second gradient cancels the old momentum exactly.
+exercise:
+  prompt: |
+    A restart keeps the weights and step count but clears both averages. The next gradient is 0.02. Assume both correction divisors have reached 1. Use betas 0.9 and 0.999, rate 0.001, no decay and negligible epsilon. Compare the change with a fresh step and propose a recovery.
+  hint: Find the ratio of the two raw moments after one update from zero.
+  solution: |
+    The raw moments become 0.002 and 0.0000004. The step subtracts $0.001(0.002)/\sqrt{0.0000004}=0.003162$. A fresh step subtracts 0.001 after correction.
+
+    Restore a checkpoint with the matching moments and counts. If none exists, treat this as a new optimization run. Reset the counters with the moments and test a short warmup. Resetting the count fixes the starting bias but loses the old direction and scale.
+questions:
+  - id: raw-square
+    kind: number
+    prompt: The previous raw second moment is 0.12. The gradient is -0.6 and beta two is 0.95. What is the new raw second moment?
+    answer: 0.132
+    tolerance: 0.001
+    check: 0.95*0.12+0.05*0.6^2
+    difficulty: 2
+    why: The old term contributes 0.114 and the square contributes 0.018. Keeping the negative sign would give a signed average.
+  - id: corrected-mean
+    kind: number
+    prompt: The first moment starts at zero. The first two gradients are 1 and 3. With beta one equal to 0.8, what is the corrected first moment at step 2?
+    answer: 2.11111
+    tolerance: 0.002
+    check: (0.8*0.2+0.2*3)/(1-0.8^2)
+    difficulty: 2
+    why: The raw average is 0.76. Divide by 0.36. The simple mean of 2 gives the older sample too much weight.
+  - id: denominator
+    kind: choice
+    prompt: AdamW adds $\epsilon=10^{-8}$ outside the square root. Both the corrected first moment and the root of the corrected second moment equal epsilon. With no decay, how far does the weight move?
+    choices:
+      - One learning rate
+      - Half the learning rate
+      - The learning rate times epsilon
+      - Twice the learning rate
+    answer: 1
+    difficulty: 2
+    why: The denominator is twice epsilon. Dropping epsilon would give a full rate and is valid only when the root is much larger.
+  - id: moment-bytes
+    kind: number
+    figure:
+      kind: blocks
+      max: 96
+      step: 1
+    prompt: "Split two FP32 moments for 12 billion weights evenly across 6 ranks. How many decimal GB does each rank store?"
+    answer: 16
+    unit: GB
+    tolerance: 0
+    check: 12*2*4/6
+    difficulty: 1
+    why: Both arrays together use 96 GB. Counting the master weights would add another 8 GB per rank if split the same way.
+  - id: loss-scale
+    kind: choice
+    prompt: Every gradient of one weight since initialization doubles. Decay is off and epsilon is negligible. What happens to a nonzero adaptive step at the same rate?
+    choices:
+      - It doubles because momentum doubles
+      - It halves because the second moment quadruples
+      - It grows by the square root of two
+      - Its size stays approximately the same
+    answer: 3
+    difficulty: 2
+    why: The root and the first moment both double. The factor of four applies before the square root.
+  - id: decay-test
+    kind: choice
+    prompt: You need to test a fused AdamW kernel with a positive rate and positive decay. Which test isolates decay on a weight of 5?
+    choices:
+      - Zero both moment arrays and supply a zero gradient
+      - Remove the gradient buffer and keep the old moments
+      - Set the gradient to zero and retain the old momentum
+      - Set the learning rate to zero and keep decay enabled
+    answer: 0
+    difficulty: 3
+    why: With zero moments and a zero gradient, the result must be $5(1-\eta\lambda)$. Old momentum can move the weight. A missing buffer can skip the whole update.
+  - id: replay
+    kind: choice
+    prompt: A replay starts from the same weights. Gradients, raw moments and rates match after the first resumed update, but weight changes differ. Which missing state can explain this?
+    choices:
+      - The order of samples within the replay batch
+      - The dropout seed for this batch
+      - The saved update count for bias correction
+      - A different token count used to divide this gradient
+    answer: 2
+    difficulty: 3
+    why: The counter affects the corrected ratio without changing the raw arrays. A changed dropout mask or divisor would have to change the gradient to affect the step.
+  - id: penalty
+    kind: choice
+    prompt: The loss includes $\lambda w^2/2$. You want only uniform AdamW shrinkage at coefficient $\lambda$. What change gives that effect?
+    choices:
+      - Keep the penalty and turn off optimizer decay
+      - Move the coefficient to decay and remove the penalty
+      - Keep both terms and divide their coefficients by two
+      - Add the penalty gradient only to the second moment
+    answer: 1
+    difficulty: 3
+    why: Only the decoupled term multiplies every old weight in the group by the same factor. Half a loss penalty still enters the adaptive averages.
+cards:
+  - id: second
+    kind: basic
+    front: What does the second moment in AdamW average?
+    back: The square of each step's gradient, with no subtraction of the mean.
+  - id: correct
+    kind: basic
+    front: What divisor corrects an exponential average that started at zero?
+    back: $1-\beta^t$ after $t$ updates with constant $\beta$.
+  - id: epsilon
+    kind: basic
+    front: When does epsilon strongly affect an AdamW step?
+    back: When the root of the corrected second moment is near or below epsilon.
+  - id: sign
+    kind: basic
+    front: With decay off, why can AdamW increase a weight when its latest gradient is positive?
+    back: Negative momentum can outweigh the latest positive gradient.
+  - id: shrink
+    kind: basic
+    front: What factor does AdamW apply to the old weight for decay?
+    back: $1-\eta\lambda$ per optimizer update.
+  - id: bytes
+    kind: cloze
+    front: Two FP32 moments add {{8 bytes}} per trainable scalar.
+  - id: resume
+    kind: basic
+    front: What state must accompany the two raw moments for bias correction?
+    back: The count of updates for those moments.
+interview:
+  - id: small-steps
+    level: staff
+    prompt: A new optimizer kernel matches AdamW on large gradients. Some low-gradient layers now barely move. How do you isolate the fault before a long run?
+    strong:
+      - Replays fixed gradients that span both sides of epsilon in a high-precision reference.
+      - Compares raw moments and correction counters. Predicts the change for epsilon inside and outside the root.
+      - Checks for a loss scale left in the gradients and for rounding on the write to the master weight.
+      - Separates decay from the adaptive change and compares update size by layer.
+    weak:
+      - Raises the global rate before checking the denominator.
+      - Compares only the mean loss over all batches.
+    followUps:
+      - Which first-step test can miss a bias correction bug?
+      - What would a missing master copy change in the replay?

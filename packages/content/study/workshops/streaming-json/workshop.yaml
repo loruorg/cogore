@@ -1,0 +1,53 @@
+id: streaming-json
+title: A streaming JSON parser for partial model output
+minutes: 60
+level: interview
+summary: Parse JSON while a model writes it, show only what is certain and never read old text twice.
+needs: []
+brief: |
+  A model writes a tool call as JSON, a few characters at a time. The interface needs to show arguments as they arrive, but a standard parser rejects incomplete JSON.
+
+  You write the class `StreamingJson`. `feed(part)` reads more text, `value()` returns what is known so far, and `finish()` returns the full document. A part can end anywhere: inside a word, a number, an escape, or between the two halves of an emoji.
+
+  Once `value()` shows a value, it must never retract it. A string may grow. The number 12 may still become 125, so it does not show before the next character arrives. The docstring of the class lists the rule for each type.
+
+  If you close the open brackets and call `json.loads` after each part, you can read the same prefix thousands of times and show numbers too early. The checks catch both errors. Text that is not JSON raises `ValueError` at the first wrong character, or at the end of a wrong number. Half of an emoji pair without its other half is an error too.
+tasks:
+  - title: Strings and escapes
+    ask: Write `__init__`, `feed` and `value` for a document that is one string. Show the complete characters of an open string. An escape shows when its last character is there.
+  - title: Lists and objects
+    ask: Add lists and objects inside each other. They show from the first bracket. A key shows only together with its value.
+  - title: Numbers and words
+    ask: Add numbers, `true`, `false` and `null`. A number shows when the next character proves that it is complete. Refuse forms such as `01`, `1.` and `NaN`.
+  - title: The end and the errors
+    ask: Write `finish`. It completes a number at the end of the text and refuses an incomplete document. Raise `ValueError` for each wrong character as soon as it arrives.
+hints:
+  - Where will you keep the parser state between two calls if the input stops in the middle of a token?
+  - There are two good designs. One is a stack of open containers with a small state for the top. The other is a recursive parser written as a generator that stops at a `yield` for each character.
+  - "With generators, `char = yield` waits for the next character, and `yield from` calls the parser of a part. Let each parser return the first character after its part, because a number learns its end only from the character behind it."
+  - Put a list or an object into its parent when it opens. Then the partial document exists all the time, and `value()` has nothing to build. Keep the characters of an open string in a list and join them in `value()`.
+notes: |
+  A recursive parser keeps its state in local variables and in its place in the code. A generator can stop there and go on later, so you write the usual parser and get a streaming one. An explicit stack does the same with more code and no limit on the depth. Both read each character once, so the cost of a part depends only on its own length.
+
+  Parsing again after each part costs $O(n^2)$. For an answer of 100 KB in parts of 4 characters, that is 25,000 parses of 50 KB on average, or 1.25 GB of text. One pass over the 100 KB takes well under a second, even in Python.
+
+  A number needs the character behind it, a word does not. After `tru` only `e` can follow, so `true` is certain with its last letter. After `12` a digit, a dot or an `e` can follow. If a tool call shows the amount 12 and one moment later 125, somebody will act on the 12.
+
+  What the checks catch:
+  - Numbers that show too early, also on the way through `1.5e3`.
+  - A `\u` escape that turns into half a character. Python keeps such a string without an error, and it fails later when you encode it for the network.
+  - `float()` as the judge of numbers. It accepts `01`, and also `nan` and `1_000`.
+  - A comma before a closing bracket.
+  - A key that shows with an empty value, which looks like a real null.
+
+  Each call to `value()` joins all n characters of an open string again. For one long string, send only the new characters to the interface.
+
+  Follow-up questions for practice
+  - The model writes a sentence before the JSON, or a code fence round it. Find the first bracket, start there, and stop when the document is complete. Better, force the grammar during decoding, so that wrong text cannot appear.
+  - May you run the tool before the call is complete? No. Show it, check it against the schema when it is complete, and run it after that.
+  - The model stops at its token limit in the middle of an object. `value()` still holds all that is certain. Mark it as cut off, and never treat it as a full result.
+extend:
+  - Return events, such as "key opened" and "3 characters added", in place of the full value.
+  - Replace the generators by an explicit stack, and parse 100,000 lists inside each other.
+  - Check against a schema during the stream, and stop the model at the first wrong key.
+lessons: [systems-coding-round, tool-calling, sampling-and-constrained-decoding]

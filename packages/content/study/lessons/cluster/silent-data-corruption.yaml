@@ -1,0 +1,239 @@
+id: silent-data-corruption
+track: cluster
+title: Silent data corruption
+minutes: 21
+depth: frontier
+summary: Detect a chip that computes wrong values without an error, find which one it is and decide how far to rewind.
+requires: [node-health-and-burn-in, floating-point-math, bayes-and-likelihood]
+outcomes:
+  - Explain which faults memory protection misses and how one bad gradient reaches every rank.
+  - Compute how many tests it takes to trust or convict a suspect node.
+  - Choose a mix of checks by cost and by the time to detection.
+sections:
+  - title: When arithmetic errors go undetected
+    text: |
+      Error correction protects stored bits: memory, caches and links. It does not check the arithmetic. A multiplier with a weak transistor can return a wrong product at one voltage, one temperature or one input pattern. No counter moves and no process stops. This is silent data corruption.
+
+      Estimate the risk from your own fleet. For example, if 1 in 10,000 chips has a defect, a fleet of 16,000 has 1.6 defective chips on average. This is a planning example.
+
+      The faults are uneven. Some defective chips fail in every run of a test, others once in millions of tries. A test that passes says little about the second kind.
+  - title: What one flipped bit does
+    text: |
+      The effect depends on the bit. Flip bits of the 32-bit value 0.01:
+
+      | Bit | Part | New value |
+      |---|---|---|
+      | 0 | end of the mantissa | 0.01 (change in digit 9) |
+      | 22 | start of the mantissa | 0.0139 |
+      | 26 | exponent | 0.000039 |
+      | 30 | top of the exponent | $3.4 \cdot 10^{36}$ |
+      | 31 | sign | -0.01 |
+
+      A small change can disappear in rounding. A flip at the top of the exponent gives a huge gradient or a NaN and a visible spike. The middle is the danger: a chip that is slightly wrong thousands of times gives a run that learns a little worse, and nobody sees a reason.
+
+      The place decides who sees it. A wrong gradient before the all-reduce is added into the sum, and every rank gets the same wrong result. The copies stay equal, so a comparison of weights finds nothing. A wrong value after the all-reduce, for example in the optimizer step, makes one copy differ. A comparison finds that one at once.
+    code:
+      lang: python
+      text: |
+        import struct
+
+        def flip(value, bit):
+            word = struct.unpack("<I", struct.pack("<f", value))[0]
+            return struct.unpack("<f", struct.pack("<I", word ^ (1 << bit)))[0]
+
+        for bit in (0, 22, 26, 30, 31):
+            print(bit, f"{flip(0.01, bit):.3g}")
+      output: |
+        0 0.01
+        22 0.0139
+        26 3.91e-05
+        30 3.4e+36
+        31 -0.01
+  - title: Cheap checks in the run
+    text: |
+      For a deterministic update, compare only replicas of the same weights. Every 100 steps, each rank computes a 64-bit hash of its shard and compares it with those replicas. Hashing 10 GB at 1 TB/s of GPU memory bandwidth takes 10 ms, or 0.01 percent for 100 steps of 1 s each before communication. This detects differences between replicas.
+
+      Check sums of products. For $C = AB$, the row vector of column sums satisfies $\mathbf{1}^T C = (\mathbf{1}^T A) B$. The check costs work of order $n^2$ against $n^3$ for the product, below 1 percent for large matrices. Rounding makes the two sides differ a little, so you need a tolerance, and small errors hide below it.
+
+      Watch the outliers. Log the gradient norm of each rank before the reduction. One rank that is far outside the others at several steps is a suspect. Data can also cause this, so record which documents the rank had.
+  - title: Replay
+    text: |
+      Replay is the strongest test. Take the saved state, the batch and the random seed of a step, run it again on other hardware and compare bits. If bits differ under identical conditions, repeat on a third node. Agreement of two runs helps isolate the suspect. It cannot rule out a shared fault.
+
+      Replay needs a deterministic step: fixed kernels, the same software, a fixed order of sums and the same layout. Many teams learn during an incident that their step gives different bits on every run. Then a difference proves nothing.
+
+      Full redundancy, two machines for each step, costs 100 percent. Sampling costs what you choose. If you replay 1 percent of the work on other nodes, it costs about 1 percent. A chip that is wrong in each step is found after 100 steps on average. A chip that is wrong in one of 1,000 steps escapes for about 100,000 steps.
+  - title: How long to test a suspect
+    text: |
+      Say a defective node fails one run of your test with probability $p$. With $n$ independent runs, the chance that a defective node shows nothing is $(1-p)^n$. To get this below 5 percent you need
+
+      $$n \ge \frac{\ln 0.05}{\ln(1-p)}$$
+
+      For $p = 5$ percent that is 59 runs. For $p = 0.1$ percent it is 2,995. One clean pass of a 10 minute test is no proof of health.
+
+      Use the workload that failed as the test. The defect may need the exact kernel, the data pattern and the temperature of the real job. Synthetic stress tests miss many defective chips.
+
+      Keep a suspicion score for each GPU, as log odds. Every signal adds or subtracts: presence in a job with a spike, an outlier norm, a failed replay, days of clean checks. Quarantine above a limit. A node that was in three unrelated corrupt jobs is the common factor, even if it passes every test.
+  - title: Isolate and rewind
+    text: |
+      For a repeatable fault on one of 2,048 nodes, replace half the suspects with healthy nodes. Keep all ranks and the same reduction order. If the fault persists, test the half that stayed. Otherwise test the half that left. This takes 11 rounds. With per-rank hashes of the local gradients, one replay on other nodes finds the rank directly, so store these hashes for the recent steps.
+
+      Then decide how far to go back. Find the first step with a bad value, and restore the last checkpoint before it. If you cannot date it, compare evaluation results of older checkpoints and replay the first step after each one.
+
+      Later updates can reduce the effect of one error. Check optimizer state as well as loss before you decide whether to rewind. If the loss and the evaluations are back to normal, remove the node, record the event and continue. If the optimizer moments hold huge values, or the chip was wrong for an unknown time, rewind. At 16,384 GPUs a day of work is 393,000 GPU-hours, so the evidence should match that price.
+worked:
+  problem: |
+    A run on 2,048 nodes shows a loss spike. The step differs on a verified reference system under deterministic replay. For a node chosen before the test, you observe an outlier gradient norm. You have no readings for the other nodes. You estimate that a defective node shows such an outlier in 60 percent of bad steps, and that a healthy node shows one in 0.1 percent of steps from odd data. Exactly one node is bad. How sure are you, and how many clean test runs would make you release the node? Assume equal prior odds for all nodes. Release below 0.1 percent risk. Independent tests fail with probability 5 percent on a defective node and never on a healthy one.
+  steps:
+    - "Before the evidence, the odds for this node are 1 to 2,047."
+    - "The likelihood ratio of the outlier is 0.60 / 0.001 = 600."
+    - "The new odds are 600 / 2,047 = 0.293, so the probability is 0.293 / 1.293 = 22.7 percent. The outlier alone does not convict the node."
+    - "Replay the exact batch of this node on a healthy node. If the norm is normal there, data is not the cause. Repeat with fixed inputs on a second healthy node to check the reference."
+    - "Clean tests: to bring 22.7 percent below 0.1 percent, the odds must fall from 0.293 to 0.001. That needs $0.95^n \\le 0.0034$, so $n = 111$ runs."
+  answer: The probability is 23 percent after one outlier. Quarantine the node, because one spare is cheap, and replay its batch on another node. Releasing it takes 111 clean runs, not one.
+exercise:
+  prompt: |
+    The weight hashes of 64 data parallel copies agree at every check. The loss has risen slowly by 0.01 nats against the plan over 5 days. A colleague says: "The hashes agree, so the hardware is fine." Answer with the mechanism, and design a search that costs less than 2 percent of the cluster.
+  hint: At which point of the step do all copies become equal again?
+  solution: |
+    The hashes compare the copies after the all-reduce. A chip that computes a wrong gradient adds its error to the sum, and all 64 copies apply the same wrong update. Equal hashes provide evidence that replicas agree at the check. They cannot detect a shared error.
+
+    First exclude cheaper causes: a change in the data mix, in the learning rate or in the software 5 days ago. Compare the loss for each source with the plan.
+
+    The search: store for each rank a hash of its local gradient before the reduction, and the batch IDs. Keep the input weights and random state for sampled steps. On spare nodes, replay the local work of selected ranks and compare the hashes. With 1 percent of the cluster as checkers, each round covers 1 percent of the ranks, and all ranks are covered in about 100 steps if you go through them in order. A chip that is wrong in most steps appears in the first pass. A chip that is wrong in 1 percent of its steps needs about 100 passes, which is 10,000 steps.
+
+    Replay a rank on two different checkers when the hashes differ, so that a bad checker does not convict a good node. If the step is not deterministic, compare norms with a tolerance, and accept that small errors stay hidden. With a 1 percent fault rate, 100 independent checks still miss the defect with probability $0.99^{100}$, about 37 percent. Measure hash and state copy costs. Reduce the sample rate if the total reaches 2 percent.
+questions:
+  - id: clean-runs
+    kind: number
+    prompt: A test catches a defective GPU with a probability of 10 percent per independent run. How many clean runs in a row do you need so that a defective GPU would pass all of them with a probability below 1 percent? Give the smallest whole number.
+    answer: 44
+    unit: runs
+    tolerance: 0
+    check: ceil(ln(0.01) / ln(0.9))
+    difficulty: 2
+    why: "$0.9^{43} = 0.0108$ and $0.9^{44} = 0.0097$. Ten runs, the mean time to the first failure, would still let 35 percent of defective GPUs pass."
+  - id: escape-steps
+    kind: number
+    prompt: You replay 2 percent of all steps of a GPU, chosen at random. The GPU computes a wrong value in 1 of 50 steps. After how many steps do you find it on average?
+    answer: 2500
+    unit: steps
+    tolerance: 0.01
+    check: 1 / (0.02 * (1 / 50))
+    difficulty: 2
+    why: A step reveals the fault if it is wrong and replayed, with probability 0.02 x 0.02 = 0.0004. The mean wait is 2,500 steps. The answer 50 forgets that most steps are not checked.
+  - id: equal-replicas
+    kind: choice
+    prompt: You compare all replicated weights bit by bit just after an update. They match. Which fault can still be present?
+    choices:
+      - A wrong result in the optimizer step of one GPU
+      - A flipped bit in the stored weights of one GPU after the update
+      - A wrong gradient on one GPU before the all-reduce
+      - A lost packet that left old weights on one GPU
+    answer: 2
+    difficulty: 2
+    why: The all-reduce gives the same wrong sum to every rank, so the copies stay equal. The other three faults change one copy only, and the comparison finds them.
+  - id: ecc-scope
+    kind: choice
+    prompt: Why does error-correcting memory not prevent silent data corruption?
+    choices:
+      - It corrects only one bit per memory page
+      - It does not check the arithmetic units
+      - It is turned off during training to save bandwidth
+      - It works only for 16-bit formats
+    answer: 1
+    difficulty: 1
+    why: The wrong value is created in the logic and is then stored with a valid code. The memory protects it faithfully. A valid code for the wrong result produces no memory error.
+  - id: replay-needs
+    kind: multi
+    prompt: A replay on another node gives different bits. Which conditions must hold for a controlled test of the hardware?
+    choices:
+      - The step is deterministic on healthy nodes
+      - Both nodes run the same software versions and kernels
+      - The model uses 32-bit weights
+      - The batch, the seed and the starting state are the same
+      - The two nodes are in the same rack
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: Any other source of different bits must be excluded first. The number format does not matter if it is the same in both runs. The rack does not matter for local work.
+  - id: score-not-test
+    kind: choice
+    prompt: Node 512 took part in 4 of the last 5 corrupt jobs. For a random node assume independent participation in 10 percent of jobs. It passes a 1 hour stress test. What do you do?
+    choices:
+      - Return it, because the test is the only objective evidence
+      - Run the same stress test for 24 hours and then return it
+      - Return it, but only for small jobs, where an error costs less
+      - Quarantine it and replay the failed work on it
+    answer: 3
+    difficulty: 3
+    why: "By chance, 4 or more of 5 at 10 percent has a probability of $5 \\cdot 0.1^4 \\cdot 0.9 + 0.1^5 = 0.046$ percent. With thousands of nodes some reach this by luck, so confirm with the real workload. A longer run of a test that does not trigger the defect adds little. Small jobs would get wrong results that nobody checks."
+  - id: rewind-decision
+    kind: choice
+    prompt: At step 90,000 one GPU produced one wrong gradient. Replay proves it for that step only, and 2,000 replays of its other steps are clean. The loss spiked and was back on its curve after 60 steps. It is now step 90,900. The validation loss and optimizer moments are normal. Policy allows an isolated error with no measurable effect. What do you do?
+    choices:
+      - Remove the GPU, record the event and continue
+      - Rewind to step 89,900 to keep the run clean
+      - Rewind to the start of the run, because the time of the first fault is unknown
+      - Continue with the GPU, because the error did not repeat
+    answer: 0
+    difficulty: 3
+    why: The checks show no lasting effect. They cannot rule out other rare errors. A rewind costs 1,000 steps on the full cluster for no measured gain. To keep the GPU risks the next event for the price of one spare.
+  - id: check-mix
+    kind: choice
+    prompt: You have 1 percent of the compute for protection. The run has frequent spikes from unknown sources. Which plan gives the most information?
+    choices:
+      - Hash the weights on all copies in every step, and spend the rest of the compute on training
+      - Run every step twice on 1 percent of the training days
+      - Hash replicas periodically and replay sampled local gradients
+      - Run a 1 percent longer burn-in before the next run
+    answer: 2
+    difficulty: 3
+    why: The hash covers faults after the reduction almost for free, and sampled replay covers faults before it. Weight hashes alone miss the second class. Doubling a few days leaves the other days blind.
+cards:
+  - id: ecc-gap
+    kind: basic
+    front: "Which part of a matrix product does memory ECC not check?"
+    back: "The arithmetic. A wrong product is stored with a valid code."
+  - id: before-after-reduce
+    kind: basic
+    front: "What can equal weight hashes across copies miss?"
+    back: "A shared error. A wrong gradient before the all-reduce can reach all copies equally."
+  - id: clean-run-formula
+    kind: cloze
+    front: "To limit the chance of missing a defect to 5 percent with independent tests of sensitivity $p$, round up {{$\\ln 0.05 / \\ln(1-p)$}} clean runs. For $p = 5$ percent that is {{59}}."
+  - id: product-check
+    kind: basic
+    front: "How do you check $C = AB$ cheaply?"
+    back: "Compare the column sums: $\\mathbf{1}^T C = (\\mathbf{1}^T A)B$ within a tolerance. It costs order $n^2$."
+  - id: dangerous-bits
+    kind: basic
+    front: "Which corruption can a check for NaNs miss?"
+    back: "Small, repeated errors. They can change training while all values stay finite."
+  - id: sampled-replay
+    kind: cloze
+    front: "Replay of a share $s$ of the steps finds a chip that is wrong in a share $q$ of its steps after about {{$1/(sq)$}} steps."
+  - id: search-rounds
+    kind: cloze
+    front: "Halving finds one repeatable fault in 2,048 in {{11}} rounds."
+  - id: test-choice
+    kind: basic
+    front: "Which test do you give a suspect GPU?"
+    back: "The real step that failed, with its data and at job temperature. Synthetic stress misses many defects."
+interview:
+  - id: design-sdc-defense
+    level: staff
+    prompt: You start a 3 month run on 20,000 GPUs. Design the defense against silent data corruption, with its cost and the time to detection.
+    strong:
+      - Separates faults before and after the all-reduce and names a check for each.
+      - Makes the training step deterministic and tests this before the run starts.
+      - Gives numbers for the cost of hashes, sampled replay and outlier checks and for the steps until detection.
+      - Keeps suspicion scores by GPU serial number across jobs.
+      - Has a rule for rewind that weighs evidence against the GPU-hours lost.
+    weak:
+      - Says that ECC and burn-in solve it.
+      - Proposes to run every step twice and ignores the cost.
+    followUps:
+      - Replay shows different bits on healthy nodes. What are your first three suspects?
+      - How would the design change for reinforcement learning, where no two rollouts are equal?
+related:
+  concepts: [failure-domains, reconciliation]

@@ -1,0 +1,254 @@
+id: matrix-multiply-on-gpu
+track: hardware
+title: Matrix multiply on a GPU
+minutes: 19
+depth: advanced
+summary: Tile a matrix product for tensor cores, registers and L2, and explain the gap between the achieved and the peak FLOP rate.
+requires: [roofline-model, memory-access-patterns]
+outcomes:
+  - Compute FLOPs, bytes and best time of a matrix product.
+  - Choose a tile from the register file, shared memory and the bandwidth of L2.
+  - Explain why a product reaches 40 or 85 percent of the peak, and what to change.
+sections:
+  - title: The work and the best time
+    text: |
+      A product of an $M \times K$ matrix with a $K \times N$ matrix takes $2MNK$ FLOPs, one multiply and one add for each triple. For three sizes of 4,096 that is 137 GFLOP. An H100 with 989 TFLOP/s of dense BF16 needs at least 139 µs.
+
+      The data is $3 \times 4096^2 \times 2 = 101$ MB, which takes 30 µs from HBM. Compute is the limit by a factor of 4.6, if each element comes from HBM only once. That condition is the hard part of the kernel. A version that loads two elements from HBM for each multiply-add would move 275 GB and take 82 ms, 590 times longer.
+
+      Tensor cores do the arithmetic. Each SM of an H100 has 4 of them, and together they do 4,096 BF16 FLOP per cycle:
+
+      $$132 \times 4096 \times 1.83 \text{ GHz} = 989 \text{ TFLOP/s}$$
+
+      A warp can issue a matrix instruction with register inputs. On Hopper, four warps can issue a WGMMA instruction together. It reads B from shared memory and A from shared memory or registers. FP32 accumulators in registers reduce rounding error.
+  - title: The tile of one block
+    text: |
+      One block computes one tile of the output, $m \times n$. It loops over $K$ in steps of $k$. In each step it loads an $m \times k$ tile of A and a $k \times n$ tile of B, multiplies them and adds to the accumulator.
+
+      Take $m = 128$, $n = 256$, $k = 64$ in BF16:
+
+      - A tile: $128 \times 64 \times 2 = 16$ KiB
+      - B tile: $64 \times 256 \times 2 = 32$ KiB
+      - Accumulator in FP32: $128 \times 256 \times 4 = 128$ KiB, in registers
+
+      The accumulators of two such blocks fill the entire 256 KiB register file of an SM. With 256 threads per block each thread holds 128 registers of output. If other registers limit the SM to one block, occupancy is 8 of 64 warps, or 12.5 percent. Independent matrix instructions can still keep tensor cores busy.
+
+      The step size $k$ does not change the total bytes. It sets how much one load brings, and so how well the latency is hidden.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def tiled(a, b, m, n, k):
+            rows, depth = a.shape
+            cols = b.shape[1]
+            out = np.zeros((rows, cols), np.float32)
+            loaded = 0
+            for i in range(0, rows, m):
+                for j in range(0, cols, n):
+                    acc = np.zeros(out[i:i + m, j:j + n].shape, np.float32)
+                    for s in range(0, depth, k):
+                        x, y = a[i:i + m, s:s + k], b[s:s + k, j:j + n]
+                        loaded += 2 * (x.size + y.size)  # BF16 bytes
+                        acc += x @ y
+                    out[i:i + m, j:j + n] = acc
+            return out, loaded
+
+        rng = np.random.default_rng(0)
+        a = rng.standard_normal((512, 300), np.float32)
+        b = rng.standard_normal((300, 512), np.float32)
+        for m, n in ((64, 64), (128, 256), (256, 256)):
+            out, loaded = tiled(a, b, m, n, 64)
+            ok = np.allclose(out, a @ b, atol=1e-3)
+            print(m, n, ok, round(2 * 512 * 512 * 300 / loaded, 1), "FLOP per byte")
+      output: |
+        64 64 True 32.0 FLOP per byte
+        128 256 True 85.3 FLOP per byte
+        256 256 True 128.0 FLOP per byte
+      caption: The tile size sets how many FLOPs each loaded byte feeds
+  - title: Who feeds the tile
+    text: |
+      In one step the block does $2mnk$ FLOPs and loads $2k(m+n)$ bytes. The intensity of the inner loop is
+
+      $$I = \frac{mn}{m + n} \text{ FLOP per byte in BF16}$$
+
+      | Tile | FLOP per byte | Read rate needed at the H100 peak |
+      |---|---|---|
+      | 64 x 64 | 32 | 30.9 TB/s |
+      | 128 x 128 | 64 | 15.5 TB/s |
+      | 128 x 256 | 85 | 11.6 TB/s |
+      | 256 x 256 | 128 | 7.7 TB/s |
+
+      HBM gives 3.35 TB/s. So no tile that fits in the registers can stream from HBM at full speed. The rest must be reuse in L2. For example, if L2 delivers 7 TB/s, even the 128 x 256 tile needs more reuse closer to the cores to reach peak.
+
+      Larger tiles need more registers. A 256 x 256 accumulator in FP32 takes 256 KiB, the full register file. You must decide how many registers to use for output and how many warps to keep available to hide latency. Vendor libraries pick from dozens of tuned kernels by shape, type and part. Beat them only where they have no kernel for your case, for example a product fused with a custom activation.
+  - title: Order the blocks for L2
+    text: |
+      Blocks that run at the same time and in step read the same tiles if they share a row of A or a column of B. The order of the blocks decides how much they share.
+
+      Say 256 blocks of 128 x 256 run close together in time and the output is 64 blocks wide. In plain row order they cover 4 rows and 64 columns. In one step they need $256 \times 48 \text{ KiB} = 12$ MiB. Different tiles are 4 of A and 64 of B, 2.06 MiB. L2 serves each byte 5.8 times.
+
+      Now walk the grid in groups of 8 rows. The same 256 blocks cover 8 rows and 32 columns: 8 tiles of A and 32 of B, 1.125 MiB. L2 serves each byte 10.7 times. At the full rate the HBM traffic falls from 2.0 to 1.1 TB/s. Changing the block order takes a few lines of index arithmetic at the start of the kernel. It helps most when the matrices are much larger than L2.
+  - title: Achieved against peak
+    text: |
+      Compute the efficiency of a product as $2MNK / (t \times P)$. For example, suppose the library reaches 80 percent on a large aligned shape. Check these causes if a new shape runs slower.
+
+      - One dimension is small. A low-rank update with $K = 16$ has 16 FLOP per output byte if you only write, and 8 if you also read the old output. It is memory bound, and no kernel can fix it.
+      - The shape is not a multiple of the tile. A last tile with 1 column can cost as much as a full one. Test padding to multiples of 64 or 128.
+      - The product is small. At 512 x 512 x 512 the work is 0.27 µs at peak on the full chip, and the launch costs more.
+      - The type is not what you think. An FP32 product on tensor cores in TF32 runs at half the BF16 rate, and without them at 7 percent.
+      - The clock is low. At 700 W the chip can lower its clock under long tensor-core load, so compare with the clock you measured.
+
+      Test shape changes first. Merge small products into one batched call. Choose model dimensions that are multiples of 128. Fuse the low-rank update into the main product.
+worked:
+  problem: |
+    A layer multiplies 8,192 tokens by a weight matrix of 4,096 x 16,384 in BF16 on an H100. The profiler says 1.48 ms. Find the FLOPs, the efficiency, the limit by memory, and the number of output tiles of 128 x 256.
+  steps:
+    - "FLOPs: $2 \\times 8192 \\times 4096 \\times 16384 = 1.10 \\times 10^{12}$."
+    - "Best time at the peak: $1.10 \\times 10^{12} / (989 \\times 10^{12}) = 1.11$ ms. Efficiency: $1.11 / 1.48 = 75$ percent."
+    - "Bytes: weights 134 MB, input 67 MB, output 268 MB, together 470 MB. Best memory time: 0.14 ms."
+    - "Memory needs only 13 percent of the best compute time if each byte is loaded once. The product is compute bound."
+    - "Tiles: $8192 / 128 \\times 16384 / 256 = 64 \\times 64 = 4{,}096$ blocks. With 132 resident blocks (1 per SM) that is 31 full rounds and a final round of 4 blocks. About 3 percent of the slots go unused."
+  answer: The product takes 1.10 TFLOP and runs at 75 percent of the peak, assuming the stated clock. Check actual HBM traffic for repeated reads. A new kernel could gain at most 1.33 times here, and FP8 could double throughput at equal efficiency.
+exercise:
+  prompt: |
+    A fine-tuning job adds a low-rank update to each weight product: $Y = XW + (XA)B$ with rank 16. $X$ is 4,096 x 4,096, $W$ is 4,096 x 4,096, $A$ is 4,096 x 16 and $B$ is 16 x 4,096, all in BF16 on an H100. The low-rank part has 0.8 percent of the FLOPs, but the step became 25 percent slower. Explain it with numbers and propose a fix.
+  hint: Count bytes for (XA), for the product with B, and for the addition to XW.
+  solution: |
+    The main product has $2 \times 4096^3 = 137$ GFLOP, at least 139 µs.
+
+    The low-rank FLOPs are $2 \times 2 \times 4096^2 \times 16 = 1.07$ GFLOP, 1.1 µs at the peak. Estimate HBM traffic without reuse. Ignore the small matrices. $XA$ reads $X$, 33.6 MB: 10 µs. The product with $B$ writes a full output of 33.6 MB: 10 µs. The addition reads two matrices of 33.6 MB and writes one: 30 µs. The sum is 50 µs, 36 percent of 139 µs. For a main product that takes 200 µs, this adds 25 percent. Check cache hits and other step costs.
+
+    Fix 1: fuse the addition. Compute $(XA)$ first, then let the kernel of the second product add into $XW$ in place. This removes one write and one read. The rest is a read of $X$, and a read and a write of $Y$: 30 µs.
+
+    Fix 2: concatenate. $[X, XA]$ times the matrix with $B$ below $W$ is one product with $K = 4112$. The extra cost is the read of $X$ and 0.4 percent more FLOPs in the main product. Copying $X$ into the longer matrix costs one more write, so allocate it with room for 16 more columns.
+
+    For inference, merge $AB$ into $W$ once per fixed adapter to remove the extra products.
+questions:
+  - id: product-time
+    kind: number
+    prompt: "A product has M = 2,048, K = 8,192 and N = 8,192 in BF16. The GPU has a dense peak of 2,250 TFLOP/s. What is the shortest time in microseconds?"
+    answer: 122.2
+    unit: µs
+    tolerance: 0.01
+    check: 2 * 2048 * 8192 * 8192 / 2250e12 * 1e6
+    difficulty: 1
+    why: "$2MNK = 275$ GFLOP, divided by 2,250 TFLOP/s gives 122 µs. Without the factor 2 for multiply and add you get 61."
+  - id: accumulator-registers
+    kind: number
+    prompt: One block computes an output tile of 256 x 128 with an FP32 accumulator in registers. How many kibibytes of the register file does the accumulator take? Use 1 KiB = 1,024 bytes.
+    answer: 128
+    unit: KiB
+    tolerance: 0.001
+    check: 256 * 128 * 4 / 1024
+    difficulty: 1
+    why: "$256 \\times 128 \\times 4$ bytes are 128 KiB, half of the 256 KiB on an SM. The output is in FP32 during the sum even if the result is stored in BF16."
+  - id: feed-rate
+    kind: number
+    prompt: "A BF16 kernel uses tiles of m = n = 192. The intensity of its inner loop is mn / (m + n). What read rate does it need for 989 TFLOP/s, in TB/s?"
+    answer: 10.3
+    unit: TB/s
+    tolerance: 0.01
+    check: 989 / (192 * 192 / (192 + 192))
+    difficulty: 2
+    why: "The intensity is 96 FLOP per byte, and $989 / 96 = 10.3$ TB/s. HBM of an H100 gives a third of that, so L2 must serve each byte at least three times."
+  - id: low-rank-limit
+    kind: choice
+    prompt: "The update C = C + AB in BF16 has M = N = 8,192 and K = 8. C starts and ends in HBM. It runs at 1.1 percent of the BF16 peak on an H100 (989 TFLOP/s and 3.35 TB/s). A teammate blames the library. What is your answer?"
+    choices:
+      - The library lacks a kernel for K = 8, so write one with tiles of 256 x 256
+      - Traffic for C caps the rate near 1.4 percent of peak
+      - The matrices are not aligned, so pad K to 64
+      - The tensor cores do not support K below 16, so FP32 lanes are used
+    answer: 1
+    difficulty: 3
+    why: "The FLOPs are 1.07 G. Reading and writing C moves 268 MB, so $I = 4$ FLOP per byte and the limit is 13.4 TFLOP/s, 1.4 percent of the peak. The library is at 80 percent of what is possible. Padding K adds FLOPs without a use."
+  - id: group-order
+    kind: choice
+    prompt: "A square BF16 matrix kernel on H100 is fast at n = 2,048 and drops from 80 to 55 percent of the peak at n = 16,384. HBM throughput in the slow case is near its limit. What do you change first?"
+    choices:
+      - The precision of the accumulator, from FP32 to BF16, to save registers
+      - The number of threads per block
+      - The order of the output blocks, so that resident blocks share tiles
+      - The step size k, from 64 to 128
+    answer: 2
+    difficulty: 3
+    why: At 2,048 all inputs fit in L2 (17 MB). At 16,384 they do not, and the reuse depends on which blocks run together. A larger k moves the same bytes in larger pieces. A BF16 accumulator loses accuracy and does not change the input traffic.
+  - id: tile-tradeoff
+    kind: choice
+    prompt: What stops a kernel author from using an output tile of 512 x 512 per block with the entire FP32 accumulator in registers on an H100?
+    choices:
+      - The accumulator needs 1 MiB and an SM has 256 KiB of registers
+      - A block may have at most 1,024 threads
+      - The A and B tiles do not fit in shared memory for any step size k
+      - The intensity becomes lower than with 256 x 256
+    answer: 0
+    difficulty: 2
+    why: "$512^2 \\times 4 = 1$ MiB does not fit in the register file. The intensity would be better, 256 FLOP per byte. The input tiles fit if k is small, for example 32 KiB each at k = 32."
+  - id: ragged-edge
+    kind: number
+    prompt: An output has 4,096 rows and 4,100 columns. Tiles are 128 x 256, and a partial tile costs as much as a full one. What is the efficiency loss from the ragged edge, in percent of the time spent?
+    answer: 5.8
+    unit: percent
+    tolerance: 0.02
+    check: (1 - 4100 / (17 * 256)) * 100
+    difficulty: 2
+    why: "4,100 columns need 17 tiles with 4,352 columns, so $1 - 4100/4352 = 5.8$ percent of the time computes nothing. A width of 4,096 needs 16 tiles and loses nothing."
+  - id: next-gain
+    kind: choice
+    prompt: A training step spends 70 percent of its time in large matrix products that run at 82 percent of the BF16 peak. FP8 doubles the peak on this GPU. Which trial could cut step time by 25 percent at equal efficiency if quality holds?
+    choices:
+      - A hand-written product kernel with a new tile shape and a new block order
+      - A second level of blocking for the L1 cache
+      - A higher occupancy for the product kernel
+      - A trial of FP8 inputs for the products with quality checks
+    answer: 3
+    difficulty: 3
+    why: "A perfect kernel would save $0.7 \\times 0.18 = 12.6$ percent of the step, even at peak. FP8 at equal efficiency saves 35 percent before conversion costs. It has a quality risk, so the month goes mostly to the checks."
+cards:
+  - id: product-flops
+    kind: cloze
+    front: "A product of M x K and K x N takes {{2MNK}} FLOPs."
+  - id: tile-intensity
+    kind: basic
+    front: "What is the inner-loop intensity of an m x n output tile in BF16?"
+    back: "mn / (m + n) FLOP per byte. For 128 x 256 it is 85."
+  - id: accumulator-cost
+    kind: basic
+    front: "What takes the most registers in a matrix kernel?"
+    back: "The FP32 accumulator of the output tile. 128 x 256 takes 128 KiB, half of an SM."
+  - id: tensor-core-rate
+    kind: cloze
+    front: "The tensor cores of one H100 SM do {{4,096}} BF16 FLOP per cycle."
+  - id: l2-role
+    kind: basic
+    front: "Why must L2 serve tiles more than once in a large product?"
+    back: "Tiles that fit in registers need 8 to 15 TB/s at full rate, and HBM of an H100 gives 3.35."
+  - id: group-walk
+    kind: basic
+    front: "How do you raise L2 reuse in a matrix kernel without a new tile?"
+    back: "Walk the output in groups of rows, so that the resident blocks form a near-square region."
+  - id: small-k
+    kind: basic
+    front: "Why is a product with a small K slow?"
+    back: "The output has MN elements for only 2MNK FLOPs. In BF16 a write gives K FLOP per byte."
+  - id: normal-efficiency
+    kind: cloze
+    front: A product that takes 1.48 ms with a peak time of 1.11 ms reaches {{75}} percent of peak.
+interview:
+  - id: fifty-five-percent
+    level: staff
+    prompt: Your largest matrix products run at 55 percent of the peak. Walk me from this number to a fix.
+    strong:
+      - Asks for shapes, types and the measured clock, and recomputes the 55 percent.
+      - Computes the intensity from the shapes and checks it against measured bytes before looking at code.
+      - Separates HBM traffic, L2 reuse, ragged edges and launch size, and names a measurement for each.
+      - Changes shapes, padding or batching before writing a kernel.
+      - Gives the size of the gain for the full step.
+    weak:
+      - Starts to write a custom kernel at once.
+      - Mixes the peak with sparsity and the dense peak.
+    followUps:
+      - The products are 768 x 768 with a batch of 64. What changes?
+      - The new part doubles the FLOPs per SM but keeps the register file. What happens to your tiles?

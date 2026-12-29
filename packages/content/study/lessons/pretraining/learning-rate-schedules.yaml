@@ -1,0 +1,229 @@
+id: learning-rate-schedules
+track: pretraining
+title: Learning rate schedules
+minutes: 18
+depth: core
+summary: Set warmup and decay in optimizer updates, compare linear and cosine schedules and extend a run without a jump in rate.
+requires: [adamw]
+outcomes:
+  - Convert a token budget and accumulation count into schedule boundaries.
+  - Calculate the rate at any point in warmup, a plateau or decay.
+  - Select a checkpoint and a decay length when the budget changes.
+sections:
+  - title: Give the schedule one clock
+    text: |
+      A training loop can read 8 batches before it changes a weight. If the learning rate rises for 600 optimizer updates, that rise takes 4,800 batches per replica. Calling the scheduler after each backward pass would finish warmup after only 75 updates.
+
+      Define $t$ as the number of the update about to run, starting at 1. Select its rate before the optimizer uses it. Advance the count only when the update succeeds. If a loss scale overflow cancels the update, keep the same rate for the retry. Record the rate the optimizer used. A log taken after the scheduler advances can show the next rate instead.
+
+      With a fixed 800,000 valid targets per update, a budget of 24 billion targets gives 30,000 updates. A warmup of 600 updates takes 480 million targets, or 2 percent. Double the batch and keep 600 updates. Warmup now takes 960 million targets, or 4 percent.
+
+      Check the last batch of a short run. For 10,100 rows at 400 rows per update, you have 25 full updates and 100 rows left. Using the last 100 gives 26 updates. Dropping them gives 25. In a five-step decay, a one-step error shifts the phase by one fifth.
+
+      If the batch changes by design, you can set the schedule in tokens. Count valid targets in successful updates and specify which end of each batch determines its rate. Save both the update count and this token count. For example, use a linear rise to 0.0006 over 480 million targets. Resume after 160 million targets. At 1.6 million per update, 200 updates remain. If the batch end sets the rate, the first new rate is $0.0006(161.6/480)=0.000202$. The optimizer still updates its moments once per step.
+  - title: Limit the first changes
+    text: |
+      With a linear warmup of $W$ updates and a peak rate $p$, use $\eta_t=pt/W$ for $1 \le t \le W$. At $p=0.0006$ and $W=600$, the first rate is 0.000001. Update 150 uses 0.00015 and update 600 uses the full peak.
+
+      At the first AdamW step a weight with a gradient well above epsilon can move almost the full rate. On a weight of size 0.002, the peak above would be a 30 percent change before decay. The first warmup step changes it by about 0.05 percent. Bias correction accounts for the moments starting at zero, but one batch still determines the direction.
+
+      To test a warmup, replay the same first batches with two ramp lengths. Compare the norm of each layer's update divided by its weight norm. Record the gradient norm before clipping and the loss at equal token counts. If both runs fail when they reach the same rate, test a lower peak. A longer ramp can delay failure without fixing it.
+  - title: Specify both ends of decay
+    text: |
+      Let $S$ be the last update at the peak, $T$ the final update and $f$ the final rate. For $S<t\le T$, set $x=(t-S)/(T-S)$. The linear and cosine rules give
+
+      $$\eta_{\rm lin}=f+(p-f)(1-x)$$
+
+      $$\eta_{\rm cos}=f+(p-f)(1+\cos(\pi x))/2$$
+
+      With $p=0.0006$ and $f=0.00006$, the rates a quarter of the way through decay are 0.000465 and about 0.000521. Halfway through, both give 0.00033. At three quarters they give 0.000195 and about 0.000139. Cosine spends more time near each end. Linear changes by the same amount at every step.
+
+      Both shapes have the same sum of rates over the same discrete decay window. Pair positions $x$ and $1-x$ to see why. Each pair sums to $p+f$. Both schedules give $(p+f)/2$ at an unpaired midpoint. The last step adds $f$ because the peak belongs to the preceding phase.
+
+      For 600 warmup updates the rates sum to $300.5p$, compared with $600p$ at a constant peak. Compare these sums when you test weight decay. The exact factor from decay alone is $\prod_t(1-\lambda\eta_t)$. Equal sums give the same first-order effect, but the products can differ. The gradient updates still depend on their order.
+
+      Test the endpoints in code. If $f=0$, the last update changes no weights under AdamW even if the optimizer advances its moments.
+    code:
+      lang: python
+      text: |
+        from math import cos, pi
+
+        def rate(t, cosine):
+            if t <= 600:
+                return 0.0006 * t / 600
+            if t <= 24000:
+                return 0.0006
+            x = (t - 24000) / 6000
+            scale = (1 + cos(pi*x)) / 2 if cosine else 1 - x
+            return 0.00006 + 0.00054 * scale
+
+        for t in (1, 600, 24000, 25500, 30000):
+            print(t, f"{rate(t, False):.6f}", f"{rate(t, True):.6f}")
+      output: |
+        1 0.000001 0.000001
+        600 0.000600 0.000600
+        24000 0.000600 0.000600
+        25500 0.000465 0.000521
+        30000 0.000060 0.000060
+  - title: Choose how long to stay at the peak
+    text: |
+      A cosine schedule can start to fall as soon as warmup ends. Warmup-stable-decay (WSD) holds the peak until a final interval. For a 30,000 step run, compare decay lengths of 3,000 and 6,000 steps. Save the constant-rate run at steps 24,000 and 27,000. Start the longer decay from the first save and the shorter one from the second.
+
+      Use the same stream of batches at each step number. Both candidates finish at step 30,000. If you stop the constant-rate run at 27,000, the two tests together cost $27000+6000+3000=36000$ updates. They share the first 24,000. Count that saving when you plan experiments.
+
+      Keep the data mix fixed. If you also raise the share of code from 10 to 30 percent, run both decay lengths at each share. Compare all four results on fixed code and prose sets. Otherwise a gain on code can come from the extra samples alone.
+
+      Gradient noise can keep the loss above its minimum. In the lab the loss is $5x^2$. Each step adds independent noise with mean zero and variance 4 to the gradient. One SGD step multiplies the old mean square by $(1-10\eta)^2$ and adds $4\eta^2$. At 0.1 the first term vanishes but the new expected loss is still 0.2. Try an earlier decay and compare the loss at step 100. Use validation runs to choose the length for a language model.
+    lab: schedule-designer
+  - title: Continue from a known rate
+    text: |
+      At step 27,000 the budget grows from 30,000 to 40,000 updates. A WSD checkpoint still on the plateau can continue at the same rate. With a 6,000 step decay and a new end at 40,000, keep the peak through 34,000. Preserve the optimizer state and data position.
+
+      Suppose another run decays linearly from 0.0006 at step 24,000 to 0.00006 at step 30,000. It uses 0.00033 at step 27,000. Recomputing the whole schedule with a later end can send it back to 0.0006 in one step. If you need that checkpoint, start a new curve at its current rate. Compare it with a short controlled increase on a copy. Check for a jump in layer updates and track validation loss on the original mix.
+
+      If the only checkpoint ended at zero, multiplying the final rate by any constant leaves zero. Test a new ramp to a nonzero rate against an earlier checkpoint if available. Charge both options for all extra tokens, including any data you replay.
+worked:
+  problem: |
+    A job has 16 replicas. Each processes 12,500 valid targets per microbatch and accumulates 5 microbatches. Train for 18 billion targets. Warm up for 4 percent of updates to 0.0004. Hold the peak until the final 20 percent. Decay linearly to 0.00004. Find the rates at updates 360 and 16,200.
+  steps:
+    - Each update covers $16(12500)(5)=1000000$ targets.
+    - Divide 18 billion by 1 million to get 18,000 updates.
+    - Warmup takes $0.04(18000)=720$ updates. Update 360 uses $0.0004(360/720)=0.0002$.
+    - Decay takes $0.2(18000)=3600$ updates. The last peak is at $18000-3600=14400$.
+    - At step 16,200, $x=(16200-14400)/3600=0.5$.
+    - The rate is $0.00004+(0.0004-0.00004)(1-0.5)=0.00022$.
+  answer: The two rates are 0.0002 and 0.00022. The positive floor raises the midpoint of decay.
+exercise:
+  prompt: |
+    A 12,000 update run warms up for 400 updates. The scheduler advances on each microbatch. Each update takes 6 microbatches. The first update uses the rate for schedule index 6. Find the first update at or past peak index 400 and the update that reaches index 12,000. Give a test for the fix.
+  hint: The schedule index at update $t$ equals $6t$.
+  solution: |
+    Update 66 uses index 396 and update 67 uses 402. The loop skips 400. Update 2,000 reaches index 12,000. The behavior after that depends on the scheduler.
+
+    Set the rate from the successful update count. Feed the same batches with two different splits into microbatches. Check for identical applied rates at updates 1, 399, 400, 401 and 12,000. Insert a cancelled step and check that the retry sees the same index.
+questions:
+  - id: warm-tokens
+    kind: number
+    prompt: Warmup takes 320 optimizer steps. Each of 10 replicas processes 4 microbatches of 15,000 valid targets per step. How many million targets pass in warmup?
+    answer: 192
+    unit: million targets
+    tolerance: 0
+    check: 320*10*4*15000/1e6
+    difficulty: 2
+    why: One update covers 600,000 targets. A count of 48 million omits the accumulation factor.
+  - id: linear-rate
+    kind: number
+    prompt: The last peak is 0.001 at step 8,000. Linear decay ends at 0.0002 at step 10,000. What rate does step 9,500 use?
+    answer: 0.0004
+    tolerance: 0.001
+    check: 0.0002+(0.001-0.0002)*(1-1500/2000)
+    difficulty: 2
+    why: One quarter of the gap remains above the floor. Multiplying the peak alone by 0.25 assumes a zero floor.
+  - id: plateau
+    kind: number
+    figure:
+      kind: blocks
+      max: 42000
+      step: 100
+    prompt: "A WSD run ends at step 42,000 after 7,500 decay steps. Which step is the last at the peak rate?"
+    answer: 34500
+    unit: steps
+    tolerance: 0
+    check: 42000-7500
+    difficulty: 1
+    why: The last 7,500 updates start at 34,501. Warmup already falls inside the first 34,500 steps.
+  - id: shape
+    kind: choice
+    figure:
+      kind: curve
+    prompt: "Cosine decay from 100% to 0% gives these rates. At which point is the rate above linear decay with the same endpoints?"
+    choices:
+      - "Start · 100 %"
+      - "25% · 85.4 %"
+      - "50% · 50 %"
+      - "75% · 14.6 %"
+      - "End · 0 %"
+    answer: 1
+    difficulty: 2
+    why: "After a quarter of the steps, linear decay keeps 75% of the peak. Cosine decay keeps about 85%. The curves meet halfway and reverse order."
+  - id: cancelled
+    kind: choice
+    prompt: An overflow cancels update 155 during a linear warmup. Only successful updates advance the schedule. The loop retries the same batch. Which rate should it apply?
+    choices:
+      - Reuse the rate for attempted update 155
+      - Advance to the rate for update 156
+      - Repeat the rate for completed update 154
+      - Halve the rate along with the loss scale
+    answer: 0
+    difficulty: 2
+    why: The last successful update was 154. The loss scale protects arithmetic and does not set the learning rate.
+  - id: branch
+    kind: choice
+    prompt: A WSD run is at step 70,000 on the plateau. You need a release at 80,000 and may train to 120,000. Both versions need 10,000 steps of decay. What avoids a rate jump and preserves a constant-rate path?
+    choices:
+      - Extend the release decay at step 80,000
+      - Start a fresh warmup on the release weights at 80,000
+      - Finish the release and set the rate back to peak at 80,001
+      - Save at 70,000 and run the release decay on a copy
+    answer: 3
+    difficulty: 3
+    why: The saved state can continue at peak until 110,000. Changing the end of a completed decay cannot restore its earlier weight path.
+  - id: failure
+    kind: choice
+    prompt: Two trials use the same data order. One warms up twice as long. Both fail as the rate crosses 0.0007 on different batches. Which test most directly checks the suspected limit?
+    choices:
+      - Lengthen warmup again and hold the same peak
+      - Keep the slope and cap the rate at 0.0006
+      - Shorten the final decay at the same peak
+      - Switch to token counts at a fixed batch size
+    answer: 1
+    difficulty: 3
+    why: Both failures coincide with a rate. Keep the initial slope and stop the rise below 0.0007. A longer ramp still crosses the suspect rate.
+  - id: budget
+    kind: number
+    prompt: Test 2,000 and 5,000 step decays that both end at 25,000. Save the plateau at both branch points and stop it at the later one. Count all executed updates across both runs.
+    answer: 30000
+    unit: updates
+    tolerance: 0
+    check: 25000-2000+5000+2000
+    difficulty: 3
+    why: The plateau runs through 23,000. The longer decay starts from the save at 20,000. Counting only 25,000 misses the separate work after the split.
+cards:
+  - id: clock
+    kind: basic
+    front: What advances an update-based schedule?
+    back: One successful optimizer update.
+  - id: ramp
+    kind: basic
+    front: What rate does a linear warmup from zero use at update $t$ of $W$?
+    back: Peak rate times $t/W$, with updates numbered from 1.
+  - id: middle
+    kind: cloze
+    front: Halfway through linear or cosine decay the rate equals {{the mean of the peak and floor}}.
+  - id: length
+    kind: basic
+    front: How do you find the last peak step with a decay length of $D$ and end step $T$?
+    back: Subtract $D$ from $T$.
+  - id: save
+    kind: basic
+    front: Which WSD checkpoint lets you extend training at the same peak?
+    back: A checkpoint on the plateau before decay.
+  - id: failure-rate
+    kind: basic
+    front: Two warmup lengths fail at the same rate. What should you test next?
+    back: Replay with a lower peak and compare the size of layer updates.
+interview:
+  - id: extension
+    level: staff
+    prompt: Your budget doubles halfway through cosine decay. You need the original release on time. What state do you keep and how do you test the extension?
+    strong:
+      - Preserves the original schedule for the release and saves the current optimizer and data state.
+      - Starts from the mean of peak and floor at the split. Checks the first resumed rate and the new end step.
+      - Compares a continuous extension with a controlled ramp on the same data.
+      - Charges extra updates to the budget and checks validation loss at equal tokens.
+    weak:
+      - Replaces the total step count without calculating the new rate.
+      - Restarts warmup from zero and clears all moments without a test.
+    followUps:
+      - What changes if the only save is at the end of decay?
+      - How would you plan the next run if its end date could change?

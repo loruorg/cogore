@@ -1,0 +1,213 @@
+id: stragglers-and-synchronization
+track: distributed
+title: Stragglers and synchronization
+minutes: 21
+depth: advanced
+summary: Estimate how often a slow rank delays a step, trace the first late operation and distinguish thermal limits from workload imbalance.
+requires: [probability-and-expectation, profiling-a-training-step, data-parallelism]
+outcomes:
+  - Calculate idle GPU time and the distribution of the last arrival.
+  - Separate time waiting for a peer from time moving data.
+  - Test whether a delay follows a batch, a process role or a physical GPU.
+  - Choose a remedy that preserves the intended gradient.
+sections:
+  - title: Count the cost of a late arrival
+    text: |
+      Four ranks start together and reach a barrier after 72, 75, 73 and 100 ms. The barrier holds each rank until all arrive. Ignore the service time of the barrier itself. Rank 3 is the straggler, so it spends zero time waiting. Rank 0 waits 28 ms, the longest of the four.
+
+      The group reserves $4 \cdot 100=400$ GPU ms. Local work takes $72+75+73+100=320$ GPU ms. The group loses 80 GPU ms, or 20%, to the wait. Speeding up rank 0 by 8 ms adds 8 GPU ms of idle time and saves no elapsed time. Speeding up rank 3 by 30 ms cuts elapsed time by only 25 ms. Rank 1 then sets the limit.
+
+      With more than one synchronization point, compute each phase separately. Suppose two ranks spend 40 and 60 ms before a barrier, then 60 and 40 ms before another. Each does 100 ms of work. The step needs $60+60=120$ ms. Taking the largest per-rank total would miss both waits. For transfers that overlap computation, follow the actual dependencies to the final result.
+  - title: Calculate the effect of jitter
+    text: |
+      Jitter is variation in the duration of the same work. Let $F(t)$ be the probability that one rank finishes by time $t$. For $n$ independent ranks with the same distribution, the last arrival occurs by $t$ only when all $n$ arrive by $t$.
+
+      $$\Pr(\max_i T_i \le t)=F(t)^n.$$
+
+      If one rank exceeds 200 ms on 0.5% of steps, a group of 32 exceeds it on $1-0.995^{32}=14.82\%$ of steps. For 64 the fraction reaches 27.44%. To keep the group miss rate at or below 1% with 64 independent ranks, solve $F(t)^{64} \ge 0.99$. Each rank can miss on at most $1-0.99^{1/64}$ of steps, about 0.0157%. At that rate, 500 steps yield only 0.079 expected misses for one rank.
+
+      Test the assumption of independence. If all 64 ranks pause together on exactly the same 0.5% of steps, the group exceeds 200 ms only 0.5% of the time. It can still lose throughput with almost no barrier wait. Plot the number of late ranks on each step. If the same eight ranks are late together, check whether they share a host, input service or switch.
+  - title: Compare a fixed delay with a random delay
+    text: |
+      In the lab, set rank 2 to 100 ms and choose eight ranks. The other seven take 100 ms each, with an independent 1% chance of taking 160 ms. The probability of at least one delay is $1-0.99^7=0.06793$. The mean step takes $100+60 \cdot 0.06793=104.08$ ms.
+
+      Each of the seven peers works for an average of $0.99 \cdot 100+0.01 \cdot 160=100.6$ ms. Over many steps the idle share is
+
+      $$1-\frac{100+7 \cdot 100.6}{8 \cdot 104.08}\approx 3.4\%.$$
+
+      With 16 ranks that share reaches 7.2%. Eight is the largest group in the lab below 5% idle. The four solid lines show a step without jitter. The mean includes all the selected ranks.
+
+      Set rank 2 to 175 ms. It now finishes after even a delayed peer. The group always takes 175 ms. Eliminating the occasional 160 ms steps on the other ranks cannot improve throughput until you shorten the fixed delay.
+    lab: straggler-step
+  - title: Find the first late operation
+    text: |
+      Match traces by update, microbatch, group and collective sequence number. Align host clocks and relate device events to the host timeline. If timing uncertainty between hosts is 3 ms, a 1 ms difference in arrival times cannot establish which host was late. Compare local phase durations too.
+
+      Use device timestamps for the reduction. A CPU launch can finish while the operation still waits in a queue. Suppose 15 ranks start a reduction at 42 ms and the last joins at 61 ms. All finish at 67 ms. Early ranks spend 25 ms inside the call. Only 6 ms elapse after the last entry. Some chunks may move before then. The 19 ms arrival gap gives a reason to look at the last rank's input and kernel times first. It does not prove that the network was idle for 19 ms.
+
+      To check which hosts reach a point in the loop, try `torch.distributed.monitored_barrier` in a test run. It requires a Gloo group, so create one separately if training uses NCCL. The barrier checks host progress. It changes the timing and cannot tell you when a GPU finished.
+
+      Keep the last arrival and elapsed step time for each update. Sort the step times to find the nearest-rank p99. For 2,000 steps take value 1,980 in ascending order. If 1,975 steps take 100 ms and 25 take 280 ms, p99 is 280 ms. If five ranks each cause five of those delays, each has 1,995 normal steps. Every rank can still report a local p99 of 100 ms.
+  - title: Separate heat, work and host delays
+    text: |
+      Start with equal work. Compare token lengths, attention tiles and expert assignments for the late and typical ranks. Repeat a fixed batch. If a delay of 14 ms moves with the longest row when you swap inputs, balance the work per rank. Preserve the original global rows and loss weights.
+
+      For a persistent slow GPU, compare the same kernel at startup and after 20 minutes. Suppose its clock falls from 1.8 to 1.5 GHz. A compute-bound kernel with constant cycles would grow from 10 to $10 \cdot 1.8/1.5=12$ ms. Check temperature, enforced power limit and the device's clock event reasons during the slowdown. A low clock while the GPU waits for input is weak evidence of a thermal limit. A one-second sample can miss a 30 ms event.
+
+      Move the same work to another device. If the delay stays with the original device and thermal events rise under load, remove the host from service for a cooling check.
+
+      If kernels keep their duration and start late, check CPU scheduling, page faults and the input queue. Compare worker and memory placement relative to the CPU socket nearest the GPU. If all ranks enter together and completion slows, compare link retries and concurrent traffic on their paths.
+  - title: Check the cost of a remedy
+    text: |
+      An exposed 40 ms stall every 50 updates adds 0.8 ms per update on average. If only the reporting rank starts late, move the reporting role to a different rank in a test. A stall that follows the role points to that work. Queue a private copy of the metrics for a writer and bound the queue. Check both mean time and p99 across several reporting periods.
+
+      A duplicate read can cover a slow read of immutable data. Accept the first result once. Check that the extra requests do not overload storage. A late gradient usually belongs to distinct data. If the late rank owns 600 of 4,000 targets, dropping it removes 15% of the targets. A correlation between delay and sequence length can bias training against long inputs. Applying the gradient after two more updates instead gives a gradient computed on older weights. Treat either change as a new training rule and test convergence.
+worked:
+  problem: |
+    A group has 16 independent ranks. Each takes 80 ms with probability 0.998 and 180 ms otherwise. A barrier ends the step. Ignore transfer cost. Calculate the mean step, the share of reserved GPU time lost to waiting and the expected saving if the long path falls to 120 ms with the same probability.
+  steps:
+    - All ranks finish in 80 ms with probability $0.998^{16}=0.968476$. The probability of a long step is 0.031524.
+    - The mean step is $80+(180-80) \cdot 0.031524=83.1524$ ms.
+    - One rank works for an average of $80+100 \cdot 0.002=80.2$ ms.
+    - Over many steps the idle fraction is $1-(16 \cdot 80.2)/(16 \cdot 83.1524)=0.0355$.
+    - With the shorter long path the mean becomes $80+40 \cdot 0.031524=81.261$ ms.
+    - The saving is $60 \cdot 0.031524=1.891$ ms per step on average.
+  answer: The mean is 83.15 ms and the group loses 3.55% of reserved GPU time to waiting. Shortening the long path saves about 1.89 ms per step.
+exercise:
+  prompt: |
+    A run has 100 ranks and 1,000 steps. Each step starts on all ranks together and ends at the last arrival. On each step exactly one rank takes 150 ms and all others take 90 ms. Each rank is late exactly ten times. Compute the nearest-rank p99 for one rank's work and for the whole step. Explain which time series will show the problem.
+  hint: Use the 990th smallest value in each series. Form a maximum across ranks before sorting the step times.
+  solution: |
+    Each rank has 990 values of 90 ms and ten of 150 ms. Its p99 is 90 ms. Every step has a maximum of 150 ms, so the step p99 is 150 ms too.
+
+    Plot the maximum local work time and the identity of its owner per step. A mean of rank percentiles gives 90 ms and hides the rotating delay. Check whether the slow work follows the input or a shared role.
+questions:
+  - id: idle
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Four GPUs start together and work for 60, 70, 90 and 100 ms before a barrier. Ignore barrier service time. What percent of reserved GPU time do they spend waiting?"
+    answer: 20
+    unit: percent
+    tolerance: 0
+    check: 100 * (1 - (60 + 70 + 90 + 100) / (4 * 100))
+    difficulty: 2
+    why: The four waits total 80 GPU ms out of 400. Dividing by work time instead would give 25% overhead relative to work.
+  - id: any-late
+    kind: number
+    prompt: Each of 50 independent ranks has a 0.3% chance of missing a deadline. What percent of steps miss the deadline if every rank must finish?
+    answer: 13.95
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (1 - 0.997^50)
+    difficulty: 2
+    why: All 50 meet the deadline with probability $0.997^{50}$. Adding 50 probabilities counts steps with multiple late ranks more than once.
+  - id: two-phases
+    kind: number
+    prompt: Before a barrier two ranks work for 25 and 45 ms. After it they work for 55 and 35 ms, then synchronize again. Both start together. With zero barrier service time, how many ms does the step take?
+    answer: 100
+    unit: ms
+    tolerance: 0
+    check: max(25,45) + max(55,35)
+    difficulty: 2
+    why: Each phase waits for its own slowest rank. The two local totals of 80 ms omit 20 ms of wait on each rank.
+  - id: arrival
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "Each rank spends 8 ms in transfer after the last arrival. The bars include the wait. Which rank waits exactly 17 ms?"
+    choices:
+      - "Rank 0 · 25 ms"
+      - "Rank 1 · 8 ms"
+      - "Rank 2 · 17 ms"
+      - "Rank 3 · 33 ms"
+    answer: 0
+    difficulty: 3
+    why: "Rank 0 spends 25 ms in the call. Subtract the 8 ms transfer to get 17 ms of waiting. Rank 2 waits only 9 ms."
+  - id: correlated
+    kind: choice
+    prompt: A shared input service stalls on 2% of steps. All 32 ranks miss their deadline on those steps. Otherwise each rank independently misses with probability 1%. About what fraction of steps miss the group deadline?
+    choices:
+      - 29.0% after weighting both service states
+      - 27.5% from the independent rank delays
+      - 34.0% from adding the 33 failure rates
+      - 29.5% from adding the two miss rates
+    answer: 0
+    difficulty: 3
+    why: A successful step needs a healthy service and 32 timely ranks. The miss rate is $1-0.98 \cdot 0.99^{32}$, about 29.0%. Adding 2% to 27.5% applies the independent risk even when the service has stalled.
+  - id: heat
+    kind: choice
+    prompt: At fixed shapes one GPU slows after warmup. Its compute kernels lengthen while thermal clock events rise. A different process on that GPU shows the same effect. What should you test first?
+    choices:
+      - Move the input workers to the nearest CPU socket
+      - Check clocks and cooling under sustained load
+      - Hold the global batch fixed and redistribute long rows
+      - Test the network route with a smaller reduction bucket
+    answer: 1
+    difficulty: 3
+    why: The delay tracks a physical GPU and coincides with a thermal limit during work. A slow input path would first delay kernel starts.
+  - id: role
+    kind: choice
+    prompt: One rank waits 35 ms for a file write every 100 steps. Moving the metric writer to another host moves the delay with it. Which change targets this cause while preserving training?
+    choices:
+      - Rotate file writes among ranks every 100 steps
+      - Increase the communication timeout for every group
+      - Split the gradient buckets on the reporting rank
+      - Send a private copy to a separate metric writer
+    answer: 3
+    difficulty: 3
+    why: A separate writer can let training proceed while the file write finishes. Rotation changes which rank blocks the step. A longer timeout leaves the wait unchanged.
+  - id: floor
+    kind: number
+    prompt: One rank always takes 130 ms. Every peer takes either 80 or 170 ms. The probability that at least one peer takes 170 ms is 0.2. How many ms does the mean barrier step take without transfer cost?
+    answer: 138
+    unit: ms
+    tolerance: 0
+    check: 130 * 0.8 + 170 * 0.2
+    difficulty: 2
+    why: The fixed rank sets a 130 ms floor. On delayed steps the group adds 40 ms, not the full 90 ms increase of one peer.
+cards:
+  - id: last
+    kind: basic
+    front: Which rank waits least at a barrier with negligible service time?
+    back: The last rank to arrive. It can be the cause of every other rank's wait.
+  - id: idle
+    kind: basic
+    front: How do you calculate the idle share of GPU time for one barrier phase?
+    back: Divide total wait across ranks by rank count times elapsed phase time.
+  - id: cdf
+    kind: basic
+    front: Independent ranks each finish by $t$ with probability $p$. What is the chance that all $n$ finish by $t$?
+    back: $p^n$.
+  - id: shared
+    kind: basic
+    front: Why can a shared pause reduce throughput with little barrier wait?
+    back: All ranks can arrive late together.
+  - id: percentile
+    kind: basic
+    front: How do you compute a p99 for the last arrival across steps?
+    back: Take the maximum arrival time for each step, then the p99 of those maxima.
+  - id: thermal
+    kind: basic
+    front: What makes a low clock strong evidence of thermal throttling?
+    back: Longer kernels under equal load with a thermal clock event at the same time.
+  - id: bias
+    kind: basic
+    front: Why can dropping a slow rank bias the gradient?
+    back: Its delay can depend on its data, so some examples contribute less often.
+interview:
+  - id: rotating
+    level: staff
+    prompt: Step p99 doubles after a move from 32 to 512 ranks. The median local kernel time is unchanged. How would you distinguish jitter, one slow node and a shared network fault?
+    strong:
+      - Predicts the step tail from local durations and checks for correlated delays. Measures late steps per host and for the job.
+      - Aligns steps and collective IDs. Separates late CPU launches, device arrivals and transfer completion. States the clock uncertainty.
+      - Repeats fixed shapes after warmup and swaps work between hosts. Checks clock events, power limits and link retries.
+      - Compares the effect on step percentiles and useful tokens per second while preserving the batch.
+    weak:
+      - Replaces the GPU with the longest collective wait.
+      - Averages rank percentiles or drops late gradients without checking which data they represent.
+    followUps:
+      - What if all eight GPUs on one host slow at once?
+      - How would you catch a stall that occurs only during reporting?

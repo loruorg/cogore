@@ -1,0 +1,235 @@
+id: project-deep-dive
+track: craft
+title: Explain one project at three depths
+minutes: 20
+depth: advanced
+summary: Prepare a short answer, a design review and a technical defense of one decision with measured results and a credible alternative.
+requires: [how-lab-interviews-work]
+outcomes:
+  - Answer a question about your project in 2, 10 or 30 minutes.
+  - Separate your decision from the work and results of the team.
+  - Estimate what would have happened without your change and state the limits of that estimate.
+sections:
+  - title: Choose a decision you can defend
+    text: |
+      Pick a project where you can remember the options before you knew the result. For each candidate, try to answer two questions in 60 seconds. "What did you decide that another engineer might have decided differently? Which observation put your decision at risk?"
+
+      For example, a team reran an entire evaluation if any worker stopped. You proposed saving results for each shard of the test set. A colleague proposed a cheaper change to restart the worker faster. Another colleague later put that change into production. A comparison of last quarter with this quarter would give you credit for both.
+
+      Prepare a small record from facts you can share. Include the old target, the date order of the changes, who decided what and the counts behind the result. Mark each number as measured, estimated or unknown. If you remember a range of 20 to 25 minutes, give the range. If the figures are private, ask to use a scaled example and say which ratios it preserves.
+
+      Give each possible project one point for a choice you owned, a credible rival, a result you can check and a failure you can explain. A small project with four points gives you more to discuss than a large launch where you can name only the team result.
+  - title: Two minutes for the result
+    text: |
+      Try this opening for the evaluation example. "I chose where to save progress in our evaluation jobs. We had to finish 95 of every 100 reports before the morning review. Only 82 finished on time. With faster worker restarts we got to 88. After we added shard recovery, 96 finished on time."
+
+      Leave room for the distinction between your role and the result. "I proposed the recovery unit and wrote the test that caught mixed model versions. An engineer on the runtime team cut restart time. The evaluation team built the report reader. I was responsible for the decision to turn recovery on."
+
+      Spend about 30 seconds on the gap, 45 on your choice and its cost, and 30 on what happened. Keep 15 for an interruption. These 100-run windows give a useful description of the project. They do not show that your change caused all eight extra reports.
+
+      End where the interviewer can choose a direction. "The hardest problem was deciding which results a second worker could trust. I can trace a failed job or show how we estimated the gain." If they ask for the number first, give it before you draw the design.
+  - title: Ten minutes for the design decision
+    text: |
+      Trace a single report. For example, it has 12,000 tasks in 120 shards of 100. One worker group processes the shards in order. Each takes 30 seconds, including the commit. A clean run needs 60 minutes. The review starts at minute 75. A failure after the commit at minute 48 leaves 27 minutes.
+
+      Interviewer. "Why did you need a new format? The runtime team cut restart from 6 minutes to 1."
+
+      Candidate. "A clean run under the old policy also took 60 minutes. A full retry with the faster restart still needs 61 minutes. At 48 minutes we already have 96 complete shards. With recovery we need 1 minute to restart and 12 to run the remaining 24. That leaves 14 minutes for checks and the report."
+
+      Now explain why you saved 100 results together. Each commit takes 0.1 seconds on the critical path. Committing each task would take 1,200 seconds, or 20 minutes, in writes alone. The 120 shard commits take 12 seconds of the 60 minutes. With one write per task, the same work takes 3,600 minus 12 plus 1,200 seconds, or 79.8 minutes. It misses the deadline even without a failure. The shard design risks up to 30 seconds of lost work. A background writer can hide writes. Bound its queue, or a failure can cost many shards.
+
+      Use the rest of the time for a failure that changed your design. In this example, an early test produced a complete report with scores from two different models.
+  - title: Thirty minutes for one failure
+    text: |
+      Draw two attempts at shard 37. The first worker loses contact after it writes its output. Its replacement starts. The first worker returns late. Both report success. If the report reader lists every file, it can count 200 answers for 100 tasks. A rule that takes the newest file can accept the wrong model after a restart.
+
+      "I tied a run ID to an immutable list of tasks and to the model, prompt and grader revisions. Each attempt wrote an immutable file. The worker checked the exact 100 task IDs and the revisions it had loaded. It then asked the store to create a record for that run and shard only if none existed. The store made the check and write atomic. The reader used the file in the winning record."
+
+      To test the claim, pause the first worker before publication. Let its replacement publish, then resume the first worker. Check the selected file and verify that the final report contains each of the 12,000 task IDs once. Repeat with a changed model and require rejection even if all the IDs match. Keep a partial file out of the report.
+
+      Test a lost confirmation too. Let the store commit shard 37 and drop the reply. Start a worker with an empty local cache. It must find and verify the stored result before it skips the shard. If the record is missing, it can validate the output and retry the conditional write. Count both attempts in the cost even when only one contributes to the score.
+
+      Include the boundary of the fix. If the model samples answers, the first worker to finish can favor short outputs. Derive a seed from the run and task and check replay on the actual runtime. If repeats still differ, measure the effect of retry selection before you compare scores.
+  - title: Separate the project effect from your contribution
+    text: |
+      Interviewer. "Would we have met the target without you?"
+
+      To find out what faster restarts alone could do, replay the same 100 jobs under both policies. Include both clean jobs and jobs that ran out of retries. State what the replay assumes. A fault at minute 48 can recur on a timer. A bad task fails when a worker reaches it, even if faster restarts change the time. Suppose replay predicts 89 on time with fast restarts and 95 with both changes. The estimate for recovery is six more reports. The observed change was eight. Explain a reason for the gap, such as a different share of late failures. Compare the traces before settling on the reason.
+
+      The personal question asks what your colleagues would have done. "The runtime change was already scheduled. The team also had a proposal for a full retry on spare workers. I ran the late-failure test and the team dropped that proposal. I cannot tell when another engineer would have found the problem."
+
+      Try the reverse question. If each job fails at most once in the first 5 minutes and never later, a 1-minute restart and a full 60-minute retry finish by minute 66. With 9 minutes left for checks, the extra format may cost more to maintain than it saves. Give the interviewer that condition and say which data you would review before retiring recovery.
+worked:
+  problem: |
+    Your team says a change saved 300 GPU-hours per week. In the week before launch, 200 jobs used 10 GPU-hours each. The next week, 150 comparable jobs used 1,700 GPU-hours in total. A new test added 2 GPU-hours per job at launch. Assume the costs add and job difficulty stayed fixed. How much did your change save at the new volume?
+  steps:
+    - The old total was 200 times 10, or 2,000 GPU-hours. The raw bill fell by 300.
+    - At 150 jobs the old system would use 1,500 GPU-hours without the new test.
+    - The new test adds 150 times 2, or 300 GPU-hours. The estimate without your change is 1,800.
+    - The actual cost was 1,700. The estimated saving is 100 GPU-hours for 150 jobs, about 0.67 per job.
+    - Check the full change. Lower volume saves 500, the new test costs 300 and your change saves 100. The bill falls by 300.
+  answer: Claim an estimated 100 GPU-hours per week at the new volume. Give the 300-hour bill change separately. If the new test changes how often a job must restart, measure both versions with that test.
+exercise:
+  prompt: |
+    Prepare a 2-minute answer for one project. At second 35 your partner interrupts with "Who made that call?" At second 80 they ask "What would you undo?" Write your two replies. Then give a 10-minute explanation of the same choice without changing your claim.
+  hint: Distinguish the person who proposed the option from the person who could approve it.
+  solution: |
+    For example, "I recommended one commit per 100 tasks after I timed both designs. The release lead approved the file format. I made the decision to enable recovery after the race test passed."
+
+    "I would drop my first design sooner. It took the newest file. One late worker replaced a valid result. I would run the two-worker test before building the reader."
+
+    In the longer answer show the 0.1-second commit cost, the 75-minute deadline and the two attempts at shard 37. Ask a listener to name your decision and the evidence for it. If they credit you with faster restarts, correct the attribution in the opening.
+questions:
+  - id: time-left
+    kind: number
+    prompt: A report has 90 shards. At minute 39 the worker fails after 65 commits. It restarts in 2 minutes. Each remaining shard takes 36 seconds in series, including commit. Checks take 3 minutes. How many minutes remain before a deadline at minute 65?
+    answer: 6
+    unit: minutes
+    tolerance: 0
+    check: 65 - 39 - 2 - (90 - 65) * 36 / 60 - 3
+    difficulty: 2
+    why: There are 25 shards left, or 15 minutes of work. The finish is minute 59. Ignoring the final checks gives 9 minutes of spare time.
+  - id: attribution
+    kind: choice
+    prompt: Your manager approved a migration. Your trial exposed duplicate rows. You proposed a new format. Another team wrote the importer and moved 80 jobs. Which answer best describes your own contribution?
+    choices:
+      - I found duplicate rows in the trial and recommended a file format
+      - Our team migrated 80 jobs before the end of the quarter
+      - I owned the migration from the initial proposal through the final release
+      - I approved the new format and helped the other team implement it
+    answer: 0
+    difficulty: 2
+    why: The test and recommendation show a personal decision. The number of migrated jobs describes the team result. Claim approval only if it was yours.
+  - id: adjusted
+    kind: number
+    prompt: A job took 14 GPU-hours. A required check now adds 3 GPU-hours per job. With your change and that check, 80 jobs take 1,200 GPU-hours. Assume equal work per job and additive costs. How many GPU-hours did your change save across the 80 jobs?
+    answer: 160
+    unit: GPU-hours
+    tolerance: 0
+    check: 80 * (14 + 3) - 1200
+    difficulty: 2
+    why: At the new scope the old policy would cost 1,360 hours. Using 14 alone makes a saving look like a loss.
+  - id: two-releases
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "A fast restart and a recovery change shipped together. Each bar shows time on the same failure traces. Which baseline isolates the gain from recovery with fast restarts?"
+    choices:
+      - "Old · 90 s"
+      - "Recovery · 70 s"
+      - "Fast restart · 60 s"
+      - "Both · 48 s"
+    answer: 2
+    difficulty: 3
+    why: "Keep fast restarts in both runs. Recovery saves 60 minus 48, or 12 seconds. Comparing with the old release counts both changes."
+  - id: change-depth
+    kind: choice
+    prompt: Thirty seconds into your opening, the interviewer asks how you prevented two workers from publishing the same shard. Which reply answers at the requested depth?
+    choices:
+      - Give the report deadline and the fraction of reports that missed it
+      - Explain why worker failures often happen near the end of a long run
+      - Describe the rest of the project first so the retry design has context
+      - Trace both attempts and show which conditional write the store accepts
+    answer: 3
+    difficulty: 2
+    why: The conditional create decides which attempt can publish. The deadline explains why recovery matters but says nothing about duplicate results.
+  - id: wrong-version
+    kind: choice
+    prompt: Every task ID appears once after a restart, yet part of the report came from another model. Which check catches this fault before publication?
+    choices:
+      - Check the actual model revision for every shard against the run record
+      - Require the file to contain the expected number of distinct task IDs
+      - Require the result file to be newer than the start of the latest attempt
+      - Compare total output bytes with the last successful run of this job
+    answer: 0
+    difficulty: 3
+    why: The model revision identifies the computation. A newer file can contain answers from the wrong model and still have all expected IDs.
+  - id: retry-cost
+    kind: choice
+    prompt: A worker lost the reply after an attempt to publish a shard. The store now shows a valid record for that shard and run. A second worker also ran the shard. Which accounting rule preserves both the score and the operating cost?
+    choices:
+      - Count the accepted file once and charge only the winning attempt
+      - Score only the published file and charge for both attempts
+      - Keep the faster attempt and charge both workers for their time
+      - Average both scores and charge the time of both workers
+    answer: 1
+    difficulty: 3
+    why: The stored record determines which result counts. The losing attempt still used resources. Selecting the faster attempt can bias the score toward shorter outputs.
+  - id: limited-memory
+    kind: choice
+    prompt: You remember that time fell by between 15 and 20 percent. You no longer have the data. The interviewer asks for the exact gain. What do you say?
+    choices:
+      - Use the target in the launch plan as the best available observation
+      - Give 17.5 percent because it minimizes the largest rounding error
+      - Report 15 percent as the measured value to stay conservative
+      - Give the estimated range and define the start and stop events
+    answer: 3
+    difficulty: 2
+    why: A range preserves what you know. The low end is still an invented measurement if you label it as exact.
+  - id: counterfactual
+    kind: choice
+    prompt: Another team had already planned the cheaper option. Your test showed it missed the deadline on late failures. What evidence best answers what would have happened without your input?
+    choices:
+      - How many people attended the meeting where you showed the test
+      - How often your new component has run since the release date
+      - The earlier plan and the decision to cancel it because of your test
+      - The total number of late jobs that the whole team fixed this year
+    answer: 2
+    difficulty: 3
+    why: The prior plan shows the likely alternative. A decision record that cites the test connects your work to the change. A usage count cannot show which option the team would have chosen.
+cards:
+  - id: project-choice
+    kind: basic
+    front: Which decision makes a useful project interview example?
+    back: One you owned, with a credible alternative and evidence that could have favored it.
+  - id: short
+    kind: basic
+    front: What must survive when a project answer shrinks to two minutes?
+    back: The gap, your choice, its cost and the measured result.
+  - id: reason
+    kind: basic
+    front: How do you make a rejected design credible?
+    back: Give its best advantage and a case where it misses a requirement.
+  - id: trace
+    kind: basic
+    front: What can you show when asked for implementation detail?
+    back: Trace one failure through the exact state changes and the test that caught it.
+  - id: adjustment
+    kind: basic
+    front: What baseline isolates your contribution when two changes ship together?
+    back: The same workload with the other change present and your change absent.
+  - id: personal
+    kind: basic
+    front: What supports a claim about what the team would have done without you?
+    back: The prior plan and evidence of how your action changed it.
+  - id: private
+    kind: basic
+    front: How can you explain a decision when the original figures are private?
+    back: Use an allowed scaled example. Label it and state which ratios it preserves.
+interview:
+  - id: keep-the-claim
+    level: senior
+    prompt: Tell me about one project in two minutes. Then walk me through the failure that changed your implementation.
+    strong:
+      - Gives the target and outcome with matching units and time periods.
+      - Names the decision they made and who did the other work.
+      - Shows a concrete failure, the change and the test that detects it.
+    weak:
+      - Lists tools and cannot name a rejected option.
+      - Assigns the full team result to one implementation change.
+    followUps:
+      - What could the cheaper design handle?
+      - Which number did you estimate after the project ended?
+  - id: without-you
+    level: staff
+    prompt: You say your decision saved a quarter of work. What was the team going to do before you got involved?
+    strong:
+      - Reconstructs the earlier plan, who supported it and what was already funded.
+      - Defines whether a quarter means time or effort. Gives a range for avoided work and separates that estimate from measured savings.
+      - Names a plausible case where the team would have changed direction anyway.
+    weak:
+      - Assumes the team would have made no progress without them.
+      - Counts a delayed project as a permanent saving.
+    followUps:
+      - A colleague says the same change was on their plan. How does that affect your claim?
+      - What did the team deliver with the time it recovered?

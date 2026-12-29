@@ -1,0 +1,209 @@
+id: pipeline-parallelism
+track: distributed
+title: Pipeline parallelism
+minutes: 21
+depth: advanced
+summary: Schedule microbatches across layers, calculate idle time and decide whether extra transfers or delayed weight gradients will shorten a step.
+requires: [backpropagation, data-parallelism]
+outcomes:
+  - Compute the bubble fraction and count live sets of activations.
+  - Compare all forwards first, 1F1B, interleaved and zero-bubble schedules.
+  - Move a stage boundary using measured times and memory limits.
+sections:
+  - title: Pass one microbatch across a boundary
+    text: |
+      Divide 32 transformer blocks into four consecutive stages of eight blocks. Each GPU owns the weights and optimizer state of one stage. GPU 0 sends its last hidden state for microbatch A to GPU 1. While GPU 1 works on A, GPU 0 starts B. The backward pass sends the gradient of that hidden state in the opposite direction.
+
+      A boundary with 2,048 token rows and width 4,096 sends $2048 \cdot 4096 \cdot 2=16{,}777{,}216$ bytes, or 16 MiB in BF16. With the same gradient format, a microbatch crosses three boundaries in each direction for 96 MiB of total sends across the pipeline. At 40 GiB/s, one 16 MiB message needs about 0.391 ms before startup. The receiver cannot start the dependent work until the data arrives.
+
+      Give each transfer a microbatch ID and a buffer slot. A transfer stream must wait for the producer to finish writing. The next stage must wait for the transfer to finish. Keep the source until the copy and other local reads finish, and the destination through the last read on the receiving GPU. For a remote write, signal the microbatch ID only after the data arrives. An old ready flag for A can release the reader of C too soon. Test with two slots and a delay on the receiver of A. If C overwrites A, the shapes can still match. Fill each input with a distinct value to catch a wrong handoff.
+  - title: Measure the bubble
+    text: |
+      Suppose each of $p$ stages takes $F$ ms for one forward pass and $B$ ms for one backward pass. Ignore transfers and the optimizer. Send $m$ microbatches forward before starting backward. The first takes $pF$ ms to reach the end. Each later one adds $F$ ms. The reverse pass follows the same rule.
+
+      $$t=(m+p-1)(F+B)$$
+
+      Each device has $m(F+B)$ ms of work. The idle fraction, or pipeline bubble, is $(p-1)/(m+p-1)$. The ratio of idle time to useful work is $(p-1)/m$. These have different denominators. With four stages and eight microbatches, the idle fraction is $3/11=27.3\%$. The overhead relative to useful work is $3/8=37.5\%$.
+
+      To get below 20% idle with four stages, solve $3/(m+3)<0.2$. You need more than 12 microbatches. At a fixed batch of 96 rows per pipeline, raising $m$ from 8 to 16 cuts each microbatch from 12 rows to 6. Measure the new kernel times. Two six-row multiplies can take longer than one twelve-row multiply.
+  - title: Limit the number of live activations
+    text: |
+      With all forwards first, the first stage keeps activations for all eight microbatches until backward starts. At 0.75 GiB per set, that costs 6 GiB. Use the same weights for every microbatch in the update. Accumulate all their gradients before the optimizer changes the weights.
+
+      A one-forward, one-backward schedule (1F1B) starts with a warmup. The first stage runs enough forwards to feed later stages. It then alternates a new forward pass with the oldest ready backward pass. At the end, it finishes the remaining backward passes. The last stage can start backward as soon as it computes the first loss.
+
+      For the usual synchronous 1F1B schedule, stage $r$ counted from zero holds at most $\min(m,p-r)$ sets. At four stages and eight microbatches the peaks are 4, 3, 2 and 1. The first stage now needs 3 GiB. Count send buffers separately.
+
+      In the lab, set eight microbatches and compare All first with 1F1B. Both take 44 ms at 2 ms per pass. Peak storage falls from eight sets to four. Each GPU still waits 12 ms in total. When you raise the count to 16, All first needs 16 sets but the 1F1B peak stays at four.
+    lab: pipeline-schedule
+  - title: Visit each GPU more than once
+    text: |
+      Cut each physical stage into two equal chunks. Place chunks 0 and 4 on GPU 0, chunks 1 and 5 on GPU 1, and continue around the four devices. A microbatch visits GPUs 0, 1, 2, 3 twice. Each visit takes 1 ms in the lab. Work from the second visit can fill a gap between first visits of other microbatches.
+
+      With eight microbatches, Interleave takes 38 ms. Each GPU still computes for 32 ms. The idle fraction falls to $6/38=15.8\%$. The peak rises to 11 half sets, or 5.5 full sets. It fits a six-set limit. The count depends on the order of visits.
+
+      Each microbatch now crosses seven boundaries per direction instead of three. For eight microbatches, that adds $8 \cdot 2 \cdot 4=64$ messages. At 16 MiB each, the extra sends total 1 GiB across all links. Some run together. Compare the increase in wait on the critical path with the 6 ms saved. Total message time across GPUs can exceed 6 ms even when the schedule wins.
+  - title: Move part of backward into a gap
+    text: |
+      For $Y=XW$ and incoming gradient $G$, backward computes the input gradient $GW^\top$ and the weight gradient $X^\top G$. Only the input gradient goes to the previous stage. A zero-bubble schedule sends it first and uses idle slots for the weight gradient.
+
+      Suppose the input gradient takes 1.2 ms and the weight gradient takes 0.8 ms. A previous stage that would wait for both can start 0.8 ms earlier. The delayed product still needs $X$ and $G$. If they occupy 32 MiB together, six outstanding products can retain 192 MiB. A later weight gradient can also push a data-parallel reduction past the last input gradient.
+
+      Check the end of the step. All required weight gradients must finish before the update. Global clipping may wait for the last one on any stage. A plan with no empty slots for equal task lengths can leave gaps when real task lengths differ. Time through the optimizer and the start of the next step.
+  - title: Balance by time
+    text: |
+      First check forward alone. With independent microbatches and no transfer delay, the first result takes the sum of the stage times. Each later result takes another interval equal to the slowest stage time. At 2, 3, 3 and 4 ms, eight results take $12+7\cdot4=40$ ms.
+
+      Now suppose four stages take 5, 5, 5 and 9 ms of local work per microbatch across both directions. With many microbatches, the last stage limits the rate to about $1000/9=111$ microbatches per second. Even without fill and drain, the mean busy fraction cannot exceed $24/(4 \cdot 9)=66.7\%$.
+
+      Measure compute and exposed transfers separately. The final vocabulary projection and loss can make the last stage slow even with equal block counts. Moving 2 ms of blocks from the last stage to the preceding one gives 5, 5, 7 and 7 ms. The bound rises to 143 microbatches per second. Verify the extra weight and activation memory there. If the 9 ms included waiting for a late input, find its producer before moving a block.
+worked:
+  problem: |
+    Six equal stages train on 24 microbatches. Forward takes 3 ms per stage and backward takes 5 ms. The first stage can keep 8 activation sets. Ignore transfers and optimizer time. Compare all forwards first and synchronous 1F1B. Find the smallest integer microbatch count for at most 15% idle if times stay fixed.
+  steps:
+    - Each stage has $24(3+5)=192$ ms of useful work.
+    - Fill and drain cost $(6-1)(3+5)=40$ ms. The ideal time for either schedule is 232 ms.
+    - The fraction of elapsed time in the bubble is $40/232=17.24\%$.
+    - All forwards first needs 24 sets. With 1F1B the first stage needs $\min(24,6)=6$ sets.
+    - Solve $5/(m+5) \le 0.15$. This gives $m \ge 5/0.15-5=28.33$ to two decimals.
+    - At 28 the fraction is $5/33=15.15\%$. At 29 it is $5/34=14.71\%$.
+  answer: Only 1F1B fits the eight-set limit. It takes 232 ms for the original batch. At least 29 microbatches meet the idle target if the rows divide evenly.
+exercise:
+  prompt: |
+    An interleaved plan saves 8 ms of idle time before transfers. It adds 32 messages of 12 MiB each. The link carries 20 GiB/s. Ignore startup. The trace shows 10 of the extra messages in series with no overlap. All other extra work overlaps. Does the plan win? Find the first count of exposed messages that makes it lose.
+  hint: Compare one message time with the available 8 ms.
+  solution: |
+    Each message takes $1000 \cdot 12/(20 \cdot 1024)=0.58594$ ms. Ten add 5.86 ms. The plan saves 2.14 ms if the overlap does not slow any other work.
+
+    The break-even count is $8/0.58594=13.65$. Fourteen exposed messages take 8.20 ms. Counting all 32 would predict 18.75 ms and reject a useful change.
+questions:
+  - id: bubble-fraction
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "A balanced pipeline has 5 stages and 12 microbatches. All forward passes run first. Ignore transfers and the optimizer. What percent of time is each stage idle?"
+    answer: 25
+    unit: percent
+    tolerance: 0
+    check: 100 * (5 - 1) / (12 + 5 - 1)
+    difficulty: 2
+    why: Four idle intervals out of 16 give 25%. Dividing by 12 gives overhead relative to work instead.
+  - id: live-sets
+    kind: number
+    prompt: A standard synchronous 1F1B pipeline has 8 stages numbered from 0 and 20 microbatches. Each saved set costs 0.6 GiB on stage 3. What is its peak for those sets alone?
+    answer: 3
+    unit: GiB
+    tolerance: 0.001
+    check: (8 - 3) * 0.6
+    difficulty: 2
+    why: Stage 3 holds at most five sets in this schedule. Counting all 20 would assume all forwards run before backward.
+  - id: boundary-volume
+    kind: number
+    prompt: A microbatch crosses 5 stage boundaries forward and the same 5 backward. Each message has 512 rows of 8,192 values at 2 bytes each. How many MiB do all senders send in total for this microbatch?
+    answer: 80
+    unit: MiB
+    tolerance: 0
+    check: 2 * 5 * 512 * 8192 * 2 / 2^20
+    difficulty: 2
+    why: Each of ten sends carries 8 MiB. The receives describe the same traffic, so do not count them again.
+  - id: backward-dependency
+    kind: choice
+    prompt: Which result lets the preceding stage start backward for the same microbatch?
+    choices:
+      - The gradient of this stage's input
+      - The gradient of this stage's weights
+      - The sum of losses across microbatches
+      - The optimizer update for the last layer
+    answer: 0
+    difficulty: 1
+    why: The input is the preceding stage's output. Its gradient continues the chain rule. Weight gradients stay with their owner.
+  - id: activation-limit
+    kind: choice
+    prompt: Four stages run 16 microbatches with all forwards first. The first stage has room for five activation sets. Keep the microbatch size fixed. Which plan fits without adding boundary messages?
+    choices:
+      - Run all forwards first with 32 microbatches
+      - Split each stage into two interleaved chunks
+      - Keep four stages and switch to synchronous 1F1B
+      - Add a fifth stage and keep all forwards first
+    answer: 2
+    difficulty: 3
+    why: The first stage then peaks at four sets. Interleaving can shorten the bubble but adds messages. A fifth stage leaves 16 outstanding forwards under the old schedule.
+  - id: balance
+    kind: choice
+    prompt: Four stages need 6, 9, 12 and 6 ms per microbatch. A block costs 2 ms on any stage. Each neighbor has room for one block. Which single move gives the lowest maximum time?
+    choices:
+      - Move one block from the third stage to the second
+      - Move one block from the third stage to the fourth
+      - Move one block from the fourth stage to the third
+      - Move one block from the first stage to the second
+    answer: 1
+    difficulty: 3
+    why: The new times are 6, 9, 10 and 8 ms. Moving that block to the second stage instead makes that stage take 11 ms.
+  - id: zero-bubble-delay
+    kind: choice
+    prompt: Delaying weight gradients removes idle slots in a trace. The next step still starts 4 ms later. The last gradient bucket now starts after all input gradients finish. Which test addresses that delay?
+    choices:
+      - Increase the number of virtual stages on every GPU
+      - Move all weight gradients to the end of the step
+      - Start the next update before the final bucket arrives
+      - Compute the last bucket's weight gradients sooner
+    answer: 3
+    difficulty: 3
+    why: Earlier weight gradients give the reduction time to overlap other work. Moving them all to the end extends the wait. An early update would use an incomplete gradient.
+  - id: min-batches
+    kind: number
+    figure:
+      kind: blocks
+      max: 96
+      step: 1
+    prompt: "A balanced pipeline has 9 stages and runs all forward passes first. Ignore communication. How many microbatches keep idle time at or below 20%? Give the minimum."
+    answer: 32
+    unit: microbatches
+    tolerance: 0
+    check: (9 - 1) / 0.2 - (9 - 1)
+    difficulty: 2
+    why: Solve $8/(m+8) \le 0.2$. The elapsed interval count must reach 40, of which 8 are idle.
+cards:
+  - id: boundary
+    kind: basic
+    front: What crosses a pipeline boundary in training?
+    back: The hidden state goes forward and its gradient returns.
+  - id: idle
+    kind: basic
+    front: What is the idle fraction for $p$ equal stages and $m$ microbatches with all forwards first?
+    back: $(p-1)/(m+p-1)$ before transfer and optimizer costs.
+  - id: one-one
+    kind: basic
+    front: What does synchronous 1F1B reduce compared with all forwards first?
+    back: The peak number of saved activation sets. The ideal fill and drain time stays the same.
+  - id: first-stage
+    kind: basic
+    front: How many activation sets does the first stage of standard 1F1B need at peak?
+    back: The smaller of the stage count and the microbatch count.
+  - id: interleave
+    kind: basic
+    front: Why can interleaving lose time on a slow link?
+    back: Each microbatch visits more chunks and crosses more device boundaries.
+  - id: deferred
+    kind: basic
+    front: Which part of backward can a zero-bubble schedule defer?
+    back: The weight gradient. The previous stage needs the input gradient first.
+  - id: balance
+    kind: basic
+    front: What limits the steady rate of a pipeline with unequal stage times?
+    back: The largest service time per microbatch, including work that cannot overlap.
+interview:
+  - id: low-bubble
+    level: staff
+    prompt: At fixed valid tokens per step, interleaving cuts the idle fraction from 24% to 12%. The step grows from 100 to 110 ms. How would you decide whether to keep the change?
+    strong:
+      - Computes 76 ms busy before and 96.8 ms after, given the same timing window. Checks whether the trace counts transfers as busy. Throughput falls by 9.1%.
+      - Counts new messages, measures exposed transfers and checks kernel throughput on the smaller chunks.
+      - Checks peak memory and recomputation on each stage. Returns to the faster plan if it fits and both plans give the same gradients.
+    weak:
+      - Chooses the plan with the smaller idle fraction without comparing elapsed times.
+      - Adds every send duration even when several run together.
+    followUps:
+      - What if the final stage spends most of its time on the vocabulary projection?
+      - How would you test a suspected buffer reuse error?

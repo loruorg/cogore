@@ -1,0 +1,235 @@
+id: gpu-execution-model
+track: hardware
+title: The GPU execution model
+minutes: 17
+depth: foundation
+summary: See how a GPU runs hundreds of thousands of threads in warps and blocks, and compute how many it needs to hide its own latency.
+requires: []
+outcomes:
+  - Map a kernel launch to blocks, warps, multiprocessors and lanes.
+  - Compute how many warps a scheduler needs to hide a given latency.
+  - Decide whether a job belongs on a CPU or a GPU from its size and shape.
+sections:
+  - title: Grid, block, warp, thread
+    text: |
+      You write a kernel for one thread and launch a grid of thread blocks. A block has at most 1,024 threads. It runs on one streaming multiprocessor (SM) from start to end, and its threads can share fast memory and wait for each other. Two blocks of one launch have no fixed order, so a kernel must not depend on one.
+
+      The hardware cuts each block into warps of 32 threads. The warp is the unit that the machine schedules. A block of 100 threads becomes 4 warps, and the last warp carries 4 real threads and 28 idle lanes.
+
+      An H100 SXM has 132 SMs. Each SM holds up to 64 warps, which is 2,048 threads. The full chip holds $132 \times 2048 = 270{,}336$ threads at once. A launch with more blocks than fit is normal: the rest wait in a queue, and a new block starts when an old one ends.
+
+      | Level | Size on an H100 | Shares |
+      |---|---|---|
+      | Thread | 1 lane, up to 255 registers | nothing |
+      | Warp | 32 threads | one instruction per issue |
+      | Block | up to 1,024 threads | shared memory, barriers |
+      | SM | 64 warps, up to 32 blocks | L1, registers, 4 schedulers |
+      | Chip | 132 SMs | L2, HBM |
+  - title: One instruction, 32 lanes
+    text: |
+      The model has the name SIMT: single instruction, multiple threads. All 32 lanes of a warp get the same instruction in an issue, and each lane uses its own registers and addresses. If threads of a warp take different branches, the warp runs each branch in turn with some lanes off. The result stays correct and the time adds up.
+
+      Each SM of an H100 has 4 schedulers with 16 warp slots each. A scheduler can issue one warp instruction per cycle to 32 lanes. For 32-bit fused multiply-add that gives a peak you can check by hand:
+
+      $$132 \times 128 \text{ lanes} \times 2 \text{ FLOP} \times 1.98 \text{ GHz} = 66.9 \text{ TFLOP/s}$$
+
+      The data sheet says 67. The matrix units, called tensor cores, are separate. They reach 989 TFLOP/s for dense BF16, about 15 times more. The FP32 peak is about 7 percent of that BF16 peak. This ratio compares rates, not chip use.
+  - title: How warps hide latency
+    text: |
+      A CPU core fights latency with large caches, branch prediction and out-of-order execution. A GPU accepts the latency and switches to another warp. The switch costs nothing, because the registers of all resident warps stay on the chip.
+
+      Suppose one scheduler can issue one instruction per cycle. Each warp issues $I$ instructions in a loop. Let $L$ be the shortest time in cycles between starts of that loop. For full issue even with perfect scheduling, the number of resident warps must satisfy
+
+      $$W \ge \lceil L/I \rceil$$
+
+      For example, assume 4 cycles per dependent add. The scheduler needs at least 4 warps, or 16 per SM. Assume a read from HBM takes 650 cycles (about 350 ns at 1.83 GHz). In the example below, each warp issues 19 instructions and a load. It needs the result on the next pass. The shortest pass takes 669 cycles. Full issue needs at least 34 warps per scheduler. With 16 slots, the issue rate cannot exceed $320/669 = 48$ percent. Start more independent reads to reduce the wait.
+    code:
+      lang: python
+      text: |
+        def busy(warps, work, latency, cycles=200_000):
+            """One scheduler: each warp issues `work` instructions, then waits."""
+            ready = [0] * warps
+            left = [work] * warps
+            issued = 0
+            for now in range(cycles):
+                warp = min(range(warps), key=ready.__getitem__)
+                if ready[warp] > now:
+                    continue
+                issued += 1
+                left[warp] -= 1
+                if left[warp]:
+                    ready[warp] = now + 1
+                else:
+                    ready[warp], left[warp] = now + latency, work
+            return issued / cycles
+
+        for warps in (4, 8, 16, 33):
+            print(warps, round(busy(warps, work=20, latency=650), 2))
+      output: |
+        4 0.12
+        8 0.24
+        16 0.46
+        33 0.93
+      caption: Share of cycles in which one scheduler issues an instruction
+  - title: What the CPU still does better
+    text: |
+      Suppose a server core runs at 3 GHz. With two 512-bit FMA units it does $16 \times 2 \times 2 \times 3 = 192$ GFLOP/s in FP32. A 64-core part has about 12 TFLOP/s, so the raw gap to an H100 is a factor of 5 on normal lanes and 80 on tensor cores.
+
+      The CPU can win when the work is serial, small or full of surprises. One GPU thread is slow: it issues at most one instruction per cycle, waits about 4 cycles for each dependent result and has no branch prediction. In this example, a linked list with 1 million steps from HBM takes $10^6 \times 350 \text{ ns} = 0.35$ s on a GPU. A CPU with 80 ns of DRAM latency needs 0.08 s.
+
+      Launching a kernel from a framework takes a few microseconds of host time. If the kernel itself runs for 1 µs, most of the wall time is launch cost. Measure the break-even size with the real launch and copy costs. Tokenizers, JSON parsers, schedulers and samplers with a lot of branches often stay on the CPU for this reason.
+  - title: Choose the shape of a launch
+    text: |
+      Start with a block size that is a multiple of 32, for example 128 or 256 threads. Launch at least a few blocks per SM, so that the last blocks of the grid do not leave most SMs empty.
+
+      A grid of 140 equal blocks with one block per SM needs two rounds on 132 SMs. The second round uses 8 SMs, so utilization is $140 / 264 = 53$ percent. With 4,000 smaller blocks the loss is below 3 percent.
+
+      Use a block barrier for work within a block. For a grid barrier, use separate kernels in one stream or a cooperative launch that supports grid synchronization. An atomic flag alone cannot make a waiting block give up its slot. If a design needs a grid barrier every 10 µs, measure this cost first.
+worked:
+  problem: |
+    A kernel runs on an H100 (132 SMs, 4 schedulers per SM, 16 warp slots per scheduler). Each thread repeats a loop: one read from HBM that takes 650 cycles, then 25 dependent instructions of 4 cycles each. The next read needs the last result. Find a lower bound on warps for full issue and an upper bound on issue rate with 16 slots.
+  steps:
+    - "One pass of one warp takes $650 + 25 \\times 4 = 750$ cycles from start to end."
+    - "In one pass the warp issues 26 instructions, the read and 25 others, so it uses 26 issue cycles."
+    - "To fill 750 cycles the scheduler needs $750 / 26 = 28.8$, so at least 29 warps."
+    - "With 16 warps the scheduler is busy at most $16 \\times 26 / 750 = 0.55$ of the time."
+    - "With two independent loads in successive cycles, wait until both return. Then run 50 dependent instructions. The shortest pass takes $1 + 650 + 200 = 851$ cycles. The issue limit is $16 \\times 52 / 851 = 0.98$."
+  answer: Full issue needs at least 29 warps. With 16 warps the upper bound is 55 percent. Two loads per warp raise the bound to 98 percent. Issue conflicts and memory bandwidth can reduce both rates.
+exercise:
+  prompt: |
+    A team moves a feature step to the GPU. It handles 2,000 records per request. Each record needs about 400 instructions with many branches, and records do not depend on each other. The CPU version takes 0.4 ms on one core. The GPU version takes 1.1 ms. Explain the likely reasons and decide what to do.
+  hint: Count warps, and compare them with the size of the chip. Then think about what happens around the kernel.
+  solution: |
+    With one thread per record, 2,000 records need 63 warps. An H100 has 8,448 warp slots, so the launch fills less than 1 percent of the chip. The lanes can work in parallel, but branches can make the lanes of a warp take turns.
+
+    Around the kernel the request pays for a copy to the device, one or more launches, a copy back and a wait on the host. Each is some microseconds to tens of microseconds, and small copies do not reach the bandwidth of the link.
+
+    First measure how much of the 1.1 ms is kernel time with a device timer. If it is small, the choice is to batch about 100 requests per launch, or to go back to the CPU. The CPU version at 0.4 ms is good. Batching adds a wait that the product may not accept, so keep the step on the CPU unless the data already lives on the GPU.
+questions:
+  - id: resident-threads
+    kind: number
+    prompt: A GPU has 144 SMs. Each SM holds 48 warps of 32 threads. How many threads can be resident on the chip at once?
+    answer: 221184
+    unit: threads
+    tolerance: 0
+    check: 144 * 48 * 32
+    difficulty: 1
+    why: "Multiply SMs, warps and lanes: $144 \\times 48 \\times 32 = 221{,}184$. The limit of 1,024 threads is per block and does not cap the chip."
+  - id: warps-for-latency
+    kind: number
+    prompt: One scheduler can issue one instruction per cycle. Each warp can issue a burst of 12 instructions every 480 cycles. How many warps suffice if you can set each start time?
+    answer: 40
+    unit: warps
+    tolerance: 0
+    check: 480 / 12
+    difficulty: 2
+    why: "Each warp fills 12 of every 480 cycles, so 40 warps fill them all. With 16 slots per scheduler the hardware cannot do this, and the kernel needs more work per wait."
+  - id: grid-tail
+    kind: number
+    prompt: A grid has 150 equal blocks. Each SM can hold only one of them, and the GPU has 132 SMs. What share of the SM time is used until the launch ends, in percent?
+    answer: 56.8
+    unit: percent
+    tolerance: 0.01
+    check: 150 / (2 * 132) * 100
+    difficulty: 2
+    why: The launch takes two rounds, so it occupies 264 SM slots of time for 150 blocks. The answer 100 percent counts only the first round and forgets that 18 blocks run alone in the second.
+  - id: warp-switch
+    kind: choice
+    prompt: Why can an SM switch from a stalled warp to a ready warp with no cost?
+    choices:
+      - The driver saves the registers of the stalled warp to L2 in the background
+      - The registers of all resident warps stay in the register file of the SM
+      - The stalled warp is restarted later from its last barrier
+      - Warps have no private state, only the block has
+    answer: 1
+    difficulty: 1
+    why: Each resident warp owns its part of the register file for its whole life, so nothing is copied. This is also why the register count of a kernel limits the number of resident warps. Saving to L2 would cost hundreds of cycles.
+  - id: idle-lanes
+    kind: choice
+    prompt: A kernel uses blocks of 40 threads because the data has rows of 40 elements. What does the hardware do?
+    choices:
+      - It packs threads of several blocks into full warps, so nothing is lost
+      - It runs one warp of 40 threads
+      - It refuses the launch, because 40 is not a multiple of 32
+      - It makes 2 warps per block, and 24 of 64 lanes stay idle
+    answer: 3
+    difficulty: 2
+    why: Warps never cross a block, so 40 threads need 2 warps with 64 lanes. The launch is legal and only 62.5 percent of the lanes work. Threads of other blocks cannot fill the gap.
+  - id: block-order
+    kind: choice
+    prompt: Blocks of one launch pass data in a chain. Block k polls a device-wide atomic flag until block k-1 sets it. The kernel works on a large GPU and hangs on a small one. What is the most likely cause?
+    choices:
+      - The small GPU has less memory bandwidth, so the flag arrives late
+      - The flag needs a barrier inside each block to become visible
+      - Waiting blocks occupy all slots and prevent progress
+      - The small GPU runs the threads of a warp one after another
+    answer: 2
+    difficulty: 3
+    why: The start order of blocks is not guaranteed. If all slots hold waiting blocks, the block they need never gets a slot. Low bandwidth makes a kernel slow but cannot hang it. Split the work into launches, or use a pattern whose progress does not depend on the start order.
+  - id: move-to-gpu
+    kind: choice
+    prompt: A GPU already holds the input. Which job would you move first to use many lanes with little branch divergence?
+    choices:
+      - Parse 500 JSON documents of 2 KB, each with a different structure
+      - Compute log-softmax over 4,096 rows of 128,000 scores
+      - Walk one linked list with 10 million nodes
+      - Merge 64 sorted request queues with 100 items each
+    answer: 1
+    difficulty: 3
+    why: The log-softmax has 524 million scores in independent rows. Each row needs parallel reductions. The JSON step has too few items and too many branches. A linked list is serial, and each step waits for the full memory latency.
+  - id: peak-check
+    kind: number
+    prompt: "A GPU has 132 SMs with 128 FP32 lanes each and runs at 1.755 GHz under load. Each lane does one fused multiply-add per cycle. What is the FP32 peak in TFLOP/s?"
+    answer: 59.3
+    unit: TFLOP/s
+    tolerance: 0.01
+    check: 132 * 128 * 2 * 1.755e9 / 1e12
+    difficulty: 2
+    why: "A fused multiply-add is 2 FLOP, so $132 \\times 128 \\times 2 \\times 1.755 = 59{,}305$ GFLOP/s. Without the factor 2 you get 29.7 TFLOP/s. The clock under load is lower than the boost clock, so the data sheet value of 67 is not reached."
+cards:
+  - id: warp-size
+    kind: cloze
+    front: "A warp on an NVIDIA GPU has {{32}} threads. A block has at most {{1,024}} threads and runs on {{one SM}}."
+  - id: h100-shape
+    kind: cloze
+    front: "An H100 SXM has {{132}} SMs with up to {{64}} resident warps each."
+  - id: warps-needed
+    kind: basic
+    front: How many resident warps does the issue rate require for a loop of L cycles and I issues?
+    back: At least L divided by I, rounded up, for one issue per cycle.
+  - id: arithmetic-latency
+    kind: cloze
+    front: "In the example, a dependent add waits {{4}} cycles. A read from HBM waits several {{hundred}} cycles."
+  - id: free-switch
+    kind: basic
+    front: "Why is a warp switch free?"
+    back: "The registers of all resident warps stay on the SM. Nothing is saved or restored."
+  - id: tensor-core-gap
+    kind: basic
+    front: "How much more dense BF16 throughput do the tensor cores of an H100 have than its FP32 lanes?"
+    back: "About 15 times: 989 against 67 TFLOP/s."
+  - id: no-block-order
+    kind: basic
+    front: "What may a kernel assume about the order of blocks in one launch?"
+    back: "Nothing. A block that waits for another block of the same launch can hang."
+  - id: cpu-wins
+    kind: basic
+    front: "When does a CPU beat a GPU?"
+    back: "Serial chains, small jobs with high launch costs and work where each item takes a different path."
+interview:
+  - id: explain-throughput-machine
+    level: senior
+    prompt: Your GPU kernel has 100 percent GPU utilization in NVML, but it runs 20 times slower than the peak of the chip. Explain how both can be true.
+    strong:
+      - Says that the monitoring value only counts the time in which some kernel was running.
+      - Checks active SMs, resident warps, issue rate, active lanes and the peak for the instructions in use.
+      - Uses the latency formula to show how a few warps with long memory waits leave the schedulers idle.
+      - Names the measurement for each step, such as issue rate, active lanes and memory throughput from a hardware profiler.
+    weak:
+      - Trusts the utilization value and blames the framework.
+      - Proposes a bigger batch with no reason.
+    followUps:
+      - The schedulers issue in 90 percent of the cycles. Where can the factor of 20 still hide?
+      - How does the answer change if the kernel is a chain of atomics?
+related:
+  concepts: [cpu-or-gpu]

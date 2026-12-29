@@ -1,0 +1,239 @@
+id: streams-and-launch-overhead
+track: hardware
+title: Streams and launch overhead
+minutes: 16
+depth: advanced
+summary: Understand how the host feeds the GPU, find the operations that make it wait, and choose between larger kernels and graph replay.
+requires: [gpu-execution-model]
+outcomes:
+  - Tell from a few numbers if a step is limited by the host or by the device.
+  - Overlap copies and compute with streams and events without a race.
+  - Choose between batching, fusion and graph replay for many small kernels.
+sections:
+  - title: The host writes a queue
+    text: |
+      A GPU kernel launch from Python usually does not wait for the GPU. The host checks the arguments, picks a kernel, puts a launch into a queue and returns. The queue is called a stream. The device runs the work of one stream in order.
+
+      For example, suppose the host queues 200 FP32 products of square matrices of size 4,096 in 3.6 ms. The device finishes after 1,178 ms. The host timer alone gives 18 µs per call. The elapsed time per product is 5.89 ms.
+
+      A host timer around a GPU call measures the launch. Because the call returns before the kernel finishes, an error can appear after the line that caused it. Set `CUDA_LAUNCH_BLOCKING=1` to find that line. Never leave this setting on in production.
+  - title: When the host is too slow
+    text: |
+      Measure host cost on your system. For example, a 6 µs launch can leave a gap between kernels that each take 2 µs.
+
+      With $n$ kernels, a host cost $h$ and a mean kernel time $g$, the step takes about
+
+      $$t = \max(n\,h,\, n\,g)$$
+
+      If $g > h$, the queue stays full and the host cost is invisible. If $g < h$, the device waits between kernels and the step takes $n h$, whatever GPU you buy.
+
+      Take decode of a small model: 24 layers with 40 operations are 960 launches. At 6 µs each the host needs 5.8 ms per token, so at most 174 tokens per second per stream. The kernels may need only 1.5 ms. A GPU with twice the speed changes nothing. In training with large batches each kernel runs for hundreds of microseconds, and the same 6 µs do not matter.
+    code:
+      lang: python
+      text: |
+        def step(kernel_us, count=960, host_us=6.0):
+            host = device = 0.0
+            idle = 0.0
+            for _ in range(count):
+                host += host_us              # the launch enters the queue
+                start = max(host, device)    # the device may have to wait
+                idle += start - device
+                device = start + kernel_us
+            return device / 1e3, idle / device
+
+        for kernel_us in (1.5, 6, 20, 200):
+            total, idle = step(kernel_us)
+            print(f"{kernel_us:<4} us: {total:6.1f} ms, idle {idle:.0%}")
+      output: |
+        1.5  us:    5.8 ms, idle 75%
+        6    us:    5.8 ms, idle 0%
+        20   us:   19.2 ms, idle 0%
+        200  us:  192.0 ms, idle 0%
+      caption: Step time and idle share of the device for 960 launches
+  - title: Points where the host waits
+    text: |
+      The queue helps only if nobody drains it. These operations can make the host wait for work on the relevant streams:
+
+      - `.item()`, `.tolist()`, `print` of a tensor, or `if` on a tensor.
+      - A copy to the CPU without `non_blocking=True`.
+      - Operations with an output size that depends on the data, such as `nonzero` or a boolean index. The host must know the size.
+      - An explicit synchronize that somebody left in the code.
+
+      One wait at the end of a step costs little. A wait in each of 80 layers empties the queue 80 times. After each wait the host must build a lead again, and in this time the device is idle.
+
+      The usual finds in a training loop are a loss logged with `.item()` on each step, a gradient clip with a Python `if`, and a NaN check per layer. Keep such values as tensors on the device, stack them, and read them once every 50 or 100 steps. Use `torch.where` for the clip. Delay a NaN check only if you can discard the affected steps and restore a clean checkpoint.
+  - title: Streams, events and one classic race
+    text: |
+      Work in different streams can overlap. The common use is a copy stream next to the compute stream, because a GPU has separate engines for copies.
+
+      Load batch $i+1$ while step $i$ computes. The host buffer must be pinned, which means that the operating system cannot move it. Then `non_blocking=True` returns at once, and the copy engine does the rest. A batch of 512 MB at 50 GB/s takes 10 ms, which vanishes behind a step of 300 ms.
+
+      Record an event after the copy and make the compute stream wait for it. This wait happens on the device and does not block the host. Keep the memory allocated until all streams finish using it. The allocator can give a freed tensor to the next user while another stream still reads it. Call `record_stream` on the device tensor for the consumer stream, or keep a reference until the last consumer finishes.
+
+      If you overwrite the pinned buffer before the copy ends, the step trains on a mix of two batches. No error appears. Use two buffers in turn, and check the event of a buffer before you fill it again.
+  - title: Three ways to pay less
+    text: |
+      When launches limit the step, do these in order.
+
+      Make kernels larger. Batch more requests or sequences, and use the grouped form of the optimizer, which updates hundreds of tensors in a few launches. This costs no new machinery.
+
+      Fuse. A compiler turns ten small kernels into one or two and removes their launches.
+
+      Replay a graph. The GPU driver can record a fixed series of launches and start it with one host call. For example, if 200 small operations take 0.70 ms in eager mode and 0.21 ms as a replayed graph, the speedup is 3.3 times. Each run must use the same kernels, shapes and memory addresses. The host cannot read data during replay, and the graph retains its memory. In PyTorch an output of one run is overwritten by the next, so clone what you want to keep. A new shape means a new recording.
+
+      The decision depends on the shape of the load. Decode with a fixed batch size and a static cache is ideal for replay. Prefill with free lengths is not, and it does not need it, because its kernels are long. If you must support 30 shapes, compare the memory of 30 recordings with the gain before you start.
+worked:
+  problem: |
+    A decode loop runs 32 layers with 45 kernels each, plus 60 kernels around them. Host cost is 5 µs per launch. The kernels take 2.4 ms of device time per token in total. The loop also calls `.item()` once per token to check for the end token. Assume uniform kernel times and negligible read cost after the wait. The replay starts after its host call. Find the time per token, the idle share of the device, and the effect of (a) a GPU with twice the speed and (b) graph replay with 0.15 ms of host time per token.
+  steps:
+    - "Launches: $32 \\times 45 + 60 = 1{,}500$. Host time: $1{,}500 \\times 5 / 1000 = 7.5$ ms."
+    - "Mean kernel time: $2400 / 1500 = 1.6$ µs, below the 5 µs per launch. The host is the limit."
+    - "Time per token is about 7.5 ms, 133 tokens per second. The device is idle for $1 - 2.4 / 7.5 = 68$ percent."
+    - "(a) With 1.2 ms of kernel time the token still takes about 7.5 ms. The gain is close to zero."
+    - "(b) With replay the host needs 0.15 ms and the device 2.4 ms. The one wait per token now comes after the full graph, so a token takes about 2.55 ms, 392 per second."
+  answer: The loop takes 7.5 ms per token and the device is idle 68 percent of the time. A faster GPU gives almost nothing. Graph replay gives 2.9 times. After that the device is the limit, and only then does a faster GPU pay.
+exercise:
+  prompt: |
+    A training loop copies each batch with `non_blocking=True` on a separate stream from one pinned buffer that the loader reuses. The loss is slightly worse than in the old loop, and the runs do not repeat bit for bit. No error appears. Describe the two possible races, a test for each and the fix.
+  hint: Who can write the host buffer too early? Who can read the device tensor too early?
+  solution: |
+    Race 1, on the host side: the loader fills the pinned buffer with batch $i+1$ while the copy engine still reads batch $i$. The device gets a mix of both. Test: fill each batch with its own index, count entries with the wrong index on the device.
+
+    Race 2, on the device side: the compute stream starts before the copy on the other stream is done, and reads the previous content of the memory. Test: write a known value to the device buffer before the copy, and count how often the first kernel sees it. Or add a wait before the step. If the problem disappears, check both event order and buffer lifetime.
+
+    Fix: record an event after each copy and let the compute stream wait for it before the first use. Use at least two pinned buffers in turn, and let the loader wait for the event of a buffer before it writes. Call `record_stream` for the device tensor, or keep a reference, so that the allocator does not reuse its memory early.
+
+    Keep the index test in the test suite. It costs seconds and finds a bug that looks like a small loss of model quality.
+questions:
+  - id: launch-bound-step
+    kind: number
+    prompt: "A step has 4,000 launches at 7 µs of host time each. The kernels have equal duration, take 12 ms in total and the host never waits. What is the time of the step in ms, to a good approximation?"
+    answer: 28
+    unit: ms
+    tolerance: 0.03
+    check: max(4000 * 7 / 1000, 12)
+    difficulty: 1
+    why: The host needs 28 ms and the device 12 ms. They overlap, so the longer one sets the time. The sum of 40 ms would hold only if the host waited after each kernel.
+  - id: smallest-kernel
+    kind: number
+    prompt: "Host cost is 6 µs per launch. A memory-bound kernel in BF16 reads and writes a tensor at a total rate of 3 TB/s. At how many million values do kernel and launch times match?"
+    answer: 4.5
+    unit: million values
+    tolerance: 0.01
+    check: 6e-6 * 3e12 / 4 / 1e6
+    difficulty: 2
+    why: "In 6 µs the GPU moves 18 MB. Each value costs 2 bytes to read and 2 to write, so that is 4.5 million values. A tensor of 1,024 x 1,024 is below this and leaves the device idle."
+  - id: hidden-wait
+    kind: choice
+    prompt: Which operation normally needs a host wait in eager PyTorch on CUDA after warmup?
+    choices:
+      - "`y = x @ w`"
+      - "`z = torch.where(m, x, y)`"
+      - "`k = x[m]` with a boolean mask `m` on the device"
+      - "`y = x.to('cuda', non_blocking=True)` from pinned memory"
+    answer: 2
+    difficulty: 2
+    why: The size of `x[m]` depends on the number of true values, so the host must read it before it can allocate the result. `torch.where` has a fixed output size. The other two lines only add work to a queue.
+  - id: faster-gpu
+    kind: choice
+    prompt: A service runs a small model. The device is busy for 30 percent of each step, and one CPU core of the process is at 100 percent. The trace shows that this core queues launches continuously. Someone wants to move to a GPU with twice the speed. What do you answer?
+    choices:
+      - It helps by about 2 times, because all kernels run faster
+      - It helps by about 15 percent, half of the busy share
+      - It needs a faster link to the host first
+      - It brings almost nothing, so cut the launches first
+    answer: 3
+    difficulty: 2
+    why: The host is the limit. With a device that is twice as fast, the busy share falls to 15 percent and the step takes the same time. The trace rules out a host wait for copies.
+  - id: replay-limits
+    kind: multi
+    prompt: Which properties does a load need for replay of a fixed PyTorch CUDA graph without recapture?
+    choices:
+      - The same shapes on each run
+      - No host reads of tensor values inside the recorded part
+      - Kernels that each run longer than 100 µs
+      - Fixed memory addresses for the inputs, or a copy into fixed buffers
+      - Weights in FP8 or lower
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: The recording fixes kernels, arguments and addresses, and the host does not take part in the run. Replay helps most when kernels are short, so long kernels are no condition. The number format has no role.
+  - id: overwritten-output
+    kind: choice
+    prompt: You turn on graph replay for a sampler that keeps the hidden states of all steps in a Python list. The final result is wrong or raises an error about overwritten outputs. What is the smallest correct fix?
+    choices:
+      - Clone each output before the next step starts
+      - Turn off pinned memory for the inputs
+      - Call synchronize after each step
+      - Record a new graph for each step, so that addresses differ
+    answer: 0
+    difficulty: 3
+    why: Each replay writes to the same memory, so all list entries point to the last result. A clone keeps the value. A synchronize only waits and does not protect the memory. A new recording for each step costs more than the replay saves.
+  - id: every-step-log
+    kind: choice
+    prompt: "A training step takes 900 ms with kernels of 1 to 20 ms. The loop calls `loss.item()` once at the end of each step. A trace shows just 0.2 ms of idle time between steps and no other host work to overlap. A reviewer wants to remove it for speed. What do you say?"
+    choices:
+      - Agree, because each wait doubles the launch cost
+      - Agree, because the wait makes the loss wrong
+      - Check for larger gaps inside the step first
+      - It costs nothing at all, because the host has no other work
+    answer: 2
+    difficulty: 3
+    why: Removing this wait can recover at most 0.2 ms of 900 ms, about 0.02 percent. The time spent inside `.item()` includes useful device work that the next step still needs. A wait does not double launch cost.
+  - id: overlap-copy
+    kind: order
+    prompt: Put the steps for a correct overlapped input copy in order.
+    items:
+      - The loader waits until the event of this pinned buffer is done
+      - The loader fills the pinned buffer with the next batch
+      - The copy stream starts the copy to the device
+      - The copy stream records an event after the copy
+      - The compute stream waits for the event
+      - The compute stream runs the step on the batch
+    difficulty: 2
+    why: The first wait protects the host buffer from an early overwrite. The event after the copy protects the device tensor from an early read. The wait of the compute stream happens on the device, so the host can go on.
+cards:
+  - id: async-launch
+    kind: basic
+    front: What does an asynchronous launch guarantee about completion?
+    back: The host need not wait. Use an event or synchronize before you assume the result is ready.
+  - id: launch-cost
+    kind: cloze
+    front: With {{960}} launches at 6 µs each, the host needs {{5.76 ms}}.
+  - id: host-bound-rule
+    kind: basic
+    front: "When is a step limited by the host?"
+    back: "When the mean kernel time is below the host cost per launch. The step then takes launches times host cost."
+  - id: sync-points
+    kind: basic
+    front: "Name four hidden waits of the host."
+    back: "`.item()`, `print` of a tensor, a boolean index or `nonzero`, and a blocking copy to the CPU."
+  - id: pinned-copy
+    kind: basic
+    front: "What does an asynchronous host-to-device copy need?"
+    back: "Pinned host memory, `non_blocking=True`, and an event before the buffer is used or filled again."
+  - id: record-stream
+    kind: basic
+    front: "Why call `record_stream` on a tensor used in another stream?"
+    back: "So that the allocator does not give its memory away while that stream still uses it."
+  - id: replay-price
+    kind: basic
+    front: "What does graph replay demand?"
+    back: "Fixed kernels, shapes and addresses, no host reads inside, and memory that stays reserved for each recording."
+  - id: blocking-debug
+    kind: cloze
+    front: "To find the line of an asynchronous GPU error, set {{CUDA_LAUNCH_BLOCKING=1}} for one run."
+interview:
+  - id: idle-gpu
+    level: senior
+    prompt: A GPU in our inference service shows gaps of 10 to 30 µs between kernels. How do you find the cause and what do you do?
+    strong:
+      - Compares host cost per launch with the kernel times and says which one is the limit.
+      - Looks for waits in the timeline, such as reads of tensor values and dynamic output sizes.
+      - Proposes batching and fusion before graph replay, and knows the limits of replay.
+      - Checks CPU problems such as a busy interpreter lock, a slow core or a power-saving mode.
+    weak:
+      - Asks for a faster GPU.
+      - Adds synchronize calls to make the times look clean.
+    followUps:
+      - After graph replay the gaps are gone, but memory use rises by 9 GB. Why?
+      - The service must support 12 batch sizes. What is your plan?

@@ -1,0 +1,231 @@
+id: agent-cost-and-latency
+track: agents
+title: Agent cost and latency
+minutes: 18
+depth: core
+summary: Measure how many tokens and seconds each step takes, then cut the largest cost without reducing the success rate.
+requires: [planning-loops, prefill-and-decode]
+outcomes:
+  - Compute the cost of a task from fresh, cached and output tokens.
+  - Compute the wall time of a loop and find its critical path.
+  - Choose between caching, parallel calls, a smaller model and fewer turns.
+sections:
+  - title: The bill of one task
+    text: |
+      A task pays for three kinds of tokens. Check the prices for fresh input, cached input and output. Include hidden reasoning tokens if the provider bills them as output.
+
+      Take 20 turns with a prefix of 10,000 tokens. Each turn adds 1,500 tokens of tool results and 500 of output. Prices for example: USD 2 fresh, 0.20 cached and 10 output per million.
+
+      Over the task the input is $20 \cdot 10000 + 2000 \cdot 190 = 580$ thousand tokens. Of these, 48,000 are new and 532,000 are repeated. With a cache the task costs 0.096 for the new, 0.106 for the cached, and 0.10 for 10,000 output tokens: USD 0.30. Without a cache it is USD 1.26.
+
+      The three costs are close. Without caching, repeated input costs USD 1.064, about 84 percent of this bill.
+    code:
+      lang: python
+      text: |
+        def task(turns, prefix, tool, out, fresh=2.0, cached=0.2, output=10.0):
+            total = sum(prefix + (tool + out) * i for i in range(turns))
+            new = prefix + (tool + out) * (turns - 1)
+            parts = (new * fresh, (total - new) * cached, turns * out * output)
+            return [round(p / 1e6, 3) for p in parts], round(sum(parts) / 1e6, 2)
+
+        print(task(20, 10_000, 1500, 500))
+        print(task(20, 10_000, 1500, 500, cached=2.0))
+        print(task(12, 10_000, 1500, 500))
+      output: |
+        ([0.096, 0.106, 0.1], 0.3)
+        ([0.096, 1.064, 0.1], 1.26)
+        ([0.064, 0.044, 0.06], 0.17)
+  - title: Where the seconds go
+    text: |
+      Count queue time once. Here time to first token includes the queue. After the first token, only the remaining tokens need decode time. With 0.6 s to the first token, 500 output tokens at 80 per second and a tool of 1 s, a turn takes $0.6 + 499/80 + 1 = 7.8375$ s. Twenty turns take 157 s.
+
+      Decode is about 80 percent of this. So the first question is what the 500 tokens are. If 350 are text that nobody reads, a rule such as "act without a comment" cuts the turn to 3.5 s. A tool that takes 0.5 s in place of 1 s saves 6 percent.
+
+      Output size also hides in tool arguments. An edit tool that wants the whole file of 4,000 tokens needs 50 s per call. One that takes the old and the new lines needs 200 tokens and 2.5 s.
+  - title: Parallel calls and the critical path
+    text: |
+      Independent calls can run in parallel. Draw the task as a graph and use the duration of the longest path for the wall time.
+
+      Ten searches of 2 s, each in its own turn of 3 s, take 50 s. Ten in one turn take 3 s plus the slowest search. With independent durations, a mean of 2 s and one in ten above 5 s, the slowest of ten is above 5 s in 65 percent of the cases. Set a time limit of 4 s and go on with the 8 or 9 results that you have, if the task allows.
+
+      Work ahead when a guess is cheap. While the model writes, start the tests that it will ask for. If the guess is right in 70 percent of the cases and a wasted test costs USD 0.001, this is a good trade. Never guess with a write.
+  - title: Smaller models where they are enough
+    text: |
+      For example, a USD 0.30 model call costs 15 times as much as a USD 0.02 call. Many steps of an agent are simple: classify, extract a field, summarize a log.
+
+      You can route each step to a model by task. The large model plans and edits while the small one reads and extracts. In a cascade, the small model tries first and a check sends failed attempts to the large model.
+
+      A cascade where a small model at USD 0.02 passes 70 percent and a large one at USD 0.30 handles the rest costs $0.02 + 0.30 \cdot 0.30 = 0.11$ per task. It is slower for the 30 percent that run twice. It needs a check that is cheap and right. If the check lets 5 percent bad answers through, you have traded money for quality without knowing it.
+
+      A different model cannot use the first model's cached states. It may have its own cached prefix. At 60,000 tokens of history the first turn on the other model pays USD 0.12 at a fresh price of USD 2 and waits for a full prefill. So give a small model a subtask with its own short context.
+  - title: Budgets and fair limits
+    text: |
+      Cost per task has a long tail. A median of USD 0.15 with a mean of USD 0.60 means that a few tasks carry the bill. Look at the tail before you tune the median: the most expensive 2 percent are often loops that never could succeed.
+
+      Set a budget per task, per user and per day. Stop new work when a budget ends, and let running work finish its current step and save. A provider limit in tokens per minute needs the same care: 300 agents that wake at the same second take the whole limit, and every user sees errors.
+
+      For example, if a batch service offers half price with a 24-hour deadline, check which tasks can wait. Nightly evaluations, labeling and reports belong there.
+  - title: Optimize the right number
+    text: |
+      The number is cost per solved task, together with the time a person waits or works. A change that cuts the cost by 40 percent and the success from 80 to 74 is a loss when each failure costs USD 5: it saves perhaps 0.12 and adds 0.30.
+
+      Start with the cheapest changes. Fix the cache and cut unnecessary output. Then use better tools to reduce the number of turns and run independent calls in parallel. Stop runs that cannot succeed. Next, route simple steps to a small model. At high volume, consider distilling or serving your own model.
+
+      Set the point where you stop. A product with 20,000 tasks per month at USD 0.30 spends USD 6,000. A 20 percent saving is USD 14,400 per year. Compare that with two weeks of engineering, review and risk. At 5 million tasks the same 20 percent is USD 300,000 per month and deserves a team. Say the volume before you say the plan.
+worked:
+  problem: |
+    An agent has 24 turns, a prefix of 12,000 tokens, 2,000 tokens of tool results and 800 of output per turn. Prices per million tokens are USD 3 fresh, 0.30 cached and 15 output. Decode runs at 70 tokens per second, the first token takes 0.8 s and tools take 1.2 s. The cache works. Choose between two projects: halve the output per turn, or remove 6 turns with better tools.
+  steps:
+    - "Input today: $24 \\cdot 12000 + 2800 \\cdot 276 = 1.061$ million tokens. New are $12000 + 2800 \\cdot 23 = 76400$."
+    - "Cost: new $0.229$, cached $0.984 \\cdot 0.30 = 0.295$, output $19200 \\cdot 15/10^6 = 0.288$. Together USD 0.81."
+    - "Time: $24 \\cdot (0.8 + 799/70 + 1.2) \\approx 322$ s."
+    - "Half the output: each turn adds 2,400. Input $288000 + 2400 \\cdot 276 = 950$ thousand, new 67,200. Cost $0.202 + 0.265 + 0.144 = 0.61$. Time $24 \\cdot (2 + 399/70) \\approx 185$ s."
+    - "18 turns: input $216000 + 2800 \\cdot 153 = 644$ thousand, new 59,600. Cost $0.179 + 0.175 + 0.216 = 0.57$. Time $18 \\cdot (2 + 799/70) \\approx 241$ s."
+  answer: Fewer turns save 30 percent of the cost and 25 percent of the time. Shorter output saves 25 percent and about 43 percent. If a person waits, cut the output first. It is also the smaller project, but check that the shorter text does not remove useful reasoning.
+exercise:
+  prompt: |
+    An agent service has a mean cost of USD 0.90 per task and a median of 0.22. The success rate is 81 percent. You get this split of the total cost: tasks up to USD 1: 30 percent, tasks between 1 and 5: 15 percent, tasks above 5: 55 percent. The last group contains 4 percent of the tasks with a success rate of 22 percent. Write the plan for the first two weeks.
+  hint: What would you lose if you stopped every task at USD 5?
+  solution: |
+    The last group costs $0.55 \cdot 0.90 = 0.495$ per average task, so USD 12.4 for each task in it. Its successes are $0.04 \cdot 0.22 = 0.9$ percent of all tasks.
+
+    If only the last group changes, a strict USD 5 cap saves at least $0.495 - 0.04 \cdot 5 = 0.295$ USD per task, about a third of the bill. At most 0.88 points of success are at risk. If all those successes disappear, the saving is at least $0.295/0.0088 = 33.52$ USD per lost success. Compare this with the value of the lost tasks.
+
+    Week one: add the limit with a warning to the agent at 80 percent of the budget, and record the reason for each stop. Read 40 of the expensive traces and group them. Expect repeats, a huge tool result that stays in the context, and tasks that lack a right.
+
+    Week two: fix the largest group. Check the cache rate for long tasks, because compaction may break it. Offer users a button to go on with more budget. This turns a hidden cost into a choice.
+
+    Leave the median alone. Tasks up to USD 1 are 30 percent of the cost, so even a 20 percent saving there brings only 6 percent.
+questions:
+  - id: task-cost
+    kind: number
+    prompt: "A task uses 60,000 fresh input tokens at USD 2 per million, 700,000 cached tokens at USD 0.20 and 15,000 output tokens at USD 10. What does it cost in USD?"
+    answer: 0.41
+    unit: USD
+    tolerance: 0.01
+    check: 60000 * 2 / 1e6 + 700000 * 0.2 / 1e6 + 15000 * 10 / 1e6
+    difficulty: 1
+    why: The parts are 0.12, 0.14 and 0.15. Without a cache the 700,000 tokens would cost 1.40 and be most of the bill.
+  - id: turn-time
+    kind: number
+    figure:
+      kind: blocks
+      max: 180
+      step: 1
+    prompt: "Each turn takes 0.5 s to the first token, 300 more tokens at 60/s and a 2 s tool call. How many seconds do 10 turns take in sequence?"
+    answer: 75
+    unit: s
+    tolerance: 0.01
+    check: 10 * (0.5 + 300 / 60 + 2)
+    difficulty: 1
+    why: Each turn takes 7.5 s, and 5 s of it is decode. A tool twice as fast saves 10 s, half the output saves 25.
+  - id: tail-of-ten
+    kind: number
+    figure:
+      kind: share
+    prompt: "A search takes more than 5 s in 8 percent of the calls. An agent waits for 12 independent parallel searches. How likely is it to wait more than 5 s?"
+    answer: 0.632
+    tolerance: 0.02
+    check: 1 - 0.92 ^ 12
+    difficulty: 2
+    why: All 12 must be fast, $0.92^{12} = 0.368$. A rare slow call becomes the usual wait, so use a time limit and accept a partial result.
+  - id: cascade-cost
+    kind: number
+    prompt: "A small model costs USD 0.03 per task and solves 65 percent, which a check confirms. The rest goes to a model at USD 0.40. What is the mean cost per task in USD?"
+    answer: 0.17
+    unit: USD
+    tolerance: 0.01
+    check: 0.03 + 0.35 * 0.40
+    difficulty: 2
+    why: You pay for the small model on every task and for the large model on 35 percent of tasks. That means 35 percent of users wait for both models.
+  - id: first-lever
+    kind: choice
+    prompt: "Input accounts for 88 percent of the bill. The agent repeats long documents, but only 5 percent of input tokens hit the cache. What do you do first?"
+    choices:
+      - Move all steps of the agent to a smaller model with cheaper input tokens
+      - Limit the output to 200 tokens per turn
+      - Find what changes at the start of the prompt and make the prefix stable
+      - Ask the provider for a volume discount
+    answer: 2
+    difficulty: 2
+    why: Repeated input at the full price is the largest part, and a stable prefix can cut it by up to 90 percent with no change in quality. Output is at most 12 percent. A small model puts success at risk for a smaller gain.
+  - id: model-switch-midway
+    kind: choice
+    prompt: "To save money an agent uses a small model for easy turns and a large one for hard turns, inside the same session of 80,000 tokens. The bill rises despite unchanged output lengths and no extra turns or routing cost. Logs show a cache miss at every switch. Why?"
+    choices:
+      - The small model writes longer answers
+      - Each switch reads the history again at the fresh price
+      - The router costs more than both models
+      - The large model must check and often repeat the work of the small one
+    answer: 1
+    difficulty: 3
+    why: A cached read at USD 0.20 becomes a fresh one at the full price of the other model for 80,000 tokens. Give the small model separate subtasks with short contexts.
+  - id: cheaper-but-worse
+    kind: choice
+    prompt: "A change cuts the cost per task from USD 0.50 to 0.32 and the success from 84 to 80 percent. A failed task costs a person 6 minutes at USD 50 per hour. What is right?"
+    choices:
+      - Ship it, because 36 percent lower cost is worth 4 points
+      - Do not ship it, because the success rate may never fall, whatever the saving is
+      - Ship it only if the latency also falls
+      - It loses about USD 0.02 per task, so look for a better version
+    answer: 3
+    difficulty: 3
+    why: A failure costs USD 5, so 4 points cost 0.20 against a saving of 0.18. The result is close to zero, and the interval of the success rate decides. A rule that success may never fall ignores that a small loss can be worth it.
+  - id: small-volume
+    kind: choice
+    prompt: "A tool for 40 employees runs 3,000 agent tasks per month at USD 0.40. An engineer proposes a USD 12,000 project to halve the cost. It must pay back in one year. What do you say?"
+    choices:
+      - Not now, because the saving is USD 600 per month
+      - Yes, because 50 percent is a large gain
+      - Yes, but only with a smaller model
+      - Not now, because costs fall by themselves every year
+    answer: 0
+    difficulty: 2
+    why: The bill is USD 1,200 per month, and USD 7,200 saved per year falls short of USD 12,000. A percentage without the volume says nothing.
+cards:
+  - id: three-token-prices
+    kind: basic
+    front: "Which three token prices make up an agent bill, and how do they compare?"
+    back: "Fresh input 1, cached input about 0.1 or less, output about 4 to 6."
+  - id: turn-formula
+    kind: basic
+    front: "What is the time of one agent turn?"
+    back: "Time to first token including the queue, plus remaining tokens divided by decode rate, plus tool time."
+  - id: decode-dominates
+    kind: basic
+    front: "Which part of a turn is usually the longest?"
+    back: "Decode. 500 tokens at 80 per second take 6 s, so cut useless output first."
+  - id: parallel-tail
+    kind: cloze
+    front: "If 10 percent of independent calls are slow, the slowest of 10 parallel calls is slow in {{65}} percent of the cases."
+  - id: cascade-formula
+    kind: basic
+    front: "Mean cost of a cascade?"
+    back: "Small price plus the share that fails the check times the large price."
+  - id: cost-order
+    kind: basic
+    front: "In which order do you cut agent cost?"
+    back: "Cache, useless output, turns, parallel work, hopeless runs, small models, then own models."
+  - id: cache-per-model
+    kind: basic
+    front: "What happens to the prefix cache when a session changes the model?"
+    back: "The second model needs its own cached prefix. Without one it must read the history at the fresh price."
+interview:
+  - id: halve-the-bill
+    level: staff
+    prompt: Our agent product spends USD 400,000 per month on tokens. Halve it in one quarter without hurting users.
+    strong:
+      - Asks for the split by token kind, by task size and by outcome before any idea.
+      - Starts with the cache and the expensive failures, and estimates each in USD.
+      - Guards success with a fixed evaluation set and a share of traffic on the old version.
+      - Treats model routing as a project with a check and its own error rate.
+      - Says which savings stop when traffic grows and which stay.
+    weak:
+      - Changes to a cheaper model for all steps.
+      - Reports cost per call and not per solved task.
+    followUps:
+      - The largest customer causes 30 percent of the cost. What do you do?
+      - At what volume would you serve your own model?
+related:
+  levels: [agent-01, agent-07]
+  concepts: [model-routing]

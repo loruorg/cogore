@@ -1,0 +1,69 @@
+{
+  "title": "Stock exchange",
+  "brief": "Build an exchange in four steps: an order gateway on one host, a journal that survives engine restarts, market data for 8 subscribers, and a trade store with a standby.",
+  "focus": "Deterministic low latency",
+  "burnIn": "The opening auction: orders rise x1.3 and quotes and trades x1.5 for 10 s, and the engine restarts again. Your final board runs with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Order gateway",
+      "brief": "Firms send 200,000 orders/s to a gateway and an engine. At 0:10 the opening burst brings 3 times the load for 10 s. Keep p99 below 0.5 ms and lose no order. The firms connect inside the hall, a dedicated host with 8 vCPU. Budget: 220 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at p99 and at the hops. The firms are in the hall, but your parts are not.",
+        "Leaving the hall costs 13 ms on the firms' link, and a hop between hosts 0.5 ms. Inside one host a hop costs 0.05 ms. Size for the burst.",
+        "Put the gateway and the engine in the hall, 3 vCPU each. One vCPU handles 250,000 orders/s."
+      ],
+      "explanation": "The firms connect inside the hall. A gateway outside it adds a network trip of 13 ms, and the budget is 0.5 ms. An engine outside it adds 0.5 ms. On one host a hop costs 0.05 ms. The burst is 600,000 orders/s: the gateway and the engine each need 2.4 vCPU, so 3 vCPU each. With 1 vCPU each, 35 percent of the orders fail.",
+      "concept_card": "A latency budget is a sum of hops. The firms' link costs 13 ms outside the hall and 0.05 ms inside, so p99 falls from 13.1 ms to 0.15 ms. Size for the burst: at 250,000 orders/s per vCPU, 600,000 orders/s need 3 vCPU per part. A host cannot grow in 1 s.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Order journal",
+      "brief": "Orders now reach 450,000/s. A risk check sits in the hall. The engine restarts twice, for 3 s each, at 0:10 and 0:15. No order may be lost and the engine must catch up: lag below 3.5 s. Ack p99 below 15 ms. Budget: 290 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the errors while the engine is down, and at the lag when it returns.",
+        "A durable log keeps each order in sequence while the engine is down. The engine reads on and catches up. Reading costs CPU too.",
+        "Wire the gateway to the risk check, then to a log of 3 brokers with about 5 vCPU each. Make the engine read from the log."
+      ],
+      "explanation": "Without a journal, every restart refuses 3 s of orders: 20 percent of the run. A log gives each order its place in the sequence and keeps it. The engine resumes at its position. The brokers need CPU to write and to read: 12 vCPU give a catch-up lag of 4.5 s, 15 vCPU keep it at 3.0 s. A log keyed by symbol keeps the orders of one symbol in order.",
+      "concept_card": "A journal is the one source of order. Orders enter it first, and the engine only follows it. When the engine restarts for 3 s, no order is lost and the lag peaks at 3.0 s. Catch-up needs spare CPU: at 450,000 orders/s, 15 broker vCPU keep the lag at 3.0 s, and 12 vCPU raise it to 4.5 s.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Market data",
+      "brief": "The engine publishes 100,000 quotes/s to 8 subscribers. Each needs every quote. At 0:12 one subscriber stalls for 10 s. Others must not lose a quote, and no quote may wait more than 12 s. Quote p99 below 40 ms. Budget: 380 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the errors on the quotes while one subscriber stalls.",
+        "A sender that writes to every subscriber at once drops what a stalled one cannot take. A log gives each subscriber its own position.",
+        "Send quotes to one log with 8 consumer groups, one per subscriber. Give it about 12 vCPU: every group reads every quote."
+      ],
+      "explanation": "A worker that sends to 8 subscribers loses the share of the one that stalls: 2 percent of the quotes in this run. A log keeps the quotes, and each subscriber reads at its own position. The stalled one lags 10 s and catches up, and the others do not notice. The broker pays for every reader: 100,000 quotes/s to 8 groups are 800,000 reads/s.",
+      "concept_card": "Publish once, read many times. With a log, each subscriber has its own position, so a stalled subscriber lags alone: lag 9.9 s and no error, against 2 percent errors with direct sends. The cost moves to the broker, which serves every reader: 100,000 quotes/s to 8 subscribers need 12 vCPU.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Trade store",
+      "brief": "Executions arrive at 12,000 trades/s, and the clearing house reads 5,000 reports/s. At 0:10 the primary store fails for 20 s. No confirmed trade may be lost and writes must go on. Trade p99 below 50 ms. Budget: 470 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the writes lost when the primary store fails.",
+        "A copy that is not synchronous has not seen the last writes. Waiting for all copies blocks every write when one copy is down.",
+        "Use 3 copies with semi-sync commit: 2 copies hold a trade before it is confirmed. Keep the copy lag small."
+      ],
+      "explanation": "With one copy, the store is down for 20 s. With 2 asynchronous copies, 60 trades that the primary had confirmed are lost. With 2 synchronous copies, every write blocks after a failure, because the second copy is gone. 3 copies with a commit on 2 lose nothing and keep writing, for one more copy.",
+      "concept_card": "A trade is safe only when 2 copies hold it. With 3 copies and a commit on 2, the loss of the primary loses 0 trades, against 60 with asynchronous copies, and writes go on. A commit on all copies would stop every write after one failure.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "title": "Spotify: Wrapped",
+  "brief": "Build a yearly summary pipeline. Log billions of listens, roll up a year of data before a deadline, serve 500 million summaries, and render share cards before launch.",
+  "focus": "Yearly batch analytics",
+  "burnIn": "At 10:00 a late partition arrives and adds 100,000 cards to render. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Log the listens",
+      "brief": "2 billion listens a day: 23,000 events/s of 2 KB, and 46,000/s for 30 s at the evening peak. The counters (4 workers, 40,000 events/s) read them. Keep p99 under 250 ms, errors under 0.1 percent, lag under 20 s and lose none. Budget: 150 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the peak: the counters get 46,000 events/s and take 40,000. The excess fails.",
+        "A log keeps events on disk and the counters read at their own speed. One reader per partition: partitions limit the readers.",
+        "Add an ingest API (14 vCPU or more) and a log with 8 partitions and 1,000 GB of disk. Link apps, ingest, log and counters."
+      ],
+      "explanation": "Straight to the counters, the peak of 46,000 events/s is over their 40,000: 1.1 percent of the writes fail and p99 is 584 ms. A log holds the excess on disk and the counters catch up: lag peaks at 4.4 s. The log needs 4 partitions or more for 4 readers (3 give 54 s of lag), and disk for the events: 10 GB fills in minutes.",
+      "concept_card": "A log decouples the writer from the reader. The peak of 46,000 events/s waits on disk until the counters, which take 40,000/s, catch up: lag 4.4 s. Readers = partitions: 4 readers need 4 partitions or more. Disk = rate x retention: at 23 MB/s, 10 GB lasts 7 minutes.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Roll up the year",
+      "brief": "The year of events is 44 TB in 86,000 splits of 512 MB. Roll them up per user in 18 h. Listens go on at 2,300/s. A worker has a 1 Gbps NIC by default. Lose no split. Budget: 1,600 USD/mo (the lake is 900 of it).",
+      "pager": null,
+      "hints": [
+        "Look at the finish time: one worker needs 98 h. A split takes 4 s at 1 Gbps.",
+        "Splits are independent: more workers, each with a faster NIC and more threads, finish sooner. A queue gives out the splits.",
+        "Add a queue and a batch engine of 8 workers. Give each a 10,000 Mbps NIC and 16 threads. Link cron, queue, workers and lake."
+      ],
+      "explanation": "One worker moves 125 MB/s: 44 TB takes 98 h. Splits are independent, so the time falls with the number of workers: 8 workers with a 10 Gbps NIC and 16 threads finish in 7.5 h, and 4 still pass at 14.9 h. 3 do not: 19.9 h. Compute is a small line, about 64 USD/mo.",
+      "concept_card": "Batch time = data / (workers x speed per worker). 44 TB at 125 MB/s per worker is 98 h for one; 8 workers with a 10 Gbps NIC and 16 threads finish in 7.5 h. Independent splits make this linear: twice the workers, half the time.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Serve 500M summaries",
+      "brief": "At launch 5 million people open their summary: 100,000 reads/s, and 150,000 at 0:20 for 20 s. Each read is a 2 KB row of one of 500 million users. The results are files in the lake. Keep p99 under 250 ms and errors under 0.1 percent. Budget: 1,700 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at errors: the lake serves 55,000 reads/s (10 prefixes) and gets 100,000.",
+        "Files in a lake are for batch jobs. A key-value store answers a read by user id: about 50,000 reads/s per replica.",
+        "Add a key-value store with 4 replicas (4 vCPU each) and link the users to it. Leave the lake to the batch job."
+      ],
+      "explanation": "Reading rows from the lake fails: 55,000 reads/s is the limit, so 83 percent of the reads fail, and the egress bill reaches 24,000 USD/mo. A key-value store reads by key: one replica serves about 50,000 reads/s, so 3 replicas cover 150,000 and 4 leave room. The whole board costs 1,314 USD/mo.",
+      "concept_card": "Precompute, then point-read. The batch job writes one row per user and the app reads it by key. A key-value store serves about 50,000 reads/s per replica: 150,000 reads/s need 3 replicas. The lake serves files: 55,000 reads/s, and 0.06 USD per GB of egress.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Render before launch",
+      "brief": "Launch is at 45:00. A renderer makes 400 cards/s (100 ms of CPU each). Render 500,000 cards by 40:00. After launch 1,500 card views/s arrive, 4,500 from 50:00 for 5 min. Keep card p99 under 350 ms and errors under 0.1 percent. Budget: 8,000 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at errors at launch: the renderer gets 1,500 views/s and renders 400/s.",
+        "Do the work before the crowd comes: render ahead through a queue, store each card, and serve views from the store.",
+        "Link pre to a queue, the queue to the renderer, the renderer to a card store. Link the sharers to the store. Use 80 queue slots or more."
+      ],
+      "explanation": "Rendering takes 100 ms of CPU, so 40 vCPU make 400 cards/s. Sending the views to the renderer needs 150 vCPU: every request fails. Rendering 500,000 cards through a queue takes 2,000 s. After that the views are plain reads from the store: p99 254 ms, even at 4,500/s. One queue slot makes the rendering 3,600 s and misses 40:00.",
+      "concept_card": "Do the work before the crowd arrives. A render costs 100 ms of CPU, so 40 vCPU give 400 cards/s. Pre-render 500,000 cards in 2,000 s, keep them in a store, and let views read the store: a spike of 4,500 views/s never reaches the renderer.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

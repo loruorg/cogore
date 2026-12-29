@@ -1,0 +1,230 @@
+id: derivatives-and-chain-rule
+track: math
+title: Derivatives and the chain rule
+minutes: 16
+depth: foundation
+summary: Turn a loss into local slopes, multiply them along each path, and check the result with finite differences.
+requires: [logs-and-exponents]
+outcomes:
+  - Compute the derivative of a loss for a weight through several operations by hand.
+  - Predict when a long chain of slopes vanishes or explodes.
+  - Choose a step size for a finite-difference check and read its error correctly.
+sections:
+  - title: A derivative gives the local slope
+    text: |
+      The derivative $f'(x)$ tells how much the output moves for a small move of the input:
+
+      $$f(x + h) \approx f(x) + f'(x)\,h$$
+
+      If $dL/dw = -0.54$, then a change of $+0.01$ in the weight lowers the loss by about 0.0054. The statement is local. For a smooth function the leading error grows with $h^2$ and with the curvature, so a derivative says which way to go and gives no promise for a long step.
+
+      Six slopes cover most of a network:
+
+      | Function | Slope |
+      |---|---|
+      | $ax + b$ | $a$ |
+      | $x^k$ | $k x^{k-1}$ |
+      | $e^x$ | $e^x$ |
+      | $\ln x$ | $1/x$ |
+      | $\sigma(x) = 1/(1+e^{-x})$ | $\sigma(x)(1-\sigma(x))$ |
+      | $\max(0, x)$ | 1 if $x > 0$, 0 if $x < 0$ |
+
+      Two rules combine them. A sum has the sum of the slopes. A product $uv$ has the slope $u'v + uv'$. The product rule matters in gated layers, where both factors depend on the input and each one gets a gradient that is scaled by the other. A gate that is near zero blocks the gradient of the value it multiplies.
+  - title: Multiply along a path, add over paths
+    text: |
+      If $L$ depends on $z$ and $z$ depends on $w$, the local slopes multiply:
+
+      $$\frac{dL}{dw} = \frac{dL}{dz} \cdot \frac{dz}{dw}$$
+
+      If $w$ reaches the loss by several paths, compute the product along each path and add the results. Forgetting this sum is the most common error in handwritten gradients. A weight that is used twice, such as an embedding that is also the output matrix, gets two contributions.
+
+      Example with one weight: the score is $m = w x$ and the logistic loss is $L = \ln(1 + e^{-m})$ for a positive label. The slope of the loss for the score is
+
+      $$\frac{dL}{dm} = \frac{-e^{-m}}{1 + e^{-m}} = -\sigma(-m)$$
+
+      With $w = 0.5$ and $x = 2$, the score is 1, so $dL/dm = -0.269$ and $dL/dw = 2 \cdot (-0.269) = -0.538$. For the same error, a larger input gives a larger gradient, so poorly scaled inputs lead to poorly scaled gradients.
+  - title: Long chains vanish or explode
+    text: |
+      A deep network is a long product of slopes. If each factor has a size $r$, the product over $L$ steps has a size $r^L$. The sigmoid has a largest slope of 0.25, so ten of them in a row pass at most $0.25^{10} \approx 10^{-6}$ of the gradient. This is an upper limit. A saturated unit with an output of 0.99 has a slope of 0.0099.
+
+      The product is very sensitive. Over 100 steps, a factor of 0.9 leaves $2.7 \times 10^{-5}$, and a factor of 1.1 gives 13,781. So depth needs a design that keeps each factor near 1. ReLU has a slope of exactly 1 on its active side. A residual path $x + f(x)$ has the slope $1 + f'(x)$, which keeps a direct route of size 1.
+
+      The failure signature in a run: the gradient norm of the first layers is many orders of magnitude below that of the last layers. Log the gradient norm for each layer in the first 100 steps. One total norm hides it, because the large layers dominate the sum.
+  - title: Check a gradient with two forward passes
+    text: |
+      A central difference estimates the slope without any calculus:
+
+      $$f'(x) \approx \frac{f(x+h) - f(x-h)}{2h}$$
+
+      Two errors compete. The formula error is about $h^2 f'''/6$ and falls with a smaller step. The rounding error is about $\epsilon |f| / h$ and grows with a smaller step, because you subtract two almost equal numbers. For a smooth function with values and derivatives near 1, start with $h = \epsilon^{1/3}\max(1, |x|)$. For 64-bit floats, $\epsilon = 2.2 \times 10^{-16}$ gives $h \approx 6 \times 10^{-6}$. For 32-bit floats it is about $5 \times 10^{-3}$, and the best relative error is only near $10^{-5}$ to $10^{-4}$.
+
+      Test smooth functions in 64-bit floats. Compare several step sizes. For a gradient near 1, a relative error below $10^{-7}$ is a useful target. Investigate a persistent error near $10^{-2}$. Near a zero gradient, check absolute error too.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        def f(x):
+            return log(1 + exp(x))
+
+        x = 1.0
+        exact = 1 / (1 + exp(-x))
+        for h in (1e-1, 1e-3, 1e-5, 1e-8, 1e-11):
+            slope = (f(x + h) - f(x - h)) / (2 * h)
+            print(f"{h:.0e}  relative error {abs(slope - exact) / exact:.0e}")
+      output: |
+        1e-01  relative error 2e-04
+        1e-03  relative error 2e-08
+        1e-05  relative error 1e-11
+        1e-08  relative error 2e-09
+        1e-11  relative error 1e-06
+  - title: What a check does not prove
+    text: |
+      A finite-difference check costs two forward passes for each parameter. For a million parameters that is two million passes, so you never check a full model. Use a tiny model with the same code, for example width 8 and 2 layers, and check every parameter. For a large tensor, check the slope along 10 random directions $v$: compare $(L(w + hv) - L(w - hv))/2h$ with $\nabla L \cdot v$. One direction touches all entries at once. A direction can miss an error if the error vector is nearly orthogonal to it. Test several directions. Include individual coordinates for parameters that appear on more than one path.
+
+      Three things give a false alarm. A kink such as ReLU at zero lies between the two points. Dropout draws a new mask in each pass, so restore the same random state before each pass. Mixed precision rounds the loss. For example, if $x$ is less than $h$ from a ReLU boundary, compare the branch choices before you use the central difference. Repeat the test away from that boundary.
+
+      If the same shift error or mask error affects both passes, the gradient check can pass for the wrong loss. First check the loss on three tokens with a known result, then check the gradient.
+worked:
+  problem: |
+    A learned inverse temperature is stored as $s$ and used as $w = e^{s}$. The score is $m = w x$ with $x = 2$, and the loss is $L = \ln(1 + e^{-m})$. At $s = \ln 0.5$, find $dL/ds$, predict the loss after a gradient step with learning rate 0.5, and compare it with the true new loss.
+  steps:
+    - "Forward: $w = 0.5$, $m = 1.0$, $L = \\ln(1 + e^{-1}) = 0.3133$."
+    - "Local slopes: $dL/dm = -\\sigma(-1) = -0.2689$, $dm/dw = x = 2$, $dw/ds = e^s = 0.5$."
+    - "Multiply: $dL/ds = -0.2689 \\cdot 2 \\cdot 0.5 = -0.2689$."
+    - "Step: $s$ changes by $-0.5 \\cdot (-0.2689) = +0.1345$."
+    - "Linear prediction: the loss changes by $-0.2689 \\cdot 0.1345 = -0.0362$, to 0.2771."
+    - "Use the unrounded step. $w = 0.5 \\cdot e^{0.13447071} \\approx 0.571966$, $m = 1.14393$, $L = \\ln(1 + e^{-1.14393}) = 0.27654$."
+  answer: The derivative is -0.269. The predicted loss is 0.2771 and the true one is 0.27654. The gap of about 0.00055 comes from curvature, and grows to about 0.00176 if you double the step.
+exercise:
+  prompt: |
+    Your handwritten gradient of a gated unit $y = \sigma(a x)\, b x$ for the input $x$ is $\sigma(ax)\, b$. At $a = 1$, $b = 2$, $x = 1$ a central difference in 64-bit floats gives 1.855. Compute what your formula gives, find the missing term, and explain why training could still seem to work with the wrong gradient.
+  hint: The input x reaches the output by two paths. Which one did you leave out?
+  solution: |
+    The formula gives $\sigma(1) \cdot 2 = 0.7311 \cdot 2 = 1.462$. The difference to 1.855 is 0.393, a relative error of 21 percent. That is a bug and not rounding.
+
+    The input also passes through the gate. That path gives $\sigma(ax)(1 - \sigma(ax))\, a \cdot b x = 0.7311 \cdot 0.2689 \cdot 2 = 0.393$. The full gradient is $1.462 + 0.393 = 1.855$.
+
+    The wrong slope has the correct sign at this input. A small step can still lower the loss. A falling loss alone cannot verify the gradient.
+questions:
+  - id: slope-of-square-loss
+    kind: number
+    prompt: "The loss is $L = (wx - y)^2$ with $w = 2$, $x = 3$ and $y = 5$. What is $dL/dw$?"
+    answer: 6
+    tolerance: 0.001
+    check: 2 * (2 * 3 - 5) * 3
+    difficulty: 1
+    why: The outer slope is $2(wx - y) = 2$ and the inner slope is $x = 3$. The value 2 is the slope for the prediction, before you multiply by the input.
+  - id: sum-over-paths
+    kind: number
+    prompt: "A weight is used twice: $y = w \\cdot (w x + 1)$. What is $dy/dw$ at $w = 3$ and $x = 2$?"
+    answer: 13
+    tolerance: 0.001
+    check: (3 * 2 + 1) + 3 * 2
+    difficulty: 2
+    why: The first use gives $wx + 1 = 7$ and the second gives $w \cdot x = 6$. The sum is 13. If you count only the first use you get 7, which is the usual error with tied weights.
+  - id: sigmoid-chain
+    kind: number
+    prompt: A signal passes through 6 sigmoid units in a row with weights of 1 and freely chosen biases. What is the largest possible slope of the last output for the first input?
+    answer: 0.000244
+    tolerance: 0.02
+    check: 0.25 ^ 6
+    difficulty: 2
+    why: Each sigmoid has a slope of at most 0.25, reached at an input of 0. The product of six is $2.4 \times 10^{-4}$. Set the first bias to cancel the input and each later bias to -0.5. Then all six slopes reach 0.25.
+  - id: best-step
+    kind: choice
+    prompt: You check gradients in 32-bit floats with a central difference and a step of 1e-6. Relative errors are near 10 percent for a loss near 5 and weights near 1. What do you do first?
+    choices:
+      - Fix the backward pass, because 10 percent is far above rounding error
+      - Make the step 1e-8, because the formula error falls with the square of the step
+      - Repeat the check in 64-bit floats with the same step
+      - Accept it, because gradients in training are noisy too
+    answer: 2
+    difficulty: 3
+    why: "Rounding gives an error of about $6 \\times 10^{-8} \\cdot 5 / 10^{-6} = 0.3$ in the slope, so the check itself is broken. In 64-bit floats the same step gives about $10^{-9}$. A smaller step makes the 32-bit case worse. You cannot blame the backward pass before you have a valid check."
+  - id: direction-check
+    kind: number
+    prompt: "A model has a gradient $(0.5, -1.0, 2.0)$. You check it with the vector $v = (1, 1, -1)$. What value must the central difference with shifts $+hv$ and $-hv$ approach as $h$ goes to zero?"
+    answer: -2.5
+    tolerance: 0.001
+    check: 0.5 * 1 - 1.0 * 1 - 2.0 * 1
+    difficulty: 2
+    why: The slope along a direction is the dot product of the gradient and that direction. If you divide by the length of $v$ you get -1.44, which is the slope for a unit direction and does not match a step of $h v$.
+  - id: zero-gate
+    kind: choice
+    prompt: "In $y = g \\cdot v$ with $v=1$, the sigmoid gate has the value $g = 0.001$. Its input score is very negative. Which gradients are small?"
+    choices:
+      - Only the gradient of the value, because it is multiplied by the gate
+      - Only the gradient of the gate score, because the sigmoid is saturated
+      - Neither, because the product rule adds a direct path of size 1
+      - Both gradients, since the gate and its slope are small
+    answer: 3
+    difficulty: 2
+    why: "$dy/dv = g = 0.001$, and the gate score gets $v \\cdot g(1-g)$, which is also about $0.001 v$. A closed gate is therefore hard to open again. A product has no direct path of size 1. A residual sum does."
+  - id: layer-norm-signature
+    kind: choice
+    prompt: A 40-layer network without residual paths trains slowly. Gradient norms are 1e-1 at the last layer and fall by a constant factor for each layer, to 1e-9 at the first. With plain gradient descent, a colleague proposes a learning rate 100 times larger. What is your reply?
+    choices:
+      - Agree, because the first layers need larger updates
+      - The rate change leaves the gradient ratio unchanged
+      - Agree, but only with gradient clipping at a global norm of 1
+      - Refuse, because a gradient of 1e-9 means that the first layers have converged
+    answer: 1
+    difficulty: 3
+    why: "The factor for each layer is about $10^{-8/39} = 0.62$, so the layers differ by $10^8$. No single rate fits all of them. Fix the product with initialization, normalization or residual paths. Clipping scales all layers by one number and keeps the ratio."
+  - id: what-check-proves
+    kind: choice
+    prompt: All gradients of a new loss pass a finite-difference check at 1e-9. The model still learns to copy its input. What does the check tell you?
+    choices:
+      - The slope matches the implemented loss at the test points
+      - The gradient is wrong, because a right gradient cannot give a wrong model
+      - Nothing, because a finite-difference check is only valid for linear functions
+      - The learning rate is too large for the curvature of the loss
+    answer: 0
+    difficulty: 2
+    why: The check compares the backward pass with the loss as it is written. A missing shift between inputs and targets is part of that loss, so the check passes. This does not prove that the targets are wrong. A small case with a known loss finds it.
+cards:
+  - id: linear-prediction
+    kind: basic
+    front: "What does a derivative predict about a small step $h$?"
+    back: "$f(x+h) \\approx f(x) + f'(x) h$, with an error that grows with $h^2$ times the curvature."
+  - id: chain-and-sum
+    kind: cloze
+    front: "Local slopes {{multiply}} along a path and {{add}} over several paths."
+  - id: sigmoid-slope
+    kind: cloze
+    front: "The slope of the sigmoid is {{$\\sigma(1-\\sigma)$}}, with a largest value of {{0.25}}."
+  - id: logistic-slope
+    kind: basic
+    front: "What is the slope of $\\ln(1 + e^{-m})$ for $m$?"
+    back: "$-\\sigma(-m)$, between -1 and 0."
+  - id: central-difference
+    kind: basic
+    front: "Write the central difference."
+    back: "$(f(x+h) - f(x-h)) / 2h$, with a formula error of order $h^2$."
+  - id: step-size
+    kind: cloze
+    front: "The best step of a central difference is near {{$\\epsilon^{1/3}$}}: about {{6e-6}} in fp64 and {{5e-3}} in fp32."
+  - id: vanish-numbers
+    kind: basic
+    front: "What do factors of 0.9 and 1.1 become over 100 steps?"
+    back: "$2.7 \\times 10^{-5}$ and about 13,800."
+  - id: false-pass
+    kind: basic
+    front: "What can a gradient check not find?"
+    back: "A wrong loss. It tests local agreement with the loss you wrote."
+interview:
+  - id: trust-a-custom-kernel
+    level: senior
+    prompt: Somebody gives you a custom operation with a handwritten backward pass that is 3 times faster than the library version. How do you decide that you can train with it?
+    strong:
+      - Checks the forward result against the reference first, on several shapes and value ranges.
+      - Checks the gradient in 64-bit floats, or against the library gradient if the kernel is 32-bit only.
+      - Uses random directions for large tensors, and tests edge cases such as kinks, saturation and masked entries.
+      - Runs a short training job with both versions and compares the loss curves, because small errors add up.
+    weak:
+      - Trains for some hours and accepts it because the loss falls.
+      - Compares shapes only.
+    followUps:
+      - The kernel supports only bf16. How do you check its gradient?
+      - The curves separate after 5,000 steps. Is that a bug?

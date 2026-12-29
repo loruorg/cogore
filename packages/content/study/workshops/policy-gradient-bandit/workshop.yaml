@@ -1,0 +1,52 @@
+id: policy-gradient-bandit
+title: REINFORCE and PPO-clip on a bandit
+minutes: 75
+level: deep
+summary: Write both policy gradients by hand, prove that the baseline adds no bias and see what the clip does.
+needs: [numpy]
+brief: |
+  In a bandit, each episode lasts one step. Choose an arm and collect its reward. The policy applies a softmax to a few logits, so you can compute every expectation exactly. For a language model, each arm represents a complete answer.
+
+  You write the gradient of REINFORCE, a baseline, and the clipped objective of PPO with its gradient. All gradients point uphill, so you add them.
+
+  The checks run over every possible batch of two or three samples and weigh each one with its probability. So they test the mean of your estimate exactly, without noise. They also compare your gradients with finite differences, and train both methods with 10 seeds, once with all rewards moved up by 10.
+tasks:
+  - title: The score function
+    ask: Write `log_softmax` and `policy_gradient`, the gradient of the mean of advantage times log probability.
+  - title: A baseline without bias
+    ask: Write `leave_one_out` and `reinforce_step`. The baseline of a sample is the mean reward of the other samples in the batch.
+  - title: The clipped objective
+    ask: Write `ppo_objective` and `ppo_gradient`. Think about which samples have a slope of 0, for good and for bad actions.
+  - title: Several epochs on one batch
+    ask: Write `ppo_step`. The old policy is the one that drew the batch, and it stays fixed for all epochs.
+hints:
+  - Start with one sample. What is the gradient of the log probability of one arm for all logits of a softmax?
+  - It is the one-hot vector of the arm minus the probabilities. A batch is a weighted mean of such vectors.
+  - The gradient of a ratio is the ratio times the gradient of the log probability. So the PPO gradient is `policy_gradient` with other weights.
+  - "The smaller of the two terms wins. For a positive advantage the clip acts only above 1 + clip. For a negative one it acts only below 1 - clip. On the other side the sample keeps its full slope, so a bad move can be taken back."
+notes: |
+  The mean of the gradient of $\ln p(a)$ under the policy is 0, because the probabilities always add up to 1. So you may subtract any number from the reward that does not depend on the action, and the mean of the estimate stays. The variance changes a lot. With rewards near 100 and batches of three, the baseline in the check cuts it by a factor of 5,400.
+
+  If you include the current reward in the batch mean, the baseline depends on the action. It shrinks the gradient by the factor $(n - 1)/n$. For $n = 2$ you lose half of it, and for groups of 8 answers one eighth. A constant factor only changes the learning rate, so it does little harm here. It is still good to know which one your code uses.
+
+  PPO clipping removes the incentive to increase the ratio further. Other samples can still move it past the threshold. In the check with 2,000 epochs on one batch, the good arm starts at 0.25 and stops its own push at a ratio of 1.2. The three bad arms go down to a ratio of 0.8 each. The probabilities add up to 1, so the good arm ends at 0.4, a ratio of 1.6. That is why training code also watches the KL divergence and stops the epochs early.
+
+  What the checks catch:
+  - A clip on both sides for all samples. A good action whose chance fell by mistake then gets no push back.
+  - Old log probabilities that are computed again in each epoch. The ratio is then always 1, the clip never acts, and 2,000 epochs drive the policy to a chance of 1.0 from 16 samples.
+  - `max` in place of `min` in the objective.
+  - Rewards without a baseline. With rewards near 10 the first arms that come up win, and the best arm ends with a mean chance of 0.3.
+
+  PPO reuses its batch, so it needs fewer samples. With 60 batches of 32 it reaches a mean chance of 0.99 for the best arm here. REINFORCE with the same rate needs about 300 batches for the same. If each sample requires a language model response, the sample count determines the cost.
+
+  Follow-up questions for practice
+  - How does this map to a language model? The arm is the full answer, its log probability is the sum over its tokens, and the reward comes at the end. A group of answers to the same prompt gives the baseline.
+  - The policy collapses to one arm early. Look at the entropy. Add a small bonus for entropy, lower the rate, or draw larger batches.
+  - The samples come from a policy that is 5 updates old. The ratio corrects the mean, and its variance grows with the distance between the two. Cut large ratios and bound the age of the samples.
+  - What do you log? Entropy, KL to the old policy, the share of clipped samples, and the reward on a fixed set of tasks.
+extend:
+  - Stop the epochs when the KL divergence to the old policy passes 0.02, and compare the runs.
+  - Add an entropy bonus with its gradient, and check it with finite differences.
+  - Divide the advantages by their standard deviation, as many trainers do. Find a batch where this makes a tiny difference look large.
+  - Give each arm a context vector, so that the policy becomes a linear layer.
+lessons: [policy-gradients, advantages-and-baselines, trust-regions-and-ppo, bandits-and-exploration, group-relative-policy-optimization]

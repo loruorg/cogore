@@ -1,0 +1,117 @@
+name: cogore
+# Local development only. Never deploy this file: it has development keys.
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: '3'
+x-app: &app
+  <<: *service
+  build:
+    context: ../..
+    dockerfile: infra/compose/Dockerfile
+    target: runtime
+  environment: &environment
+    APP_ENV: dev
+    API_BIND: 0.0.0.0:8080
+    PUBLIC_SITE_URL: http://localhost:4321
+    PUBLIC_API_URL: http://localhost:8080
+    DATABASE_URL: postgres://cogore:${POSTGRES_PASSWORD:-local-development-only}@postgres:5432/cogore
+    REDIS_URL: redis://redis:6379
+    EMAIL_PROVIDER: smtp
+    SMTP_HOST: mailpit
+    SMTP_PORT: 1025
+    SESSION_PEPPER: ${SESSION_PEPPER:-development-only-session-pepper-change-me}
+    EMAIL_CODE_PEPPER: ${EMAIL_CODE_PEPPER:-development-only-email-pepper-change-me}
+    DOC_TOKEN_KEY: ${DOC_TOKEN_KEY:-development-only-document-key-change-me}
+    TOTP_ENC_KEY: ${TOTP_ENC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}
+    UNSUBSCRIBE_CURRENT_KEY_ID: ${UNSUBSCRIBE_CURRENT_KEY_ID:-}
+    UNSUBSCRIBE_KEYRING: ${UNSUBSCRIBE_KEYRING:-}
+    RUST_LOG: info
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    mailpit:
+      condition: service_started
+services:
+  api:
+    <<: *app
+    ports:
+      - 127.0.0.1:8080:8080
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://localhost:8080/healthz]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+  worker:
+    <<: *app
+    command: [cogore-worker]
+  postgres:
+    <<: *service
+    image: postgres:18
+    environment:
+      POSTGRES_USER: cogore
+      POSTGRES_DB: cogore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-development-only}
+    command: [postgres, -c, shared_buffers=2GB]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U cogore -d cogore]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    <<: *service
+    image: redis:8
+    command: [redis-server, --appendonly, 'yes', --maxmemory, 1gb, --maxmemory-policy, noeviction]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  s3:
+    <<: *service
+    # Local S3 test service (versitygw, Apache-2.0). Production uses R2.
+    image: versity/versitygw:v1.9.0@sha256:eb7f786fcd91e72194e48fcf1ac16302d686bf8e3a71434bdbc067a6efd3fdc7
+    profiles: [storage]
+    entrypoint: [versitygw]
+    command:
+      - --access
+      - cogore-local
+      - --secret
+      - local-development-only
+      # The app signs for the region "auto", as for R2 (crates/common/src/storage.rs).
+      - --region
+      - auto
+      # Browser reads of public test images need CORS (tools/e2e-storage.mjs).
+      - --cors-allow-origin
+      - '*'
+      - --port
+      - ':9000'
+      - posix
+      - /data
+    ports:
+      - 127.0.0.1:9000:9000
+    volumes:
+      - s3-data:/data
+  mailpit:
+    <<: *service
+    image: axllent/mailpit:v1.31.3
+    ports:
+      - 127.0.0.1:8025:8025
+    mem_limit: 128m
+    environment:
+      MP_MAX_MESSAGES: 500
+      MP_SMTP_AUTH_ACCEPT_ANY: 'false'
+volumes:
+  postgres-data:
+  redis-data:
+  s3-data:

@@ -1,0 +1,223 @@
+id: rlhf-with-ppo
+track: post-training
+title: RLHF with PPO
+minutes: 19
+depth: advanced
+summary: Run the full loop of policy, reward, reference and critic, set the KL penalty, and tune it in an order that saves weeks.
+requires: [reward-models, trust-regions-and-ppo, advantages-and-baselines]
+outcomes:
+  - Name the four models of the loop, what each one computes, and what they cost in memory and time.
+  - Derive the best policy under a KL penalty and choose the penalty from a KL target.
+  - Tune the loop in an order that finds plumbing faults before the expensive settings.
+sections:
+  - title: Four models
+    text: |
+      | Model | Job | Gradient |
+      |---|---|---|
+      | Policy | Samples answers and learns | yes |
+      | Reference | A frozen copy of the start policy, gives $\ln \pi_{ref}$ | no |
+      | Reward model | Scores finished answers | no |
+      | Critic | Estimates the remaining return from each prefix | yes |
+
+      One round: sample answers for a batch of prompts, score them, compute the log probabilities of policy and reference and the values, compute advantages, then do 1 to 4 epochs of PPO steps on policy and critic.
+
+      For 70B models at 14 bytes per trained parameter, the policy and the critic need 980 GB each. The reference and the reward model need 140 GB each in 16 bits. That is 2.2 TB before activations and before the KV cache of the sampler. The critic doubles the trained part. This is the first thing that teams cut, by a smaller critic, a shared trunk with adapters, or a method without a critic.
+  - title: The objective and its best policy
+    text: |
+      The objective is the reward minus a penalty for distance from the reference.
+
+      $$J = \mathbb{E}_{\pi}\big[r(x, y)\big] - \beta\, \mathrm{KL}\big(\pi(\cdot \mid x)\,\|\,\pi_{ref}(\cdot \mid x)\big)$$
+
+      The best policy has a closed form:
+
+      $$\pi^*(y \mid x) = \frac{1}{Z(x)}\, \pi_{ref}(y \mid x)\, e^{r(x,y)/\beta}$$
+
+      So the method re-weights what the reference already does. For two answers with a reward difference of 1, the odds of the better one relative to the other multiply by $e^{1/\beta}$ compared with the reference. At $\beta=1$ the factor is 2.7. At 0.25 it is 55. Zero reference probability stays zero.
+
+      The scale of the reward and $\beta$ are one setting. If you double all rewards and double $\beta$, the optimum stays the same. So never copy a value of $\beta$ from another project. Set a KL target in nats per answer and move $\beta$ until you are there.
+    code:
+      lang: python
+      text: |
+        from math import exp, log
+
+        reference, reward = [0.6, 0.3, 0.1], [0, 1, 3]
+        for beta in (4, 1, 0.25):
+            weight = [p * exp(r / beta) for p, r in zip(reference, reward)]
+            best = [w / sum(weight) for w in weight]
+            kl = sum(p * log(p / q) for p, q in zip(best, reference))
+            mean = sum(p * r for p, r in zip(best, reward))
+            print(beta, [round(p, 2) for p in best], f"KL {kl:.2f} reward {mean:.2f}")
+      output: |
+        4 [0.5, 0.32, 0.18] KL 0.03 reward 0.85
+        1 [0.18, 0.24, 0.59] KL 0.77 reward 2.00
+        0.25 [0.0, 0.0, 1.0] KL 2.29 reward 3.00
+  - title: Per token, in the trainer
+    text: |
+      The KL penalty enters as a reward at each token: $-\beta(\ln \pi(a_t) - \ln \pi_{ref}(a_t))$. The reward model adds its score at the last token. GAE with $\gamma = 1$ and $\lambda = 0.95$ to 1 turns both into advantages.
+
+      The log ratio of a sampled token can have either sign. Under the scored policy, its conditional expectation is the token KL. The expected reward term is minus $\beta$ times that KL. A finite sample mean can have the other sign. If the mean log ratio stays negative beyond sampling error, check masks, temperatures and sampling filters.
+
+      Give answers without an end token a fixed low reward, or the policy learns that endless text avoids a bad score. Normalize the reward by a running standard deviation, and subtract the mean score of reference answers for the same prompt if the level varies a lot by prompt. Mask the padding after the end token in each mean, in the KL, in the losses and in the normalization of the advantages.
+
+      Decide also where the reference comes from. The SFT model is the usual one. If you continue a run for a second phase, a new reference allows the policy to move the same distance again, and the faults of the reward model get a second chance. Keep the total KL to the first model in the logs.
+  - title: Where the time goes
+    text: |
+      Take 1,024 answers of 800 tokens per round on a 70B policy. Say the sampler gives 60,000 tokens per second in total. Then 819,200 tokens take 14 s, and the longest answers add a tail, for example 6 s. Suppose the three scoring passes take 2 to 4 s. Two epochs of training on policy and critic take perhaps 20 s.
+
+      At 45 s per round including overhead, 2,000 rounds take 25 hours. Sampling and updates cost about the same here. In a run with 8,000 reasoning tokens per answer sampling grows ten times and rules the bill.
+
+      The reward model must see the exact answer text with its own chat template. A template fault here gives a signal that is weak but not zero, and it is hard to find. Score 100 known pairs through the production path of the trainer and compare the accuracy with the offline number.
+  - title: A tuning order
+    text: |
+      1. Start with identical policy and reference weights. Disable dropout. At learning rate 0, matching distributions give zero KL and ratios of 1. Check 5 rounds. Individual rewards still vary.
+      2. A known reward. Reward short answers, or a certain word. Check that this reward improves in a small trial. If it stays flat, inspect labels, masks and update size.
+      3. The critic. Try 50 steps with a frozen policy. Compare the critic with a constant baseline on held-out returns.
+      4. The learning rate at a fixed $\beta$. Track KL from the sampling policy separately from KL to the reference. Compare changes with a stable pilot.
+      5. $\beta$, on a grid of factors of 3. Judge each run by the true score at equal KL.
+      6. Epochs, clip range and batch size, last.
+
+      Run the first two tests on a small model before you pay for a sweep.
+
+      The larger decision is whether to run this loop at all. PPO with a learned reward pays when you can sample at scale, own a reward model that survives best-of-64, and have weeks for tuning. If the target is tone or format and you have 50,000 good pairs, first test a direct preference loss. For a reliable test reward, compare groups of answers with a learned critic.
+worked:
+  problem: |
+    A policy gives an answer of 4 tokens with log probabilities -0.5, -1.0, -0.2 and -0.7. The reference gives -0.9, -1.1, -0.2 and -1.4. The reward model scores 2.0 and $\beta = 0.5$. Compute the penalty per token and the total reward.
+  steps:
+    - "Log ratios: $0.4,\\ 0.1,\\ 0,\\ 0.7$. The sum is 1.2 nats."
+    - "Penalties at $\\beta = 0.5$: $-0.2,\\ -0.05,\\ 0,\\ -0.35$. The sum is $-0.6$."
+    - "The last token also gets the score, so its reward is $2.0 - 0.35 = 1.65$."
+    - "Total: $2.0 - 0.6 = 1.4$."
+    - "Return to go with $\\gamma = 1$: token 1 gets 1.4, token 2 gets 1.6, tokens 3 and 4 get 1.65."
+  answer: The total is 1.4. The policy made this answer $e^{1.2} = 3.3$ times more likely than the reference, and it pays 0.6 for that. The reward of 2.0 is worth the price.
+exercise:
+  prompt: |
+    A PPO run shows this after 300 rounds: the reward rose from 0.1 to 0.3, the logged KL is -4 nats per answer, and the answers are normal. The sampler uses temperature 0.7 and the trainer uses temperature 1. Explain the KL and list what you change.
+  hint: From which distribution do the samples come, and which one do you score?
+  solution: |
+    A true KL cannot be negative. The log ratio is averaged over samples that come from the sharper policy at temperature 0.7, but the trainer scores the policy at temperature 1. The samples prefer tokens that are likely in both models, and nothing forces the mean of $\ln \pi - \ln \pi_{ref}$ over those samples to be positive.
+
+    If the PPO denominator also uses temperature 1, it differs from the behavior probability. Inspect the log probabilities saved at sampling time.
+
+    Sample at temperature 1 without top-p, or compute all log probabilities at the temperature that was used, for policy, reference and ratio alike. Repeat the start test with identical weights, masks and distributions. Compare a negative estimate with its sampling error before you stop the job.
+questions:
+  - id: tilt-factor
+    kind: number
+    prompt: The KL penalty is 0.2. Answer A has 0.5 more reward than answer B, and the reference gives both the same probability. How many times more likely is A under the best policy?
+    answer: 12.18
+    unit: times
+    tolerance: 0.01
+    check: exp(0.5 / 0.2)
+    difficulty: 2
+    why: The best policy multiplies the reference by $e^{r/\beta}$, so the ratio is $e^{2.5}$. A penalty of 0.4 would give 3.5.
+  - id: token-penalty
+    kind: number
+    prompt: For one answer the sum of ln policy minus ln reference is 6 nats. The reward model gives 1.8 and the penalty factor is 0.1. What total reward does the policy get?
+    answer: 1.2
+    tolerance: 0.005
+    check: 1.8 - 0.1 * 6
+    difficulty: 1
+    why: The penalty is 0.6. The sum over tokens counts and not the mean per token. With a mean over 300 tokens the penalty would almost vanish.
+  - id: loop-memory
+    kind: number
+    prompt: A 32B policy and a critic of the same size train at 14 bytes per parameter. A frozen reference and a frozen reward model of the same size use 2 bytes per parameter. How many GB do the model states need?
+    answer: 1024
+    unit: GB
+    tolerance: 0.01
+    check: 32 * (14 + 14 + 2 + 2)
+    difficulty: 2
+    why: 448 GB for each trained model and 64 GB for each frozen one. Without the critic it falls to 576 GB, a cut of 44 percent.
+  - id: copy-beta
+    kind: choice
+    prompt: "You multiply every reward by 6 but keep beta at 0.05. There is no reward normalization. How does the optimum change for two answers with an original reward gap of 1?"
+    choices:
+      - "The log odds shift grows from 20 to 120"
+      - "The log odds shift falls from 20 to 20/6"
+      - "Normalization keeps the log odds shift at 20"
+      - "The log odds shift rises from 20 to 26"
+    answer: 0
+    difficulty: 2
+    why: "The log odds shift from the reference is the reward gap divided by beta. It rises from 20 to 120. The normalizer cancels in this ratio. This predicts an optimum, not the speed of PPO."
+  - id: negative-kl
+    kind: choice
+    prompt: The logged mean of ln policy minus ln reference over sampled answers is -2.5 nats for 50 rounds. The sampling error is below 0.1 nat. What do you audit first?
+    choices:
+      - "Whether the reference is too close to the current policy"
+      - "Whether the KL penalty coefficient is too high"
+      - "Sampler probabilities, token IDs and masks"
+      - "Whether the reward model returns negative scores"
+    answer: 2
+    difficulty: 2
+    why: "The true KL is nonnegative. The gap exceeds 25 standard errors. Verify the distributions and masking before changing beta. Reward scores do not enter the log ratio."
+  - id: tuning-order
+    kind: order
+    prompt: "Order the rollout tests and tuning steps. First rule out sampling errors. Use a simple reward before you fit a critic to real returns. Compare penalties only after the update size is stable."
+    items:
+      - Run with learning rate 0 and check that ratios are 1 and KL is 0
+      - Learn a trivial reward such as short answers
+      - Warm up the critic with a frozen policy
+      - Find a learning rate with a small and steady KL per round
+      - Sweep the KL penalty and compare true scores at equal KL
+    difficulty: 2
+    why: "With matching frozen distributions, ratios must be 1. Next check that updates improve a simple reward. Test the critic and rate before comparing penalties so that a broken return estimate cannot distort the comparison."
+  - id: ppo-or-not
+    kind: choice
+    prompt: A team of three has 60,000 clean preference pairs on tone, one node with 8 GPUs and two weeks. They want PPO with a new reward model. What do you advise?
+    choices:
+      - Go on with PPO, because it has the highest limit
+      - Go on, but remove the reference model to save memory
+      - Collect 500,000 more pairs first, because PPO needs them
+      - Use a direct preference loss on the pairs now
+    answer: 3
+    difficulty: 3
+    why: Tone needs no exploration, and the pairs already hold the signal. The direct loss can use stored reference scores and needs no rollout service. PPO without a reference drifts to the faults of the reward model.
+  - id: no-end-token
+    kind: choice
+    prompt: Under PPO the mean answer length grows until 40 percent of the answers hit the token limit, and the mean reward of these cut answers is about the average. The task requires a stop token within the current limit. Which fix directly changes the incentive?
+    choices:
+      - Double the token limit, so that answers can finish
+      - Give answers without an end token a fixed low reward
+      - Lower the KL penalty, so that the policy can learn to stop
+      - Lower the learning rate, so that the length grows more slowly
+    answer: 1
+    difficulty: 3
+    why: A cut answer should not earn an average score. Check whether the new penalty improves completion without causing short, incomplete answers. A higher limit costs more compute and moves the problem. A lower penalty gives the policy more freedom to exploit the reward model.
+cards:
+  - id: four-models
+    kind: basic
+    front: "Which four models does PPO for language models use?"
+    back: "Policy (trained), critic (trained), frozen reference and frozen reward model."
+  - id: tilted-policy
+    kind: basic
+    front: "Best policy for reward minus $\\beta$ times KL to a reference?"
+    back: "$\\pi^* \\propto \\pi_{ref}\\, e^{r/\\beta}$."
+  - id: beta-scale
+    kind: cloze
+    front: "Only the ratio of {{reward scale}} to {{$\\beta$}} matters, so choose $\\beta$ from a KL target."
+  - id: kl-sign
+    kind: basic
+    front: "The logged KL to the reference is clearly negative. What is wrong?"
+    back: "Check sampling error and whether the scored distribution matches the samples. Check temperature, top-p and masks."
+  - id: smoke-tests
+    kind: basic
+    front: "Two smoke tests of a PPO loop?"
+    back: "With identical distributions and rate 0, check for ratios of 1 and KL 0. Then check that a simple reward improves."
+  - id: cut-answers
+    kind: basic
+    front: "What reward does an answer without an end token get?"
+    back: "A fixed low one. If not, endless text can avoid a bad score."
+interview:
+  - id: ppo-from-zero
+    level: staff
+    prompt: You must bring up RLHF for a 70B model on a new cluster. Describe the first two weeks.
+    strong:
+      - Computes memory and time per round for each of the four models before choosing a layout.
+      - Runs smoke tests with learning rate 0 and with a trivial reward on a small model first.
+      - Checks the reward model through the production path against its offline accuracy.
+      - Fixes a KL target, a true evaluation and a stop rule before the first long run.
+      - Says when a simpler method would be the better choice.
+    weak:
+      - Starts at full scale and tunes from the reward curve.
+      - Cannot say what the critic costs.
+    followUps:
+      - The critic does not fit in memory. Give three options and their price.
+      - The reward is up and the true score is flat. What do you look at?

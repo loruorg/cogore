@@ -1,0 +1,228 @@
+id: deterministic-data-loading
+track: data
+title: Resume a deterministic data loader
+minutes: 22
+depth: advanced
+summary: Define a global sample order, divide it across workers and resume at the correct row after a failure or a change in world size.
+requires: [packing-and-document-masks]
+outcomes:
+  - Map each training step to a range of global draws and assign the draws to replicas.
+  - Save enough state to reproduce the next batch despite prefetch.
+  - Locate skipped records, changes in sample content and uneven loading times.
+sections:
+  - title: Give every draw a stable address
+    text: |
+      Suppose a training run must reproduce the inputs to update 800 after a failure. A seed can reproduce a shuffle only if the initial list and the shuffle algorithm stay the same. A new file in a directory or a different order of query results changes that list. Freeze a manifest with a version, ordered shard IDs, file checksums and row counts. Record the tokenizer, packing rules and mixture schedule. Use a unique tie breaker for equal sort keys. Apply the same permutation to tokens, lengths and masks. Sorting lengths alone can make the loader mask real tokens in a longer row.
+
+      A shard is one part of the stored dataset. For example, three shards hold 400, 250 and 350 packed rows. Their cumulative counts are `[0, 400, 650, 1000]`. Row 672 belongs to the third shard at local index 22. A permutation for the epoch maps draw positions to these row numbers. The loader can read position 90 even if the row for position 89 is still in transit. Return the results in draw order.
+
+      Keep the draw position separate from the row ID. A sampler that draws from several sources can select row 672 twice. For a fresh crop draw on each use, derive the random stream from the run seed, global draw position and transform ID. Use a fixed mapping and generator version. A seed based on worker number can change the crop when another worker gets the draw.
+  - title: Assign one global batch
+    text: |
+      Let $G$ be the number of global rows per update. With $N$ complete updates of that size, the next draw index is $C=NG$, counting from zero. The next batch uses $C$ through $C+G-1$. For $G=24$ after 30 updates these are 720 through 743. Position 720 can map to any row in the source permutation.
+
+      The data-parallel world size $W$ counts replicas that process different inputs. Devices that split the computation of one replica share its inputs. If $W$ divides $G$, give rank $r$ the contiguous range
+
+      $$[C+r(G/W),\ C+(r+1)(G/W))$$
+
+      Rank numbers start at zero. The upper bound is exclusive. With 4 replicas the first rank gets positions 720 through 725. With 6 it gets 720 through 723. Concatenating all rank slices in rank order gives the same global batch. If a replica handles 2 rows at a time, it now needs 2 local batches per update instead of 3.
+
+      Keep ownership of files separate from ownership of draws. For example, assign 120 logical shards to 4 readers at 30 shards each or to 6 readers at 20 each. A reader can fetch a row for another rank. If each of 4 ranks keeps a quarter of the files and then reads a quarter of its own rows, the run covers only a quarter of the dataset. Divide the draws once.
+    code:
+      lang: python
+      text: |
+        def distribute(cursor, size, replicas):
+            base, extra = divmod(size, replicas)
+            parts = []
+            for rank in range(replicas):
+                start = cursor + base * rank + min(rank, extra)
+                stop = start + base + int(rank < extra)
+                parts.append(list(range(start, stop)))
+            return parts
+
+        for replicas in (4, 6, 5):
+            parts = distribute(720, 24, replicas)
+            assert [x for part in parts for x in part] == list(range(720, 744))
+            print(replicas, [len(part) for part in parts], parts[-1][0])
+      output: |
+        4 [6, 6, 6, 6] 738
+        6 [4, 4, 4, 4, 4, 4] 740
+        5 [5, 5, 5, 5, 4] 740
+      caption: The last number is the first draw on the last rank. Unequal slices need a training loop that supports them.
+  - title: Save the position of the next unused draw
+    text: |
+      Prefetch lets workers prepare data during the current update. For example, 6 workers can each queue 3 batches of 8 rows. At full capacity 144 rows are ready. At 12 MiB per batch the queue holds 216 MiB before transfer buffers. These rows have no effect on the saved model until the trainer uses them.
+
+      Suppose a checkpoint contains 30 complete updates of 24 rows. A producer has issued requests through position 863. Saving 864 as the next position would skip 144 draws. Save 720 with the model, optimizer state and schedule for those 30 updates. Publish the checkpoint only when all parts belong to the same update. On restart, discard uncommitted work and rebuild the queue from 720. Never infer the cursor by subtracting queue capacity. A queue can be partly full and a worker can still be reading.
+
+      A crash after two of three local batches can leave partial gradients. One policy saves only complete updates and replays all three local batches from the last checkpoint. If the run changes batch size or consumes data on a skipped update, $NG$ no longer gives the cursor in general. Store the actual count and the rule for retries. Retry a failed read at its original position. Skipping it silently shifts the stream.
+  - title: Restore a stream with a shuffle buffer
+    text: |
+      An indexed loader can reconstruct a batch from its draw interval and fixed inputs. A streaming loader can also have a partially read file, a buffer of records for shuffling and tokens waiting for a packed row. For example, a buffer holds 64 records. Each draw picks one slot at random, emits its record and fills the slot with the next input. The first draw can only return records 0 through 63. A larger buffer gives the first draw more choices at the cost of more memory. An offset after the first 64 reads skips those records if you restore an empty buffer.
+
+      Keep one logical shuffle order across changes of worker count. Give each input partition its own buffer and fix the order in which partitions emit records. A worker can handle several partitions. Move each partition and its state together on a resize.
+
+      Save the buffered record IDs in slot order, or the contents if you cannot read them again. Record the next input offset for each source and the random state for source selection and shuffling. Include the partial row and its segment boundaries. If 37 tokens wait in a row of width 128, the next 91 tokens can complete it. Losing those tokens changes later cuts until the packer starts a new stream.
+
+      Capture this state at the batch boundary used by the checkpoint. One option keeps a snapshot for each batch until the trainer confirms its use. Another stores an earlier snapshot and replays the intervening draws. At one snapshot per 50 updates the latter costs up to 49 updates of loader work. Measure that cost against the size of the snapshots.
+  - title: Test a resize under load
+    text: |
+      Run a small manifest through an epoch boundary. For example, 103 rows at 12 per update give 8 full batches and 7 rows left. Dropping the tail loses 7 rows. Filling with earlier rows adds 5 repeated exposures if all count. You can instead carry the 7 into the next epoch or add 5 masked slots. Set one policy for all replicas.
+
+      For uneven slices, keep all replicas in the same synchronization steps. Let $M>0$ be the number of valid targets in the full update. If the reducer averages gradients across $W$ replicas, multiply each local loss sum by $W/M$. If it adds them, use $1/M$. For 4 replicas with 800 targets in total, these factors are 1/200 and 1/800. A local mean gives too much weight to targets on a rank with fewer of them.
+
+      Interrupt once with a full queue and once with a partial packed row. Change the number of workers and replicas. Compare the next 5 global batches with an uninterrupted run. Check ordered draw positions and source IDs, then token bytes, positions and masks. If row IDs match and tokens differ, rebuild one row without the cache. Include the input revision, tokenizer and transform versions in cache keys. Cache random crops only if the key also identifies the crop. Exact loader replay does not guarantee identical weights. A different order of floating-point sums can change an update.
+
+      Measure wait time by rank. If two readers take 40 and 100 ms for equal file counts, check bytes, decompression time and cache misses. Split a slow shard into indexed ranges or start the read earlier. Delivering whichever batch finishes first can favor fast sources in early updates.
+worked:
+  problem: A checkpoint contains 1,250 complete updates. Each uses 8 data replicas with 3 local batches of 4 rows per replica. The producer has requested 120,480 rows since the start. Resume with 6 replicas and 4 rows per local batch. Keep the global batch fixed. Give each rank a contiguous slice in rank order. Find the next draw interval, the local batch count and the draws for rank 4. Use zero-based ranks and positions.
+  steps:
+    - Each update uses 8 times 3 times 4 = 96 rows.
+    - The checkpoint accounts for 1,250 times 96 = 120,000 rows. The next zero-based draw is 120,000.
+    - The producer is ahead by 120,480 - 120,000 = 480 rows. Ignore its cursor and reconstruct the uncommitted draws.
+    - The next 96 positions run from 120,000 through 120,095 inclusive.
+    - Each of 6 ranks gets 96/6 = 16 rows. At 4 rows per local batch, each rank needs 4 local batches.
+    - Rank 4 starts at 120,000 + 4 times 16 = 120,064. Its last position is 120,064 + 15 = 120,079.
+  answer: Resume at 120,000. Use four local batches per replica. Rank 4 receives positions 120,064 through 120,079. The next global batch starts at 120,096.
+exercise:
+  prompt: A run consumed 400 updates of 64 rows and then 100 updates of 96 rows. The checkpoint stores the update count and latest batch size. A restart uses their product as the next draw index. Find the gap. Give a test that detects it even if the same record can occur more than once.
+  hint: Compute the count separately for each part of the schedule. Distinguish a record from its occurrence.
+  solution: |
+    The first phase used 25,600 rows and the second used 9,600. Resume at 35,200. The faulty product gives 500 times 96 = 48,000. It skips 12,800 draws.
+
+    Save the cumulative consumed count with the checkpoint. Compare ordered pairs of global draw index and source row ID across the restart. Include draws on both sides of the size change. A set of row IDs alone loses order and multiplicity. Compare the packed content too if transforms use the draw index.
+questions:
+  - id: cursor
+    kind: number
+    prompt: Each update uses 5 replicas, 4 local batches per replica and 6 rows per local batch. After 230 complete updates of this size, what is the next zero-based global draw index?
+    answer: 27600
+    unit: draws
+    tolerance: 0
+    check: 230 * 5 * 4 * 6
+    difficulty: 2
+    why: Each complete update advances 120 draws. The last consumed index is 27,599, one below the next index.
+  - id: queue
+    kind: number
+    prompt: On one host 7 workers each queue 3 batches. Each batch holds 18 MiB. How much memory does a full queue use in MiB, excluding other buffers?
+    answer: 378
+    unit: MiB
+    tolerance: 0
+    check: 7 * 3 * 18
+    difficulty: 2
+    why: There are 21 queued batches. Counting only three treats the per-worker limit as a host limit.
+  - id: resize
+    kind: choice
+    prompt: You resume with twice as many data replicas. The global batch size must stay fixed. Which design preserves the exact membership of each update?
+    choices:
+      - Keep the old local batch count and size on every rank
+      - Draw from the start of the same permutation on each rank
+      - Assign files by the new rank count and restart the current epoch
+      - Slice the saved global draw intervals across the new ranks
+    answer: 3
+    difficulty: 3
+    why: The global intervals define membership before assignment. Keeping the old number of rows per rank per update doubles the global batch.
+  - id: uneven
+    kind: number
+    prompt: A global batch of 50 rows starts at draw 900. Six ranks take contiguous slices. Give one extra row to each of the lowest ranks until the remainder is gone. What is the first draw of rank 3? Ranks start at 0.
+    answer: 926
+    unit: draw index
+    tolerance: 0
+    check: 900 + 3 * floor(50 / 6) + (50 - 6 * floor(50 / 6))
+    difficulty: 2
+    why: The first two ranks have 9 rows each. Rank 2 has 8. A fixed offset of 24 would miss the two extra rows.
+  - id: transform
+    kind: choice
+    prompt: The ordered source IDs match after a change of worker count. The bytes in each source match too. Random crop offsets differ for a repeated row. How can each visit get its own reproducible random draw after the resize?
+    choices:
+      - Use the source row ID as the entire random seed
+      - Key the crop generator by run seed and global draw index
+      - Give every worker the same initial random state
+      - Save the directory listing in the order of file completion
+    answer: 1
+    difficulty: 3
+    why: A row-only seed repeats a draw on every visit. The global index distinguishes visits across changes of worker. Two separate draws can still give the same crop.
+  - id: buffer
+    kind: choice
+    prompt: A streaming shuffler saves its file position and generator state. The next random slot index matches after restart, but the record in that slot differs. What was missing?
+    choices:
+      - The ordered contents of the shuffle buffer
+      - The number of occupied slots per buffer
+      - The number of local batches prefetched per worker
+      - The total number of records read so far
+    answer: 0
+    difficulty: 2
+    why: A random slot index selects from an ordered buffer. An equal buffer size or the same file position cannot reconstruct its contents without replay.
+  - id: queue-gap
+    kind: choice
+    prompt: Workers have requested 12,600 rows. A durable checkpoint includes 12,288 consumed rows. The prefetch limit is 512 rows. Each draw uses one row. At which zero-based draw should an indexed loader restart?
+    choices:
+      - At 12,600, after the last request
+      - At 12,088, after removing the queue limit
+      - At 12,288, after the saved work
+      - At 12,800, after the next full queue
+    answer: 2
+    difficulty: 3
+    why: The checkpoint excludes 312 requested rows. Subtracting 512 assumes that the queue was full and would repeat 200 saved draws.
+  - id: reducer
+    kind: number
+    prompt: Six replicas contribute 3,600 valid targets in one update. Their counts differ. The reducer averages gradients across the six replicas. Each replica divides its local loss sum by the same number before backpropagation. Which divisor gives the gradient of the global mean?
+    answer: 600
+    tolerance: 0
+    check: 3600 / 6
+    difficulty: 3
+    why: The reducer divides by 6. The two divisors must multiply to 3,600. A local divisor of 3,600 would give only one sixth of the required gradient.
+  - id: locality
+    kind: choice
+    prompt: A remote shard often arrives late. A proposal delivers batches as soon as any read finishes. You need the same global order on every run. What can reduce stalls without changing this order?
+    choices:
+      - Let each rank skip its slowest shard for this epoch
+      - Use the first complete batch and record its file size
+      - Read only local files after a change in replica count
+      - Prefetch slow ranges and release batches in draw order
+    answer: 3
+    difficulty: 3
+    why: Starting a read early changes timing while the release rule preserves membership. Completion order can vary with storage load.
+cards:
+  - id: cursor
+    kind: basic
+    front: Which loader position belongs with a checkpoint after complete updates?
+    back: The first global draw that the saved training state has not consumed.
+  - id: draws
+    kind: basic
+    front: Why keep a draw index when every record has a unique ID?
+    back: Several draws can use the same record.
+  - id: interval
+    kind: basic
+    front: What stays fixed when you redistribute one global batch across more data replicas?
+    back: Its ordered global draw interval.
+  - id: queue
+    kind: basic
+    front: How do you size a full prefetch queue with a limit per worker?
+    back: Multiply workers by batches per worker and bytes per batch.
+  - id: stream
+    kind: basic
+    front: Why can a file offset skip records during a streaming restart?
+    back: The reader can have records in a shuffle buffer that it has yet to emit.
+  - id: partial-row
+    kind: basic
+    front: What must a packer preserve when it stops partway through a row?
+    back: The pending tokens and their segment boundaries, or enough state to reconstruct them.
+  - id: exact
+    kind: basic
+    front: Why can equal global inputs still give different weights after a resize?
+    back: A different order of floating-point additions can change the gradient sum.
+interview:
+  - id: diagnose
+    level: staff
+    prompt: A restart changes the replica count from 12 to 8. The global batch stays at 96 rows. The first loss differs from an uninterrupted run. How do you find where the runs diverge?
+    strong:
+      - Finds the first unconsumed draw in the last complete checkpoint. Checks that rows per replica rise from 8 to 12 without changing batch membership.
+      - Compares ordered positions, record IDs, transformed tokens and masks with an uninterrupted run.
+      - Checks the shuffle buffer, partial packed row and any random state tied to workers.
+      - With identical inputs, checks model state, dropout and the loss denominator before testing the effect of a different reduction order.
+    weak:
+      - Resets the initial seed and starts reading at the latest producer offset.
+      - Compares only the set of IDs or the mean token count.
+    followUps:
+      - What would you save if you had no random access to the source?
+      - How do you handle a final batch that does not divide evenly across ranks?

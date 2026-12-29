@@ -1,0 +1,222 @@
+id: checkpoint-storage
+track: cluster
+title: Checkpoint storage
+minutes: 20
+depth: core
+summary: Size the tiers that hold checkpoints, from write rate and retention to a restore that thousands of ranks start at once.
+requires: [distributed-checkpoints, training-storage]
+outcomes:
+  - Compute the size of a full checkpoint and the write bandwidth that a save interval needs.
+  - Assign each storage tier to the failure that it protects against.
+  - Write a retention plan with its cost and prove that a restore works.
+sections:
+  - title: Bytes per parameter
+    text: |
+      A full training state has the weights and the state of the optimizer. With Adam and 32-bit values that is 4 bytes for the weight and 8 for two moments:
+
+      $$\text{size} = 12 P \text{ bytes}$$
+
+      | Model | Full state | Weights in bf16 |
+      |---|---|---|
+      | 70 billion | 840 GB | 140 GB |
+      | 405 billion | 4.9 TB | 810 GB |
+      | 1 trillion (all experts) | 12 TB | 2 TB |
+
+      A mixture of experts saves all parameters, not only the active ones. For matrices with one 32-bit momentum buffer and one 32-bit weight, Muon needs 8 bytes per parameter. An average of the weights adds 4 bytes. The loader position, the random state and the step number are small, but without them the run cannot continue exactly.
+  - title: Stall and background write
+    text: |
+      A synchronous save stops training until the last byte is safe. For 4.9 TB to a store that takes 100 GB/s, that is 49 s. With one save per 15 minutes of wall time the run loses about 5.4 percent.
+
+      An asynchronous save has two parts. First each rank copies its shard to host memory. With 2,048 nodes a node holds 2.4 GB, and at 10 GB/s this takes 0.24 s. Then a background process writes the copy to storage while training continues. The run loses only the first part, plus a small slowdown from shared CPU, PCIe and network.
+
+      Two limits remain. Each node must hold a copy of its local shards, and two if a save can start before the last one ends. And the store must finish one save per interval. For a save every 5 minutes:
+
+      $$\frac{4.9\ \text{TB}}{300\ \text{s}} \approx 16.3\ \text{GB/s}$$
+
+      Plan for two to three times this rate, because several jobs save, and a store at its limit has long tails. The age of the newest complete checkpoint decides how much work a failure costs, so the write time counts even when nobody waits for it.
+  - title: One tier per failure
+    text: |
+      Example targets assume that peer copies survive process exits and that remote copies have separate deletion controls.
+
+      | Copy | Survives | Interval | Restore |
+      |---|---|---|---|
+      | Host memory of a peer node | crash of a process, loss of one node | 1 to 5 min | seconds |
+      | Local NVMe and a peer | the same, and a restart of the job | 5 to 15 min | under a minute |
+      | Shared store in the site | loss of many nodes | 15 to 60 min | minutes |
+      | Object store in another site | loss of the site, deletion by mistake | 6 to 24 h | an hour |
+
+      Use the top tier for single node or process faults. The lower tiers cover rare events with a large loss. Local NVMe alone is not a checkpoint: the node that fails takes its shard with it, and a sharded checkpoint with one missing shard is worthless.
+
+      Put the peer copy in another failure domain. Two nodes in one rack share the power feed and the switch.
+  - title: Retention and cost
+    text: |
+      Three groups of people need old checkpoints. Operators need the last few, to go back past a loss spike or bad hardware. Researchers need weights along the run, for evaluation. The next team needs a few full states to branch from.
+
+      For a 405 billion model over 60 days, one plan is: all full states of the last 24 hours at one per 30 minutes, one full state per day for the whole run, and bf16 weights every 6 hours for good. That is 48 x 4.9 TB = 235 TB, 60 x 4.9 = 294 TB and 240 x 0.81 = 194 TB. With separate copies and the stated 4.9 TB per full state, the sum before rounding is 723.6 TB. At USD 0.021 per GB and month it costs USD 15,000 per month.
+
+      Without a plan, one save each 15 minutes for 60 days is 5,760 states or 28 PB, which costs USD 590,000 per month. Automate the deletion. Protect marked checkpoints from it, and never let the job that deletes also hold the right to remove the copy in the other site.
+  - title: Restore under pressure
+    text: |
+      A restore is a read by every rank at the same moment, often straight after an incident. Each byte must arrive, and with data parallel copies many ranks want the same byte.
+
+      Use the exact 4.86 TB state and 8 data parallel replicas. Each holds all weights and a share of the moments. If each rank reads its own data, the store sends 8 x 1.62 TB of weights plus 3.24 TB of moments. At 100 GB/s that takes 162 s. If one group reads the weights and broadcasts them over the GPU network, the store sends 4.9 TB in 49 s.
+
+      Every minute of restore on 16,384 GPUs is 273 GPU-hours. Buy read bandwidth for this case and not for the mean. The mean read rate of a checkpoint store is close to zero, so a dashboard with averages says that you have too much.
+  - title: Verify the checkpoint
+    text: |
+      Write every shard and compute its checksum. List each shard in a manifest with its size and hash. The checkpoint exists only after you write the manifest last in one atomic step. A reader looks for manifests, never for the newest folder.
+
+      Verify the hashes on read. A matching hash alone cannot prove that the run can continue. For example, each day load the newest state on a small allocation in another layout, run a few steps on recorded data, and compare the loss with the log of the run. Watch the age of the newest checkpoint that passed. Set the alarm from the test interval and the time for a restore. Check the age of the latest complete manifest separately after each save. Teams that skip this find out in an outage that the saves have failed for days.
+worked:
+  problem: |
+    A model with 600 billion total parameters trains with Adam on 1,024 nodes. The state uses 12 bytes per parameter. You want a peer memory copy every 3 minutes and a store copy every 20 minutes that is complete within 5 minutes. A node copies GPU memory to the host at 12 GB/s, and the store reads and writes at 40 GB/s. Each peer port gives 50 GB/s. Assume an independent store snapshot and no contention. Find the store read time if one rack loss removes both peer copies of a shard.
+  steps:
+    - "State: 600 billion x 12 = 7.2 TB, or 7.03125 GB per node."
+    - "Stall per peer copy: 7.03125 / 12 gives about 0.59 s in each 180 s, which is 0.33 percent. The network then sends 7 GB per node to a peer, 0.14 s on one 50 GB/s port."
+    - "Host memory: 7.03125 GB each for the local and peer copies, times 2 while a new copy replaces the old one: about 28.1 GB. Allow another 7.1 GB for a separate store snapshot."
+    - "Store copy in 5 minutes: 7.2 TB / 300 s = 24 GB/s. The store gives 40 GB/s, so one job fits at 60 percent. Two jobs at the same time do not."
+    - "A lost rack can hold both copies of a shard if peers share the rack. In that case the restore comes from the store: 7.2 TB / 40 GB/s = 180 s, plus setup. The 5 minute commit deadline bounds lost work at 20 + 5 = 25 minutes."
+  answer: Peer staging costs 0.33 percent. A separate store snapshot adds about 0.05 percent for staging each 20 minutes. One job fits. Put the peers in different racks. If one rack fails, the run then loses at most about 3 minutes of work plus the peer copy time, if all other racks survive.
+exercise:
+  prompt: |
+    A run saves 5 TB every 10 minutes to a shared store that takes 20 GB/s. Asynchronous saves "work", but after a crash the newest usable state is 50 minutes old. Explain it with numbers and give two repairs, one for today and one for the next quarter.
+  hint: Compute the time that one save needs when nothing else uses the store. What happens when other jobs save too?
+  solution: |
+    One save needs 5,000 / 20 = 250 s with the store for itself. That is 42 percent of the interval, so two such jobs can share the store and still finish within 600 s. If other jobs take two thirds of the store, this save gets 6.7 GB/s and needs 750 s. That is longer than the 600 s interval, so a queue builds up. The newest complete state falls behind by 150 s more with each save. If the first snapshot starts at time zero, after 3 hours 14 saves are complete. The newest of them started 50 minutes ago, which is what the crash showed.
+
+    Today: never queue saves. When one write ends, take a new copy and write that one. The age then stays below two write times, 1,500 s or 25 minutes. Move other jobs to other times or limit their rate. Alarm on the age of the newest complete manifest, not on the start of saves.
+
+    Next quarter: keep the frequent copy in peer memory every 3 minutes and write to the store every 30. The store then needs a third of the bytes. Reserve bandwidth for the flagship run, and buy more only if the restore time of 250 s at full rate is still too long.
+questions:
+  - id: state-size
+    kind: number
+    prompt: A model with 250 billion parameters trains with Adam. The weights and both moments are 32-bit values. How large is a full checkpoint, in TB?
+    answer: 3
+    unit: TB
+    tolerance: 0.01
+    check: 250e9 * 12 / 1e12
+    difficulty: 1
+    why: Four bytes for the weight and four for each of two moments give 12 bytes per parameter. The weights alone are 1 TB, or 0.5 TB in bf16.
+  - id: write-rate
+    kind: number
+    prompt: A 6 TB state must be complete in the store within 4 minutes of the start of a save. What write rate does the store need, in GB/s?
+    answer: 25
+    unit: GB/s
+    tolerance: 0.01
+    check: 6000 / 240
+    difficulty: 2
+    why: 6,000 GB / 240 s = 25 GB/s. Plan for two to three times this rate if other jobs write at the same time.
+  - id: restore-cost
+    kind: number
+    prompt: Eight data parallel groups restore from one store at 80 GB/s. The weights are 2 TB, and every group needs all of them. The moments are 4 TB, and each byte goes to one rank only. Each rank reads its own data from the store. How many seconds does the restore take?
+    answer: 250
+    unit: s
+    tolerance: 0.01
+    check: (8 * 2000 + 4000) / 80
+    difficulty: 2
+    why: The store sends 16 TB of weights and 4 TB of moments. If one group reads the weights and broadcasts them, the store sends 6 TB in 75 s.
+  - id: local-disk-only
+    kind: choice
+    prompt: A team saves each shard only to the NVMe of its own node, every 5 minutes, and calls it fault tolerant. Which common failure loses the whole run state?
+    choices:
+      - A crash of the training process on one node
+      - A dead node that does not come back
+      - A NaN in the loss
+      - A short network outage between racks
+    answer: 1
+    difficulty: 1
+    why: The dead node takes its shard with it, and the state is useless with one shard missing. After a process crash the node is still there and its disk too.
+  - id: retention-volume
+    kind: number
+    prompt: A run lasts 40 days. The state is 4 TB. You keep one full state per day for the whole run, plus the 24 newest hourly states. How many TB do you hold at the end, if you count the two groups separately?
+    answer: 256
+    unit: TB
+    tolerance: 0.01
+    check: 40 * 4 + 24 * 4
+    difficulty: 2
+    why: 160 TB of daily states and 96 TB of hourly states. To keep every hourly state would take 3,840 TB, which is 15 times as much.
+  - id: atomic-order
+    kind: order
+    prompt: Resume training as soon as the host copy is ready. Then start the write. Put the save steps in order.
+    items:
+      - Copy the shard from GPU memory to host memory
+      - Let training continue
+      - Write the shard and its checksum to the store
+      - Confirm that all ranks have finished
+      - Write the manifest in one atomic step
+      - Delete the oldest state that the retention plan allows
+    difficulty: 2
+    why: Training may go on once the copy is in host memory, because it no longer changes. The manifest comes after all shards, so a reader never sees a partial state. Deletion comes last, or a failed save could leave you with nothing.
+  - id: tier-for-faults
+    kind: choice
+    prompt: In a run, 85 percent of the faults hit one node, 14 percent need a full job restart with all nodes alive, and 1 percent hit a rack or more. You can afford one improvement. Today only the shared store has copies, every 30 minutes, with a restore of 4 minutes. A peer restore takes seconds. Assume failures are uniform within an interval. Which option minimizes mean lost time?
+    choices:
+      - A second store in another region that receives every save
+      - A faster store that restores in 2 minutes
+      - A copy in the memory of a peer node every 2 minutes
+      - A save to the shared store every 10 minutes
+    answer: 2
+    difficulty: 3
+    why: With the peer in another rack, it cuts the mean loss of work from 15 minutes to 1 for at least 85 percent of the faults and restores in seconds. A save every 10 minutes cuts the loss only to 5 minutes and triples the load of the store. The second region protects against the rarest case.
+  - id: verified-restore
+    kind: multi
+    prompt: After an outage you must check file integrity, numerical replay and data order. Which checks together cover these risks?
+    choices:
+      - The hashes of all shards match the manifest
+      - The sum of the stored file sizes matches the expected byte count
+      - Replay of recorded batches matches the loss trace within tolerance
+      - The asynchronous save call returned successfully on every rank
+      - The loader continues with the first sample that was not used yet
+    answers: [0, 2, 4]
+    difficulty: 3
+    why: Check the bytes, the restored state and the position in the data. A folder of the right size can hold damaged or old shards. A return without an error says only that the background write was accepted.
+cards:
+  - id: twelve-bytes
+    kind: cloze
+    front: "A full Adam state in 32-bit values takes {{12}} bytes per parameter. A 70 billion model needs {{840 GB}}."
+  - id: async-stall
+    kind: basic
+    front: "What does training still wait for in an asynchronous save?"
+    back: "The copy of the shard from GPU to host memory, usually well under a few seconds."
+  - id: moe-save
+    kind: basic
+    front: "Which parameter count sets the checkpoint size of a mixture of experts?"
+    back: "The total count, not the active one."
+  - id: peer-placement
+    kind: basic
+    front: "Where must the peer copy of a shard live?"
+    back: "In another failure domain: another rack, power feed and switch."
+  - id: manifest-last
+    kind: basic
+    front: "What makes a sharded checkpoint atomic?"
+    back: "A manifest with all sizes and hashes that is written last, in one step. Readers accept only states with a manifest."
+  - id: restore-duplicates
+    kind: basic
+    front: "How do you avoid reading the weights once per data parallel group?"
+    back: "One group reads them and broadcasts over the GPU network."
+  - id: checkpoint-alarm
+    kind: cloze
+    front: "Alarm on the {{age of the newest verified checkpoint}}, not on the start of a save."
+  - id: read-bandwidth-basis
+    kind: basic
+    front: "For which event do you size the read bandwidth of the checkpoint store?"
+    back: "A restore by all ranks at once. The average read rate is near zero and misleads."
+interview:
+  - id: checkpoint-plan
+    level: staff
+    prompt: You own checkpoints for a 1 trillion parameter mixture of experts with 32-bit Adam state on 4,000 nodes. Give me the tiers, the intervals, the bandwidth and the monthly cost.
+    strong:
+      - Starts from 12 TB of state and says what the optimizer and an average of the weights change.
+      - Assigns a tier to each class of failure and puts peers in other racks.
+      - Sizes the store for restore and for several jobs, not for one average save.
+      - Has a retention rule with volume and cost, and protects marked states.
+      - Tests restores each day and alarms on the age of the last verified state.
+    weak:
+      - Proposes frequent full saves without checking if the store can keep up.
+      - Mentions no restore test.
+    followUps:
+      - Finance asks you to cut the storage cost by half. What goes first?
+      - You must restart on 3,500 nodes in place of 4,000. What does your format need?
+related:
+  levels: [fabric-09]
+  concepts: [recovery, storage]

@@ -1,0 +1,205 @@
+id: batch-size-and-noise
+track: pretraining
+title: Batch size and gradient noise
+minutes: 21
+depth: advanced
+summary: Estimate gradient noise from two batch sizes and choose a batch by the tokens and seconds needed to reach a validation loss.
+requires: [variance-and-intervals, next-token-loss, learning-rate-schedules]
+outcomes:
+  - Count the valid targets and optimizer updates in a run.
+  - Estimate the gradient noise scale and test a critical batch model.
+  - Compare rate changes and select a batch under a time or token limit.
+sections:
+  - title: Count the work in one update
+    text: |
+      The global batch is the data that contributes to one change of the weights. Suppose 32 replicas each process 2 rows of 4,096 positions per forward pass. Accumulate 3 passes per replica. The step covers $32(2)(4096)(3)=786432$ positions. If one eighth has no target, the gradient of the mean loss uses 688,128 targets.
+
+      Count a row once even if 4 devices share its matrix operations. Sum the loss gradients for all valid targets, then divide by the total valid count. If communication averages local sums across 32 replicas, multiply its result by 32 before dividing by the global target count. An extra division changes how much the gradient exceeds epsilon and how often clipping acts.
+
+      Accumulation keeps the weights fixed for the 3 passes. It can save activation memory, but you still run all 3 passes in sequence. In exact arithmetic, the accumulated gradient matches that of one large batch when the loss adds across rows and the forward computations match. If a loss compares each row to all others in its batch, splitting the batch changes the comparisons. Summing the gradients cannot restore them. For example, a row in a batch of 12 can see 11 other rows. In 3 separate batches of 4 it sees only 3. A next-token loss with independent rows has no such comparison.
+  - title: Measure noise at fixed weights
+    text: |
+      Let $G$ be the population gradient. For one independent training unit, let $\Sigma$ be the covariance of its gradient. Its trace $V$ sums the variances of all coordinates. For the mean $g_B$ of $B$ independent draws,
+
+      $$E\|g_B\|^2=\|G\|^2+V/B$$
+
+      The cross terms between independent zero-mean errors vanish. Four times as many draws cut the variance to one quarter and the standard deviation to one half. Repeating each draw 4 times leaves the mean unchanged and gives no reduction.
+
+      The simple gradient noise scale is $B_{\rm noise}=V/\|G\|^2$. At this batch size the expected squared error equals the squared signal. For $V=600$ and $\|G\|^2=0.03$, the scale is 20,000 draws. If the signal halves in norm and $V$ holds steady, the scale rises to 80,000.
+
+      For a single coordinate with common variance $\sigma^2$ and equal pairwise correlation $\rho$, the mean has variance $\sigma^2[1+(B-1)\rho]/B$. For 100 draws and $\rho=0.01$, the factor in brackets is 1.99. These draws give about the same variance as 50 independent draws. Even weak correlations can matter in a large batch.
+
+      Adjacent targets share context. For a cleaner test use independent documents or fixed blocks from different documents as units. If the estimate is 80 blocks and each has 2,000 targets, report 160,000 targets under that sampling plan. A new packing rule can change the estimate.
+
+      Check how you sample across steps. For example, draw 10 distinct rows from 100 at each step. Start each draw with the full set. After 10 independent steps you have read 100 rows. Each row has probability $0.9^{10}$ of never appearing. Expect about 35 unseen rows. A pass through one shuffled list leaves none.
+  - title: Estimate the signal without a full pass
+    text: |
+      Take several groups of independent small batches at one checkpoint. For each group, record the squared norms of the small mean gradients and of their combined mean. Average the first measurements to get $q_s$ at size $s$ and the second to get $q_b$ at size $b$. Use equal counts per small batch. Remove the loss scale first. Measure before clipping and before Adam rescales the gradient.
+
+      $$\hat V=\frac{q_s-q_b}{1/s-1/b},\qquad \widehat{\|G\|^2}=q_b-\hat V/b$$
+
+      For $s=32$, $b=128$, $q_s=7$ and $q_b=4$, the difference is 3. Divide by $3/128$ to get 128. The signal estimate is $4-128/128=3$. The ratio gives about 43 independent units.
+
+      The combined norm needs the vectors or a reduction of the gradients. Averaging the small norms loses cancellation. Take the ratio after you average the measurements. A group with an estimated signal near zero can dominate an average of ratios. If the pooled signal estimate is near zero or negative, the ratio is unreliable. Repeat with more independent groups and a larger combined batch. Resample whole groups to estimate uncertainty. Keep each combined gradient with the small batches that produced it. A floor on the denominator can hide an unresolved signal.
+  - title: Find the critical batch for a target
+    text: |
+      Fit the number of updates $S$ needed to reach a fixed validation loss. A useful two-parameter model uses a lower limit $S_{\min}$ and a critical batch $B_c$.
+
+      $$S(B)=S_{\min}(1+B_c/B)$$
+
+      $$D(B)=BS(B)=S_{\min}(B+B_c)$$
+
+      Small batches spend nearly the minimum tokens $S_{\min}B_c$. Large batches approach the minimum update count. At $B_c$ both costs equal twice their respective limits. In the lab those limits are 1,000 updates and 256 million tokens. At 256,000 tokens per update the run takes 2,000 updates and 512 million tokens.
+
+      Treat the measured noise scale as a starting point for a batch sweep. The simple ratio ignores curvature and Adam's per-coordinate scales. It also describes one checkpoint. The fitted $B_c$ includes the entire path to the target. Test at least one batch on either side and repeat at a later target. If all trials use much smaller batches than $B_c$, you mainly learn the product $S_{\min}B_c$.
+    lab: noise-scale
+  - title: Choose a rate and price the change
+    text: |
+      For plain SGD, add 4 consecutive small updates while assuming the gradient field changes little. If you evaluate all four gradients at the starting weights, their updates sum to one step on the combined mean at 4 times the rate. This linear rule fails when a large step crosses a region of high curvature.
+
+      For Adam, try a square-root increase as a separate candidate. When independent noise dominates the second moment, multiplying the batch by 4 can halve the root of that moment once it adapts. The same mean signal then has twice the effect. A twofold rate increase gives roughly fourfold motion from the signal per step. This estimate assumes a small epsilon. When the root halves, halving epsilon preserves the ratio of epsilon to the root. Compare that setting with fixed epsilon, especially for layers with small gradients.
+
+      For example, compare 0.0002, 0.0004 and 0.0008 after a fourfold increase. Match warmup tokens and track update norms. To preserve the exact forgetting of a moment across 4 old batches, test $\beta_{\rm new}=\beta_{\rm old}^4$. For 0.9 this gives 0.6561. It matches the weight on old history only.
+
+      At a fixed 12 billion tokens, 300,000 per step gives 40,000 updates and 1.2 million gives 10,000. Plot validation loss against tokens and seconds. A higher rate of tokens per second pays only if it covers any extra tokens needed to reach the target.
+worked:
+  problem: |
+    A pilot fit gives a critical batch of 400,000 targets and a minimum of 3,000 updates. Batch A has 200,000 targets and takes 0.20 s per update. Batch B has 800,000 and takes 0.32 s. Choose the faster run to the target, then apply a cap of 3 billion targets.
+  steps:
+    - For A, $S_A=3000(1+400000/200000)=9000$ updates.
+    - A uses $9000(200000)=1.8$ billion targets and $9000(0.20)=1800$ seconds.
+    - For B, $S_B=3000(1+400000/800000)=4500$ updates.
+    - B uses $4500(800000)=3.6$ billion targets and $4500(0.32)=1440$ seconds.
+    - B saves 360 seconds but exceeds the cap by 600 million targets.
+  answer: Choose B for time alone. Only A meets the token cap under this fit.
+exercise:
+  prompt: |
+    At batches of 100,000 and 400,000 tokens, two trials need 10,000 and 4,000 updates to the same loss. Fit the critical batch model. Predict updates and tokens for a batch of 200,000. State one reason to run that trial.
+  hint: Write the model as a straight line in $1/B$. Its intercept is the minimum step count.
+  solution: |
+    The slope is $(10000-4000)/(1/100000-1/400000)=800000000$ tokens. Subtract $800000000/400000=2000$ from 4,000 to get an intercept of 2,000 steps. The critical batch is $800000000/2000=400000$ tokens.
+
+    At 200,000 tokens, expect $2000+800000000/200000=6000$ updates and 1.2 billion tokens. Two observations determine both parameters exactly. A third observation can show a mismatch due to the rate, a changed data mix or a poor model.
+questions:
+  - id: real-count
+    kind: number
+    prompt: Each of 12 data replicas spans 4 GPUs. Each replica processes 3 microbatches of 8,000 valid targets per optimizer update. How many targets contribute to an update?
+    answer: 288000
+    unit: targets
+    tolerance: 0
+    check: 12*3*8000
+    difficulty: 2
+    why: Each group of 4 GPUs works on the same targets. Counting devices as replicas would quadruple the batch.
+  - id: two-sizes
+    kind: number
+    prompt: Mean squared gradient norms are 9 at 20 independent draws and 3 at 100. Under the signal plus variance over batch model, what is the variance trace?
+    answer: 150
+    tolerance: 0.001
+    check: (9-3)/(1/20-1/100)
+    difficulty: 2
+    why: Divide the gap of 6 by 0.04. Multiplying 9 by 20 would treat all signal as noise.
+  - id: critical-tokens
+    kind: number
+    prompt: Use the critical batch model with a minimum of 1,500 updates and a critical batch of 120,000 tokens. How many million tokens does a batch of 360,000 need?
+    answer: 720
+    unit: million tokens
+    tolerance: 0
+    check: 1500*(120000+360000)/1e6
+    difficulty: 2
+    why: The model gives 2,000 updates of 360,000 tokens. The 1,500 step limit applies only as the batch grows without bound.
+  - id: independent
+    kind: choice
+    prompt: You replace each row with 9 identical copies. You use identical computations for the copies and average all gradients. What happens to the standard error of a coordinate?
+    choices:
+      - It falls by a factor of three
+      - It retains its original value
+      - It falls by a factor of nine
+      - It rises by a factor of three
+    answer: 1
+    difficulty: 1
+    why: Copies leave every batch mean unchanged. The square-root rule needs independent draws.
+  - id: scale-rate
+    kind: number
+    prompt: You increase the batch from 64,000 to 576,000 targets. What candidate rate follows the square-root rule from a rate of 0.0003?
+    answer: 0.0009
+    tolerance: 0.001
+    check: 0.0003*sqrt(576000/64000)
+    difficulty: 2
+    why: The ratio is 9 and its root is 3. A rate of 0.0027 follows the linear rule instead.
+  - id: unstable-ratio
+    kind: choice
+    prompt: Your two-size estimate of squared signal changes sign across groups. How should you set the next batch experiment?
+    choices:
+      - Take the absolute value of every signal estimate
+      - Replace each negative value with a small positive floor
+      - Raise the learning rate until clipping makes norms uniform
+      - Collect more groups with a larger combined batch
+    answer: 3
+    difficulty: 3
+    why: The signal is poorly resolved. More groups reduce sampling error. A floor gives arbitrary weight to the least reliable ratios.
+  - id: speed
+    kind: choice
+    prompt: At the same GPU count, a new batch processes 30 percent more tokens per second. Trials need 50 percent more tokens to the same target. Ignore fixed overhead. How does the time to the target change?
+    choices:
+      - It rises by about 15 percent
+      - It falls by about 13 percent
+      - It rises by about 20 percent
+      - It falls by about 23 percent
+    answer: 0
+    difficulty: 3
+    why: New time divided by old time is $1.5/1.3=1.154$. Subtracting the two percentages gives 20 points. Time is a ratio of tokens to throughput.
+  - id: measure
+    kind: choice
+    prompt: You saved only the squared norm of each replica's mean gradient. Which extra measurement gives the missing cancellation information for a two-size estimate?
+    choices:
+      - The maximum coordinate size on each replica
+      - The mean of the local gradient lengths
+      - The squared norm of the combined mean gradient
+      - The sum of squared norms after clipping each replica
+    answer: 2
+    difficulty: 3
+    why: The combined norm includes cross terms between replicas. Two opposite vectors and two identical vectors can have identical local norms.
+cards:
+  - id: trace
+    kind: basic
+    front: How does the variance trace of a mean change with independent batch size $B$?
+    back: Divide the single-draw trace by $B$.
+  - id: ratio
+    kind: basic
+    front: What is the simple gradient noise scale?
+    back: The single-draw gradient covariance trace divided by the squared population gradient norm.
+  - id: critical
+    kind: basic
+    front: What happens to both costs at the critical batch in the two-parameter model?
+    back: Steps and tokens each reach twice their own lower limit.
+  - id: estimate
+    kind: basic
+    front: Why measure small and combined gradients at the same weights?
+    back: A weight change could alter the signal between the measurements.
+  - id: adam-rate
+    kind: cloze
+    front: A fourfold rise in batch size gives a {{twofold}} rate increase under square-root scaling.
+  - id: memory
+    kind: basic
+    front: Which beta preserves the old history weight when a step replaces $k$ old steps?
+    back: $\beta^k$.
+  - id: time
+    kind: basic
+    front: How do you price a batch choice in seconds?
+    back: Multiply updates to the target loss by seconds per update.
+interview:
+  - id: double-replicas
+    level: staff
+    prompt: You can double the GPU count for the last third of a run. The current batch appears near critical. How do you decide whether to take the devices?
+    strong:
+      - Compares a fixed global batch with more replicas against a larger global batch.
+      - Estimates noise at the current checkpoint and tests time and tokens to a common target.
+      - Tests rate and moment settings while preserving a defined schedule clock.
+      - Starts at the critical batch in the model. Doubling it cuts steps by 25 percent and raises token use by 50 percent. Tests the fit on the remaining run.
+      - Prices both options in GPU hours. Checks whether twice as many GPUs halve the time. If they save less time, weighs the added cost against the deadline.
+    weak:
+      - Assumes the same number of tokens will reach the target.
+      - Doubles the rate and reports only the new throughput.
+    followUps:
+      - What would you do with a negative estimate of the squared signal?
+      - How would repeated documents affect your test?

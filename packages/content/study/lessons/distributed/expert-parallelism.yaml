@@ -1,0 +1,214 @@
+id: expert-parallelism
+track: distributed
+title: Expert parallelism
+minutes: 21
+depth: advanced
+summary: Trace tokens to remote experts and back, find the rank that limits a step and choose a placement that pays for the move.
+requires: [expert-load-balance, collectives, data-parallelism]
+outcomes:
+  - Build a table of routes and calculate local work and remote bytes for each rank.
+  - Restore token order and combine the outputs of several experts.
+  - Estimate the effect of a hot expert on training time.
+  - Compare moving an expert, adding a copy and changing capacity.
+sections:
+  - title: Follow one token through two exchanges
+    text: |
+      Put 24 feed-forward experts on six ranks, four per rank. The router selects two different experts for each token. A token on rank 0 selects expert 6 on rank 1 with weight 0.7 and expert 18 on rank 4 with weight 0.3. Both owners need the same input vector. Across a batch, the router can still use all 24 experts.
+
+      For dispatch, group the assignments by destination. Exchange counts so each receiver can allocate space. An all-to-all with variable message sizes sends the vectors. Sort incoming rows by local expert to run a matrix multiply on many rows at once. Keep the source position and the route slot, or an equivalent inverse permutation.
+
+      Undo the expert sort and send the results back. Use the saved slots to restore token order. If the experts produce 5 and -1 for one coordinate, the combined value is $0.7 \cdot 5+0.3 \cdot (-1)=3.2$. Store each result in its own slot until the sum. Two writes to the same output row can lose a contribution.
+
+      In backward, an upstream gradient of 2 gives the two expert outputs gradients of 1.4 and 0.6. Send those to the owners. Return and sum the expert input gradients. For this coordinate, the two mixing weights receive gradients $2\cdot5=10$ and $2\cdot(-1)=-2$. If a softmax over only those two experts gives the weights, the first router logit receives $2\cdot0.7(5-3.2)=2.52$. The second receives $-2.52$. Add the router's contribution to the input gradient. Reuse the same expert IDs in backward.
+  - title: Count assignments by source and destination
+    text: |
+      Suppose four ranks each start with 256 tokens and select two experts per token. There are 2,048 assignments. Let $C_{ij}$ count assignments from source $i$ to owners on rank $j$. Each row sums to 512. Each column gives the work for one destination.
+
+      | Source | Rank 0 | Rank 1 | Rank 2 | Rank 3 |
+      |---|---|---|---|---|
+      | 0 | 240 | 128 | 96 | 48 |
+      | 1 | 200 | 150 | 100 | 62 |
+      | 2 | 220 | 120 | 110 | 62 |
+      | 3 | 190 | 152 | 94 | 76 |
+      | Total | 850 | 550 | 400 | 248 |
+
+      The diagonal adds to 576 local assignments. Send one vector per remote assignment, with no padding or compression. Each BF16 vector of width 4,096 costs 8 KiB. Dispatch sends $(2048-576) \cdot 8=11776$ KiB, or 11.5 MiB across all ranks. Returning equal-width outputs adds 11.5 MiB. With BF16 gradients and the same routes, backward adds two more exchanges. All four send 46 MiB in total before metadata.
+
+      Rank 0 sends 272 rows on dispatch and receives 610. On the return it sends 610. That is about 4.766 MiB inbound on dispatch and the same amount outbound on return. A rank with little outgoing traffic can limit the exchange through its receive link.
+    code:
+      lang: python
+      text: |
+        routes = [[240, 128, 96, 48], [200, 150, 100, 62],
+                  [220, 120, 110, 62], [190, 152, 94, 76]]
+        load = list(map(sum, zip(*routes)))
+        remote = [n - routes[i][i] for i, n in enumerate(load)]
+        assert sum(load) == 4 * 256 * 2
+        print(load, remote)
+        print(sum(remote) * 8 / 1024, "MiB")
+      output: |
+        [850, 550, 400, 248] [610, 400, 290, 172]
+        11.5 MiB
+  - title: Predict the last completion
+    text: |
+      For equal expert shapes, first estimate work from the column sums. The largest load divided by the mean is $850/512=1.66$. At an assumed rate of 200 assignments per ms per GPU, rank 0 takes 4.25 ms. The mean would predict 2.56 ms. With a common start, the last result from rank 0 takes 1.69 ms longer than the mean.
+
+      For a schedule with separate phases, add the elapsed dispatch time, the longest expert time and the elapsed return time. For example, 1.1 ms, 4.25 ms and 0.9 ms give 6.25 ms. If experts start on early arrivals, trace the last required result back through its own transfers. Summing every kernel duration counts overlapping work twice.
+
+      Fit time against the actual rows per expert. Two experts with 128 rows each can run faster than 32 experts with eight rows each. Small products may leave most of the GPU idle. Compare the slow rank with its own timings on the same shapes without concurrent transfers. If the link rate stays flat while kernels slow down, compare cache misses and memory traffic with and without dispatch.
+  - title: Distinguish a hot expert from a hot rank
+    text: |
+      With 16 experts and 2,048 assignments the mean is 128 per expert. A capacity factor of 1.25 gives 160 slots per expert before any alignment. If one expert gets 210 routes, 50 exceed its limit. Empty slots on a different expert cannot process those routes without changing the selected function.
+
+      A fixed layout that fills all 160 slots on all 16 experts computes on 2,560 rows. With no overflow, 512 rows are padding. If only the 50 excess routes above are dropped, 562 rows are padding. A layout with variable sizes and no drops can process all 2,048 real assignments. It must handle a larger peak on a busy rank. Dropping overflow changes the model output. Track the drop rate by input type and validation loss before accepting that choice.
+
+      Record per-expert counts alongside rank totals over many steps. Two busy experts on the same rank may peak on the same inputs. Move one to a rank whose experts are quiet on those steps. If a single expert has more work than the target per rank, a move alone transfers the delay to another GPU.
+  - title: Place the experts and price the move
+    text: |
+      Keep counts by source and logical expert before you sum them by destination. Rebuild the route table for each candidate placement. Minimize the longest rank time subject to memory and link limits. Suppose a different router selects three experts on the same remote server. Its token vector can cross the slow link once. Send one copy to that server and distribute it locally. At 8 KiB per vector this saves 16 KiB on dispatch for that token. Time the local copies and all three expert evaluations before changing placement.
+
+      For a persistent hot expert, choose the logical experts first. Then split that expert's assignments among identical copies. Giving each copy a router score could let both copies take the two winning slots. During training, combine the copies' parameter gradient contributions with the original global normalization. Keep weights and optimizer updates consistent. Include that extra exchange in the timing.
+
+      After an update, finish all transfers. Move each expert's weights and optimizer state together. Install the same ownership map on all ranks before the next dispatch. Suppose moving weights and optimizer state costs 720 ms. A net saving of 1.5 ms per step repays the move after 480 steps. If the data mix changes in 200 steps, keep the current placement unless the move prevents a memory failure.
+worked:
+  problem: |
+    Three GPUs hold two experts each. Their assignment counts are (460, 340), (300, 220) and (140, 40). Assume each GPU runs 100 assignments per ms and the counts stay fixed. Dispatch and return together cost 3 ms with no overlap. Swap the experts with 340 and 40 assignments. Transfers then cost 3.5 ms per step. The move costs 300 ms once. Should you move for 400 more steps?
+  steps:
+    - The current loads are 800, 520 and 180. The largest sets compute time at $800/100=8$ ms.
+    - Add 3 ms to get 11 ms per step.
+    - After the swap the loads are $460+40=500$, 520 and $140+340=480$. The largest now needs 5.2 ms.
+    - Add 3.5 ms to get 8.7 ms. The net saving per step is $11-8.7=2.3$ ms.
+    - The move costs $300/2.3=130.43$ steps of savings. The first whole step with a net gain is 131.
+    - Over 400 steps the net saving is $400 \cdot 2.3-300=620$ ms.
+  answer: Move the experts if the load stays stable. The longest compute time falls by 2.8 ms. Extra traffic uses 0.5 ms of that gain per step.
+exercise:
+  prompt: |
+    A router selects logical experts A and B with weights 0.6 and 0.4. A has two copies. An engineer adds both copies as candidates with the same score as A. For a test token, A returns 10 and B returns 0. Explain the failure if both A copies win. Design a forward and backward check.
+  hint: A placement change should preserve the logical model.
+  solution: |
+    The expected coordinate is $0.6 \cdot 10+0.4 \cdot 0=6$. If both winning slots hold A and their weights sum to one, the output is 10. Choose A and B first. Assign the A route to one copy.
+
+    Replay the same batch before and after replication. Reverse the order of arrivals. Compare logical IDs, route weights, outputs and router gradients. Send different rows to the two copies. Sum their parameter gradients and compare with the original A gradient under the same loss scale. After the update compare both copies with the original expert's updated weights.
+questions:
+  - id: send-bytes
+    kind: number
+    prompt: A group has 3,072 tokens in total. Each selects 2 experts. Exactly 1,024 assignments stay local. Each remote assignment sends a vector of 2,048 BF16 values at 2 bytes each. How many MiB does dispatch send across the group without padding or metadata?
+    answer: 20
+    unit: MiB
+    tolerance: 0
+    check: (3072 * 2 - 1024) * 2048 * 2 / 2^20
+    difficulty: 2
+    why: There are 5,120 remote assignments of 4 KiB each. Doubling the result would include the return exchange.
+  - id: load-ratio
+    kind: number
+    prompt: Four ranks receive 390, 210, 300 and 100 assignments including local work. What is the ratio of the largest rank load to the mean?
+    answer: 1.56
+    tolerance: 0.001
+    check: 390 * 4 / (390 + 210 + 300 + 100)
+    difficulty: 2
+    why: The mean is 250. Divide 390 by 250. Dividing by 1,000 gives a share of the whole group.
+  - id: case-slots
+    kind: number
+    prompt: A batch has 4,800 assignments for 24 experts. Capacity equals the mean times 1.1, with no rounding or alignment. An expert gets 278 assignments. How many exceed its capacity?
+    answer: 58
+    unit: assignments
+    tolerance: 0.001
+    check: 278 - 4800 / 24 * 1.1
+    difficulty: 2
+    why: The mean is 200 and the limit is 220. Using the mean as a hard limit would give 78.
+  - id: route-counts
+    kind: choice
+    prompt: A route table has sources in rows and destinations in columns. Which count predicts each expert rank's compute load when all assignments cost the same?
+    choices:
+      - Its row sum minus the local count
+      - Its column sum minus the local count
+      - Its column sum with the local count
+      - Its row sum with the local count
+    answer: 2
+    difficulty: 1
+    why: The column includes all assignments to the local experts. Removing the diagonal gives the network input and omits local compute.
+  - id: copy-order
+    kind: choice
+    prompt: A hot expert has three identical copies. The trained router selects two distinct logical experts. Which dispatch rule preserves its function?
+    choices:
+      - Rank all copies and take the highest two scores
+      - Split each gate score equally before selecting winners
+      - Select the two nearest physical experts for each token
+      - Choose logical winners, then choose a copy for each
+    answer: 3
+    difficulty: 3
+    why: A physical copy can process a chosen route without changing its weight. Adding candidates can displace the second logical expert. Splitting scores early can also change the winners.
+  - id: moving-hot
+    kind: choice
+    prompt: One expert alone receives 930 assignments each step. The target maximum is 700 per rank. Every route must run on the selected function. Two ranks each have room for 500 more assignments and enough memory for a copy. There is time to synchronize copies. Which plan can meet the target?
+    choices:
+      - Move that expert alone to a rank with no other experts
+      - Split that expert's routes across synchronized copies
+      - Cut the expert capacity to 700 and drop the excess routes
+      - Move all its companion experts onto neighboring ranks
+    answer: 1
+    difficulty: 3
+    why: A single owner always has at least 930 assignments even with no companions. Two copies can split them into 465 each if the destination ranks have room.
+  - id: return-race
+    kind: choice
+    prompt: All selected routes finish without drops. With fixed router outputs, top-one tests pass. Top-two results depend on the order of completion. Sometimes a token equals one weighted contribution exactly. Which test best isolates the fault?
+    choices:
+      - Sum separate route slots after both writes finish
+      - Compare the number of rows from each source
+      - Increase the capacity factor for all experts
+      - Move the most popular expert to the fastest link
+    answer: 0
+    difficulty: 3
+    why: Separate slots prevent concurrent writes from overwriting one result. Both routes finished, so more capacity cannot recover the lost value.
+  - id: timing
+    kind: number
+    prompt: A placement change costs 600 ms. Each later step cuts the compute phase by 2.5 ms and adds 1 ms of transfers. These times do not overlap. After how many steps do the savings exactly cover the move?
+    answer: 400
+    unit: steps
+    tolerance: 0
+    check: 600 / (2.5 - 1)
+    difficulty: 2
+    why: Net savings are 1.5 ms per step. Counting only compute would give 240 steps and miss the new transfer cost.
+cards:
+  - id: copy-count
+    kind: basic
+    front: How many assignments does top-$k$ routing make for $T$ tokens before drops?
+    back: $Tk$. Several assignments can have the same destination rank.
+  - id: diagonal
+    kind: basic
+    front: What does the diagonal of a source by destination route table count?
+    back: Assignments that need local compute and no inter-rank transfer.
+  - id: return
+    kind: basic
+    front: What restores the output of a token after expert dispatch?
+    back: Return the route results, undo their permutation and sum them with the original gate weights.
+  - id: time
+    kind: basic
+    front: Which expert time sets the end of a synchronized compute phase?
+    back: The longest time on any rank, including all its local experts.
+  - id: rank-vs-expert
+    kind: basic
+    front: When can moving a busy expert alone never meet a rank load limit?
+    back: When that expert already exceeds the limit by itself.
+  - id: replica
+    kind: basic
+    front: When should a dispatcher choose a physical copy of an expert?
+    back: After the router chooses logical experts and their weights.
+  - id: repay
+    kind: basic
+    front: How do you estimate the number of steps to repay an expert move?
+    back: Divide the move time by the positive net time saved per step after all extra transfers.
+interview:
+  - id: busy-rank
+    level: staff
+    prompt: A language mix change raises step time by 25%. Mean expert load is flat. The team proposes a larger capacity factor. What evidence would you request before changing it?
+    strong:
+      - Checks counts before and after capacity limits by input type, expert and rank. At fixed token count and top-$k$, mean offered load cannot detect a shift to one expert.
+      - Separates time waiting for the last expert from link contention and padding. Measures the slowest inbound and return paths.
+      - Replays placements on the new route tables and prices moving optimizer state or synchronizing replicas.
+      - If routes overflow, compares a higher limit with variable sizes and no drops. Checks peak memory, valid tokens per second and validation loss for each language.
+    weak:
+      - Treats a stable mean as evidence that every rank has equal work.
+      - Increases capacity without checking whether any routes overflow.
+    followUps:
+      - How would you handle a hot expert that changes every 20 steps?
+      - Which gradients must agree after adding a physical copy?

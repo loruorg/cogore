@@ -1,0 +1,221 @@
+id: weight-averaging
+track: pretraining
+title: Weight averaging
+minutes: 21
+depth: advanced
+summary: Choose an averaging window, compute how much old training remains in a model and test whether the average improves on the latest checkpoint.
+requires: [variance-and-intervals, learning-rate-schedules]
+outcomes:
+  - Compute uniform and exponential averages and express their age in tokens.
+  - Estimate how correlation and a change in the data affect an average.
+  - Budget memory and storage for a model that can resume training.
+sections:
+  - title: Average corresponding parameters
+    text: |
+      Suppose a weight takes the values 0.6, 1.0, 0.8 and 1.2 across four saves from one run. Its mean is 0.9. Apply the same rule to each matching weight. The result has the same number of parameters as one checkpoint. It needs one forward pass per input.
+
+      An ensemble instead runs each model and combines predictions. Consider a network with two scalar layers, each of which multiplies its input by one weight. For input 1 and layer weights $(1,3)$, the output is 3. A second model with $(3,1)$ also gives 3. The mean weights $(2,2)$ give 4. Agreement on the answer does not guarantee that a parameter average preserves it.
+
+      Match tensor names, shapes, axis order and token IDs before adding. A hidden layer can exchange two neurons if the next layer also exchanges the corresponding input columns. Both networks then compute the same function. A direct average can make those two neurons identical. Prefer saves on one continuous training path. Check the loss at the midpoint between distant saves before including both in a wider average.
+  - title: Give each selected save one vote
+    text: |
+      Start the running mean $M_1$ with the first selected weight vector $W_1$. For selected vector $W_k$, compute
+
+      $$M_k=M_{k-1}+(W_k-M_{k-1})/k$$
+
+      The old mean retains $(k-1)/k$ of its value. Each of the old $k-1$ vectors therefore contributes $1/k$. With the four weights above the successive means are 0.6, 0.8, 0.8 and 0.9. A fifth value of 1.4 would move the mean by 0.1.
+
+      Choose the sampling interval deliberately. Suppose you save at updates 100, 200, 300 and 310. The last two saves are only 10 updates apart and receive half of the total weight. A denser save policy near the end changes the result. If you want one sample every 100 updates, omit the extra save or specify time weights in advance.
+
+      A running mean over all selected saves needs a counter and one copy of the mean. A sliding mean over the latest four also needs the oldest member when you add a fifth. For this window subtract one quarter of the departing vector and add one quarter of the incoming vector. Retain the members or reload them from storage.
+  - title: Set an exponential memory in tokens
+    text: |
+      An exponential moving average (EMA) uses a retention factor $0<\beta<1$. Copy the starting weights into $A_0$. After each successful optimizer update, compute
+
+      $$A_t=\beta A_{t-1}+(1-\beta)W_t$$
+
+      After $k$ updates the initial copy has coefficient $\beta^k$. With $\beta=0.98$ and 50 updates, that coefficient is about 0.364. Initializing at zero instead leaves the weights on observed models with sum $1-\beta^k$. Divide by that sum if you use a zero start and want a normalized average.
+
+      Choose a half-life $H$ in training tokens. For an update containing $B$ tokens, set $\beta=2^{-B/H}$. At 500,000 tokens per update and a target half-life of 50 million tokens, $\beta=2^{-0.01}=0.993092$. After 100 updates the old average retains half its weight. If the batch varies, use the actual accepted count each time. For a constant batch, solve $\beta^k=0.5$ to recover the half-life in updates, $k=\ln(0.5)/\ln(\beta)$.
+
+      With fixed retention, updating the EMA every tenth step with $\beta^{10}$ preserves the coefficient of the old average. It assigns the intervening weight to a single endpoint. It cannot reproduce the ten individual contributions unless their weighted mean equals that endpoint.
+    code:
+      lang: python
+      text: |
+        mean = ema = 8.0
+        for k, value in enumerate([4.0, 6.0, 2.0], start=2):
+            mean += (value - mean) / k
+            ema = 0.75 * ema + 0.25 * value
+            print(k, round(mean, 4), round(ema, 4))
+      output: |
+        2 6.0 7.0
+        3 6.0 6.75
+        4 5.0 5.5625
+  - title: Trade noise against delay
+    text: |
+      Stochastic weight averaging (SWA) takes an equal average of samples from a later training phase. A constant or cyclical learning rate can keep the optimizer moving through a region of similar loss. For a cycle of 200 updates, try one sample at the same point of each cycle. Compare with an ordinary decay over the same tokens. Averaging several nearly identical saves at the end of decay may have little effect.
+
+      For one coordinate with variance $\sigma^2$ and the same correlation $\rho$ between every pair of samples, an equal mean of $k$ samples has variance
+
+      $$\operatorname{Var}(M_k)=\sigma^2[1+(k-1)\rho]/k$$
+
+      With 5 independent samples the variance falls to 20 percent. At correlation 0.8 it stays at 84 percent. Compare differences between saves at several intervals. This is the variance of the average across repeated runs. It does not measure the spread within one window or the bias from a moving target.
+
+      Suppose a coordinate rises by 0.002 per update. An equal mean over the latest 11 consecutive updates trails by 5 updates, or 0.01. After a domain change an EMA with a 50 million token half-life still gives the old average 25 percent after 100 million new tokens. Compare a shorter window or start a fresh average at the change.
+  - title: Save the right state
+    text: |
+      For 12 billion parameters, an FP32 running copy needs 48 decimal GB. Split it with the parameters across 8 workers and each holds 6 GB. Each local update reads the live weights and old average and writes the new average. With FP32 arrays that is 18 GB per worker per update before other traffic. Measure the step cost.
+
+      An offline average of 6 BF16 saves reads $6(24)=144$ GB. Read matching pieces and accumulate in FP32 before the final cast. At a read limit of 3 GB/s the reads alone take at least 48 seconds. Update each shared parameter once. If the embedding and output share storage, a second EMA write with retention 0.9 reduces the old coefficient to $0.9^2=0.81$. Copy integer counters according to their meaning. For networks with batch normalization, refresh the running statistics on representative training inputs before scoring. A decoder with only RMSNorm has no such running statistics.
+
+      Save live weights and their optimizer state for restart. Save the separate average, its count or decay rule and the last included update. Export a candidate from a copy. Evaluate the latest, best single and averaged weights on identical source and task probes. If the average wins, retain its member IDs and rule with the export. Its weights no longer match the optimizer history of the latest single save.
+worked:
+  problem: |
+    An EMA starts at 10. The next three weights are 6, 2 and 4. Each step covers 2 million tokens. Use a half-life of 4 million tokens. Compute the final EMA, the starting coefficient and the equal average of all four weights.
+  steps:
+    - The retention per update is $b=2^{-2/4}=1/\sqrt 2=0.707107$.
+    - The first EMA is $6+b(10-6)=8.828427$.
+    - The second is $2+b(8.828427-2)=6.828427$.
+    - The third is $4+b(6.828427-4)=6$.
+    - The starting coefficient is $b^3=0.353553$.
+    - The equal average is $(10+6+2+4)/4=5.5$.
+  answer: The EMA is 6. The initial weight still has about 35.36 percent of the mass, compared with 25 percent in the equal average.
+exercise:
+  prompt: |
+    A run saves an EMA every 100 updates. A failure leaves two files. One holds live weights and moments at update 1,250. The other holds the EMA at 1,200. Retention is 0.99 per successful update. Decide whether you can reconstruct the exact EMA at 1,250 from these two files. Give a recovery plan.
+  hint: Expand the recurrence over 50 steps. Identify the missing terms.
+  solution: |
+    The old average contributes $0.99^{50}=0.6050$. The other 0.3950 comes from 50 live weight vectors with different coefficients. Assigning all of it to the final weight assumes a specific path. The two files alone do not establish that path.
+
+    With only these files, start a new average at 1,250 and record the shorter window. Exact recovery would require the missing weight sequence or a deterministic replay from a complete earlier state. Matching the final live weights alone cannot prove that the path matched. Save both copies together at the next restart point.
+questions:
+  - id: running
+    kind: number
+    prompt: The equal average of 7 selected values is 1.4. The eighth is 2.2. What is the new mean?
+    answer: 1.5
+    tolerance: 0.001
+    check: 1.4+(2.2-1.4)/8
+    difficulty: 2
+    why: The new sample has weight one eighth. Averaging the old mean and new sample equally would give the latest sample half the mass.
+  - id: age
+    kind: number
+    prompt: An EMA retains 0.995 of its previous value per update. Each update has 800,000 tokens. What is its half-life in millions of tokens? Use exponential interpolation between updates.
+    answer: 110.63
+    unit: million tokens
+    tolerance: 0.001
+    check: ln(0.5)/ln(0.995)*0.8
+    difficulty: 2
+    why: The half-life is about 138.28 updates. Multiply by 0.8 million tokens per update to convert units.
+  - id: shards
+    kind: number
+    figure:
+      kind: blocks
+      max: 120
+      step: 1
+    prompt: "Split one FP32 moving average of 30 billion weights across 24 workers. How many extra decimal GB does each worker need?"
+    answer: 5
+    unit: GB
+    tolerance: 0
+    check: 30*4/24
+    difficulty: 2
+    why: The average alone uses 120 GB. Including live parameters would charge for a separate array.
+  - id: variance
+    kind: number
+    figure:
+      kind: share
+      step: 0.01
+    prompt: "Four weight samples have equal variance and pairwise correlation 0.6. What fraction of the variance of one sample remains in the mean?"
+    answer: 0.7
+    tolerance: 0.001
+    check: (1+3*0.6)/4
+    difficulty: 2
+    why: The six correlated pairs contribute covariance in both orders. A fraction of 0.25 requires zero correlation.
+  - id: skip
+    kind: choice
+    prompt: An overflow cancels an optimizer update. The EMA half-life counts accepted tokens. What should happen to the EMA?
+    choices:
+      - Apply one decay step toward the unchanged weights
+      - Double the decay interval on the next update
+      - Keep the EMA and its accepted token count fixed
+      - Count the rejected tokens when the retry succeeds
+    answer: 2
+    difficulty: 2
+    why: No accepted tokens elapsed. Decaying toward unchanged weights still changes an average that differs from them.
+  - id: independent
+    kind: choice
+    prompt: Two independently trained networks give similar validation loss. The average has very high loss. Shapes and token IDs match. What could explain it?
+    choices:
+      - The networks assign different features to the same units
+      - Averaging two output layers always halves their logit scale
+      - The inference pass needs the averaged optimizer moments too
+      - The merge requires the same step count in both runs
+    answer: 0
+    difficulty: 3
+    why: Hidden units can exchange roles without changing the function. Optimizer moments do not enter the inference pass.
+  - id: decimate
+    kind: choice
+    prompt: A team replaces 8 EMA writes at constant retention $b$ with one write at retention $b^8$, using only the final weights. Assume $0<b<1$. What stays exact for arbitrary intervening weights?
+    choices:
+      - The contribution of the most recent individual weight
+      - The final value of every coordinate in the average
+      - The variance of the averaged weights across training seeds
+      - The coefficient on the average before these 8 updates
+    answer: 3
+    difficulty: 3
+    why: Eight retentions multiply. Replacing eight different new vectors with the last loses their individual contributions.
+  - id: drift
+    kind: choice
+    prompt: After a data change the live checkpoint improves on new tasks. A long EMA still favors old tasks. Which comparison isolates the effect of pre-change history?
+    choices:
+      - Compare a larger model with the original EMA on the new tasks
+      - Reset a parallel EMA at the split and keep its decay rate
+      - Raise the learning rate only for a new training branch
+      - Score the long EMA on a larger set of old examples alone
+    answer: 1
+    difficulty: 3
+    why: Both averages can consume the same later weights with the same retention. Changing the learning rate also changes the path.
+cards:
+  - id: update
+    kind: basic
+    front: What fraction of the difference from the current mean do you add for sample $k$?
+    back: $1/k$.
+  - id: ema
+    kind: basic
+    front: What coefficient remains on the initial EMA after $k$ updates?
+    back: $\beta^k$ for constant retention $\beta$.
+  - id: tokens
+    kind: basic
+    front: What retention gives a half-life of $H$ tokens for a step of $B$ accepted tokens?
+    back: $2^{-B/H}$.
+  - id: window
+    kind: basic
+    front: What extra value does a sliding mean need when the window advances?
+    back: The sample that leaves the window.
+  - id: swa
+    kind: basic
+    front: How does SWA weight its selected late training samples?
+    back: It gives them equal weight.
+  - id: state
+    kind: basic
+    front: Which weights belong with the saved optimizer moments for an exact restart?
+    back: The live weights from the same update.
+  - id: corr
+    kind: basic
+    front: Why might five adjacent checkpoints give little noise reduction?
+    back: Their errors can be strongly correlated.
+interview:
+  - id: export
+    level: staff
+    prompt: A team has 10 late saves and a domain shift halfway through them. It can serve one model and cannot keep another full copy on each GPU. Choose an averaging experiment.
+    strong:
+      - Compares the best single checkpoint with windows before and after the shift.
+      - Checks parameter identity, distance between saves and midpoint loss.
+      - Prices a sharded or offline FP32 mean and the required reads. Reuses one pass over the saves for candidate windows.
+      - Selects a window on validation data and tests it against the selected single checkpoint on fresh items.
+      - Preserves restart state and checks general and domain probes on the exported weights.
+    weak:
+      - Assumes the average of the validation losses predicts the loss of the average.
+      - Overwrites live weights and resumes with the last single checkpoint's moments.
+    followUps:
+      - How would you keep the same EMA half-life after a batch change?
+      - What evidence would favor ordinary decay over SWA?

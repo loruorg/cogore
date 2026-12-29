@@ -1,0 +1,225 @@
+id: sequence-and-context-parallelism
+track: distributed
+title: Sequence and context parallelism
+minutes: 22
+depth: advanced
+summary: Divide a long sequence across GPUs, compute one softmax over distant keys and compare a ring with two all-to-all exchanges.
+requires: [attention-masks, attention-kernels, tensor-parallelism]
+outcomes:
+  - Distinguish a split of token-wise work from a split that continues through attention.
+  - Merge attention results from separate key blocks with a common scale.
+  - Calculate forward traffic and causal load for two context layouts.
+  - Test positions, masks and gradients across a rank boundary.
+sections:
+  - title: Which operations need other positions
+    text: |
+      Split one sequence of 32,768 tokens across four ranks. Each rank stores 8,192 rows. At width 4,096 in BF16, a full residual array occupies 256 MiB. Each slice takes 64 MiB. RMS normalization needs the features of one row. A rank with all 4,096 features can normalize its rows without reading a neighbor.
+
+      The term sequence parallelism has several uses. In a tensor-parallel block it often means splitting the residual path, normalization and dropout by position. After the row projection, a reduce-scatter sums partial outputs and leaves each rank its rows. Before the next column projection, an all-gather restores all positions. The two ring calls each send $256\cdot3/4=192$ MiB per rank. This matches the 384 MiB for one all-reduce. Between calls the residual uses 64 MiB. Sum the gradients of any shared normalization weights across the row slices.
+
+      Context parallelism keeps the position split through the attention layer. Each rank computes its own queries. The last query in a causal sequence can use every key in all four slices. Sending only the last few keys of the preceding slice changes the attention pattern. For a local window, send enough preceding rows to cover the window at each boundary.
+
+      The four ranks still process one sequence. Use the same position IDs and document boundaries as the unsplit input. A rank boundary must not reset the rotary position. If the ranks share weights, sum their weight gradient contributions and count each valid label once.
+  - title: Circulate keys and values
+    text: |
+      Keep the query rows on their owner. First compute attention against the local key and value (KV) block. Send that block to the next rank and receive a block from the previous rank. Repeat until every needed block has visited every query owner. A full ring on four ranks evaluates four blocks with three transfers per rank.
+
+      For 8,192 local tokens, eight KV heads of width 128 and two bytes per value, one block costs $2 \cdot 8192 \cdot 8 \cdot 128 \cdot 2=33{,}554{,}432$ bytes, or 32 MiB. The first factor counts keys and values. Three sends cost 96 MiB per rank per layer in forward. This assumes the full rotation even when a causal mask skips some arithmetic.
+
+      Use a second buffer to receive the next block while the GPU computes on the current one. At 50 GiB/s, 32 MiB takes at least 0.625 ms. A tile with only 0.4 ms of independent work leaves at least 0.225 ms exposed. In backward, remote queries also contribute to KV gradients. Route and sum those contributions at the KV owners. For example, gathering the same blocks again in backward costs another 96 MiB per rank before you send any gradients.
+  - title: One denominator for the entire row
+    text: |
+      For one query, omit masked keys in each block. Let $m$ be the largest remaining score in a block. Keep the shifted sum $s=\sum_i e^{z_i-m}$ and the vector $u=\sum_i e^{z_i-m}v_i$. To merge blocks A and B, choose $M=\max(m_A,m_B)$. Convert both pairs to that scale.
+
+      $$s=e^{m_A-M}s_A+e^{m_B-M}s_B$$
+
+      $$u=e^{m_A-M}u_A+e^{m_B-M}u_B$$
+
+      Keep $M,s,u$ for the next block. Divide $u$ by $s$ at the end. Skip a fully masked block for this row. Subtracting two negative infinities in an empty block can give a nonfinite value.
+
+      For example, block A has scores 0 and $\ln 2$ with values 2 and 4. Block B has one score $\ln 5$ with value 10. At the larger maximum the weights are $1/5$, $2/5$ and 1. The output is $(2+8+50)/(1+2+5)=7.5$. The mean of the local outputs would be $(10/3+10)/2=6.67$.
+    code:
+      lang: python
+      text: |
+        from math import exp, inf, log
+
+        def attend(blocks):
+            top, mass, total = -float("inf"), 0.0, 0.0
+            for block in blocks:
+                block = [(z, v) for z, v in block if z != -inf]
+                if not block:
+                    continue
+                new = max(top, max(z for z, v in block))
+                scale = exp(top - new)
+                mass *= scale
+                total *= scale
+                for z, v in block:
+                    w = exp(z - new)
+                    mass += w
+                    total += w * v
+                top = new
+            if not mass:
+                raise ValueError("No visible key. Check the row mask.")
+            return total / mass
+
+        blocks = [[(-inf, 99)], [(0, 2), (log(2), 4)], [(log(5), 10)]]
+        print(round(attend(blocks), 3), round(attend(reversed(blocks)), 3))
+      output: |
+        7.5 7.5
+  - title: Exchange positions for heads
+    text: |
+      An all-to-all can turn short sequences with all heads into full sequences with fewer heads. Each source splits its query, key and value arrays by head group. A destination collects its heads in position order from all sources. It computes attention locally. A second all-to-all returns the output rows to their original positions.
+
+      For the same 32,768 tokens and four ranks, use 32 query heads and eight KV heads, each of width 128. Each destination gets eight query heads and two KV heads across the full sequence. Before the exchange a source has 64 MiB of queries and 32 MiB of keys and values. Three quarters leave the rank, or 72 MiB. The output exchange sends another $64 \cdot 3/4=48$ MiB. The total is 120 MiB per rank.
+
+      The ring sent 96 MiB. With 32 KV heads instead, the ring would send $3 \cdot 128=384$ MiB. The two exchanges would send $(64+128+64) \cdot 3/4=192$ MiB. The choice depends on KV sharing and measured link rates. An even split without copies needs whole head groups per rank. With eight KV heads on 16 ranks, use copies or form two groups of eight. Within each group, exchange positions for heads. Then pass KV blocks between the two ranks that handle the same head. This keeps the larger query transfers inside each group.
+  - title: Balance causal attention
+    text: |
+      A contiguous split gives later ranks more work. With 16 positions in four equal slices, queries in the first slice see 1, 2, 3 and 4 keys. That makes 10 valid pairs. The other ranks have 26, 42 and 58 pairs. With $n$ positions per slice, the first rank sees $n(n+1)/2$ pairs. The last sees $3n^2$ more than the first. Its load approaches seven times the first rank's load as $n$ grows. Check how many masked tiles the kernel skips.
+
+      Split the sequence into eight chunks of two tokens. Give rank 0 chunks 0 and 7, rank 1 chunks 1 and 6, and so on. Rank 0 now has $1+2+15+16=34$ pairs and rank 1 has $3+4+13+14=34$. Each rank gets the same count. Measure the actual tile times since partial tiles and packed documents can still cost different amounts.
+
+      Dense causal attention still evaluates $L(L+1)/2$ pairs per head at length $L$. Doubling length almost quadruples the work. Doubling ranks at the same time keeps stored rows per rank fixed but roughly doubles the work per rank. Check the longest sequence with a one-rank reference on a small model. Mask other documents, turn off dropout and set equal scores. Change a distant visible value, a future value and a value in an earlier document separately. Only the first change should affect the chosen query.
+worked:
+  problem: |
+    One sequence has 65,536 positions, 32 query heads and 4 KV heads of width 128. Four ranks use BF16 throughout. Compare full forward ring sends with the two all-to-all sends per rank. Assume 80 GiB/s for the ring and 120 GiB/s for all-to-all. Ignore startup and metadata.
+  steps:
+    - Each source owns $65536/4=16384$ positions.
+    - Divide bytes by $2^{20}$ to get MiB. The local queries cost $16384 \cdot 32 \cdot 128 \cdot 2/2^{20}=128$ MiB. The output has the same size.
+    - Local keys and values together take $2 \cdot 16384 \cdot 4 \cdot 128 \cdot 2/2^{20}=32$ MiB.
+    - Three ring sends cost $3 \cdot 32=96$ MiB. Divide by $80 \cdot 1024$ MiB/s to get 1.172 ms.
+    - The first all-to-all sends $(128+32) \cdot 3/4=120$ MiB. The return sends $128 \cdot 3/4=96$ MiB.
+    - The two exchanges take $216/(120 \cdot 1024)$ seconds, or 1.758 ms.
+  answer: The ring sends 96 MiB against 216 MiB. Its link time is about 0.586 ms shorter. Check overlap and causal load before choosing by elapsed time.
+exercise:
+  prompt: |
+    Two ranks own positions 0 through 3 and 4 through 7. A query at position 5 has equal scores for all visible keys. All scalar values are zero except a 12 at position 0. Design a forward and backward test for full causal attention. Then start a new document at position 4 and mask attention to earlier documents.
+  hint: Differentiate the output for query 5 with respect to the value at position 0. Hold the scores fixed.
+  solution: |
+    The query sees six keys, including its own. Its output is $12/6=2$. Use this output as the scalar loss. The gradient for the remote value at position 0 must be $1/6$ on rank 0. The gradient for position 6 must be zero.
+
+    With a document boundary at position 4, only positions 4 and 5 remain visible. The output and the gradient for position 0 must both be zero. A correct first output with a missing first gradient indicates a fault on the return path.
+questions:
+  - id: sp-buffer
+    kind: number
+    prompt: One sequence has 16,384 rows of width 6,144 at 2 bytes per value. A reduce-scatter leaves an equal row slice on each of 8 ranks. How many MiB does the local result occupy?
+    answer: 24
+    unit: MiB
+    tolerance: 0
+    check: 16384 * 6144 * 2 / 8 / 2^20
+    difficulty: 2
+    why: Each rank keeps 2,048 complete rows. The full 192 MiB array would remain after an all-reduce.
+  - id: ring-send
+    kind: number
+    prompt: Each of 8 ranks owns 4,096 tokens with 4 KV heads of width 128. Keys and values each use 2 bytes per entry. How many MiB does a rank send in a full forward ring without returning blocks to their origin?
+    answer: 56
+    unit: MiB
+    tolerance: 0
+    check: (8 - 1) * 4096 * 4 * 128 * 2 * 2 / 2^20
+    difficulty: 2
+    why: One block contains 4 MiB of keys and 4 MiB of values. Seven sends suffice because the local block is already present.
+  - id: block-mass
+    kind: number
+    prompt: On a common exponential scale, two key blocks have masses 2 and 6. Their separately normalized scalar outputs are 12 and 4. What is the full attention output?
+    answer: 6
+    tolerance: 0.001
+    check: (2 * 12 + 6 * 4) / (2 + 6)
+    difficulty: 2
+    why: Recover the two weighted sums, 24 and 24. Divide by the total mass of 8. The plain mean of 8 gives the small block too much weight.
+  - id: layout
+    kind: choice
+    prompt: Before a head exchange each of four ranks holds 1,024 positions and 16 complete query heads. What does a rank hold after the first even all-to-all?
+    choices:
+      - 1,024 positions and 4 heads
+      - 4,096 positions and 16 heads
+      - 1,024 positions and 64 heads
+      - 4,096 positions and 4 heads
+    answer: 3
+    difficulty: 1
+    why: The exchange trades the position split for a head split. Keeping all 16 heads at full length would require replication.
+  - id: causal-tail
+    kind: choice
+    prompt: Four ranks process contiguous slices. All ring sends have equal size. The last rank spends 6 ms on attention and the first spends 1 ms. The kernel skips masked tiles. Which change preserves full causal attention and targets this imbalance?
+    choices:
+      - Give every query only the preceding slice of keys
+      - Give each rank a pair of early and late chunks
+      - Reset global position numbers at each rank boundary
+      - Increase the ring buffers without changing ownership
+    answer: 1
+    difficulty: 3
+    why: Pairing mixes short and long visible prefixes. Larger buffers may help transfers but cannot equalize the valid pair counts. A shorter window changes the model.
+  - id: missing-remote
+    kind: choice
+    prompt: A remote value changes a later query output correctly. A loss on that query alone gives zero gradient for the remote value despite positive attention weight and unit upstream gradient. What should you inspect first?
+    choices:
+      - The return and sum of gradients at the KV owner
+      - The choice of maximum in the forward softmax
+      - The order of the local residual and normalization layers
+      - The position offset in the local embedding table
+    answer: 0
+    difficulty: 3
+    why: For a fixed score, the value derivative is the attention weight. A correct forward response with a missing derivative points to the backward exchange.
+  - id: head-limit
+    kind: choice
+    prompt: Each rank must process whole KV heads for its positions. No two ranks may own the same KV rows. There are 8 KV heads, 32 query heads and 16 ranks. Which plan uses all ranks and preserves dense attention?
+    choices:
+      - Distribute two query heads and half a KV head per rank
+      - Duplicate every KV head on two all-to-all destinations
+      - Split positions and pass whole KV blocks around a ring
+      - Assign a KV head to each of 16 destinations without sharing
+    answer: 2
+    difficulty: 3
+    why: In a ring each rank owns distinct positions of every head. Remote KV blocks pass through temporary buffers. A 16-way head split needs either partial heads or duplicate KV data. Having 32 query heads does not supply more KV heads.
+  - id: pairs
+    kind: number
+    prompt: A causal sequence has 32 positions numbered from 1. A rank owns queries 25 through 32 inclusive. Each query sees itself and all earlier positions. How many visible query and key pairs belong to this rank per head?
+    answer: 228
+    unit: pairs
+    tolerance: 0
+    check: (25 + 32) * 8 / 2
+    difficulty: 2
+    why: Add the visible counts from 25 to 32. Counting eight full rows of 32 would include future keys.
+cards:
+  - id: token-only
+    kind: basic
+    front: Why can a rank normalize its own token rows without other positions?
+    back: Each row has all the features used by its normalization.
+  - id: sp-pair
+    kind: basic
+    front: Which pair can replace an all-reduce to leave token rows split between projections?
+    back: Reduce-scatter, then all-gather when the next projection needs all positions.
+  - id: ring
+    kind: basic
+    front: What moves in a KV ring while queries stay local?
+    back: Blocks of keys and values. A full rotation to all other ranks needs $p-1$ sends per rank.
+  - id: scale
+    kind: basic
+    front: A block maximum changes from $m$ to $M$. How do you rescale its shifted sum and weighted values?
+    back: Multiply both by $e^{m-M}$.
+  - id: head-swap
+    kind: basic
+    front: What does the second all-to-all in head-based context parallelism restore?
+    back: The original position ownership with all output heads for each local token.
+  - id: balance
+    kind: basic
+    front: How do you balance visible pair counts for a single causal sequence?
+    back: Give each rank an early chunk and its matching late chunk.
+  - id: length
+    kind: basic
+    front: Length and rank count both double. How does dense attention work per rank change with a balanced split?
+    back: It roughly doubles. The pair count grows nearly fourfold.
+interview:
+  - id: long-sequences
+    level: staff
+    prompt: One sequence has 131,072 tokens, 64 query heads and 4 KV heads. Each query, key and value vector has 128 BF16 entries. Four servers have four GPUs each. Compare forward sends for a full ring and a head exchange within each server followed by a ring across servers. How will you verify the result?
+    strong:
+      - Gets 8,192 rows and 16 MiB of KV per GPU. A full ring sends 240 MiB per GPU. Counts backward separately.
+      - Keeps one KV head per GPU after the local exchange. Gets $(128+16+128)\cdot3/4=204$ MiB per GPU for both local exchanges. Adds three 16 MiB sends per GPU across servers.
+      - Checks where the 16-rank ring crosses servers. Measures contention on shared links, causal work per rank and overlap for the actual tile shapes.
+      - Tests a distant visible key, a masked key and gradients on the original owner against a reference.
+    weak:
+      - Exchanges only boundary tokens for dense causal attention.
+      - Averages independently normalized outputs or assumes equal lengths imply equal work.
+    followUps:
+      - Which layout would you retest after changing to 64 KV heads?
+      - What changes when a packed row contains many short documents?

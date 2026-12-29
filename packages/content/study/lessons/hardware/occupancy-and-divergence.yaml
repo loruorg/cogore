@@ -1,0 +1,237 @@
+id: occupancy-and-divergence
+track: hardware
+title: Occupancy and divergence
+minutes: 17
+depth: advanced
+summary: Compute how many warps fit on an SM, what a branch costs a warp, and which block size and register count to pick.
+requires: [gpu-execution-model, probability-and-expectation]
+outcomes:
+  - Compute occupancy from registers, shared memory and block size.
+  - Compute the expected cost of a branch from its probability per thread.
+  - Choose between more warps, more unrolling and a sort of the work.
+sections:
+  - title: Three budgets on each SM
+    text: |
+      Occupancy is the number of resident warps divided by the maximum. On an H100 the maximum is 64 warps per SM. Three budgets can lower it.
+
+      Registers come first. An SM has 65,536 registers of 32 bits, split over 4 schedulers with 16,384 each. A warp takes its registers per thread, rounded up to a multiple of 8, times 32 threads. Use this allocation model for estimates. With rounded count $r$, a scheduler holds at most
+
+      $$w = \min\left(16,\left\lfloor \frac{16384}{32\, r} \right\rfloor\right)$$
+
+      | Registers per thread | Warps per scheduler | Occupancy |
+      |---|---|---|
+      | 32 | 16 | 100 percent |
+      | 40 | 12 | 75 percent |
+      | 64 | 8 | 50 percent |
+      | 128 | 4 | 25 percent |
+
+      Shared memory is second: at most 228 KiB for all blocks of an SM. The block is third: it starts only when all its warps fit. A block of 320 threads is 10 warps. With 40 registers there is room for 48 warps, so at most 4 blocks fit and 8 slots stay empty. Occupancy falls from 75 to 63 percent only because of the block size.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        def occupancy(registers, threads, shared_kib=0):
+            rounded = ceil(registers / 8) * 8
+            slots = 4 * min(16, 16384 // (rounded * 32))
+            warps = ceil(threads / 32)
+            blocks = min(32, slots // warps)
+            if shared_kib:
+                blocks = min(blocks, int(228 // shared_kib))
+            return blocks, blocks * warps / 64
+
+        for case in ((32, 128), (37, 128), (37, 320), (64, 256, 48), (64, 256, 80)):
+            print(case, occupancy(*case))
+      output: |
+        (32, 128) (16, 1.0)
+        (37, 128) (12, 0.75)
+        (37, 320) (4, 0.625)
+        (64, 256, 48) (4, 0.5)
+        (64, 256, 80) (2, 0.25)
+      caption: Upper bounds in a simple model. Check actual placement and reserved memory with the CUDA occupancy API.
+  - title: More warps help until they do not
+    text: |
+      Occupancy is a means to hide latency. If a scheduler needs 10 warps to be busy in each cycle, the step from 12 to 16 warps gives nothing. If memory bandwidth is already full, more warps only make the queue longer.
+
+      Unrolling a loop by 4 lets a warp start 4 independent reads and removes loop overhead. It also needs more registers, for example 56 in place of 32, which cuts the slots from 16 to 9. 16 warps with 1 read in flight give 16 reads per scheduler. 9 warps with 4 reads give 36. Even at lower occupancy, the scheduler can keep more reads in flight.
+
+      Past the limit of 255 registers per thread, or at a limit that you set, the compiler spills. By default, spills use local memory, which can hit in L1 or L2. A spill in the inner loop can cost more than any gain from the unroll. Use `-Xptxas=-v` to see the register count and the spill count of each kernel. Read both before you read a profile.
+
+      Ports between parts can surprise you. Data center parts such as the A100, H100 and B200 have 64 warp slots per SM. Parts with compute capability 12.0 have 48. A block size tuned on a desk card can leave slots empty in the cluster.
+  - title: One slow lane slows 32
+    text: |
+      If threads of a warp disagree on a branch, the warp runs both sides. A rare slow path is therefore not rare for a warp. If each thread takes it with probability $p$, independent of the others, a warp takes it with probability
+
+      $$1 - (1-p)^{32}$$
+
+      For $p = 5$ percent this is 81 percent. Say the fast side costs 10 cycles and the slow side 200. A thread needs 19.5 cycles on average. A warp needs about $10 + 0.806 \times 200 = 171$ cycles, 8.8 times more.
+
+      Loops with a different length per thread behave the same way. The warp runs until its longest lane ends. If 31 threads need 10 iterations and one needs 400, all 32 lanes are occupied for 400, and 5.5 percent of the lane time is useful.
+
+      Newer GPUs let the threads of a warp progress on their own, but code that shares data still needs synchronization. This does not make divergence cheap. At each issue one instruction still serves only the lanes that wait for it.
+  - title: Remove divergence in the data
+    text: |
+      Test four ways to reduce divergence.
+
+      - Compute both sides and select. The compiler may use predication for a short branch. Check the instructions it emits.
+      - Move the branch out of the warp. If the condition depends on the block and not on the thread, all lanes agree and the cost is one test.
+      - Group the work. Sort the items by path or by length, so that neighbors do the same. In the example above, a perfect sort brings the average from 171 cycles back to near 19.5.
+      - Split the kernel. The first kernel handles the fast path and writes a list of the slow items. The second kernel runs only those.
+
+      The sort is not free. A radix sort of 100 million 32-bit keys with their indices moves each pair several times: 4 passes with a read and a write of 8 bytes are 6.4 GB, about 2 ms on an H100. If the kernel takes 1 ms, sort a coarser key once and reuse the order for many steps.
+  - title: Pick a block size on purpose
+    text: |
+      Start at 128 or 256 threads, a multiple of 32. Then check four things in order.
+
+      Shared memory per block times the blocks you want must fit in 228 KiB. The block must divide the warp slots with little waste: 4 or 8 warps are safe on both 48 and 64 slots, 10 or 12 warps are not safe on both. The work inside a block must be balanced, because a barrier makes the block wait for its slowest warp. The number of blocks must be well above the number of block slots, so that the tail stays small.
+
+      Check the hardware profiler for the cause of stalls. If warps wait for memory and warp slots are free, issue more reads in parallel. For short arithmetic dependencies, use more independent instructions. For waits at a barrier, try smaller blocks or balance the work better. If many warps are ready but the schedulers cannot issue their instructions, the schedulers are full. You can then reduce occupancy without losing speed and use the registers to unroll the loop further.
+worked:
+  problem: |
+    A kernel on an H100 uses 72 registers per thread, blocks of 256 threads and 40 KiB of shared memory per block. Each warp issues 30 instructions and then waits, in a cycle of 600 clock cycles in total. Assume even warp placement and no issue conflicts. Find the occupancy and the issue rate. Then find both for a version with 64 registers.
+  steps:
+    - "72 is a multiple of 8. A warp needs $72 \\times 32 = 2{,}304$ registers, so a scheduler holds $\\lfloor 16384 / 2304 \\rfloor = 7$ warps and the SM 28."
+    - "A block has 8 warps. By slots, $\\lfloor 28 / 8 \\rfloor = 3$ blocks fit. By shared memory, $\\lfloor 228 / 40 \\rfloor = 5$ fit. The result is 3 blocks, 24 warps, 37.5 percent."
+    - "That is 6 warps per scheduler. The issue rate is $6 \\times 30 / 600 = 30$ percent of the cycles."
+    - "With 64 registers a warp needs 2,048, so 8 warps per scheduler and 32 per SM fit. That is 4 blocks and 50 percent."
+    - "The issue rate becomes $8 \\times 30 / 600 = 40$ percent, 1.33 times the speed."
+  answer: Occupancy rises from 37.5 to 50 percent and the speed by 1.33 times if latency is the limit. Eight registers less give a whole block more, because the block of 8 warps makes the slots coarse. If HBM bandwidth is the limit, the change gives nothing.
+exercise:
+  prompt: |
+    A kernel decodes variable-length records, one record per thread. Lengths have a mean of 50 steps. In a random order, the mean of the longest record in each warp is 210 steps. The kernel takes 8.4 ms per batch of 20 million records and is bound by its instructions. A sort of the records by length takes 1.5 ms. What is the best time that you can expect with the sort, and when would you not do it?
+  hint: The time of a warp follows its longest lane. After a sort, all lanes of a warp have nearly the same length.
+  solution: |
+    Time is proportional to the longest record in each warp. In random order that is 210 steps, and after a perfect sort it is near the mean, 50. The kernel time falls to $8.4 \times 50 / 210 = 2.0$ ms. With the sort the total is 3.5 ms, 2.4 times faster.
+
+    A sort only by a length class, for example 16 classes, needs one radix pass over a small key. It costs less than the full sort and keeps most of the gain.
+
+    Do not sort if the consumer needs the original order and the gather to restore it costs as much as the gain. Do not sort if the reads become random: neighbor records in memory are no longer neighbors in a warp, so a memory-bound kernel can become slower. Do not sort if the lengths are already similar in each warp. Measure the mean of the longest lane first. It takes one short query on the lengths.
+questions:
+  - id: warps-from-registers
+    kind: number
+    prompt: "A kernel uses 50 registers per thread. The count is rounded up to a multiple of 8. A scheduler has 16,384 registers and at most 16 warp slots. How many warps fit on one scheduler?"
+    answer: 9
+    unit: warps
+    tolerance: 0
+    check: floor(16384 / (56 * 32))
+    difficulty: 2
+    why: "50 rounds up to 56, a warp needs 1,792 registers, and $16384 / 1792 = 9.14$, so 9 fit. Without the rounding you get 10."
+  - id: warp-branch
+    kind: number
+    prompt: Each thread takes a slow path with a probability of 2 percent, independent of the others. In what percentage of warps does at least one of the 32 threads take it?
+    answer: 47.6
+    unit: percent
+    tolerance: 0.01
+    check: (1 - 0.98 ^ 32) * 100
+    difficulty: 2
+    why: "$0.98^{32} = 0.524$, so 47.6 percent of the warps run the slow path. The value 64 percent, 32 times 2, counts warps with two slow threads twice."
+  - id: lane-efficiency
+    kind: number
+    figure:
+      kind: share
+    prompt: In a warp, 28 threads run 20 iterations of a loop and 4 threads run 100. What share of the lane time does useful work, in percent?
+    answer: 30
+    unit: percent
+    tolerance: 0.01
+    check: (28 * 20 + 4 * 100) / (32 * 100) * 100
+    difficulty: 2
+    why: The warp occupies 32 lanes for 100 iterations, 3,200 lane steps. Useful are 560 + 400 = 960, which is 30 percent. The slowest lane sets the time.
+  - id: block-fit
+    kind: choice
+    prompt: A kernel uses 32 registers per thread, blocks of 512 threads and 90 KiB of shared memory. An H100 SM has 64 warp slots and 228 KiB of shared memory. What is its occupancy?
+    choices:
+      - 100 percent, because 32 registers allow 64 warps
+      - 75 percent, three blocks
+      - 50 percent, two blocks
+      - 25 percent, one block
+    answer: 2
+    difficulty: 2
+    why: By registers 4 blocks of 16 warps fit. By shared memory only 2 fit, since 3 x 90 = 270 KiB is too much. Two blocks are 32 warps, 50 percent. The smallest budget decides.
+  - id: more-occupancy
+    kind: choice
+    prompt: A kernel has 50 percent occupancy. The profiler shows HBM at 91 percent of its bandwidth and most stalls on memory. A teammate cuts registers and reaches 100 percent occupancy. With the same traffic and no spills, what gain can the extra warps give?
+    choices:
+      - Twice the speed, because twice the warps work
+      - At most 10 percent more throughput
+      - About 1.5 times the speed, because latency is now hidden
+      - Half the speed, because the caches must be shared
+    answer: 1
+    difficulty: 3
+    why: At 91 percent of the bandwidth at most 10 percent is left. More warps wait longer for the same pipe. Stalls on memory appear with a latency limit and with a bandwidth limit, so read the bandwidth before you act. A loss from cache pressure is possible, but a factor of two is not typical.
+  - id: rare-path-fix
+    kind: choice
+    prompt: In a kernel over 200 million items, 3 percent of the items need a path of 5,000 instructions. The rest need 50. The two kinds are mixed at random. Which plan cuts the most warp instructions if list construction is cheap?
+    choices:
+      - Collect slow items and run them in a second kernel
+      - Compute both paths for all items and select the result
+      - Use blocks of 32 threads so that fewer threads wait at barriers
+      - Raise the occupancy by a cut in registers
+    answer: 0
+    difficulty: 3
+    why: "With random mixing 62 percent of the warps run the long path, about 3,160 instructions per warp on average. Two kernels need about $50 + 0.03 \\times 5000 = 200$ per item lane. Computing both sides costs 5,050 for everyone. Block size and occupancy do not change what a warp must run."
+  - id: spill-signal
+    kind: choice
+    prompt: You unroll an inner loop by 8. The compiler reports 255 registers and 480 bytes of spill per thread. The kernel is slower than before. Which first test directly checks the cost of the unroll?
+    choices:
+      - Raise the clock limit of the GPU
+      - Add shared memory for the spilled values
+      - Raise the block size to 1,024 threads to share the spill
+      - Unroll by 2 or 4 and check that the spill is zero
+    answer: 3
+    difficulty: 2
+    why: Local memory traffic can stall the inner loop even if it hits in cache. At 255 registers only 2 warps fit per scheduler. Try less unrolling and compare spill traffic and time. Larger blocks do not reduce register use per thread.
+  - id: two-parts
+    kind: number
+    prompt: A block has 12 warps. One GPU type has 64 warp slots per SM and another has 48. Registers and shared memory do not limit. What occupancy does the kernel reach on the type with 64 slots, in percent?
+    answer: 93.75
+    unit: percent
+    tolerance: 0.005
+    check: floor(64 / 12) * 12 / 64 * 100
+    difficulty: 2
+    why: Five blocks of 12 warps fill 60 of 64 slots. On the other type 4 blocks fill all 48. A block of 8 warps fills both types completely.
+cards:
+  - id: occupancy-budgets
+    kind: basic
+    front: "Which three budgets limit the number of blocks on an SM?"
+    back: "Registers, shared memory, and the warp and block slots. The smallest one decides."
+  - id: register-table
+    kind: cloze
+    front: "On an H100, {{32}} registers per thread allow 64 warps per SM, 64 registers allow {{32}}, and 128 allow {{16}}."
+  - id: warp-probability
+    kind: basic
+    front: "Each thread independently takes a path with probability p. How often does a warp take it?"
+    back: "$1 - (1-p)^{32}$. For 5 percent this is 81 percent."
+  - id: longest-lane
+    kind: basic
+    front: "What sets the run time of a warp with loops of different length?"
+    back: "The longest lane. Compare the mean of the longest lane with the mean length."
+  - id: spill-place
+    kind: basic
+    front: "Where do spilled registers go?"
+    back: By default, to local memory. L1 or L2 can serve the access. Check the cost in the inner loop.
+  - id: when-occupancy
+    kind: basic
+    front: "When does a higher occupancy not help?"
+    back: "When the schedulers already issue in each cycle, or when memory bandwidth is full."
+  - id: warp-slots
+    kind: cloze
+    front: "Data center parts such as the H100 have {{64}} warp slots per SM. Chips with compute capability 12.0 have {{48}}."
+  - id: divergence-fixes
+    kind: basic
+    front: "Name four fixes for divergence."
+    back: "Select instead of branch, branch per block, sort items by path or length, split into two kernels."
+interview:
+  - id: occupancy-question
+    level: senior
+    prompt: A profile shows a kernel at 31 percent occupancy. Is that a problem?
+    strong:
+      - Says it depends on the limit. Asks for issue rate, stall reasons and memory throughput.
+      - Distinguishes theoretical and measured occupancy. Shows how registers, shared memory and block size give the 31 percent, and computes one case.
+      - Knows kernels with few, heavy warps that reach good speed, such as large matrix tiles.
+      - Proposes a cheap test, such as another block size, before a rewrite.
+    weak:
+      - Calls anything below 100 percent a bug.
+      - Has no way to compute the value.
+    followUps:
+      - The stall reason is a barrier. What do you change?
+      - The same kernel has 42 percent on your desk card. Why?

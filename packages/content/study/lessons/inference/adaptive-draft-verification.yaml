@@ -1,0 +1,262 @@
+id: adaptive-draft-verification
+track: inference
+title: Adaptive draft verification
+minutes: 19
+depth: frontier
+summary: Predict which draft tokens will pass, verify only those that pay for their time and keep the output distribution exact.
+requires: [speculative-decoding]
+outcomes:
+  - Compute the expected accepted length of a batch from chances per token.
+  - Choose the verified tokens that maximize throughput on a measured cost curve.
+  - Say when the choice biases the output, and when it costs more than it gives.
+sections:
+  - title: One draft length wastes work
+    text: |
+      A fixed draft length treats all sequences alike. For example, in one batch a sequence writes boilerplate code and each guess passes with 0.95. Another one writes a poem and each guess passes with 0.5.
+
+      Assume no stop or length limit interrupts a step. A draft token counts only if all tokens before it pass. Its chance is the product of the conditional chances so far, and the expected number of accepted tokens is the sum of these products:
+
+      $$C_j = \prod_{i \le j} a_i, \qquad E[\text{accepted}] = \sum_j C_j$$
+
+      | Token | 1 | 2 | 3 | 4 | 5 | 6 |
+      |---|---|---|---|---|---|---|
+      | Code | 0.95 | 0.90 | 0.86 | 0.81 | 0.77 | 0.74 |
+      | Poem | 0.50 | 0.25 | 0.13 | 0.06 | 0.03 | 0.02 |
+
+      The table gives $C_j$ rounded to two decimals. Use the full products for sums. With 4 tokens each, the target verifies 8 tokens and accepts $3.52 + 0.94 = 4.46$ on average. With 6 for the code and 1 for the poem it verifies 7 and accepts $5.03 + 0.50 = 5.53$. This gives more expected output for fewer verified positions. Check draft cost separately.
+
+      The products cannot increase along a sequence. Sort by decreasing $C$ and put earlier positions first in a tie. Taking the first $m$ entries then keeps a prefix of each draft. For sampled output, the scores must also pass a separate test.
+  - title: Where the chances come from
+    text: |
+      For a fixed prefix and standard speculative sampling, the mean chance of acceptance before the draw is the overlap of the target and draft distributions. You need both distributions to compute it. Before that you need a prediction. Three sources are common.
+
+      - The draft's own confidence, for example its largest probability. The value may already be available. It can overestimate acceptance.
+      - A small head on the hidden state of the draft that predicts acceptance. It is trained on logged drafts with the real overlap as its target.
+      - The acceptance of the last tokens of the same sequence and of the same position. It needs no training and reacts slowly.
+
+      Calibrate on drafts where you verify all positions you reach. Group predictions by value and position. Compare with the share that passed among drafts that reached that position. A log of selected tokens alone can hide errors below the cutoff. Errors multiply along a draft: if each conditional chance is 5 percent too high, the product of 6 tokens is 34 percent too high. Calibrate per draft position, and check again after each change of the target model.
+
+      A ranking needs less than a perfect probability. If the order is right and the values are not, the best set for a given size is still right. The best size can still change because the cutoff depends on the values.
+  - title: A cut that keeps the distribution
+    text: |
+      The accept rule of speculative sampling keeps the target distribution exact. An adaptive cut can break this if it looks at the wrong thing.
+
+      Take one position with target $p = (0.6, 0.4)$ and draft $q = (0.5, 0.5)$ for the tokens A and B. Say the server verifies the draft token only when it is A, because A looks safe. If the draft gives A, it is accepted, since $p/q > 1$. If the draft gives B, the server skips the check and samples from $p$. The output is A with $0.5 + 0.5 \times 0.6 = 0.8$. It should be 0.6.
+
+      The decision to verify a token may depend on everything before it, and on the whole draft distribution at its position. It must not depend on which token was drawn there, or on anything computed from that token.
+
+      The probability of the drawn token is therefore a dangerous signal. You can safely use the largest probability in the draft distribution or a head that reads the hidden state before the draw. A sort over the full batch can be unsafe. The chance of token 4 is computed after token 3 was drawn, and it can move the limit that decides about token 3. A limit that you fix from earlier steps has no such path.
+
+      For greedy decoding with fixed logits and tie rules, each emitted token must match the target choice. For sampled output, test it: use a vocabulary of a few tokens, run some million steps and compare the counts with $p$.
+  - title: Choose the cut on a cost curve
+    text: |
+      First ignore draft and selection time. Use scores fixed before any draws in this batch. Let $B$ sequences run, and let the step verify $m$ draft tokens. Each sequence emits a correction or bonus as well as the accepted draft tokens. Assume the target time $T$ depends only on its $B + m$ input positions. Expected output per unit time is
+
+      $$G(m) = \frac{B + \sum_{\text{best } m} C}{T(B + m)}$$
+
+      Measure $T$ at the actual load. A memory limit can make part of the curve nearly flat. Use the finite difference $T' = T(B+m+1)-T(B+m)$ for one extra position. A draft token pays if it brings more tokens than the server makes in the added time:
+
+      $$C > G \cdot T'$$
+
+      In the example four kinds of text share the batch, with chances from 0.95 to 0.35, and each sequence has 6 draft tokens. The columns are the batch, tokens per ms with no draft, with all 6 verified and with the best set, then the mean verified length and the lowest chance that was taken.
+
+      At 8 sequences the step is flat up to 32 tokens, and even at 56 one more token costs almost nothing. The cutoff is about 0.014. At 128 the added time is 0.028125 ms per token near the best rate of 23.3 tokens per ms. The cutoff is about 0.656. The code sequences keep all 6 tokens, and the poems keep none. At 256 the full draft makes the server 37 percent slower than no draft at all, and the best set still gains 13 percent.
+
+      For a curve with jumps, compare all feasible lengths. One bad increment can lead to a cheaper one. For sampling, estimate a cutoff from earlier steps and apply it before each draw. This online rule can miss the best set.
+
+      The lab includes 1.3 ms per draft token. With a 2 ms base step, no draft wins at 500 tokens/s. With a 12 ms base step, lengths 3 and 4 both give about 194 tokens/s. Length 4 wins by only about 0.001 token/s.
+    lab: draft-cutoff
+    code:
+      lang: python
+      text: |
+        from itertools import accumulate
+        from operator import mul
+
+        CURVE = [(32, 8.0), (128, 8.4), (256, 10.8), (512, 18.0), (2048, 66.0)]
+
+        def step(tokens):
+            """Milliseconds of a target step, from an example curve."""
+            for (a, ta), (b, tb) in zip(CURVE, CURVE[1:]):
+                if tokens <= b:
+                    return ta + (tb - ta) * max(0, tokens - a) / (b - a)
+
+        def chances(batch):
+            kinds = [0.95, 0.8, 0.5, 0.35]
+            return [list(accumulate([kinds[i % 4]] * 6, mul)) for i in range(batch)]
+
+        def best(batch):
+            ranked = sorted((c for row in chances(batch) for c in row), reverse=True)
+            rate, total, used, lowest = batch / step(batch), batch, 0, None
+            for m, chance in enumerate(ranked, 1):
+                total += chance
+                if total / step(batch + m) > rate:
+                    rate, used, lowest = total / step(batch + m), m, chance
+            return rate, used / batch, lowest
+
+        for batch in (8, 32, 128, 256):
+            plain = batch / step(batch)
+            full = (batch + sum(map(sum, chances(batch)))) / step(7 * batch)
+            rate, length, lowest = best(batch)
+            print(batch, f"{plain:.1f} {full:.1f} {rate:.1f}  {length:.2f} {lowest:.2f}")
+      output: |
+        8 1.0 3.3 3.3  5.50 0.02
+        32 4.0 10.6 11.8  3.75 0.25
+        128 15.2 14.4 23.3  1.75 0.74
+        256 23.7 14.9 26.8  1.00 0.81
+  - title: Where it loses
+    text: |
+      At low load, verification can be almost free if the draft already exists. A cut then loses expected output without saving time. Adding 0.2 ms of selection to a 9 ms cycle also cuts the rate by about 2 percent at fixed output. Skip selection on a flat curve. Still compare the cost of making a draft with no draft at all.
+
+      The draft itself also costs time. A cut after the draft saves verification and wastes the draft tokens that you dropped. Stop the draft early too: when the product falls below the limit, that sequence needs no further draft step. In a padded batch, even one long sequence can keep the draft running. Check if the engine can remove finished rows.
+
+      With 6 proposals, one sequence can get 7 tokens in a step and another only 1. Users in the slowest class still wait as long even when total throughput rises. If you promise a TPOT per class, compare each class with its target and cap work on other sequences when necessary.
+
+      The scheduler must plan before it knows the lengths. Reserve cache for the longest draft, and let the GPU decide how much of it is used. Return the unused blocks after the step.
+
+      Compare with a tuned fixed length, not with an untuned one. If a fixed length of 2 gives 95 percent of the adaptive gain at your load, the simple version may be the better product. Adaptive cuts pay when the chances differ strongly between sequences and the load moves during the day.
+worked:
+  problem: |
+    Three sequences have 3 draft tokens each. The forecasts are fixed before any draws. The conditional chances are A 0.9, 0.9, 0.8. B 0.7, 0.6, 0.5. C 0.4, 0.5, 0.5. A step with $x$ tokens takes $4 + 0.5x$ ms. Find the best set of draft tokens. Compare it with no draft, with 2 tokens for each and with 3 tokens for each. Ignore draft and selection time. Each sequence adds one target position to the number of drafts verified.
+  steps:
+    - "Products: A 0.90, 0.81, 0.648. B 0.70, 0.42, 0.21. C 0.40, 0.20, 0.10."
+    - "No draft: 3 tokens in $4 + 1.5 = 5.5$ ms, or 0.545 tokens per ms."
+    - "Sorted: 0.90, 0.81, 0.70, 0.648, 0.42, 0.40, 0.21, 0.20, 0.10."
+    - "Add them one by one. After 4 the rate is $6.058 / 7.5 = 0.808$. After 5 it is $6.478 / 8.0 = 0.810$. After 6 it is $6.878 / 8.5 = 0.809$. After 7 it is 0.788."
+    - "The best set has 5 tokens: 3 for A, 2 for B and none for C. Check with the rule: $0.810 \\times 0.5 = 0.405$. The token with 0.42 pays and the one with 0.40 does not."
+    - "One each gives $5/7 = 0.714$ tokens per ms. Two each: the sum is 3.43, so $6.43 / 8.5 = 0.756$. Three each: $7.388 / 10 = 0.739$."
+  answer: The best set verifies 5 of 9 tokens and gives 0.810 tokens per ms. That is 7 percent more than the best fixed length and 48 percent more than no draft. Adding a sixth token lowers the rate by only 0.07 percent.
+exercise:
+  prompt: |
+    A team adds an adaptive cut to a chat service. At noon throughput rises by 9 percent. At night TPOT gets 4 percent worse than with the fixed length of 4. In addition, a statistics test on sampled output shows that common words appear slightly too often. The cut uses the probability of each drawn draft token as its chance. Explain all three results and give the changes.
+  hint: Which signal does the cut read, and what is the price of a token at night?
+  solution: |
+    At noon, check whether the target step is compute limited. If so, dropping low-value positions can save time. Recheck the 9 percent gain after correcting the sampler.
+
+    At night, test whether the batch is small and the target time is flat. A verified token costs almost nothing, so a dropped token only loses output. The prediction and the sort add their time. Compute the limit from the slope of the cost curve. When the slope is near zero, the limit is near zero and the server verifies the full draft. Skip the sort in that case.
+
+    The cut depends on which token was drawn. A likely word has a high probability and is verified. An unlikely word is dropped, and the target samples a new token there. This can favor common words. The direction depends on both distributions.
+
+    Replace the signal. Use the largest probability of the draft distribution or a head that reads the state before the draw. Fix the limit from earlier steps. Then repeat the statistics test with some million tokens on a small vocabulary. Calibrate the new signal by position, and check the error at later positions.
+
+    Compare with the fixed draft and with no draft at both loads. Count selection and draft time in each run.
+questions:
+  - id: expected-accepted
+    kind: number
+    prompt: The conditional chances of three draft tokens are 0.8, 0.75 and 0.5. How many of the three are accepted on average?
+    answer: 1.7
+    unit: tokens
+    tolerance: 0.01
+    check: 0.8 + 0.8 * 0.75 + 0.8 * 0.75 * 0.5
+    difficulty: 2
+    why: "The products are 0.8, 0.6 and 0.3, and their sum is 1.7. The sum of the conditional chances, 2.05, forgets that a token counts only when all tokens before it passed."
+  - id: accept-limit
+    kind: number
+    prompt: A server makes 20 output tokens per ms. At the current load each further token in the step adds 0.03 ms. Above which cumulative probability of acceptance does a draft token raise the throughput?
+    answer: 0.6
+    tolerance: 0.01
+    check: 20 * 0.03
+    difficulty: 2
+    why: "The token must bring more than the server makes in the time that it takes, $20 \\times 0.03 = 0.6$ tokens. A conditional probability of 0.6 alone ignores earlier failures."
+  - id: best-of-two
+    kind: number
+    prompt: Two sequences run. Each emits one token plus the accepted guesses. Each step processes one position per sequence plus each guess checked. Use fixed forecasts and ignore draft cost. The products for their draft tokens are 0.9, 0.8, 0.7 and 0.5, 0.2, 0.1. A step with x tokens takes 6 + 0.5x ms. What is the highest rate in tokens per ms?
+    answer: 0.544
+    unit: tokens/ms
+    tolerance: 0.004
+    check: (2 + 0.9 + 0.8 + 0.7 + 0.5) / (6 + 0.5 * 6)
+    difficulty: 3
+    why: "Add tokens from the best down: the rates are 0.387, 0.463, 0.518, 0.544, 0.537 and 0.520. The best set has the 4 tokens with 0.9, 0.8, 0.7 and 0.5, so $4.9 / 9 = 0.544$. All six tokens give 0.520."
+  - id: biased-signal
+    kind: choice
+    prompt: Use ordinary speculative sampling with a fixed cutoff. If you skip a check, draw from the target. Which signal is available before the draw and safe for every pair of distributions?
+    choices:
+      - The draft probability of the token that was drawn
+      - The rank of the drawn token in the draft distribution
+      - A forecast for the next position based on the current draw
+      - The maximum draft probability before the draw
+    answer: 3
+    difficulty: 2
+    why: "The largest probability is known before the draw, so the choice cannot favor a token. The first two read the drawn token directly. The third is computed after the draw and carries information about it."
+  - id: low-load
+    kind: choice
+    prompt: At 6 running sequences the target step time is flat up to 60 tokens. Both methods first produce 6 drafts per sequence. All have a positive chance of passing. An adaptive cut verifies 4.2 tokens on average. What happens against a fixed length of 6?
+    choices:
+      - It loses throughput because no target time is saved
+      - It gains about 25 percent, because the target verifies fewer tokens
+      - It is equal, because only tokens that fail are dropped
+      - It gains a little, because the KV cache stays smaller
+    answer: 0
+    difficulty: 2
+    why: "42 tokens fit in the flat part, so the step takes the same time with or without the cut. Each dropped token had some chance to pass, and the prediction adds time. The cut does not know which tokens will fail."
+  - id: calibration-error
+    kind: choice
+    prompt: Each conditional estimate is 5 percent too high in relative terms. No estimate is clipped. The cutoff stays at 0.60. The true cumulative chance at position 6 is 0.50. What happens?
+    choices:
+      - None, because the order of the tokens is correct
+      - The server checks position 6 even though it loses time
+      - The server accepts tokens that the target would reject
+      - The server verifies too few tokens, because the products fall too fast
+    answer: 1
+    difficulty: 2
+    why: "The predicted product is $0.50 \\times 1.05^6 = 0.67$, above the cutoff. Correct ranking alone cannot fix a wrong value. The acceptance test itself has not changed."
+  - id: simple-or-adaptive
+    kind: choice
+    prompt: A code product has chances between 0.88 and 0.93 for all users, and its load is steady all day at a compute-bound batch. A tuned length of 3 beats no draft and length 6. In a replay, the best adaptive choice saves 0.1 ms per step at equal output. Selection costs 0.2 ms. What do you deploy?
+    choices:
+      - Build the adaptive cut, because it always finds the best set
+      - Raise the fixed length to 6, because the chances are high
+      - Keep the tuned length of 3 for this workload
+      - Turn speculation off, because the batch is compute bound
+    answer: 2
+    difficulty: 3
+    why: The selection costs 0.1 ms more than it saves. A high chance alone does not justify length 6 because each verified position takes time. Measure again if the mix changes.
+  - id: prefix-property
+    kind: choice
+    prompt: A server sorts all draft tokens of the batch by their product of chances and takes the best 200. Ties go to earlier positions. Can the set contain token 4 of a sequence without its token 3?
+    choices:
+      - Yes, so the server must add the missing tokens after the sort
+      - No, the cumulative chance cannot increase
+      - Yes, but the target then ignores token 4
+      - No, because the draft creates its tokens in order
+    answer: 1
+    difficulty: 1
+    why: "Each product is the one before it times a factor of at most 1. With a tie you prefer the earlier position. A sort by the conditional chance alone would not have this property."
+cards:
+  - id: sum-of-products
+    kind: cloze
+    front: "Expected accepted draft tokens = the sum of {{the cumulative products of the conditional chances}}."
+  - id: pay-rule
+    kind: cloze
+    front: "A draft token raises throughput when its cumulative chance is above {{throughput × the added step time per token}}."
+  - id: sort-prefix
+    kind: basic
+    front: "How can a sort by cumulative chance keep a prefix of each draft?"
+    back: "Cumulative chance never increases. Break ties in favor of earlier positions."
+  - id: no-peek
+    kind: basic
+    front: "Which signal must an adaptive cut not use when output is sampled?"
+    back: "Anything that depends on the token drawn at that position, such as its own probability. Selection can bias the output."
+  - id: cut-off-low-load
+    kind: basic
+    front: "When does an adaptive cut lose against a fixed draft length?"
+    back: "When the step time is flat, so a dropped token saves nothing, or when all sequences have about the same chances."
+  - id: product-error
+    kind: basic
+    front: "Each conditional chance is 5 percent too high. How wrong is the product of 6 tokens?"
+    back: "34 percent too high, because $1.05^6 = 1.34$. Calibrate per position."
+interview:
+  - id: spec-at-peak
+    level: staff
+    prompt: Speculation helps us at night and hurts at noon. Design the control that makes it safe all day.
+    strong:
+      - Measures the step time against tokens and separates the flat and the rising part.
+      - Values each draft token by its cumulative chance and compares it with throughput times slope.
+      - Checks for direct and indirect use of the current draw. Tests on a small vocabulary and calibrates on reached positions.
+      - Compares total cycle times including draft and selection. Considers no draft even at low load.
+      - Compares the result with a tuned fixed length and with TPOT per class of traffic.
+    weak:
+      - Switches speculation by the time of day.
+      - Reports the acceptance rate as the measure of success.
+    followUps:
+      - The scheduler plans the next step before the chances are known. How do you reserve memory?
+      - Acceptance is high for one customer and low for the rest. Is it fair to give that customer more tokens per step?

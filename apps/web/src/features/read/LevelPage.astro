@@ -1,0 +1,172 @@
+---
+import SiteFooter from "../../components/SiteFooter.astro";
+import SiteHeader from "../../components/SiteHeader.astro";
+import Root from "../../layouts/Root.astro";
+import { accountsEnabled } from "../../lib/features";
+import type { MessageKey } from "../../lib/i18n";
+import { messagesFor } from "../../lib/i18n";
+import { levelDescription, metricName } from "../../lib/metrics";
+import { pageImage } from "../../lib/page-images";
+import { worldName } from "../../lib/worlds";
+import { problemPath, problemsFor } from "../code/problem";
+import { readProblems } from "../code/problems";
+import { cardHtml } from "../figures/build";
+import "../figures/figures.css";
+import { readFigure } from "../figures/kinds";
+import { briefTexts } from "../figures/texts";
+import { playArtwork } from "../play/artwork";
+import { conceptTitles } from "./learn-data";
+import { conceptName, type LevelPageData, type Where } from "./level-data";
+import { plateRows } from "./level-plate";
+import "../../styles/read.css";
+import "./read-level.css";
+
+interface Props {
+  data: LevelPageData;
+}
+const { level, words, catalog, prices, where, related } = Astro.props.data;
+const { spec } = level;
+const { t } = await messagesFor("en");
+const path = `/l/${spec.id}`;
+const url = `https://cogore.com${path}`;
+const title = t("read.title", { title: words.title });
+// Code practice problems that name this level link here with one "Code it" link each.
+const codeProblems = problemsFor(readProblems(), "relatedLevels", spec.id);
+const description = levelDescription(words.title, words.brief);
+const whereText = (place: Where) =>
+  place.kind === "core"
+    ? t("read.whereCore", { number: place.number, total: place.total })
+    : t("read.whereWorld", {
+        world: worldName(place.world),
+        number: String(place.number).padStart(2, "0"),
+      });
+const typeText = (type: string) => t(`level.type.${type}` as MessageKey);
+const meta = [
+  typeText(spec.type),
+  whereText(where),
+  ...(where.kind === "core" ? [worldName(spec.world)] : []),
+  ...(spec.span ? [t(`map.span.${spec.span}` as MessageKey)] : []),
+];
+const art = playArtwork(level, catalog, prices);
+// The brief figure of /play, else the figure of the first concept (features/figures).
+const figureKind = readFigure(spec.world, spec.span, spec.concepts);
+const figureHtml = figureKind ? cardHtml(figureKind, briefTexts(figureKind, spec.type, t)) : "";
+const plate = plateRows(level, t);
+const concepts = [...new Set(spec.concepts.map(conceptName))];
+// Each concept links to its page on /learn when the pack has one.
+const conceptPages = conceptTitles();
+const conceptLinks = [...new Set(spec.concepts)].map((id) => {
+  const name = conceptPages.get(id);
+  return { id, name: name ?? conceptName(id), href: name ? `/learn/${id}` : null };
+});
+const options = spec.choose?.options.map((id) => words.options?.[id] ?? "").filter(Boolean) ?? [];
+const steps = spec.orderPuzzle?.steps.map((id) => words.steps?.[id] ?? "").filter(Boolean) ?? [];
+const unit = spec.estimate ? (spec.estimate.unit === "us" ? "µs" : spec.estimate.unit) : "";
+const stats = accountsEnabled
+  ? JSON.stringify({
+      level: spec.id,
+      names: { cost: metricName("cost"), p99: metricName("p99"), parts: metricName("parts") },
+      text: {
+        runs: t("read.statsRuns"),
+        chart: t("read.statsChart"),
+        offline: t("read.statsOffline"),
+        empty: t("read.statsEmpty"),
+        error: t("read.statsError"),
+      },
+    })
+  : undefined;
+---
+<Root title={title} description={description} canonicalPath={path} indexPolicy="index" alternates={{ en: path }} image={pageImage("home")} structuredData={[
+  { "@context": "https://schema.org", "@type": "LearningResource", name: title, description, url, learningResourceType: "Exercise", educationalLevel: t("read.difficulty", { value: spec.difficulty }), isAccessibleForFree: true, inLanguage: "en", ...(concepts.length ? { teaches: concepts } : {}), isPartOf: { "@type": "VideoGame", name: "Cogore", url: "https://cogore.com/" } },
+  { "@context": "https://schema.org", "@type": "BreadcrumbList", itemListElement: [{ "@type": "ListItem", position: 1, name: "Cogore", item: "https://cogore.com/" }, { "@type": "ListItem", position: 2, name: t("nav.map"), item: "https://cogore.com/map" }, { "@type": "ListItem", position: 3, name: words.title, item: url }] },
+]}>
+  <SiteHeader current="play" />
+  <main id="main" class="page read level-page" data-level={spec.id}>
+    <div class="level-top">
+      <header class="level-head">
+        <h1 class="page-title">{words.title}</h1>
+        <ul class="level-meta">{meta.map((item) => <li class="read-chip">{item}</li>)}</ul>
+        <p class="level-difficulty">
+          <span class="level-pads" aria-hidden="true">{[1, 2, 3, 4, 5].map((step) => <span data-on={step <= spec.difficulty ? "true" : "false"} />)}</span>
+          <span>{t("read.difficulty", { value: spec.difficulty })}</span>
+        </p>
+        <p class="level-brief">{words.brief}</p>
+        {words.pager && <p class="level-pager">{words.pager}</p>}
+        <p class="level-play"><a class="btn btn-primary btn-lg" href={`/play/${spec.id}`}>{t("read.play")}</a></p>
+      </header>
+      <div class="level-preview">
+      {art ? (
+        <figure class="level-board">
+          <div class="level-board-art"><Fragment set:html={art} /></div>
+          <figcaption>{t("read.board")}</figcaption>
+        </figure>
+      ) : (
+        <section class="level-question" aria-labelledby="level-question">
+          <h2 id="level-question">{t(options.length ? "read.options" : steps.length ? "read.steps" : "read.question")}</h2>
+          {options.length > 0 && <ul>{options.map((option) => <li>{option}</li>)}</ul>}
+          {steps.length > 0 && <ul>{steps.map((step) => <li>{step}</li>)}</ul>}
+          {unit && <p>{t("read.estimate", { unit })}</p>}
+        </section>
+      )}
+      {figureHtml && <div class="level-figure" set:html={figureHtml} />}
+      </div>
+      {plate.length > 0 && (
+        <section class="level-plate" aria-labelledby="level-limits">
+          <h2 id="level-limits">{t("read.limits")}</h2>
+          <dl>
+            {plate.map((row) => (
+              <div><dt>{row.label}</dt><dd class="tabular">{row.value}</dd></div>
+            ))}
+          </dl>
+        </section>
+      )}
+    </div>
+    <div class="level-more">
+      {concepts.length > 0 && (
+        <section class="level-concepts read-rise" aria-labelledby="level-concepts">
+          <h2 id="level-concepts">{t("read.concepts")}</h2>
+          <ul>{conceptLinks.map((concept) => <li>{concept.href ? <a class="read-pill" href={concept.href}>{concept.name}</a> : <span class="read-pill">{concept.name}</span>}</li>)}</ul>
+        </section>
+      )}
+      {codeProblems.length > 0 && (
+        <section class="level-concepts read-rise" aria-labelledby="level-code">
+          <h2 id="level-code">{t("code.codeIt")}</h2>
+          <ul>{codeProblems.map((problem) => <li><a class="read-pill" href={problemPath(problem.id)}>{problem.title}</a></li>)}</ul>
+        </section>
+      )}
+      {stats && (
+        <section class="level-stats read-rise" aria-labelledby="level-stats" data-level-stats={stats}>
+          <h2 id="level-stats">{t("read.stats")}</h2>
+          <p class="level-stats-note" data-stats-note role="status">{t("read.statsLoad")}</p>
+          <noscript><p class="level-stats-note">{t("read.statsNoScript")}</p></noscript>
+          <div class="level-stats-charts" data-stats-charts></div>
+        </section>
+      )}
+      {related.length > 0 && (
+        <section class="level-related read-rise" aria-labelledby="level-related">
+          <h2 id="level-related">{t("read.related")}</h2>
+          <ul>
+            {related.map((item) => (
+              <li>
+                <a href={item.href}>
+                  <span class="level-related-title">{item.title}</span>
+                  <span class="level-related-meta">{[...(item.reason === "next" ? [t("read.next")] : []), item.boss ? t("map.boss") : typeText(item.type), whereText(item.where)].join(" · ")}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+          <p><a class="read-link" href="/map">{t("read.allLevels")}</a></p>
+        </section>
+      )}
+    </div>
+  </main>
+  <SiteFooter />
+</Root>
+<script>
+  // The figure moves only with JavaScript; its static frame is complete without it.
+  if (document.querySelector(".level-figure [data-figure]"))
+    void import("../figures/boot").then((module) => module.startFigures());
+  // Player results need the API. The module loads only on pages that show them.
+  if (document.querySelector("[data-level-stats]"))
+    void import("./level-stats").then((module) => module.mountLevelStats());
+</script>

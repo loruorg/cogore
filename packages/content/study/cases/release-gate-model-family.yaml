@@ -1,0 +1,211 @@
+id: release-gate-model-family
+title: A release gate for a model family
+area: evaluation
+kind: design
+minutes: 60
+summary: Three model sizes ship every two weeks. Design a gate that stops real regressions, passes good models and gives a decision within a day.
+prompt: |
+  We ship a family of three chat models: small, medium and large. Each one gets a new version every two weeks. Today a release manager looks at a table with 140 scores and decides by feeling. Last quarter two bad releases went out. One had worse answers in Japanese and one broke the tool calls of our largest customer. In the same quarter we held back three good models for a week each because of scores that turned out to be noise.
+
+  Design the gate that decides if a new version may replace the current one. You have a budget of USD 20,000 per candidate and one day.
+clarify:
+  - ask: What does a bad release cost compared with a delay?
+    answer: "Our estimate: a bad release costs about USD 400,000 and a week of delay about USD 60,000."
+  - ask: Can we roll back?
+    answer: Yes, in about 30 minutes. Some customers pin a version, and they notice each change.
+  - ask: Do we see real traffic?
+    answer: We have consented samples from the free product, grouped by language and task. Business traffic is not visible to us.
+  - ask: How large are the current suites?
+    answer: Between 100 and 5,000 tasks. Most have about 300. The tool suite has 200 tasks from one public benchmark.
+  - ask: Who decides today if the table is mixed?
+    answer: The release manager, after messages from many people. There is no written rule.
+  - ask: Is a safety evaluation part of this?
+    answer: A safety team has its own review and can block a release. Your gate must include its result and may not overrule it.
+plan:
+  - phase: Goal and errors
+    minutes: 8
+    aim: Define what the gate must stop and the price of both kinds of error.
+    cue: "What should stop a release? What does a wrong call cost us in each direction?"
+  - phase: What to measure
+    minutes: 12
+    aim: Choose few blocking claims, each with a task set and an owner.
+    cue: "Pick the claims you'd block on. Who owns each one, and how do they test it?"
+  - phase: Statistics
+    minutes: 15
+    aim: Set the tolerated loss, the sample size and a rule for many tests.
+    cue: "How big a loss would you accept? How many samples do you need across all the tests?"
+  - phase: Pipeline and people
+    minutes: 12
+    aim: Show stages, time, cost, reruns and who can make an exception.
+    cue: "Start with a new candidate. How long does a decision take? Who can make an exception?"
+  - phase: Staged release and upkeep
+    minutes: 8
+    aim: Catch what the gate misses and keep the gate honest.
+    cue: "What might slip through? How would you catch it after release?"
+  - phase: Questions
+    minutes: 5
+    aim: Name the largest risk of your own design.
+    cue: "What's the biggest risk in the design you've proposed?"
+numbers:
+  - label: False alarms per release with 140 tests at 5 percent
+    value: 7
+    unit: alarms
+    check: 140 * 0.05
+  - label: Chance of at least one false alarm, independent tests
+    value: 0.999
+    unit: probability
+    check: 1 - 0.95^140
+  - label: Half width for one score with 300 tasks at 70 percent
+    value: 5.2
+    unit: points
+    check: 100 * 1.96 * sqrt(0.7 * 0.3 / 300)
+  - label: Paired tasks for one claim
+    value: 2731
+    unit: tasks
+    check: ceil((2.326 + 0.842)^2 * 0.12 / 0.021^2)
+    note: "12 percent disagreement, a tolerated loss of 2.1 points, 1 percent false passes, 80 percent power when there is no change."
+  - label: Task runs for 12 blocking claims, two models
+    value: 65544
+    unit: runs
+    check: 12 * 2731 * 2
+  - label: Cost at USD 0.12 per run, with the judge
+    value: 7865
+    unit: USD
+    check: 12 * 2731 * 2 * 0.12
+    note: The price per run is an assumption. Agent tasks cost much more than chat tasks.
+  - label: Chance that a good model passes 12 independent claims at 80 percent each
+    value: 0.069
+    unit: probability
+    check: 0.8^12
+  - label: Chance that a good model passes 12 independent claims at 99 percent each
+    value: 0.886
+    unit: probability
+    check: 0.99^12
+  - label: Variance of paired differences for 99 percent power with 2,731 tasks
+    value: 0.05565
+    unit: squared score
+    check: 2731 * 0.021^2 / (2.326 + 2.326)^2
+walkthrough:
+  - title: What the gate decides
+    text: |
+      The gate answers one question: may the candidate replace the version that runs now? It does not say which model is best and it does not steer research. This limit keeps the list of blocking tests short.
+
+      There are two errors. A bad release costs USD 400,000 and a false stop USD 60,000. The ratio of about 7 to 1 says that I should accept a few false stops. Three false stops in a quarter cost USD 180,000, and they do more harm than the money: people learn to ignore the gate.
+
+      The table of 140 scores explains both failures. If each score is tested at 5 percent, a model with no change at all raises 7 alarms on average. The release manager saw red cells in each release, so red cells lost their meaning. I replay both bad releases to see which failures the old suites could detect.
+  - title: Twelve claims that can block
+    text: |
+      I replace scores by claims. A claim is a sentence that a customer would care about, for example: "The new version calls tools with valid arguments at least as well as the current one." Each claim has one task set, one metric, one tolerated loss and one owner by name.
+
+      I start with twelve:
+
+      - Four for the core: following instructions, reasoning, code that passes tests, long documents.
+      - Two for tools: valid calls against customer-like schemas, and tasks with several steps.
+      - Four for language groups. Japanese has its own claim so a loss cannot hide in a group average.
+      - One for valid structured output on harmless requests.
+      - One for the share of answers that meet both time and cost limits.
+
+      The safety review is a separate stop with its own owner. The gate shows its result and cannot overrule it.
+
+      The other 128 scores stay as a report. A person can look at them to find a cause. They cannot block. If one of them finds a real problem twice, it becomes a claim and another claim must leave or the budget must grow.
+
+      The tool suite needs new tasks. Two hundred tasks of one public benchmark did not contain what broke for the largest customer: nested schemas and many tools in one request. I ask the five largest customers for the shape of their schemas, without data, and we write tasks with that shape.
+  - title: A test that fits the question
+    text: |
+      The usual test asks if two scores differ. With few tasks it nearly always answers "no difference seen", so a weak test passes each model. I turn the burden around. The candidate passes a claim only when the data rules out a loss larger than the tolerated one. This is a non-inferiority test.
+
+      Both models run the same tasks, so I compare them task by task. For a binary score, say that the two versions disagree on 12 percent of the tasks. With independent pairs and a mean difference near zero, the variance of the mean difference is about $0.12 / n$. I tolerate a loss of 2.1 points, I allow 1 percent of false passes for a loss of that size, and I want 80 percent of the unchanged models to pass:
+
+      $$n = \left\lceil \frac{(2.326 + 0.842)^2 \cdot 0.12}{0.021^2} \right\rceil = 2731$$
+
+      Compare this with the present suites. At 70 percent, one score on 300 tasks has a rough 95 percent interval of plus or minus 5.2 points. The paired test with 12 percent disagreement has too little power at this size.
+
+      Items from one template or one document are not independent. I count them as groups and compute the interval over groups. If this doubles the variance, I need twice the tasks.
+    lab: score-interval
+  - title: Twelve gates in a row
+    text: |
+      Here is the trap in my own design. If the claims are independent and a good model passes each claim with 80 percent, it passes all twelve with $0.8^{12} = 7$ percent. Related claims can fail together. I estimate the joint pass rate on past releases. Requiring every claim to pass limits a false release to the test size of any one violated claim. This does not require independent claims.
+
+      I can change three parts of the test plan.
+
+      First, more power where it is cheap. Three samples per task reduce sampling noise. They cannot remove differences between tasks. Suppose that the disagreement variance falls from 0.12 to 0.055. With one look, 2,731 tasks then give about 99 percent power per claim, or an 89 percent joint pass rate under independence. I must measure this value for each suite. I use repeated runs of one version for sampling noise and past model pairs for differences between versions.
+
+      Second, a second stage. A claim that is unclear gets fresh tasks, once, with the rule fixed before the first look. A loss that is clear stops the release without a second try. If I use two looks, I allow 0.5 percent at each. With variance 0.055 I need about 3,000 tasks for 99 percent power on the first look. I use a single look for the budget below.
+
+      Third, different tolerances. Two points matter for tool calls. For a style claim I may accept four, and four points need about a quarter of the tasks.
+  - title: Time and money
+    text: |
+      Twelve claims with 2,731 tasks for two models are about 65,000 runs. At USD 0.12 per run, with the price of the judge, this is USD 7,900. Three samples per task would cost USD 23,600, which is over the budget. So I store the three samples of the current version from the day when it was the candidate. They stay valid while the tasks, the harness and the judge do not change. Only the candidate runs now, and the cost is about USD 11,800. This leaves about USD 8,200 for setup, any new baseline samples and long tasks. I account for uncertainty in both samples. With no valid cache I price both arms before choosing the number of repeats.
+
+      The order saves time:
+
+      1. Ten minutes: the model loads, stops at the end of an answer, produces valid tool calls on 100 fixed requests. Most broken builds die here.
+      2. Six hours: the twelve claims.
+      3. Six hours: investigate unclear claims and read 100 pairs where the two versions differ most. I do not retest for a pass.
+      4. One page with the decision, before the day ends.
+
+      The page has twelve rows. Each row says pass, fail or unclear, with the interval and a link to the worst examples. The rule is written: all claims and safety must pass. A failed or unclear claim holds the release. An exception needs a name, a reason and a date, and only the product lead can sign it for a product claim. Safety has no override. After each quarter we compare the exceptions with what happened.
+  - title: After the gate
+    text: |
+      No offline gate sees everything. I expect it to miss the thing that only one customer does. So the release itself has stages: 1 percent of free traffic for a day, then 10 percent, then everybody. We watch retries, answers that people stop, tool calls that fail, and complaints, each split by language and by the largest users. A limit on each of these rolls back without a meeting. Thirty minutes to roll back is short enough to make this useful.
+
+      Business customers get the new version under a new name two weeks before the old one moves. The largest customer runs its own tests in that time and tells us in days what a support ticket would tell us in weeks.
+  - title: Keep the gate honest
+    text: |
+      A gate wears out. Teams tune for it, tasks leak into training data, and the judge model gets an update.
+
+      I replace a quarter of the tasks each quarter and keep one set that nobody outside the evaluation team can see. If the open tasks improve and the closed ones do not, the open ones are used up. The judge has a fixed version. When we change it, both models run again. Each month a broken model goes through the gate on purpose, for example with a wrong chat template or with the Japanese data removed. If it passes, we fix the gate before the next release.
+
+      The three sizes use the same claims with different tolerances. The small model may lose more on long documents than the large one, if the product team wrote that down before the test.
+
+      The number that I would show after two quarters has two parts: bad releases that got through, and good models that we stopped. The first was 2 and the second 3 per quarter. I would aim for at most one of each. At an 89 percent joint pass rate, 18 unchanged candidates would give about two false stops. To average at most one, I need a joint pass rate of at least 94.5 percent, rounded up.
+turns:
+  - ask: A candidate is 6 points better at code and fails the Japanese claim by 3 points. The product lead wants to ship.
+    answer: |
+      The rule says stop, and the exception path exists for this case. I bring the facts for it: the interval of the Japanese loss, 20 examples of what went wrong, and how many users it touches. The options are to ship the model for code products only, to route Japanese traffic to the old version, or to wait for a fix. I prefer the route by language, because we know the language of a request before we choose the model. If the product lead signs for a full release, the reason and the date of the fix go on the page. A gain in code cannot offset a failed language claim.
+  - ask: The budget falls to USD 4,000 per candidate.
+    answer: |
+      With valid cached baselines, six claims at 2,731 tasks and one new sample cost about USD 1,966. Three samples cost about USD 5,899 and do not fit. I keep tools and languages, measure the variance with one sample and price any extra tasks. If I cannot reach the required power, I narrow the release or hold it. I report the lost coverage.
+  - ask: Two runs of the same model on the same suite differ by 4 points. What do you do?
+    answer: |
+      The suite cannot block until I know why. I compare the runs task by task. If the changes are spread over all tasks, I test both sampling noise and a change in the runner. If they sit in a few groups, I look for time limits, a judge without a fixed version, or a sandbox that fails under load. I then run the same model five times and write the spread on the suite. A suite whose spread is larger than its tolerance goes back to the report.
+  - ask: Researchers complain that the gate blocks progress, because each new idea loses somewhere.
+    answer: |
+      I look at the data on both sides. Of the last ten stops, how many were real when we looked again? If most were noise, they are right, and I fix the power. If most were real, the tolerance is the subject, and this is a product decision. I also give them the gate as a tool: they can run the cheap part on any checkpoint, so they learn about a loss weeks before the release. The closed set stays closed.
+rubric:
+  - id: errors
+    criterion: Designs for both kinds of error
+    weight: 0.2
+    weak: Adds more benchmarks and stricter thresholds.
+    senior: Sees that 140 tests raise false alarms and cuts the list of blocking tests.
+    staff: Prices both errors, computes how often a good model passes all claims together, and changes the design because of it.
+  - id: statistics
+    criterion: Chooses a test and a sample size that fit the claim
+    weight: 0.25
+    weak: Compares two averages, or treats no significant difference as proof of no loss.
+    senior: Uses paired comparisons with intervals and estimates a sample size.
+    staff: Sets a loss margin, measures paired variance, accounts for groups and adjusts the test for any second look.
+  - id: coverage
+    criterion: Measures what customers would notice
+    weight: 0.2
+    weak: Picks well-known public benchmarks.
+    senior: Splits by language and task and adds tool tests.
+    staff: Traces each of the two bad releases to a gap, builds tasks for it, and says what the gate still cannot see.
+  - id: operation
+    criterion: Turns results into a decision by a person and a rule
+    weight: 0.2
+    weak: Produces a dashboard and leaves the decision open.
+    senior: Defines pass and fail, stages, time and cost inside the budget.
+    staff: Also defines who signs an exception, records it, and links the gate to a staged release with automatic rollback.
+  - id: upkeep
+    criterion: Keeps the gate useful for years
+    weight: 0.15
+    weak: Does not mention leaks or tuning for the test.
+    senior: Refreshes tasks and fixes the version of the judge.
+    staff: Sends broken models through the gate on purpose and reports missed regressions and false stops over time.
+pitfalls:
+  - One weighted total score. A gain in code hides a loss in Japanese, and this is how the first bad release went out.
+  - Twelve tests with 80 percent power each. The design looks strict, and under independence 93 percent of good models fail it.
+  - Spending 20 minutes on the list of benchmarks and none on who decides when the results are mixed.
+  - Trust in the gate alone. The largest customer uses the model in ways that no suite contains.
+lessons: [regression-gates, sample-size-and-power, evaluation-design, evaluation-infrastructure, model-judges, harness-effects, release-decisions, benchmark-contamination]

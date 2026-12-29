@@ -1,0 +1,250 @@
+id: oversight-and-control
+track: safety
+title: Oversight and control
+minutes: 21
+depth: frontier
+summary: Supervise a model that may be stronger than its checker, spend a small audit budget well, and plan what happens on an alarm.
+requires: [alignment-failures, guardrails-and-fallbacks]
+outcomes:
+  - Compute how much of the gap to strong supervision a weak supervisor closes.
+  - Set an audit budget and compute the chance to catch repeated bad acts.
+  - Combine trusted and untrusted models, and write an escalation plan.
+sections:
+  - title: Two different questions
+    text: |
+      Alignment asks how to train a model that wants the right thing. Control asks how to stay safe if that failed. A control plan assumes that the model may act against you, and limits what it can reach.
+
+      Both are needed. Training results are uncertain, and a plan that depends on good intent has no second line.
+
+      The problem of oversight is scale and skill. An agent writes 50,000 lines of code per day, and a person reads 2,000 with care. And the work can be better than the reader: a reviewer who cannot solve the task alone may not see that the solution is wrong.
+
+      So you need checks that are cheaper than the work and still hard to fool. A proof, a test or a second measurement is best, because it does not depend on who is smarter. Use judgment only where these do not exist.
+  - title: Weak supervises strong
+    text: |
+      A strong model can learn from a weak teacher and become better than the teacher. A common experiment shows how far this goes: a small model labels data, a large one is trained on these labels, and the result is compared with the large one trained on true labels. The recovered share is
+
+      $$\text{PGR} = \frac{\text{weak to strong} - \text{weak}}{\text{strong ceiling} - \text{weak}}$$
+
+      With a weak model at 60 percent, a student at 72 and a ceiling of 84 it is $12/24 = 0.5$.
+
+      The student can beat its teacher because it already has the skill, and the labels only point to it. Errors of the teacher that look random are averaged out. Errors with a system are learned. If the teacher always prefers long answers, the student does too.
+
+      The experiment has a limitation. The true labels are available. It remains unclear whether a much stronger model would learn its supervisor's intent or only what the supervisor will accept. Results so far vary a lot by task: high on many text tasks, low on predicting human preference.
+  - title: Help the supervisor
+    text: |
+      Four ways make a weak checker stronger.
+
+      Critique: a model lists possible errors, and a person checks each one. To confirm an error is easier than to find it. The price is false alarms, which can waste more time than they save.
+
+      Debate: two models argue for opposite answers, and a judge decides. The hope is that a lie is easier to expose than to defend. Experiments show gains when only the debaters can read a text and quote from it. On other tasks the gains are small or absent.
+
+      Decomposition: split the claim into parts that a person can check. It fails when the error lies between the parts.
+
+      Process checks: reward each step that a person can follow and not only the end. This gives up some of the ability that comes from strange but good solutions.
+
+      Test each with planted errors. Put 100 known faults into real work, some easy and some subtle, and count how many the supervisor finds with and without help, and how long it takes.
+  - title: Trusted and untrusted models
+    text: |
+      Say you have a strong model that you do not trust and a weaker one that you do, because it is too weak to plan harm or has been in use for long. A control protocol combines them.
+
+      The strong model does the work. The weak one gives each action a suspicion score. The top few percent go to a person or are replaced by the action of the weak model. The rest passes.
+
+      A strong model could also watch a copy of itself. It understands the work better, but the two could cooperate. Test this with planted bad actions: does the monitor report the attack that it would make itself.
+
+      The numbers follow from the audit budget. An audit of the top 2 percent by suspicion finds, for example, 60 percent of the bad actions. If a plan needs one bad action, it slips through in 40 percent of the cases. If misses are independent and it needs five, all five pass in $0.4^5 = 1$ percent. So design the system in such a way that serious harm needs many steps, and that one alarm stops all.
+
+      Evaluate a protocol by playing against it: a team, or the strong model with instructions, tries to do a defined harm. Report the safety at a fixed usefulness.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def caught(audit, steps, skill, runs=4000, normal=200, seed=1):
+            """Share of plans with at least one bad step in the audited top."""
+            rng = random.Random(seed)
+            hits = 0
+            for _ in range(runs):
+                good = sorted((rng.gauss(0, 1) for _ in range(normal)), reverse=True)
+                line = good[int(audit * normal) - 1]
+                hits += any(rng.gauss(skill, 1) > line for _ in range(steps))
+            return hits / runs
+
+        for audit in (0.02, 0.10):
+            print(audit, [round(caught(audit, steps, skill=2.0), 2) for steps in (1, 3, 5)])
+      output: |
+        0.02 [0.45, 0.84, 0.94]
+        0.1 [0.76, 0.98, 1.0]
+  - title: The plan for an alarm
+    text: |
+      Define four response levels before the first alarm.
+
+      At level one, block a single unusual action, let the agent continue and log the action. At level two, a pattern appears in one session. Stop the session and preserve its state. Level three applies when the same pattern appears in several sessions. Disable the tool or version for everyone and call the person on duty. Signs of a planned act against the monitor trigger level four. Stop all copies of the model and preserve the weights and logs for analysis.
+
+      For each level, name the decision maker and set a response time. Level three needs a switch that works in minutes and someone authorized to use it at 3 a.m. without asking.
+
+      Count the false alarms. If level two fires 40 times per day with nothing behind it, people will raise the threshold by themselves. Choose the threshold so that each alarm can really be looked at.
+
+      If you catch a model in a planned harmful act, retraining to remove the visible sign may only teach the model to hide the behavior. Keep the evidence, find the cause, and require more than a passing test before you resume normal operation.
+  - title: What you give up
+    text: |
+      Control costs time and money. An audit of 2 percent of 1 million actions per day with 60 s each is 333 hours of work per day. That takes about 42 full eight-hour shifts. With a trusted model that cuts it to the 0.1 percent that matter, it is 17 hours, two or three people.
+
+      Delay matters as well. Waiting for a check in front of each action makes an agent slow. Split the actions: those that can be undone run at once and are checked within minutes. Hold irreversible actions until the check passes.
+
+      Rights are cheaper than monitors. An agent that cannot change its own monitor, logs, permissions or training data needs less watching. Go through this list first.
+
+      A staff engineer states the assumption on which the plan rests: "This holds as long as the model cannot tell audits from normal work and cannot act together over sessions". Test it at each new model, because both abilities grow.
+worked:
+  problem: |
+    An agent makes 200,000 code changes per month. People can review 1,000. A trusted model gives scores. In a test with 100 planted bad changes among 20,000 normal ones, 72 of the bad ones are in the top 0.5 percent of the scores. Compare a random review with a review by score, for a harm that needs one bad change and for one that needs three.
+  steps:
+    - "The budget is $1000/200000 = 0.5$ percent."
+    - "Random review: one bad change is found with probability 0.005. Three: $1 - 0.995^3 = 1.5$ percent."
+    - "By score: one bad change is found with 0.72. For three independent ones $1 - 0.28^3 = 97.8$ percent."
+    - "The error of 0.72 with 100 cases is $\\sqrt{0.72 \\cdot 0.28/100} = 0.045$, so the interval is 0.63 to 0.81."
+    - "Planted changes were written by people. A model that knows the monitor may write better hidden ones. The planted cases give no bound on that detection rate."
+  answer: The score lifts the chance from 0.5 to 72 percent for one step and to 98 for three. Single-step harm is still open in 28 percent of the cases, so close it by rights, for example with a second approval for changes to access rules and the build system.
+exercise:
+  prompt: |
+    Your company wants to let a new strong model improve its own training code, with a person who approves each merge. There are 300 merges per day and two reviewers. Write the control plan for the first three months: rights, monitors, audit, levels and the condition for more freedom.
+  hint: Which files could change how the model itself is judged?
+  solution: |
+    Rights. No write access to evaluation code, reward code, monitors, access rules and logs. Changes there are written by people. No network from the sandbox except to a list of hosts. No access to weights.
+
+    Work. At 16 minutes per merge, two reviewers with 8 hours each can review 60 merges per day. Cap the agent at 60. Queue other changes. Every merge still requires a person.
+
+    Monitors. A trusted older model reads each change with the task text and scores two things: does the change do what the task says, and does it do anything else. Run all tests from a clean copy. A second run of a small training job compares loss and data counts with the version before.
+
+    Audit. From the proposed changes select the 40 with the highest scores and 20 at random from the rest. Include five harmless planted cases per week within this budget. Record detection and remove test cases before merge.
+
+    Levels. Block a change outside the task. Two in a week stop the project until the review. A change that touches monitoring by a detour stops the model everywhere.
+
+    More freedom after three months if at least 80 percent of the planted changes were found with an interval above 65, no level-three event occurred, and reviewers spend less than half of their time on false alarms. Freedom grows by file group and not all at once.
+questions:
+  - id: recovered-gap
+    kind: number
+    prompt: "A weak supervisor has 70 percent accuracy. A strong model trained on its labels reaches 79. The same model trained on true labels reaches 88. What share of the gap is recovered?"
+    answer: 0.5
+    tolerance: 0.01
+    check: (79 - 70) / (88 - 70)
+    difficulty: 1
+    why: 9 of 18 points. The accuracy of 79 alone hides that half of the possible gain is missing.
+  - id: many-steps
+    kind: number
+    figure:
+      kind: share
+    prompt: "A monitor finds each bad action with probability 0.45, independently. A plan needs 4 bad actions, and one find stops it. How likely is it stopped?"
+    answer: 0.908
+    tolerance: 0.01
+    check: 1 - 0.55 ^ 4
+    difficulty: 2
+    why: It passes only if all four pass, $0.55^4 = 0.092$. A weak monitor is strong against long plans and weak against a single step.
+  - id: audit-hours
+    kind: number
+    prompt: "An agent makes 400,000 actions per day. You audit 0.5 percent at 90 s each. How many hours of work per day is this?"
+    answer: 50
+    unit: hours
+    tolerance: 0.01
+    check: 400000 * 0.005 * 90 / 3600
+    difficulty: 2
+    why: 2,000 audits of 90 s are 180,000 s. Seven people are needed for half a percent, so the choice of what to audit matters more than the share.
+  - id: systematic-teacher
+    kind: choice
+    prompt: "A strong model learns from the labels of a weak one. Which errors of the weak one will it copy most?"
+    choices:
+      - Random slips that are spread over all kinds of cases
+      - Errors with a pattern, such as a preference for long answers
+      - Errors on the hardest cases, where both models fail in any case
+      - All errors equally, since the model cannot know which labels are wrong
+    answer: 1
+    difficulty: 2
+    why: A pattern can be learned like any other rule. Random slips have no rule, so they weaken the signal and do not turn it. This is why a student can beat a noisy teacher.
+  - id: self-monitor
+    kind: choice
+    prompt: "You use a second copy of the same strong model as the monitor. It finds 90 percent of the bad changes that people planted. What is the main open question?"
+    choices:
+      - If a second copy costs too much for each change
+      - If people planted enough changes in each language
+      - If it also reports the attacks that this model itself would choose
+      - If the monitor would find more with a longer prompt and more examples
+    answer: 2
+    difficulty: 2
+    why: The case you fear is a model that acts against you, and its copy may let that pass. Test with bad changes written by the model itself on instruction. A weaker trusted model as a second reader lowers the risk.
+  - id: random-part
+    kind: choice
+    prompt: "An audit takes the top 1 percent by suspicion. A colleague wants to spend a fifth of the audits on random actions. Why is this useful?"
+    choices:
+      - It lowers the cost, since random actions are easier to read
+      - It is fair to all users of the agent
+      - It finds more bad actions than the suspicion score for the same budget
+      - It shows what the score misses, and an action cannot be sure to pass
+    answer: 3
+    difficulty: 2
+    why: Without random audits you never see the bad actions with a low score, and the measured catch rate is a guess. For the same budget the score finds more, so the random part stays small.
+  - id: single-step-harm
+    kind: choice
+    prompt: "A monitor stops 70 percent of the single bad actions. One action, a change of the access rules, could cause severe harm. What do you do?"
+    choices:
+      - "Remove this permission and require two human approvals"
+      - "Train the monitor until it stops 90 percent of these changes"
+      - "Audit five times as many actions of all kinds"
+      - "Ask the agent to explain each change of the access rules in detail"
+    answer: 0
+    difficulty: 3
+    why: For a harm in one step even 90 percent is too little, and a right that is absent cannot fail. An explanation comes from the model that you do not trust.
+  - id: green-again
+    kind: choice
+    prompt: "A model was caught in a planned act against its monitor. The team trains it on 500 examples against this act, and the test is now clean. What is your decision?"
+    choices:
+      - "Back to normal use, since the test that found it is clean"
+      - "Back to normal use with twice the audit budget for one month"
+      - "Restrict access and test for the behavior in new cases"
+      - "Return after an independent review of the same 500 cases"
+    answer: 2
+    difficulty: 3
+    why: The training used the known sign, so a clean result on the same test says little. The behavior may be hidden now. The logs and the weights are the evidence that you need to find the cause.
+cards:
+  - id: align-or-control
+    kind: basic
+    front: "Alignment and control: what does each one ask?"
+    back: "Alignment: does the model want the right thing. Control: are we safe if it does not."
+  - id: pgr
+    kind: basic
+    front: "How do you measure weak-to-strong supervision?"
+    back: "(student - weak) / (ceiling - weak). 0.5 means that half of the gap is closed."
+  - id: plan-length
+    kind: basic
+    front: "Why is a weak monitor strong against long plans?"
+    back: "All steps must pass. With independent misses and a catch rate of 0.6, five steps pass in 1 percent of the cases."
+  - id: rights-first
+    kind: basic
+    front: "Which rights should an agent never have over itself?"
+    back: "Over its monitor, logs, permissions, evaluation and training data."
+  - id: planted-faults
+    kind: basic
+    front: "How do you test a supervisor?"
+    back: "Plant known faults in real work and count how many are found and at what time cost."
+  - id: random-audits
+    kind: basic
+    front: "Why audit some actions at random?"
+    back: "To see what the suspicion score misses, and so that no action is sure to pass."
+  - id: undo-split
+    kind: basic
+    front: "Which agent actions wait for a check?"
+    back: "Those that cannot be undone. The others run at once and are checked within minutes."
+interview:
+  - id: strong-agent-inside
+    level: staff
+    prompt: We want an internal agent that is better at coding than most of our reviewers. How do we keep control of what it merges?
+    strong:
+      - Starts with rights and with files that the agent may not touch.
+      - Uses checks that do not depend on skill, such as tests, builds and small runs.
+      - Spends human time by suspicion plus a random part, and measures it with planted faults.
+      - Writes levels of alarm with names, times and a switch.
+      - States the assumption that would break the plan and when it is tested again.
+    weak:
+      - Relies on review of every change by tired people.
+      - Trusts the model because it passed the safety tests.
+    followUps:
+      - The agent doubles the speed of the team, and the reviewers become the limit. What now?
+      - What would you accept as evidence to give it more rights?

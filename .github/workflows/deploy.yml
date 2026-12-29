@@ -1,0 +1,114 @@
+name: Deploy
+# Each new commit of main goes live (docs/deploy.md, "One push, one deploy"):
+#   images    the site, the programs and the release image (GHCR)
+#   postgres  the Postgres image with the backup tools (GHCR), only when infra/postgres changed
+#   live      the API and the worker on Dokploy, then the site on Cloudflare Workers
+# The environment `deploy` holds the two secrets. Only the branch main can use it.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A newer push stops the build of an older commit, never a deploy that runs.
+  images:
+    if: github.repository == 'loruorg/cogore' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: deploy-images
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      target: prod
+      allow_partial_content: true
+
+  postgres:
+    if: github.repository == 'loruorg/cogore' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: deploy-postgres
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/postgres-image.yml
+
+  live:
+    needs: [images, postgres]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: deploy-live
+      cancel-in-progress: false
+    environment:
+      name: deploy
+      url: https://cogore.com
+    permissions:
+      contents: read
+      packages: write
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      WRANGLER_VERSION: ${{ vars.WRANGLER_VERSION || '4.42.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - run: npm install --global "wrangler@$WRANGLER_VERSION"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: site-prod
+      - name: Unpack the site files
+        run: mkdir "$RUNNER_TEMP/site" && tar -C "$RUNNER_TEMP/site" --zstd -xf site.tar.zst
+
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # The Compose file on the server names the tag `latest`. Only this job moves it.
+      - name: Point latest at the new images
+        env:
+          RELEASE: ${{ needs.images.outputs.image }}
+          RELEASE_DIGEST: ${{ needs.images.outputs.digest }}
+          POSTGRES: ${{ needs.postgres.outputs.image }}
+          POSTGRES_DIGEST: ${{ needs.postgres.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$RELEASE:latest" "$RELEASE@sha256:$RELEASE_DIGEST"
+          docker buildx imagetools create --tag "$POSTGRES:latest" "$POSTGRES@sha256:$POSTGRES_DIGEST"
+
+      - name: Start the API deploy on Dokploy
+        env:
+          HOOK: ${{ secrets.DOKPLOY_DEPLOY_HOOK }}
+        run: |
+          set -euo pipefail
+          # The watch path of the service is .dokploy-deploy, a file that no commit changes, so
+          # the push itself starts no deploy before the images exist.
+          body="$(jq -n --arg sha "$GITHUB_SHA" --arg msg "$(git log -1 --format=%s)" \
+            '{ref: "refs/heads/main", after: $sha, head_commit: {id: $sha, message: $msg},
+              commits: [{added: [], removed: [], modified: [".dokploy-deploy"]}]}')"
+          # A refused call (watch path, branch) answers 301, so check the code and not only -f.
+          code="$(curl -sS -o "$RUNNER_TEMP/hook.json" -w '%{http_code}' -X POST "$HOOK" \
+            -H 'Content-Type: application/json' -H 'X-GitHub-Event: push' --data "$body")"
+          test "$code" = 200 || { echo "::error::Dokploy answered $code"; exit 1; }
+
+      # It waits until the public API reports the revision of the site files.
+      - name: Deploy the site and the email Worker on Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: node infra/cloudflare/site-deploy.mjs --site "$RUNNER_TEMP/site"
+
+      - name: Smoke tests
+        run: |
+          node tools/release-smoke.mjs api --api https://api.cogore.com --revision "$GITHUB_SHA" --wait 120
+          node tools/release-smoke.mjs site --site https://cogore.com --api https://api.cogore.com \
+            --revision "$GITHUB_SHA" --wait 300

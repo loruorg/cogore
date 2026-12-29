@@ -1,0 +1,239 @@
+id: capacity-and-cost
+track: cluster
+title: Capacity and cost
+minutes: 22
+depth: advanced
+summary: Compare buying, reserving and renting by the cost of a useful FLOP, and plan capacity over the lead times that you face.
+requires: [goodput-and-failure-math, power-and-cooling]
+outcomes:
+  - Build the hourly cost of an owned GPU from capital, power, space and staff.
+  - Compute the cost per useful FLOP and the use at which owning beats renting.
+  - Plan base load, burst and options over a horizon with uncertain demand.
+sections:
+  - title: Hourly cost of an owned GPU
+    text: |
+      Take an example with USD 45,000 per GPU for chip, server, network and storage, a life of 4 years (35,040 hours), and 1.4 kW of IT power:
+
+      | Part | Calculation | USD per hour |
+      |---|---|---|
+      | Depreciation | 45,000 / 35,040 | 1.28 |
+      | Cost of money, 8 percent on half the price | 1,800 / 8,760 | 0.21 |
+      | Space and cooling, USD 150 per kW and month | 210 / 730 | 0.29 |
+      | Energy, PUE 1.25, USD 0.08 per kWh | 1.4 x 1.25 x 0.08 | 0.14 |
+      | Repair and staff, 5 percent per year | 2,250 / 8,760 | 0.26 |
+      | Sum before rounding | | 2.17 |
+
+      Every input is an assumption, so vary each one. A life of 5 years lowers the sum by USD 0.26. A price of USD 0.16 per kWh raises it by 0.14. Assume no idle energy cost. Use the unrounded fixed rate of about USD 2.034 per calendar hour. At 70 percent use, a useful hour costs 2.034 / 0.70 + 0.14, about USD 3.05. At 80 percent it costs USD 2.68. The saving before rounding is USD 0.36.
+
+      Depreciation is about 59 percent of the full-load cost and energy about 6 percent. If idle GPUs draw power, add their idle energy to the fixed cost and charge only the increase during work.
+  - title: Price of a useful FLOP
+    text: |
+      A model needs FLOPs and not hours. The price of a useful FLOP is
+
+      $$c = \frac{\text{price per second}}{F_{\text{peak}} \cdot \text{MFU} \cdot \text{goodput}}$$
+
+      Measure model FLOP utilization (MFU) during a healthy step. Goodput compares actual progress with progress at that step rate. If MFU already includes downtime, do not count it again. Compare two example offers. Chip A has 1.0 PFLOP/s for USD 3.00 per hour, and your code reaches 42 percent. Chip B has 2.5 PFLOP/s for USD 6.50, and new code reaches 35 percent. Goodput is 0.90 for both.
+
+      Chip A costs USD 2.20 per $10^{18}$ FLOPs and chip B USD 2.29. On paper B is 13 percent cheaper per peak FLOP. On your code it is 4 percent dearer. If the kernel team brings B to 40 percent, it costs USD 2.01 and wins.
+
+      Compare the machines by running your own training step on each for a week. At 35 percent MFU, B also needs about 48 percent as many GPUs for equal throughput if scaling is linear. Check failure rates and communication at that size.
+    code:
+      lang: python
+      text: |
+        def usd_per_exaflop(price_per_hour, peak, mfu, goodput):
+            return price_per_hour / 3600 / (peak * mfu * goodput) * 1e18
+
+        for name, price, peak, mfu in (
+            ("A", 3.0, 1.0e15, 0.42),
+            ("B", 6.5, 2.5e15, 0.35),
+            ("B tuned", 6.5, 2.5e15, 0.40),
+        ):
+            print(name, round(usd_per_exaflop(price, peak, mfu, 0.9), 2))
+      output: |
+        A 2.2
+        B 2.29
+        B tuned 2.01
+  - title: Buy, reserve or rent
+    text: |
+      Ownership has a fixed cost. Renting on demand has none and a higher price. With a fixed cost $f$ per hour, a running cost $v$ and a rent $r$, owning wins above a use of
+
+      $$u^* = \frac{f}{r - v}$$
+
+      With $f = 2.034$, $v = 0.14$ and $r = 4.00$ this is 53 percent. A base load that runs all year is far above it. A team that needs 2,000 GPUs for 6 weeks is far below.
+
+      A reservation of 1 to 3 years sits between them. The provider carries failures, power and the building. You carry the use. Read the contract for what a GPU-hour is: do failed nodes count, how fast are they replaced, are the nodes in one network block, what does storage and data transfer out cost. A 10 percent discount with 5 percent fewer healthy nodes leaves only about 5 percent for slower steps before you lose the saving.
+
+      Test a range of prices. For example, a 30 percent cut takes rent from USD 4.00 to USD 2.80. The threshold for ownership then rises from 53 to 76 percent. Use dated quotes for the region and block size that you need.
+  - title: How long a GPU lives
+    text: |
+      The accounts use a fixed life, often 4 to 6 years. USD 45,000 is 11,250 per year over 4 years and 7,500 over 6. This choice moves the reported cost by a third and changes nothing in the machine room.
+
+      The economic life ends when the running cost of the old chip exceeds what its work is worth. The old chip above costs about USD 0.68 per hour for space, energy and repair. As long as its hour of work sells for more, keep it. But if the site is full, the old chip also blocks power. Then compare the FLOPs per watt: a new chip with 3 times the work per watt can be worth its full price for the slot alone.
+
+      Old chips fit work that is small in memory and network: evaluation, data filters, small experiments, serving of small models. Plan this second life when you buy, because it needs its own storage and scheduler partition.
+  - title: Plan over lead times
+    text: |
+      Each resource has its own lead time. For example, assume a new grid connection takes 2 to 5 years or more, a building 1 to 2 years, GPUs 3 to 12 months, a cloud reservation days to months. You must decide on each one that long before you need it. If demand doubles each year and GPUs take 9 months, order for $2^{0.75} = 1.7$ times the present need.
+
+      Since demand is uncertain, estimate the cost of a wrong decision in each of three cases. Too few GPUs delay a model. Too many cost about USD 2 per idle hour. Buy options where they are cheap: power and space ahead of chips, contracts with a right to extend, a base that you own and a peak that you rent.
+
+      Track the plan with one table: GPU-hours by program, asked, given and used, and the FLOPs that became kept training. If a program used 40 percent of its share for two quarters, check its next milestone before you renew the share.
+worked:
+  problem: |
+    You need 4,000 GPUs for 24 months, and 2,000 more for 4 of these months. Offer 1 is a reservation at USD 2.50 per hour for 24 months, for any number. Offer 2 is on demand at USD 4.50. Compare a reservation for the peak with a mixed plan. The mixed plan has a 25 percent chance of a delay that costs USD 80 million. What must the spare GPUs be worth to choose the peak plan? A month has 730 hours.
+  steps:
+    - "Peak plan: 6,000 x 17,520 h x USD 2.50 = USD 262.8 million."
+    - "Mixed plan, base: 4,000 x 17,520 x 2.50 = USD 175.2 million. Peak: 2,000 x 2,920 x 4.50 = USD 26.3 million. The sum is USD 201.5 million."
+    - "The peak plan costs USD 61.3 million more. It gives 2,000 GPUs for the other 20 months, which is 29.2 million GPU-hours."
+    - "These hours cost 61.3 / 29.2 = USD 2.10 each."
+    - "Risk: if on-demand GPUs are not available in the 4 months, the program slips. Price this. With a 25 percent chance of a delay that costs USD 80 million, the mixed plan carries USD 20 million of risk."
+  answer: The mixed plan is USD 61 million cheaper, or USD 41 million after the risk. Take the peak plan only if you have work for the spare GPUs that is worth more than about USD 1.42 per hour with the risk counted, or 2.10 without it. A fixed-date reservation for the 4 months is the option to ask for.
+exercise:
+  prompt: |
+    Your director wants to buy 5,000 new GPUs at USD 55,000 each because "the cluster is full". The present cluster has 10,000 GPUs, 95 percent allocation, 62 percent of allocated time in real training steps, and an MFU of 30 percent where similar code reaches 40. Give your answer with numbers.
+  hint: Compute the useful FLOPs of the present cluster relative to its peak. What does each repair add in units of present GPUs?
+  solution: |
+    Useful output now is $0.95 \cdot 0.62 \cdot 0.30 = 17.7$ percent of peak, on 10,000 GPUs. In present GPUs at the present efficiency, each repair is worth:
+
+    - MFU from 30 to 40 percent: factor 1.33, like 3,300 more GPUs.
+    - Real training time from 62 to 80 percent: factor 1.29, like 2,900 more GPUs.
+    - Both: factor 1.72, like 7,200 more GPUs.
+
+    The purchase costs USD 275 million. New GPUs of a faster type give more than 5,000 old ones, for example 2.5 times the peak each. At the same low efficiency they add 12,500 old GPUs of output, so the purchase is not useless. But without the repairs, 82 percent of the new machines is lost too.
+
+    The proposal: fund a team of ten people for two quarters, about USD 5 million, with two targets: MFU 38 percent and useful time 75 percent. Secure the lead time now with an order that can be reduced, or with power and space, because GPUs take months. Decide on the final number after one quarter, when the efficiency is known. If the largest planned model does not fit the old machines at all, for memory or network reasons, buy for that reason and say so.
+questions:
+  - id: owned-hour
+    kind: number
+    prompt: A GPU costs USD 40,000 with its share of server and network and is used for 5 years. All other costs are USD 0.80 per hour. It does useful work for 75 percent of all hours. What does one useful hour cost, in USD? A year has 8,760 hours.
+    answer: 2.28
+    unit: USD per hour
+    tolerance: 0.02
+    check: (40000 / (5 * 8760) + 0.80) / 0.75
+    difficulty: 2
+    why: Depreciation is USD 0.913 per hour. With 0.80 it is 1.713 for each calendar hour, and only 75 percent of them are useful. The answer 1.71 treats idle hours as free.
+  - id: break-even-use
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Ownership costs USD 1.80 per hour plus USD 0.15 per active hour. Rent costs USD 3.75 per active hour. Above what percent use does ownership cost less?"
+    answer: 50
+    unit: percent
+    tolerance: 0.01
+    check: 1.80 / (3.75 - 0.15) * 100
+    difficulty: 2
+    why: "Owning costs $1.80 + 0.15u$ and renting $3.75u$ per calendar hour. They are equal at $u = 0.5$. If you divide 1.80 by 3.75, you forget that the owned GPU also uses energy when it works."
+  - id: run-price
+    kind: number
+    prompt: A run needs 4e25 FLOPs. A GPU has a peak of 2e15 FLOP/s, the MFU is 0.40, the goodput 0.85 and the price USD 5.00 per hour. What does the run cost, in million USD?
+    answer: 81.7
+    unit: million USD
+    tolerance: 0.02
+    check: 4e25 / (2e15 * 0.40 * 0.85 * 3600) * 5 / 1e6
+    difficulty: 2
+    why: One GPU gives 2.45e18 useful FLOPs per hour, so the run needs 16.3 million GPU-hours. Without the goodput you get 69 million and a budget that is empty before the run ends.
+  - id: chip-choice
+    kind: choice
+    prompt: Chip B costs 1.8 times as much per hour as chip A and has 2.4 times the peak FLOP/s. Your code reaches 40 percent of the peak on A and 28 percent on B. Goodput is equal. Which is cheaper per useful FLOP today?
+    choices:
+      - B, because 2.4 is larger than 1.8
+      - They are equal, because the goodput is the same
+      - B, because the same run then needs 2.4 times fewer GPUs
+      - A, because B gives only 1.68 times the useful speed
+    answer: 3
+    difficulty: 2
+    why: "$2.4 \\cdot 28 / 40 = 1.68$. B becomes cheaper above an MFU of 30 percent on B, because $2.4 \\cdot 30/40 = 1.8$. That gap is small, so the kernel work may decide the purchase."
+  - id: order-ahead
+    kind: number
+    prompt: Demand doubles every 10 months, and new GPUs arrive 8 months after the order. By which factor must the capacity at delivery exceed the present demand?
+    answer: 1.74
+    unit: times
+    tolerance: 0.02
+    check: 2^(8 / 10)
+    difficulty: 2
+    why: "$2^{0.8} = 1.74$. An order for the need of today is 43 percent too small on the day it arrives."
+  - id: depreciation-change
+    kind: choice
+    prompt: Finance changes the life of the GPUs in the accounts from 4 to 6 years. The reported cost per GPU-hour falls by a quarter. A team now wants to keep the old cluster at a site that has no power left, and to delay the new chips. What do you say?
+    choices:
+      - Agree, because the old cluster is now cheaper per GPU-hour
+      - Compare useful work per watt and the cost of replacement
+      - Replace the cluster as soon as annual depreciation falls
+      - Agree, if the allocation of the old cluster stays above 90 percent for the year
+    answer: 1
+    difficulty: 3
+    why: The old purchase price is already spent. A change in accounting life does not free power. Include the cost of buying new chips. At a site without free power, each old chip blocks power that a new one could use better. Allocation shows demand and not whether another chip would do more with the same power.
+  - id: contract-details
+    kind: multi
+    prompt: Two providers offer 2,000 GPUs for one year. Which facts can make the lower hourly price the more expensive offer?
+    choices:
+      - Failed nodes are billed until they are replaced
+      - The GPUs come in 4 blocks with a slow network between them
+      - The provider lists the same total charge in monthly installments
+      - Data transfer out and storage are billed separately
+      - The replacement of a node takes 5 days
+    answers: [0, 1, 3, 4]
+    difficulty: 2
+    why: Each of the four raises the cost of a useful GPU-hour through dead time, slower steps or hidden fees. A different invoice schedule alone does not change the total nominal charge.
+  - id: burst-plan
+    kind: choice
+    prompt: You own 6,000 GPUs that run at 85 percent use. A deadline needs 3,000 more GPUs for 8 weeks, and the need after that is unknown. New GPUs take 7 months. What do you do?
+    choices:
+      - Buy 3,000 GPUs now, because at 85 percent use owning is cheaper per hour
+      - Rent 3,000 GPUs for 8 weeks and move suitable work there
+      - Stop all other work on the 6,000 GPUs
+      - Reserve 3,000 GPUs for 3 years to get the lowest rent
+    answer: 1
+    difficulty: 3
+    why: The purchase arrives after the deadline. A 3 year contract pays for 156 weeks to cover 8. Rent is dearer per hour, but it is paid for 8 weeks only. Send evaluation, data work and small runs to the rented site, so that the main job keeps its fast local network.
+cards:
+  - id: cost-parts
+    kind: basic
+    front: "In the USD 45,000 example, which cost is largest and what share goes to energy?"
+    back: "Capital is about 60 percent. Energy is some 5 to 10 percent."
+  - id: useful-flop-price
+    kind: basic
+    front: "Formula for the price of a useful FLOP?"
+    back: "Price per second divided by (peak FLOP/s x MFU x goodput)."
+  - id: break-even-formula
+    kind: cloze
+    front: "Owning beats renting above a use of {{$f/(r-v)$}} with fixed cost $f$, running cost $v$ and rent $r$."
+  - id: idle-cost
+    kind: basic
+    front: "Which costs of an owned GPU continue when it is idle?"
+    back: "All but most of the energy: capital, money, space, staff."
+  - id: economic-life
+    kind: basic
+    front: "When do you retire a GPU that is paid for?"
+    back: "When its running cost exceeds the value of its work, or when its power slot is worth more to a new chip."
+  - id: order-factor
+    kind: basic
+    front: "Demand doubles in time $d$, and the lead time is $L$. For what demand do you order?"
+    back: "$2^{L/d}$ times the present demand."
+  - id: longest-lead
+    kind: basic
+    front: "Which resource has the longest lead time for a new cluster?"
+    back: "In the example, grid power takes 2 to 5 years. Verify the local lead time before ordering GPUs."
+  - id: efficiency-as-capacity
+    kind: basic
+    front: "MFU rises from 30 to 40 percent. How many GPUs is that worth?"
+    back: "A third more of the present fleet, without a purchase."
+interview:
+  - id: capacity-budget
+    level: staff
+    prompt: You have USD 500 million for compute over 3 years. Tell me what you buy, what you rent and what you leave open.
+    strong:
+      - Starts from the planned runs in FLOPs and converts with measured MFU and goodput.
+      - Separates base load and peaks, and uses a break-even use to split them.
+      - Places decisions on a time line by lead time, with power first.
+      - Tests the plan against a price rise, a price fall and a new chip.
+      - Reserves money for storage, network, staff and efficiency work.
+    weak:
+      - Divides the budget by the price of a GPU.
+      - Assumes that prices only fall.
+    followUps:
+      - After one year demand is half of the plan. What can you undo?
+      - Which single number would make you change from renting to owning?
+related:
+  concepts: [cost, capacity]

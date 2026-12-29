@@ -1,0 +1,213 @@
+id: data-parallelism
+track: distributed
+title: Data parallelism
+minutes: 19
+depth: core
+summary: Split a batch across replicas, give each target the same weight and find the first update where two replicas disagree.
+requires: [next-token-loss, ring-and-tree-all-reduce]
+outcomes:
+  - Compute the global batch and its valid target count with gradient accumulation.
+  - Scale a loss sum for a reducer that averages gradients.
+  - Use bucket times to find the part of communication that delays the update.
+  - Separate repeated input data from replica drift.
+sections:
+  - title: One optimizer step on four replicas
+    text: |
+      Give each of four processes a GPU and a full copy of the model. Each process has a number, its rank. Start all four with the same weights and optimizer state. Give them different rows of the batch. They can now run the forward pass and compute local gradients without sending the inputs or logits to a central GPU.
+
+      For one weight, suppose the four local gradients are 3, 5, -2 and 2. Each rank took the mean over the same number of targets. An all-reduce gives every rank the sum, 8. Divide by 4 to get 2. With plain SGD and a learning rate of 0.01, all four copies of a weight at 0.7 move to 0.68.
+
+      The optimizer runs on each rank. With Adam, the mean of four local updates can give a different result. Adam squares the gradient to update its second moment. The mean of the four squares is 10.5, but the square of the common gradient is 4. Reduce before you update the moments.
+
+      Each rank still needs room for all the weights, gradients and optimizer state. Adding replicas helps when a smaller local batch frees enough activation memory. It cannot make a 30 GB weight array fit in 24 GB.
+  - title: Count distinct rows and valid targets
+    text: |
+      Let $D$ be the number of data replicas, $b$ the rows per local microbatch and $a$ the number of microbatches per update. The global batch has $Dba$ rows. With 8 replicas, 3 rows and 5 microbatches, that gives 120 rows. At length 2,048 the model processes 245,760 positions. If each row supplies its own shifted targets, its last token has no next token in that row. That leaves $120 \cdot 2047=245640$ targets before you exclude padding and masked labels. A loader that reads one extra token per row can supply all 2,048 targets.
+
+      Shuffle one list of sample IDs for the epoch. Give rank $r$ positions $r, r+D, r+2D, \ldots$ in that list. If each rank shuffles separately before it takes its slice, two ranks can select the same row. Count each ID across ranks and compare the counts with the plan. A set hides extra copies. For packed data, include the document offset in each ID.
+
+      With 1,003 rows and batches of 120, eight full updates leave 43 rows. Decide how to handle them. You can carry them into the next epoch or add 77 masked rows. On 8 ranks, PyTorch `DistributedSampler` repeats 5 indices to reach 1,008 rows when `drop_last=False`. It does not mask them or fill a 120-row batch. Those 48 remaining slots give two microbatches per rank at three rows each. Synchronize on the second one. Keep the same number of synchronization calls on each rank. If one rank leaves early, the other seven can hang at the next all-reduce.
+  - title: Scale once across all microbatches
+    text: |
+      Suppose one rank has 900 valid targets and the other has 100. Their mean gradients for one weight are 1 and -3. Averaging over ranks gives -1, while averaging over targets gives $(900-300)/1000=0.6$. The wrong denominator reverses the update.
+
+      Clear the gradients at the start of each update. Accumulate gradients of local loss sums. Let $G_r$ be that sum of gradients on rank $r$ over all its microbatches. Sum the valid counts across the group to get $N$. A reducer that averages over ranks gives $g_{\rm avg}=\sum_r G_r/D$. Recover the gradient for the step before clipping.
+
+      $$g=\frac{D}{N}g_{\rm avg}$$
+
+      The default PyTorch DistributedDataParallel (DDP) reducer averages gradients. With a custom hook, check the divisor. A sum reducer needs $1/N$. If you know $N$ in advance, apply the factor to each loss sum before backward. Do not divide again by the number of microbatches. If a rank has no targets, sum the masked losses on its graph. This gives zero and still runs the gradient hooks. A mean over zero targets is undefined. If $N=0$, all ranks skip the update together. Even a zero gradient can move a weight through momentum or decay.
+    code:
+      lang: python
+      text: |
+        from statistics import mean
+
+        counts = [[600, 300], [100, 0]]
+        gradient_sums = [[480, 420], [-300, 0]]
+        totals = [sum(rank) for rank in counts]
+        gradients = [sum(rank) for rank in gradient_sums]
+        if all(totals):
+            print(mean(g / n for g, n in zip(gradients, totals)))
+        if sum(totals):
+            print(mean(gradients) * len(totals) / sum(totals))
+        else:
+            print("No valid targets. Skip this update.")
+      output: |
+        -1.0
+        0.6
+  - title: Start the reduction during backward
+    text: |
+      The output layer usually gets its gradients first. A reducer groups gradients into buffers called buckets. As soon as the next bucket in the agreed order is complete, it can start an all-reduce. The GPU can still compute gradients for earlier layers. Every rank must use the same bucket order, even if two local kernels finish in a different order.
+
+      For example, take 480 MB of gradients on 8 ranks. A ring first reduces the gradients into 8 shards. Each rank sends seven 60 MB chunks in this phase. It sends seven more during the all-gather that restores the full gradient. That gives $14 \cdot 60=840$ MB per rank. At 35 GB/s outbound that takes at least 24 ms. Twelve 40 MB buckets each take at least 2 ms. If the last bucket becomes ready when backward ends, at least 2 ms remain. A single 480 MB bucket would leave all 24 ms. Very small buckets add more startup time and may fail to reach 35 GB/s.
+
+      In DDP, put both forward and backward inside `no_sync()` for the first $a-1$ microbatches. Run the last pair with synchronization on. With $a=5$ this cuts five sets of reductions to one. Of the five backward passes, only the last can hide that traffic. On separate streams, make the reduction wait for the gradient kernels and the optimizer wait for the reduction. Measure the time from the last gradient to the last completed reduction.
+  - title: Find the first difference
+    text: |
+      Compare checksums of the weights at initialization, of gradients after reduction and of weights after the first update. Compare the same tensors in the same order. For a mismatch, find the first layer and measure its largest absolute difference. Equal norms alone miss a swap of two entries.
+
+      If one weight starts at 0.71 and another at 0.70, subtracting 0.02 from both leaves the gap at 0.01. Check checkpoint loading first. If weights and reduced gradients match before the update, inspect the optimizer step counters, moments, learning rates and overflow decisions. One rank that skips an update can put all later gradients at risk.
+
+      Matching replicas can still give a wrong result. Run a small batch once on one GPU and once on four. Use the same rows, disable dropout and compare the normalized gradients before clipping. Allow for rounding from a different addition order. A factor of four across many layers points to the reduction scale. A mismatch only on padded batches points to the count.
+worked:
+  problem: |
+    Two replicas accumulate three microbatches each. Rank 0 has 80, 60 and 40 targets. Rank 1 has 50, 30 and 40. For one weight the local gradient sums are 36 and -12. The reducer averages ranks. Find the gradient and the new weight with plain SGD, initial weight 0.5 and learning rate 0.25.
+  steps:
+    - Rank 0 has $80+60+40=180$ targets. Rank 1 has $50+30+40=120$. The full count is 300.
+    - The reducer returns $(36-12)/2=12$ on each rank.
+    - Multiply by $2/300$ to get $12 \cdot 2/300=0.08$. The three microbatches already enter each sum.
+    - Both copies move to $0.5-0.25 \cdot 0.08=0.48$.
+    - Check the result from the local means. Their unweighted mean is $(0.2-0.1)/2=0.05$. Weight them by 0.6 and 0.4 to get 0.08.
+  answer: Each rank applies a gradient of 0.08 and gets a weight of 0.48. A mean of rank means would give 0.4875.
+exercise:
+  prompt: |
+    Each of eight replicas reads 32 distinct rows from the same epoch. The global step has only 32 distinct row IDs. All weight checksums match. A one-GPU run on those 32 rows gives the same gradient with dropout off. Explain the fault and design a test for the next epoch.
+  hint: Write the first two indices that ranks 0 and 1 should take from a common permutation.
+  solution: |
+    Each replica reads the same set of rows. The reduction averages eight copies of the same gradient. That explains why the weights agree. The batch has 256 row slots and only 32 distinct examples.
+
+    Make one permutation from the epoch seed. Rank 0 takes positions 0 and 8 first. Rank 1 takes 1 and 9. Test that the first 256 positions give 256 distinct IDs across ranks and match the planned set. Change the epoch seed and repeat. Check the last partial batch separately for intentional padding.
+questions:
+  - id: row-count
+    kind: number
+    prompt: A job has 48 GPUs. Four GPUs cooperate on each model replica. Each replica takes 5 rows per microbatch and accumulates 6 times. How many rows enter one update?
+    answer: 360
+    unit: rows
+    tolerance: 0
+    check: 48 / 4 * 5 * 6
+    difficulty: 2
+    why: There are 12 independent data replicas. Counting all 48 GPUs as replicas counts each row four times.
+  - id: mean-reducer
+    kind: number
+    prompt: Four data ranks accumulate gradients of loss sums. The reducer returns their mean, 72, for one parameter. The step has 2,400 valid targets in total. What gradient should the optimizer receive before clipping?
+    answer: 0.12
+    tolerance: 0.001
+    check: 72 * 4 / 2400
+    difficulty: 2
+    why: The sum is 288. Divide by 2,400. Dividing 72 by 2,400 would count the rank average twice.
+  - id: ring-volume
+    kind: number
+    prompt: Six data ranks each have 360 MB of gradients per microbatch. They accumulate 4 times and run one ring all-reduce on the accumulated buffer. How many MB does each rank send in the step?
+    answer: 600
+    unit: MB
+    tolerance: 0
+    check: 2 * 5 / 6 * 360
+    difficulty: 2
+    why: Each of the two phases sends five 60 MB chunks. Local accumulation adds values in place, so it does not multiply the buffer size by four.
+  - id: replica-evidence
+    kind: choice
+    prompt: Which check detects an input sampler that gives every replica the same rows in a different order?
+    choices:
+      - Compare per-rank checksums of the updated weights
+      - Compare sorted lists of row IDs across all ranks
+      - Compare the position of the first row on each rank
+      - Compare the number of valid targets on each rank
+    answer: 1
+    difficulty: 1
+    why: Sorting reveals overlap even if the orders differ. A different first row does not rule out the same set. Correct reduction can keep the weights equal with repeated data.
+  - id: empty-rank
+    kind: choice
+    prompt: One rank has only masked labels in the final microbatch. Other ranks have targets. The reducer expects hooks on every rank. How should this rank finish the update?
+    choices:
+      - Leave the loop and wait at the next epoch boundary
+      - Reuse the previous microbatch and include its count
+      - Run backward on the mean over the empty target set
+      - Backpropagate the masked sum and report zero targets
+    answer: 3
+    difficulty: 3
+    why: A connected zero runs the expected gradient hooks without adding targets. An empty mean can produce NaN. Skipping backward can leave earlier microbatches unsynchronized and peers waiting.
+  - id: restore
+    kind: choice
+    prompt: After a restart, all weights and reduced gradients match bit for bit. The first Adam update gives different weights. Which comparison best isolates the fault?
+    choices:
+      - Compare Adam's two moments and restored step counters
+      - Check that each rank saw the same number of tokens
+      - Compare the local losses before the first reduction
+      - Verify the shuffle seed and sample order on each rank
+    answer: 0
+    difficulty: 3
+    why: Adam uses stored moments and the step number along with the current gradient. Differences in local losses cannot explain a different update once reduced gradients match.
+  - id: final-bucket
+    kind: choice
+    prompt: Backward takes 30 ms. All reductions finish by 27 ms except one 90 MB bucket. Its first 80 MB are ready at 14 ms. Its last 10 MB are ready at 30 ms. Startup costs little. Which test targets the delay?
+    choices:
+      - Merge the last bucket with the preceding 90 MB
+      - Add rows to extend the backward pass
+      - Move the late 10 MB to a separate final bucket
+      - Start all reductions together when backward ends
+    answer: 2
+    difficulty: 3
+    why: The split lets 80 MB enter the queue early. A larger last bucket still waits for the same late gradient and leaves more bytes to send after 30 ms.
+  - id: update-order
+    kind: order
+    prompt: The reducer averages ranks. The valid count is positive and known. Put the operations in order for a step that scales gradients after communication and clips their global norm.
+    items:
+      - Accumulate local gradients of loss sums
+      - Finish the average over replicas
+      - Multiply by replica count divided by valid count
+      - Clip the normalized gradient
+      - Update the weights and moments
+    difficulty: 2
+    why: Clipping separate local vectors can change the direction or size of the final update. Scaling after clipping would also change the effective threshold.
+cards:
+  - id: global-rows
+    kind: basic
+    front: How do you count rows in one data-parallel update?
+    back: Multiply data replicas by rows per local microbatch by microbatches per update.
+  - id: rank-average
+    kind: basic
+    front: A reducer averages local gradient sums across $D$ ranks. What factor gives a mean over $N$ targets?
+    back: Multiply by $D/N$ before clipping.
+  - id: sync-window
+    kind: basic
+    front: How do you use `no_sync()` to reduce gradients only once per DDP update?
+    back: Around forward and backward for every microbatch except the last.
+  - id: bucket
+    kind: basic
+    front: What sets the earliest start of a gradient bucket reduction?
+    back: All its gradients must be ready and earlier buckets must have entered the collective queue.
+  - id: input-overlap
+    kind: basic
+    front: How do you detect repeated samples across data ranks?
+    back: Count each sample ID and offset across ranks. Compare the counts with the planned batch.
+  - id: drift
+    kind: basic
+    front: Weights match before the update and differ after it. Reduced gradients match. What do you compare?
+    back: Optimizer state, step count, learning rate and the decision to skip or apply the update.
+  - id: optimizer-order
+    kind: basic
+    front: Why does Adam need the common gradient before it updates its second moment?
+    back: The square of a mean can differ from the mean of the squares.
+interview:
+  - id: scale-regression
+    level: staff
+    prompt: A run moves from 8 to 32 data ranks at fixed rows per update. Time per update falls from 80 to 50 ms. Validation loss gets worse only on packed rows. Plan the first two tests and quantify the cost per row.
+    strong:
+      - Replays the same rows in both layouts with dropout off. Checks the IDs, document boundaries, target masks and counts, including a short final update.
+      - Compares gradients before clipping with a single-rank reference. Tests for a mean of rank means by moving masked rows between ranks at fixed global count.
+      - Computes 1.6 times as many rows per second at 2.5 times the GPU time per row. Checks bucket readiness and the last reduction on the slowest rank.
+    weak:
+      - Changes the learning rate before verifying the batch and gradient scale.
+      - Takes equal weight checksums as proof that the sampler is correct.
+    followUps:
+      - How would you handle one rank that has no valid labels?
+      - What if the first difference appears after the optimizer step?

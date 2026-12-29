@@ -1,0 +1,514 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  ASTRO_TELEMETRY_DISABLED: '1'
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      study: ${{ steps.paths.outputs.study }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: paths
+        run: node .github/scripts/changes.mjs
+
+  lint:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/node
+      - name: Check migration history against the base commit
+        env:
+          COGORE_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          case "$COGORE_MIGRATION_BASE" in
+            ""|0000000000000000000000000000000000000000) ;;
+            *) node tools/migration-check.mjs --base="$COGORE_MIGRATION_BASE" ;;
+          esac
+      - run: pnpm check:migrations
+      - run: pnpm lint
+      - run: pnpm i18n:check
+      - run: pnpm copy:lint
+        env:
+          FORBIDDEN_TERMS: ${{ secrets.FORBIDDEN_TERMS }}
+      - run: node tools/discord-catalog.mjs --check
+
+  study:
+    needs: changes
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/node
+      - run: node packages/study/src/lint.ts
+      - run: node --test .github/scripts/study.test.mjs
+      - if: github.event_name == 'pull_request'
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: false
+      - name: Check changed examples and preview lessons and labs
+        if: github.event_name == 'pull_request'
+        run: node .github/scripts/study.mjs
+      - if: needs.changes.outputs.study == 'true'
+        run: pnpm exec vitest run packages/study apps/web/src/features/study/lesson
+
+  rust:
+    needs: changes
+    if: github.event_name != 'schedule' && needs.changes.outputs.study == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: ./.github/actions/node
+      - name: Check generated Path header fields
+        run: python3 tools/path-header-fields.py --check
+      - run: cargo xtask check
+
+  packs:
+    needs: changes
+    if: needs.changes.outputs.study == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COGORE_ENFORCE_WASM_SIZE: '1'
+      COGORE_CONTENT_RELEASE: '1'
+      COGORE_PATH_CONTENT_BASE_URL: http://localhost:4342/packs/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node
+      - id: inputs
+        name: Hash native sources, content and build tools
+        run: |
+          key="$(git ls-files -s -z -- .cargo Cargo.toml Cargo.lock rust-toolchain.toml crates packages tools fixtures .github package.json pnpm-lock.yaml pnpm-workspace.yaml ':!packages/content/study' | sha256sum | cut -d' ' -f1)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            packages/sim/wasm
+            packages/sim/src/path-builds
+            packages/sim/src/path-modules
+            apps/web/public/packs
+          key: development-${{ runner.os }}-${{ steps.inputs.outputs.key }}
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/tools
+          key: wasm-tools-${{ runner.os }}-${{ hashFiles('packages/sim/toolchain.json', 'Cargo.lock') }}
+      - run: pnpm run setup
+      - name: Build the content tool while the simulator compiles
+        if: steps.assets.outputs.cache-hit != 'true'
+        run: |
+          cargo build --locked --release -p cogore-cli --bin cogore &
+          cli=$!
+          pnpm sim:build
+          wait "$cli"
+          pnpm content:dev
+      # The training corpus reads lesson text, which the level packs do not use.
+      - run: pnpm train:build
+      - run: tar --zstd -cf development.tar.zst apps/web/public/packs packages/sim/wasm packages/sim/src/path-builds packages/sim/src/path-modules
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: development
+          path: development.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  web:
+    needs: packs
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      PUBLIC_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+      COGORE_CHALLENGE_MODE: development
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: development
+      - run: tar --zstd -xf development.tar.zst
+      - run: pnpm --filter @cogore/web build --config ../../.github/scripts/astro.config.mjs
+      # The build writes the list of bundled packages that the license check reads.
+      - run: pnpm license:check
+      - run: pnpm seo:check
+      - run: pnpm route:check
+      - uses: ./.github/actions/playwright
+        with:
+          browser: chromium
+      - run: pnpm test:smoke
+
+  tests:
+    needs: packs
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PUBLIC_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: ./.github/actions/node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: development
+      - run: tar --zstd -xf development.tar.zst
+      - run: pnpm challenges:check
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  preview:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.study == 'false'
+    uses: ./.github/workflows/site-preview.yml
+
+  api-fixtures:
+    needs: changes
+    if: github.event_name != 'schedule' && needs.changes.outputs.study == 'false'
+    timeout-minutes: 50
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - run: mkdir -p .local
+      - run: cargo run --locked -p cogore-cli -- content build signal-01,signal-05,signal-10,wire-21,wire-04 --challenge work-queue --partial --locale en --output .local/api-test-pack
+      - run: cargo run --locked -p cogore-cli --example work_queue_v1_test_pack -- .local/api-v1-test-pack
+      - run: cargo run --locked -p cogore-cli -- content build signal-01,daily-reserve --partial --locale en --output .local/daily-test-pack
+      - run: cargo build --locked -p cogore-worker --bin cogore-worker
+      - name: Share the fixed manifests and worker across isolated databases
+        run: tar --zstd -cf api.tar.zst .local/api-test-pack .local/api-v1-test-pack .local/daily-test-pack target/debug/cogore-worker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-fixtures
+          path: api.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  api-integration:
+    needs: api-fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [accounts, api, worker, daily]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: cogore
+          POSTGRES_PASSWORD: local-test-only
+          POSTGRES_DB: cogore
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U cogore" --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:8
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      CARGO_BUILD_JOBS: '4'
+      TEST_DATABASE_URL: postgres://cogore:local-test-only@localhost:5432/cogore
+      TEST_REDIS_URL: redis://localhost:6379
+      TEST_S3_ENDPOINT: http://127.0.0.1:59000
+      TEST_S3_ACCESS_KEY_ID: cogore-local
+      TEST_S3_SECRET_ACCESS_KEY: local-development-only
+      TEST_CONTENT_MANIFEST: ${{ github.workspace }}/.local/api-test-pack/manifest.json
+      TEST_CHALLENGE_MANIFEST: ${{ github.workspace }}/.local/api-v1-test-pack/packs/manifest.json
+      TEST_QUEUE_V2_MANIFEST: ${{ github.workspace }}/.local/api-test-pack/manifest.json
+      TEST_QUEUE_V2_CONTENT_DIRECTORY: ${{ github.workspace }}/packages/content
+      TEST_WORKER_BINARY: ${{ github.workspace }}/target/debug/cogore-worker
+      CONTENT_PACK_PATH: ${{ github.workspace }}/.local/daily-test-pack/manifest.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          key: ${{ matrix.suite }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: api-fixtures
+      - run: tar --zstd -xf api.tar.zst
+      - run: docker compose -p cogore-api-integration -f infra/compose/docker-compose.dev.yml -f infra/compose/e2e.yml --profile storage up -d s3
+      - run: node tools/e2e-storage.mjs
+      - name: Export the test manifest digest
+        run: echo "TEST_QUEUE_V2_MANIFEST_SHA256=$(sha256sum "$TEST_QUEUE_V2_MANIFEST" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Test accounts
+        if: matrix.suite == 'accounts'
+        run: |
+          cargo test --locked -p cogore-api --features storage-integration-tests --test auth_http -- --test-threads=1
+      - name: Test api
+        if: matrix.suite == 'api'
+        run: |
+          cargo test --locked -p cogore-api --features storage-integration-tests --test privacy_http -- --test-threads=1
+          cargo test --locked -p cogore-api --features storage-integration-tests --test llm_privacy_moderation -- --test-threads=1
+          cargo test --locked -p cogore-api --features integration-tests --test challenge_e2e -- --test-threads=2
+          cargo test --locked -p cogore-api --features integration-tests --test path_e2e -- --test-threads=1
+          cargo test --locked -p cogore-api --features integration-tests --test work_queue_v2_e2e -- --test-threads=2
+          cargo test --locked -p cogore-api --features storage-integration-tests --test api_gaps_http -- --test-threads=1
+          cargo test --locked -p cogore-llm --features integration-tests -- --test-threads=1
+          cargo test --locked -p cogore-sync --lib rate_tests -- --test-threads=1
+      - name: Test worker
+        if: matrix.suite == 'worker'
+        run: |
+          cargo test --locked -p cogore-worker --features integration-tests --test cleanup -- --test-threads=1
+          cargo test --locked -p cogore-worker --features integration-tests --test privacy_retention -- --test-threads=1
+          cargo test --locked -p cogore-worker --features integration-tests --test api_gaps_worker -- --test-threads=1
+          cargo test --locked -p cogore-worker --features integration-tests --lib -- --test-threads=1
+      - name: Test daily
+        if: matrix.suite == 'daily'
+        run: |
+          cargo test --locked -p cogore-worker --features integration-tests --test daily -- --test-threads=1
+          cargo clippy --locked -p cogore-api -p cogore-worker -p cogore-sync --all-targets --features cogore-api/storage-integration-tests,cogore-worker/integration-tests -- -D warnings
+      - if: always()
+        run: docker compose -p cogore-api-integration -f infra/compose/docker-compose.dev.yml -f infra/compose/e2e.yml --profile storage down
+
+  e2e-build:
+    needs: packs
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: e2e-build
+      - uses: ./.github/actions/node
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/tools
+          key: wasm-tools-${{ runner.os }}-${{ hashFiles('packages/sim/toolchain.json', 'Cargo.lock') }}
+      - run: pnpm run setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: development
+      - run: tar --zstd -xf development.tar.zst
+      - run: node .github/scripts/e2e-build.mjs
+      - name: Keep fixed queue fixtures, service binaries and browser assets
+        run: |
+          tar --zstd -cf browser.tar.zst --exclude='v1-module-target-*' --exclude='v1-module-source' \
+            apps/web/dist apps/web/public/packs apps/web/public/og packages/sim/wasm \
+            packages/sim/src/path-builds packages/sim/src/path-modules \
+            .local/e2e-queue-inputs.json .local/e2e-work-queue*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser
+          path: browser.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  e2e:
+    needs: e2e-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [controller, '1/2', '2/2']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+        if: matrix.shard == 'controller'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.shard == 'controller'
+        with:
+          shared-key: e2e-build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser
+      - run: tar --zstd -xf browser.tar.zst
+      - uses: ./.github/actions/playwright
+      - run: pnpm test:e2e:services
+      - if: matrix.shard != 'controller'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          export TEST_API_BINARY
+          TEST_API_BINARY="$(jq -er '.api.path' .local/e2e-queue-inputs.json)"
+          pnpm exec playwright test --config=.github/scripts/independent.config.ts --grep-invert=@fixed-origin --shard="$SHARD"
+      - if: matrix.shard == 'controller'
+        run: |
+          docker pull caddy:2.11-alpine
+          npm_execpath="$(command -v pnpm)" node tools/e2e-run.mjs --config=.github/scripts/playwright.config.ts
+          pnpm --filter @cogore/sim test:worker
+          node crates/render/tests/browser.mjs
+      - if: always()
+        run: docker compose -p cogore-e2e -f infra/compose/docker-compose.dev.yml -f infra/compose/e2e.yml --profile storage down
+
+  # Every pull request, every week for new advisories, and by hand.
+  security:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.11.2
+      - run: bash .github/scripts/scanners.sh
+      - name: cargo-deny
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked --all-features check --hide-inclusion-graph --warn unmaintained
+      - name: cargo-audit
+        if: ${{ !cancelled() }}
+        run: cargo audit
+      - name: pnpm audit
+        if: ${{ !cancelled() }}
+        run: pnpm audit --prod --audit-level high
+      - name: OSV Scanner
+        if: ${{ !cancelled() }}
+        run: osv-scanner scan source --config osv-scanner.toml --no-resolve --lockfile Cargo.lock --lockfile pnpm-lock.yaml
+      - name: Gitleaks
+        if: ${{ !cancelled() }}
+        run: gitleaks git --config .gitleaks.toml --redact --no-banner .
+
+  workflows:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned actions and explicit permissions (tools/workflow-check.mjs)
+        run: node tools/workflow-check.mjs
+      - name: actionlint
+        # The Go checksum database verifies the module.
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color
+
+      - name: zizmor
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zizmor.tgz" https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50  $RUNNER_TEMP/zizmor.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/zizmor.tgz" zizmor
+          "$RUNNER_TEMP/zizmor" --offline --min-severity medium .github
+      - run: shellcheck .github/scripts/*.sh
+      - run: node --test .github/scripts/changes.test.mjs .github/scripts/workflows.test.mjs
+
+  release-tools:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24'
+          package-manager-cache: false
+      - name: Release, deploy, smoke and Worker tools
+        run: node --test tools/release.test.mjs infra/cloudflare/worker.test.mjs infra/cloudflare/email/worker.test.mjs infra/cloudflare/site-deploy.test.mjs
+      - name: Backup scripts (shellcheck)
+        working-directory: infra/postgres
+        run: shellcheck -x -P bin bin/* initdb/*.sh test/*.sh
+      - name: Production Compose config
+        run: node --test infra/compose/config.test.mjs
+      - name: Backup, restore drill and point-in-time restore with Docker
+        env:
+          COGORE_BACKUP_E2E: '1'
+        run: node --test infra/postgres/test/backup.test.mjs
+
+  status:
+    name: Contribution checks
+    if: always() && github.event_name != 'schedule'
+    needs: [changes, lint, study, rust, packs, web, tests, preview, api-fixtures, api-integration, e2e-build, e2e, security, workflows, release-tools]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report failed checks and local commands
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: node .github/scripts/status.mjs "$RESULTS"

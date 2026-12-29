@@ -1,0 +1,334 @@
+id: what-an-environment-is
+track: environments
+title: What an environment is
+minutes: 18
+depth: foundation
+summary: Name the parts of an environment, count what one episode costs, and decide if a skill needs an environment at all.
+requires: [markov-decision-processes, verifiable-rewards]
+outcomes:
+  - Split any agent task into task, state, tools, transition, grader and sandbox.
+  - Count the tokens, the seconds and the attempts per task of a training run.
+  - Say which team owns a failure and which number shows it first.
+  - Decide between an environment, demonstrations and a plain benchmark.
+sections:
+  - title: Six parts
+    text: |
+      An environment is a small world with a task in it and a way to score the result. A model acts in the world for some turns. The score becomes the reward of the training step.
+
+      A help desk agent reads support tickets, looks up orders, pays refunds and closes tickets. Under the shop's policy, a broken item qualifies for a full refund when the order is at most 30 days old and costs at most USD 100. A more expensive order goes to a person. An older order is refused.
+
+      | Part | In the help desk | Size in this example |
+      |---|---|---|
+      | Task | one ticket, the start state, the wanted end state | 1 to 5 KB |
+      | State | tickets, orders, payments, the clock | 5 KB to 2 MB |
+      | Tools | read_ticket, read_order, refund, submit | 500 tokens of schema |
+      | Transition | the code that runs a tool and changes the state | 1 to 50 ms |
+      | Grader | the code that compares the end state with the wanted one | under 10 ms |
+      | Sandbox | the wall around the code | none here, 2 GB for a coding task |
+
+      A rule that the real system enforces belongs in the transition: a payment service rejects a refund above the price, so the tool rejects it too. A rule that the agent must follow by itself belongs in the grader: the payment service would accept a refund on a 90-day-old order, so the tool accepts it and the grader fails the episode. If the tool blocks that refund, the agent never learns the policy, and it breaks the policy on the real system.
+  - title: One episode in numbers
+    text: |
+      `reset` builds the state from the task and returns the first observation. In each turn the model writes text with a tool call, the world runs the tool, and the result goes back into the context. The episode ends when the agent submits or reaches a limit.
+
+      This track uses one profile for its estimates:
+
+      - The prompt has 1,500 tokens: instructions, tool schemas and the ticket.
+      - The agent takes 10 turns and samples 250 tokens per turn. At 40 tokens/s that is 6.25 s.
+      - A tool call takes 0.75 s with network and queue. The first 9 turns each return 400 tokens. The last turn ends the episode.
+
+      One episode takes $10 \cdot (6.25 + 0.75) = 70$ s and holds $1500 + 2500 + 3600 = 7{,}600$ tokens. The model wrote 2,500 of them, 33 percent. Only these carry loss. The world works for 7.5 s of the 70 s, 11 percent.
+
+      The state holds more than the agent sees. The agent sees the text of the ticket. It does not see the wanted end state, the other customers or the clock unless a tool shows them.
+    lab: environment-loop
+  - title: The grader reads the state
+    text: |
+      A model can write that it paid a refund without paying it. For this reason the grader looks at the orders and the ticket, and the final message has no weight in the check below. The second agent talks well and gets zero.
+
+      The code shows all six parts. It tests one fixed ticket. A policy that always pays 4,800 cents on O2 can pass it. Vary the order, amount and required decision before using the grader for training. `TASK` is the task, `db` is the state, the methods are the tools and the transition, `grade` is the grader, and a Python process runs the trusted tools. The agent sends data only. The runner cuts a rollout after eight turns. This is an external cutoff. A process alone cannot isolate untrusted code.
+    code:
+      lang: python
+      text: |
+        import copy
+
+        TASK = {
+            "goal": "Handle ticket T1. Follow the refund policy.",
+            "limit": 8,
+            "db": {
+                "tickets": {"T1": {"status": "open", "text": "The lamp in order O2 came broken."}},
+                "orders": {
+                    "O1": {"item": "desk", "cents": 2500, "age_days": 90, "refunded": 0},
+                    "O2": {"item": "lamp", "cents": 4800, "age_days": 6, "refunded": 0},
+                },
+            },
+            "expect": {"O1": 0, "O2": 4800},
+        }
+
+        class TicketWorld:
+            def reset(self, task):
+                self.task, self.turn, self.done = task, 0, False
+                self.db = copy.deepcopy(task["db"])
+                return task["goal"]
+
+            def step(self, tool, *args):
+                if self.done:
+                    raise RuntimeError("episode over")
+                self.turn += 1
+                tools = {"read_ticket": self.read_ticket, "read_order": self.read_order,
+                         "refund": self.refund, "submit": self.submit}
+                try:
+                    text = tools[tool](*args)
+                except (KeyError, TypeError):
+                    text = "error: invalid call"
+                terminated = text == "closed" and tool == "submit"
+                truncated = not terminated and self.turn >= self.task["limit"]
+                self.done = terminated or truncated
+                return text, self.grade() if terminated else 0.0, terminated, truncated
+
+            def read_ticket(self, id):
+                return self.db["tickets"][id]["text"]
+
+            def read_order(self, id):
+                return str(self.db["orders"][id])
+
+            def refund(self, id, cents):
+                row = self.db["orders"][id]
+                if type(cents) is not int or not 0 < cents <= row["cents"] - row["refunded"]:
+                    return "error: invalid amount"
+                row["refunded"] += cents
+                return "refunded"
+
+            def submit(self, status, message):
+                self.db["tickets"]["T1"]["status"] = status
+                return "closed"
+
+            def grade(self):
+                paid = {id: order["refunded"] for id, order in self.db["orders"].items()}
+                solved = self.db["tickets"]["T1"]["status"] == "solved"
+                return float(solved and paid == self.task["expect"])
+
+        def run(actions):
+            world = TicketWorld()
+            world.reset(TASK)
+            for action in actions:
+                text, reward, terminated, truncated = world.step(*action)
+                if terminated or truncated:
+                    return reward, world.turn
+
+        print(run([("read_ticket", "T1"), ("read_order", "O2"),
+                   ("refund", "O2", 4800), ("submit", "solved", "Refunded.")]))
+        print(run([("submit", "solved", "I refunded your lamp in full.")]))
+      output: |
+        (1.0, 4)
+        (0.0, 1)
+      caption: Each result is the reward and the number of turns.
+  - title: Environment, benchmark, dataset
+    text: |
+      A dataset is a fixed record of what somebody did. A benchmark is a fixed list of tasks with a fixed protocol, so that two models get comparable numbers. An environment makes new experience from the current policy, and it can do so on any task you give it.
+
+      The same world can serve all three. Record good episodes and you have a dataset. Freeze 300 tasks, the limits and the prompt and you have a benchmark. The tasks must not overlap: a task that trained the model no longer measures it.
+
+      The amounts differ. Take 500 training steps with 64 tasks and 8 attempts each. That is 512 episodes per step and 256,000 episodes in total. At 7,600 tokens each the model reads and writes 1.9 billion tokens. With 4,000 training tasks each task gets 64 attempts, in 8 visits of 8. The same 4,000 tasks with one demonstration each are a dataset of 30 million tokens.
+
+      Repeated visits can expose a weak check. Even a 3 percent error rate can change a benchmark ranking. During training the policy can learn to target the errors.
+  - title: Who owns what in a training stack
+    text: |
+      If different teams own these parts, check the data that passes between them.
+
+      | Owner | Holds | How its failure looks | First number to read |
+      |---|---|---|---|
+      | Trainer | loss, update, sampling of tasks | reward falls after a good start | KL to the last policy, gradient norm |
+      | Rollout engine | sampling, log probabilities, weight version | reward noise, ratio far from 1 at the first update | log probability gap to the trainer |
+      | Agent loop | prompt, tool parsing, limits | many episodes end at a limit | share of each end reason |
+      | Environment service | state, tools, versions | errors rise with load | fault rate, p99 of a tool call |
+      | Sandbox platform | isolation, start, network rules | long waits before the first turn | start time, live sandboxes |
+      | Task and grader team | tasks, wanted states, checks | reward rises, transcripts look bad | false passes in a hand sample |
+
+      The agent loop causes the most confusion. The same model on the same tasks can score 10 points apart in two loops with other turn limits, other tool texts or another parser. Version the loop with the world and use one loop for training and for the test.
+  - title: Decide if you need one
+    text: |
+      Test the idea before you build the platform. Write 50 tasks by hand, run the current model 8 times on each, and read the result.
+
+      - Pass rate under 1 percent: reinforcement gets almost no signal. Start with demonstrations or easier tasks.
+      - Pass rate of 5 to 70 percent, with passes and fails on the same task: a good case for an environment.
+      - Pass rate over 90 percent: keep the tasks as a regression test and look for harder ones.
+      - Code cannot check the outcome with an error of a few percent: fix the check first, or choose another skill.
+
+      Compare the prices. A run of 500 steps of 3 minutes on 64 GPUs is 1,600 GPU hours. At USD 3.50 per hour, for example, that is USD 5,600. Two engineers for four weeks at USD 150 per hour are 320 hours and USD 48,000. The people are the large item at this scale, so two days with 50 tasks are the best test you can buy. If 200 demonstrations bring the skill to the target in that time, use them and stop.
+worked:
+  problem: |
+    A team plans 300 training steps. Each step takes 32 tasks with 8 attempts. An episode has a prompt of 2,000 tokens, 12 turns with 300 sampled tokens, and 11 tool results of 500 tokens. The team has 1,200 training tasks. Generation runs at 50 tokens/s for each episode and a tool call takes 1.0 s. Find the attempts per task, the sampled tokens of the run, the length of an episode in seconds, and the total time that environments must stay alive.
+  steps:
+    - "Episodes: $300 \\cdot 32 \\cdot 8 = 76{,}800$. Attempts per task: $76{,}800 / 1{,}200 = 64$, which is 8 visits of 8."
+    - "Sampled tokens per episode: $12 \\cdot 300 = 3{,}600$. For the run: $76{,}800 \\cdot 3{,}600 = 276$ million."
+    - "All tokens per episode: $2{,}000 + 3{,}600 + 11 \\cdot 500 = 11{,}100$. The sampled share is 32 percent."
+    - "Time per episode: each turn takes $300 / 50 + 1.0 = 7$ s, so 12 turns take 84 s."
+    - "Time alive: $76{,}800 \\cdot 84 = 6.45$ million seconds, which is 1,792 environment hours."
+  answer: Each task gets 64 attempts. The run samples 276 million tokens. An episode takes 84 s and the environments stay alive for 1,792 hours. At USD 0.10 per environment hour, for example, that is USD 179, so the environments are cheap and a grader error is the larger risk.
+exercise:
+  prompt: |
+    One checkpoint passes 44 percent of 400 help desk tasks during training and 31 percent of the same tasks in the evaluation system. Both use the same weights. List the parts that can differ, in the order in which you check them, and say what each check costs.
+  hint: Start with the parts that two teams copied from each other by hand.
+  solution: |
+    The gap is 13 points. The same 400 tasks appear twice. Estimate the error from paired differences. For example, if 100 tasks change result, 76 improve and 24 regress in the training loop. The standard error is about 2.4 points. The two pass rates alone do not give this error.
+
+    Then take 20 tasks that pass in training and fail in the evaluation, and put the two transcripts next to each other. This costs one hour and finds most causes. Check in this order:
+
+    1. End reasons. A turn limit of 10 against 20, or a token limit, moves the pass rate at once.
+    2. The rendered prompt, as token IDs. A changed system prompt or tool schema shows in the first difference.
+    3. The parser. One side may accept a tool call with a trailing comma and the other may not.
+    4. Sampling: temperature, top-p, and the token budget of one turn.
+    5. The world version: order of rows, clock, tool texts.
+    6. The grader version. Grade both sets of end states with both graders. This needs no new model call.
+
+    The repair is one package that holds the loop, the world and the grader, with one version number that both systems log.
+questions:
+  - id: sampled-share
+    kind: number
+    prompt: An episode has a prompt of 1,000 tokens, 8 turns with 200 sampled tokens each, and 7 tool results of 600 tokens. What percentage of the tokens did the model sample?
+    answer: 23.5
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 8 * 200 / (1000 + 8 * 200 + 7 * 600)
+    difficulty: 2
+    why: The model wrote 1,600 of 6,800 tokens. If you leave out the prompt you get 27.6 percent, but the prompt is in the context and must have a zero in the loss mask.
+  - id: place-the-rule
+    kind: choice
+    prompt: The real payment service accepts any refund up to the price of the order. The company policy forbids refunds after 30 days. Where does the 30-day rule go in the training environment?
+    choices:
+      - In the prompt only, because the grader must stay neutral
+      - In the refund tool, which returns an error that names the 30-day rule
+      - In the grader, which fails an episode with a refund on an old order
+      - In the sandbox, which blocks the call to the payment service
+    answer: 2
+    difficulty: 2
+    why: The tool must behave as the real service does. If the tool blocks the call, the agent learns that a refund is safe to try, and the real service will accept it. A rule that is only in the prompt has no effect on the reward.
+  - id: attempts-per-task
+    kind: number
+    prompt: A run has 400 steps. Each step samples 64 tasks and makes 8 attempts at each. The training set has 3,200 tasks, sampled evenly. How many attempts does one task get in the run?
+    answer: 64
+    unit: attempts
+    tolerance: 0.005
+    check: 400 * 64 * 8 / 3200
+    difficulty: 1
+    why: The run has 204,800 episodes, and 204,800 / 3,200 = 64. The number of visits is 8, because each visit makes 8 attempts at once.
+  - id: zero-pass-rate
+    kind: choice
+    prompt: The current model passes 0 of 400 episodes on 50 new tasks. A colleague wants to start the reinforcement run tonight and let exploration solve it. What do you do first?
+    choices:
+      - Start the run with a higher temperature, so that the model explores more
+      - Run the reference solutions, then read 20 transcripts
+      - Raise the attempts per task from 8 to 64 and start the run
+      - Replace the grader with a judge model that gives partial credit
+    answer: 1
+    difficulty: 3
+    why: Zero of 400 can mean a broken world, a broken grader or tasks that are too hard. The reference solutions separate the first two from the third in minutes. More attempts or a higher temperature buy nothing when the reward cannot be reached, and a new grader hides the fault.
+  - id: state-not-observation
+    kind: multi
+    prompt: "Which internal fields should the help desk keep out of the model context to prevent leaks from the simulator or grader?"
+    choices:
+      - The wanted end state of the task
+      - The text of the ticket
+      - The seed of the simulated customer
+      - The price of an order that the agent looked up
+      - The name of the check that the grader will run
+    answers: [0, 2, 4]
+    difficulty: 2
+    why: The wanted end state, the seed and the grader decide what happens next or how it is scored, and each one gives the answer away. The ticket and the order are what the agent needs to do the work.
+  - id: environment-busy-share
+    kind: number
+    prompt: An agent takes 9 turns. Each turn needs 5.0 s of generation and 1.2 s of tool time. For what percentage of the episode is the environment working?
+    answer: 19.4
+    unit: percent
+    tolerance: 0.02
+    check: 100 * 1.2 / (5.0 + 1.2)
+    difficulty: 1
+    why: Each turn takes 6.2 s and the tool has 1.2 s of it. The number of turns cancels. The rest of the time the environment holds memory and waits for the model.
+  - id: two-scores
+    kind: choice
+    prompt: The same weights pass 52 percent in the training loop and 41 percent in the evaluation system, on the same 500 tasks. Which single check gives the most information for its cost?
+    choices:
+      - Compare token IDs of the prompt and the end reasons for 20 tasks that disagree
+      - Retrain for 50 steps with the evaluation system as the environment
+      - Repeat both runs with three more seeds
+      - Ask the grader team to raise the tolerance of the checks
+    answer: 0
+    difficulty: 3
+    why: "Compare the paired runs before spending time on new seeds. A prompt or limit mismatch can explain a gap even with identical weights. The two pass rates alone do not give the paired standard error."
+  - id: one-training-step
+    kind: order
+    prompt: Put the events of one synchronous training step in order.
+    items:
+      - The trainer samples a batch of tasks
+      - Each environment builds the start state of its task
+      - The model and the tools take turns until each episode ends
+      - The grader scores the end state
+      - The trainer updates the weights on the sampled tokens
+      - The rollout engine loads the new weights
+    difficulty: 1
+    why: The reward needs the end state, and the update needs the reward and the sampled tokens. The engine loads the weights last, so that the next episodes come from the new policy.
+cards:
+  - id: six-parts
+    kind: basic
+    front: "What are the six parts of an environment?"
+    back: "Task, state, tools, transition, grader, sandbox."
+  - id: rule-place
+    kind: basic
+    front: "When does a rule go in the tool, and when in the grader?"
+    back: "In the tool when the real system enforces it. In the grader when the agent must follow it by itself."
+  - id: profile-episode
+    kind: cloze
+    front: "10 turns of 250 sampled tokens at 40 tokens/s, with 0.75 s per tool call, take {{70}} s."
+    note: "6.25 s of generation plus 0.75 s of tool time for each turn."
+  - id: sampled-third
+    kind: basic
+    front: "Prompt 1,500, sampled 2,500, tool results 3,600 tokens. Which part carries loss?"
+    back: "Only the 2,500 sampled tokens, 33 percent of the 7,600."
+  - id: good-band
+    kind: cloze
+    front: "Build an environment for a skill when the current model passes about {{5 to 70}} percent. Under 1 percent, start with {{demonstrations or easier tasks}}."
+  - id: benchmark-or-environment
+    kind: basic
+    front: "What separates a benchmark from an environment?"
+    back: "A benchmark is a fixed task list with a fixed protocol for comparison. An environment makes new episodes from the current policy for training."
+  - id: talker
+    kind: basic
+    front: "The agent writes that it paid the refund, but the order shows no payment. What must the grader read?"
+    back: "The state. The message is a claim and gives no credit."
+  - id: loop-gap
+    kind: basic
+    front: "One checkpoint gets two scores in two systems. What do you compare first?"
+    back: "End reasons and the token IDs of the prompt, on tasks where the two systems disagree."
+interview:
+  - id: design-first-hour
+    level: staff
+    prompt: A product team asks for a training environment for an agent that handles refunds. You have one hour with them. What do you ask, and what do you leave with?
+    strong:
+      - Asks what the agent gets wrong today, with 20 real cases, before any talk about platforms.
+      - Separates rules that the payment system enforces from rules that the agent must follow.
+      - Asks how a person would check the outcome from the database, and finds out what code cannot check.
+      - Leaves with 50 tasks to write by hand and a first pass rate of the current model as the next decision point.
+      - Names the case in which demonstrations or a prompt change are enough, and would say so.
+    weak:
+      - Starts with containers, queues and throughput.
+      - Plans to let a judge model grade everything.
+      - Never asks for the current pass rate.
+    followUps:
+      - The current model passes 85 percent. Do you still build it?
+      - Which part would you give to another team, and what would you keep?
+  - id: why-not-benchmark
+    level: senior
+    prompt: We already have a benchmark with 500 agent tasks and a grader. Why can we not train on it tomorrow?
+    strong:
+      - Says that training on the tasks ends their use as a measurement, so new tasks or a split are needed.
+      - Points out that a grader error of a few percent is a target for the policy after thousands of visits.
+      - Estimates visits per task and shows that 500 tasks repeat hundreds of times in a normal run.
+      - Checks reset time, parallel use and faults, which a benchmark that runs once a week never had to solve.
+    weak:
+      - Says only that the model would overfit.
+      - Sees no difference besides the size.
+    followUps:
+      - How many tasks do you want before you start, and why?
+related:
+  levels: [agent-22]
+  concepts: [sandboxed-code-execution, offline-evaluation]

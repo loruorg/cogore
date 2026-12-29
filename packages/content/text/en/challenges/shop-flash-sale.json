@@ -1,0 +1,69 @@
+{
+  "title": "Online shop: flash sale",
+  "brief": "Sell a limited product in a flash sale. Keep stock in a database, split the hot product row, make every reservation survive a node loss and charge each order once.",
+  "focus": "Inventory reservations",
+  "burnIn": "The stock node fails for 8 s at 0:45 while checkout rises 30 percent for 15 s. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Stock in the database",
+      "brief": "A flash sale sends 3,000 checkouts/s over 100,000 products. Each checkout commits one stock decrement and one order. The stock database is a small 1 vCPU box. Keep p99 under 300 ms and errors under 0.5 percent. Budget: 40 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the CPU of the stock database.",
+        "A committed write costs about 0.4 ms of CPU. One vCPU takes about 2,500 writes/s.",
+        "Give the stock database 2 vCPU, with RAM to match."
+      ],
+      "explanation": "A committed write costs about 0.4 ms of CPU, so one vCPU takes 2,500 writes/s. 3,000 checkouts/s need 1.2 vCPU, and a 1 vCPU database drops 17 percent of them. With 2 vCPU it runs at 60 percent and keeps room for a burst.",
+      "concept_card": "A write costs more than a read. One vCPU takes about 2,500 durable writes/s but 15,000 reads/s. 3,000 checkouts/s need 1.2 vCPU, so size for the writes and keep 40 percent free.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "One hot product",
+      "brief": "The sale now sends 4,500 checkouts/s, and 3 of 4 are for one product. All of them update one stock row. Keep p99 under 300 ms, errors under 0.5 percent and the stock count at most 600 ms old. Budget: 40 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the hot key cause on the stock database. More vCPU does not help.",
+        "A row takes one update at a time, about 3,300 a second here. Split the stock count over many rows.",
+        "Use a sharded counter with 16 partitions and an aggregation interval of 0.5 s."
+      ],
+      "explanation": "One row takes one write at a time. With 75 percent of 4,500 checkouts/s on one row at 0.4 ms each, the row saturates near 3,300 checkouts/s, whatever the vCPU. A sharded counter spreads the updates over 16 rows. The total is summed every 0.5 s, so the stock count is up to 0.5 s old.",
+      "concept_card": "A single row is a queue of one. At 0.4 ms an update it takes 2,500 updates/s, however many vCPU you add. 16 sharded counters lift that cap 16 times, and cost a stock count that is up to 0.5 s old.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Durable reservations",
+      "brief": "At 0:30 the stock database node fails for 5 s. Every acknowledged reservation must survive and checkout must stay up. Lost writes 0, availability 99 percent, p99 under 300 ms. Budget: 70 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at lost writes and availability while the node is down.",
+        "A copy that lags loses what it never received. Wait for a copy before you acknowledge.",
+        "Run 3 replicas with semi-sync replication."
+      ],
+      "explanation": "With one node, a failure stops checkout for 5 s: availability 92 percent. With 3 async replicas the failover is instant, but the newest 0.1 s of commits never reached a copy: 450 acknowledged reservations are lost. Semi-sync waits for one copy before the acknowledgment. Nothing is lost and p99 goes from 27 to 128 ms. Waiting for every copy stops writes while a node is down.",
+      "concept_card": "Acknowledge only what survives. Async copy answers at once and loses the last 0.1 s of commits: 450 reservations at 4,500/s. Semi-sync waits for one of 3 replicas, loses none, and keeps writing with one node down, for about 100 ms more latency.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Idempotent orders",
+      "brief": "300 orders go to the payment provider through a locked queue. A payment takes 12 s and the queue lease lasts 5 s. A queue hands a job out again when its lease ends. Charge nobody twice, lose nothing, finish in 60 s. Budget: 100 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Look at the duplicates. Each late payment is handed out again.",
+        "You cannot change the queue or the provider. Make the repeated call harmless.",
+        "Put a worker between queue and provider that remembers each order key. Turn on its idempotency."
+      ],
+      "explanation": "The lease ends after 5 s but a payment takes 12 s, so the queue hands out each of the 300 orders again: 600 duplicate charges. A worker with idempotency keeps the key of every order and drops the repeat. The queue and the provider stay as they are. The 300 orders finish in about 24 s.",
+      "concept_card": "At-least-once delivery means repeats. A 12 s job with a 5 s lease runs at least twice: 300 orders gave 600 duplicates. An idempotency key makes the second run do nothing, so each customer pays once.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

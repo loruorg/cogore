@@ -1,0 +1,177 @@
+{
+  "id": "movie-tickets",
+  "title": "Cinema seat booking",
+  "difficulty": "medium",
+  "minutes": 60,
+  "concepts": ["concurrency", "transactions", "coordination", "delayed-jobs", "idempotency-key"],
+  "relatedLevels": ["quorum-18", "quorum-16", "quorum-26", "queue-04"],
+  "brief": "Build the seat booking core for a small cinema. A buyer holds seats for 8 minutes while they pay. A hold expires on its own. No seat is sold twice, also when 300 phones tap the same row at once.",
+  "story": "A town cinema with three screens sells seats from a lobby kiosk and a phone app. On the opening night of a big film, 300 phones open the same seat map in one minute. Last year two families got the same seats, F7 and F8, and the manager gave away four free tickets to settle it. This year the kiosk and the app must use one booking system.",
+  "requirements": [
+    "Model screens, seats and showings. A screen has rows of seats. A seat has a row, a number and a kind: standard, wide or wheelchair space. A showing is one film on one screen at one start time.",
+    "Show the seat map of a showing. Each seat is free, held or sold.",
+    "Hold 1 to 8 seats of one showing for one buyer. The hold takes all of the seats or none of them.",
+    "A hold expires 8 minutes after it starts. Its seats are free again with no manual step.",
+    "Confirm a hold with a payment reference. Confirm turns the hold into a booking with its own id. Confirm after expiry fails with a clear error.",
+    "Release a hold before it expires. Its seats are free at once.",
+    "No seat has two owners at any time, also when many threads hold and confirm at the same time.",
+    "Read time from an injected clock, so tests can move time without sleep."
+  ],
+  "outOfScope": [
+    "Real payments. Use a stub that returns success or failure.",
+    "Accounts, login and buyer profiles. A buyer id string is enough.",
+    "Prices, discounts and taxes.",
+    "UI, HTTP and a database. Keep state in memory behind an interface.",
+    "More than one cinema."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Hold, confirm, expire",
+      "ask": "Build the core: seat map, hold, release, confirm and expiry. Prove with a parallel test that one seat never has two owners.",
+      "checks": [
+        "A test starts 50 threads that each hold seat C5 of one showing. Exactly 1 hold succeeds.",
+        "A hold of C4, C5 and C6 fails when C5 is sold, and C4 and C6 stay free.",
+        "After the fake clock moves 8 minutes and 1 second, the seat map shows the seats as free and confirm returns an expired error.",
+        "Release frees the seats at once. A second release of the same hold has no effect and does not throw.",
+        "Seat state has one source of truth. The code does not keep a status flag on Seat and a second copy on Hold.",
+        "Holds on two different showings do not wait for each other."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "House rules for each showing",
+      "ask": "The manager adds seat rules. A hold must not leave one empty seat alone between two taken seats in a row. Wheelchair spaces go only to buyers who ask for one. A premiere allows at most 4 seats for each buyer. Each showing has its own set of rules.",
+      "checks": [
+        "Rules are separate objects behind one interface. A showing keeps a list of them.",
+        "A hold that leaves a single empty seat between two taken seats in the same row fails, and the error names the rule.",
+        "A hold of a wheelchair space without the access flag fails.",
+        "On a premiere, a buyer with 4 held or sold seats cannot hold a fifth.",
+        "Rules run inside the same lock or atomic step as the seat check, so no rule reads old seat state.",
+        "A new rule needs a new class and a config change. The hold method does not change."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Slow payments and late confirms",
+      "ask": "The payment stub now times out on some calls, and the app sends confirm again. Some payment results arrive after the hold expired. Make confirm safe to repeat, and give a late payment one clear result.",
+      "checks": [
+        "Confirm takes an idempotency key. Two confirms with the same key give one booking and return the same booking id.",
+        "The same key with a different hold id is refused.",
+        "A payment success for an expired hold books the same seats if all of them are still free. Else confirm returns a refund-needed result and sells nothing.",
+        "Hold state is a closed set of values with allowed moves. An illegal move, such as released to confirmed, fails.",
+        "A test runs confirm and expiry for one hold at the same clock instant. The final state is booked or expired, never both, and no seat has two owners."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      { "name": "Screen", "role": "Fixed layout of rows and seats. All showings on that screen share it." },
+      { "name": "Seat", "role": "Value: row, number and kind. It has no status." },
+      { "name": "Showing", "role": "One film at one time on one screen. Owns the seat claims and the lock for them." },
+      { "name": "Hold", "role": "A claim on seats by one buyer for a set time. Has an id, seat ids, an end time and a state." },
+      { "name": "Booking", "role": "A confirmed sale: booking id, buyer, seats and payment reference." },
+      { "name": "BookingService", "role": "Entry point for hold, release and confirm. Finds the showing and calls it." },
+      { "name": "SeatRule", "role": "Interface for house rules. Each rule checks a proposed hold against the current claims." },
+      { "name": "Clock", "role": "Time source. Tests use a fake clock and move it by hand." }
+    ],
+    "approach": "Start from the one rule that must never break: at any instant, each seat of a showing has at most one owner. Every choice below protects that rule.\n\nPut seat state in one place. A `Seat` is a plain value: row, number, kind. The `Showing` keeps a map from seat id to its current claim, a hold id or a booking id. The seat map that buyers see comes from that map and the clock. When a status lives on `Seat` and a copy lives on `Hold`, the two copies drift apart after one missed update.\n\nTreat a hold as a lease. A hold stores `expiresAt`. A seat is free when it has no booking and no hold whose `expiresAt` is after now. This is lazy expiry: every read and write compares the time, so a hold frees its seats at the exact second. A background sweep is optional. It removes old holds to save memory. Correctness does not depend on it.\n\nMake the hold atomic. Inside one critical section for the showing, check every requested seat, run the house rules, then write every claim. If one seat fails, write nothing. A lock for each showing is enough in one process, and two showings never wait for each other. A version number on the showing with compare-and-set is a valid other choice. It needs a retry loop.\n\nModel the hold as a small state machine: `ACTIVE` to `CONFIRMED`, `RELEASED` or `EXPIRED`. Each move is one method that checks the current state first. Decide if `EXPIRED` is computed from the time or written when the code sees the time has passed. Use the same choice everywhere.\n\nConfirm under the same lock. Confirm checks that the hold is active at the clock time and writes the booking. Call the payment stub outside the lock. Hold the lock only to read and write claims, so one slow payment does not block the whole showing.\n\nStage 2 adds a `SeatRule` interface with one method, for example `check(claims, buyer, seats)` that returns ok or a reason. A showing keeps its own list. The gap rule walks each row that the hold touches and looks for one free seat between two taken seats. Run the rules inside the critical section. A rule that reads the map before the lock can approve a gap that another thread made a moment ago.\n\nStage 3 adds a map from idempotency key to result. Write the result in the same critical section as the booking. A repeat with the same key returns the stored result. A late payment is a separate path with its own rule: book the same seats when all are free, else return `REFUND_NEEDED`. It never skips the seat check.\n\nTest without sleep. Inject a `Clock` and move it in tests. Start 50 threads behind a start barrier so they race at the same moment, then assert one winner. Test the 8 minute boundary to the second.",
+    "patterns": [
+      "State machine for hold states",
+      "Strategy objects for house rules",
+      "Lease with an end time and lazy expiry",
+      "One lock for each showing",
+      "Idempotency key with a stored result",
+      "Injected clock"
+    ],
+    "pitfalls": [
+      "Check, then write in a second step with no lock. Two threads both see the seat free and both take it.",
+      "One global lock for the whole cinema. It is safe, but every showing waits for the busiest one.",
+      "A timer thread for each hold. Thousands of timers run, and a timer that fires during confirm makes a race.",
+      "A status on Seat and a second status on Hold. The copies disagree after one missed update.",
+      "A multi-seat hold that writes seats one by one and leaves some taken after a failure.",
+      "A call to the payment stub inside the lock, so one slow payment blocks the whole showing.",
+      "Tests that sleep for real time."
+    ],
+    "tradeoffs": [
+      "Lazy expiry is exact and needs no thread, but old holds stay in memory until something removes them. A slow sweep fixes memory, not correctness.",
+      "A lock for each showing is simple and safe in one process. Compare-and-set on a version does not block, but it needs a retry loop.",
+      "A long hold gives buyers time to pay but keeps seats out of sale. A short hold sells more seats and fails more slow payers.",
+      "In a database, a unique rule on showing and seat for live claims gives the same guarantee across processes. An in-memory lock gives it in one process only."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Seats, showings, holds and bookings are clear types, and one object owns seat state for a showing.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Seat has a mutable status, or holds and bookings are loose maps of strings. No object owns the claims of a showing.",
+        "solid": "Seat, Showing, Hold and Booking are separate types. Showing owns the claims, and the seat map comes from them.",
+        "strong": "Seat is an immutable value. The seat map comes from claims and the clock. Hold states are a closed type with checked moves."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "No seat gets two owners under parallel holds, confirms and expiry.",
+      "weight": 0.3,
+      "signals": {
+        "weak": "No lock, or the check and the write are separate steps. No parallel test.",
+        "solid": "One lock or atomic step covers the check and the write for all seats of a hold. A parallel test shows one winner.",
+        "strong": "The lock covers one showing only. Confirm and expiry race safely. The payment call is outside the lock. The test uses a start barrier."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Holds are all or nothing, and expiry, release and confirm give the right result at the boundary.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "A partial hold stays after a failure, or an expired hold can still be confirmed.",
+        "solid": "Holds are all or nothing. Expiry, release and confirm are correct at the exact 8 minute boundary.",
+        "strong": "Also, repeat calls are safe: a second release does nothing, and a repeat confirm with the same key returns the same booking."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "House rules plug in for each showing with no edit to the hold path.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "House rules are if blocks inside the hold method.",
+        "solid": "Rules implement one interface, and each showing keeps its own list.",
+        "strong": "Rules run inside the critical section, return a reason the caller can show, and come from config for each showing."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests prove the race, the expiry boundary and the repeat paths with a fake clock.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "No tests, or tests use real time and sleep.",
+        "solid": "Tests cover hold, conflict, expiry with a fake clock, release and confirm.",
+        "strong": "Tests also cover the boundary to the second, the 50-thread race, the confirm and expiry race, and repeat confirms."
+      }
+    }
+  ],
+  "debrief": [
+    "Point to the exact lines where two buyers race for one seat. What makes only one of them win?",
+    "A hold expires at 8 minutes. Walk through a confirm that arrives at 8 minutes and 1 second.",
+    "Why did you choose lazy expiry, a sweep, or both? What does a buyer see between expiry and the next sweep?",
+    "The cinema now runs two server processes behind one address. Which part of your design stops being safe?",
+    "Which classes changed when you added the gap rule, and which did not?"
+  ],
+  "hints": [
+    "Which rule must always hold for a seat? Choose one object to enforce it.",
+    "A hold is a claim with an end time. A seat is free when no booking and no unexpired hold points to it.",
+    "Lock one showing at a time. Inside the lock, check all requested seats first, then write all claims. Compare end times with an injected clock."
+  ],
+  "selfReview": [
+    "Every change to seat state goes through one object for each showing.",
+    "A hold of several seats takes all of them or none of them.",
+    "Expiry reads an injected clock, and no test sleeps.",
+    "A parallel test with a start barrier proves one owner for each seat.",
+    "The payment call runs outside any lock.",
+    "Holds on different showings do not wait for each other.",
+    "Two confirms with the same idempotency key give one booking.",
+    "Hold states are a closed set, and an illegal move fails."
+  ]
+}

@@ -1,0 +1,208 @@
+id: checkpoint-storage-system
+title: Checkpoint storage for a large training run
+area: infrastructure
+kind: design
+minutes: 60
+summary: Save and restore the state of a 400B training run on 8,192 GPUs. Size the interval, the write path, the tiers and the cost, and prove that a restore works.
+prompt: |
+  We will train a dense model with 400 billion parameters on 8,192 GPUs for about 60 days. The cluster has 1,024 nodes with 8 GPUs, 2 TB of host memory and 4 local NVMe drives each. There is a shared parallel file system with 200 GB/s of write bandwidth, which other teams also use, and an object store in the same region.
+
+  Design the checkpoint system: what we save, how often, where, how long we keep it, and how we get it back after a failure. Today the team saves to the parallel file system every 3 hours and the GPUs wait for the write.
+clarify:
+  - ask: What is in the state of the run?
+    answer: bf16 weights, fp32 main weights, two fp32 moments of Adam, the data loader position, the random number state and the step. Activations are not saved.
+  - ask: How often does the job fail?
+    answer: Our records show one failure that stops a job per 50,000 GPU-hours. Assume that this holds.
+  - ask: How long does a restart take without the load of the state?
+    answer: About 8 minutes to replace the node, start the processes and build the communicators.
+  - ask: Who needs old checkpoints?
+    answer: Evaluation reads weights every 2,000 steps. Researchers want to go back up to two weeks after a loss spike. The final weights are kept for years.
+  - ask: What does storage cost?
+    answer: Object storage costs USD 20 per TB per month. The parallel file system is shared and has no spare capacity for many copies.
+  - ask: How long is one step?
+    answer: About 12 seconds.
+plan:
+  - phase: Questions
+    minutes: 6
+    aim: Find the state, the failure rate, the restart time and the users of old checkpoints.
+    cue: "What do you need to know before you pick a save interval?"
+  - phase: Size and interval
+    minutes: 10
+    aim: Compute the size, the mean time between failures and the best interval.
+    cue: "How big is a save? Use the failure rate to tell me how often you'd write one."
+  - phase: Write path
+    minutes: 14
+    aim: Design a save that stops the GPUs for seconds and finishes in the background.
+    cue: "I don't want the GPUs waiting on storage. Walk me through a write."
+  - phase: Tiers and retention
+    minutes: 10
+    aim: Decide where each copy lives, how long, and what it costs.
+    cue: "Which copies do you keep, and where? What will that cost us?"
+  - phase: Restore and proof
+    minutes: 12
+    aim: Design the restore, its time, and the tests that prove a checkpoint is good.
+    cue: "A node failed. How soon can we restart, and how do you know the checkpoint works?"
+  - phase: Changes
+    minutes: 8
+    aim: Answer changes from the interviewer.
+    cue: "Which limit worries you most? I'd like to test it."
+numbers:
+  - label: Size of the training state
+    value: 5.6
+    unit: TB
+    check: 400e9 * 14 / 1e12
+    note: 2 bytes bf16, 4 bytes main weight, 4 and 4 bytes for the moments.
+  - label: State per GPU
+    value: 684
+    unit: MB
+    check: 400e9 * 14 / 8192 / 1e6
+  - label: Mean time between failures of the job
+    value: 6.1
+    unit: hours
+    check: 50000 / 8192
+  - label: Blocking time of the old save at full file system speed
+    value: 28
+    unit: seconds
+    check: 400e9 * 14 / 200e9
+    note: Other teams share the system, so the real time is often several times longer.
+  - label: Best interval with a 15 second pause
+    value: 13.5
+    unit: minutes
+    check: sqrt(2 * 15 * 50000 / 8192 * 3600) / 60
+  - label: Upload rate for one save in 10 minutes
+    value: 9.3
+    unit: GB/s
+    check: 400e9 * 14 / 600 / 1e9
+  - label: Replay and restart estimate per failure with the old 3-hour interval
+    value: 98
+    unit: minutes
+    check: 180 / 2 + 8
+  - label: Replay and restart estimate per failure with a 10-minute interval
+    value: 13
+    unit: minutes
+    check: 10 / 2 + 8
+  - label: Failures in 60 days
+    value: 236
+    unit: failures
+    check: 60 * 24 / (50000 / 8192)
+  - label: Restore from a peer copy at 25 GB/s per node
+    value: 0.22
+    unit: seconds
+    check: 400e9 * 14 / 1024 / 25e9
+  - label: Monthly cost of 40 full states in the object store
+    value: 4480
+    unit: USD
+    check: 40 * 5.6 * 20
+walkthrough:
+  - title: What a failure costs today
+    text: |
+      I start with the size. Each parameter carries 2 bytes in bf16, 4 bytes for the fp32 main copy and 8 bytes for the two moments. That is 14 bytes, so the state is $400 \cdot 10^9 \cdot 14 = 5.6$ TB. Per GPU it is 684 MB. I allow extra space for loader and random state on each rank, but without them a restart is a different run.
+
+      The job uses 8,192 GPUs, so it stops once every $50000 / 8192 = 6.1$ hours. In 60 days that is about 236 failures, or four per day.
+
+      For a first estimate, assume failures fall uniformly between completed saves. With a save every 3 hours I allow half the interval, 90 minutes, plus 8 minutes of restart. This estimate omits load time and is rough when the interval is close to the failure time. Four times a day that is about 6.5 hours of the whole cluster, or 27 percent of the time. The save itself stops the GPUs for 28 seconds at the full speed of the file system, and in practice longer, because other teams write too. The interval was set so that this pause stays small. It traded a small, visible cost for a large one that nobody measured.
+  - title: The interval
+    text: |
+      The best interval balances the pause of each save against the work lost at each failure. With a pause $C$ and a mean time between failures $M$, it is near $\sqrt{2 C M}$.
+
+      If I can bring the pause down to 15 seconds, the interval becomes $\sqrt{2 \cdot 15 \cdot 22000} \approx 810$ seconds, or 13.5 minutes. I choose 10 minutes, a multiple of the step time, because the curve is flat near its minimum and a shorter interval also helps when failures come in clusters.
+
+      Lost work per failure falls to $5 + 8 = 13$ minutes. Saves now cost $15 / 600 = 2.5$ percent, and failures cost about $4 \cdot 13 / 1440 = 3.6$ percent. Together this is about 6 percent against more than 27 percent. Restart alone costs about 2.2 percent. I measure it along with the 2.5 percent save cost.
+    lab: failure-goodput
+  - title: A write with a short pause
+    text: |
+      The pause is set by what the GPUs must wait for. They only have to wait until their state is copied to a place where training cannot change it.
+
+      Step 1, in the pause: each GPU copies its 684 MB to pinned host memory. Over a link of about 50 GB/s this takes under a second. The whole node holds 5.5 GB, which is small next to 2 TB of host memory. I budget 15 seconds for the slowest rank, the barrier and the start of the next step, and I measure the real number.
+
+      Step 2, in the background: a helper process on each node writes its part to a peer node. Each node keeps its own part and the part of one partner in another rack. If one node dies, its partner has a copy in memory. I measure the delay until the last partner confirms its copy. A failure before that can lose another interval.
+
+      Step 3, in the background: each node writes its part to local NVMe, then uploads it to the object store. The full state in 10 minutes needs 9.3 GB/s in total, or about 9 MB/s per node. That is very little per node. The object store sees 1,024 writers at once, so I limit parallel uploads and spread the names of the objects.
+
+      The parallel file system leaves the hot path. This also helps the other teams.
+
+      Each tier has a separate manifest. I publish it only after all 1,024 parts have arrived there and passed checks. I keep the previous complete version until then. A restore never uses a checkpoint without a manifest. The host copies must survive a restart of the training processes.
+  - title: Tiers and how long each copy lives
+    text: |
+      | Tier | Copies | For what | Lives |
+      |---|---|---|---|
+      | Host memory, own and partner | last 1 | the fast restart | until the next save |
+      | Local NVMe | last 3 | a process restart on the same nodes | 30 minutes |
+      | Object store, full state | every save, thinned | a restart after a spike, or a wide failure | see below |
+      | Object store, bf16 weights only | every 2,000 steps | evaluation and analysis | for the run, then a sample |
+
+      The object store keeps all full states from the last 6 hours, one per 2 hours for the day before, and one per day for two weeks. That is $36 + 12 + 14 = 62$, more than I want. I keep only one per 30 minutes in the first group, which gives $12 + 12 + 14 = 38$, about 40 full states or 224 TB. At USD 20 per TB per month this is about USD 4,500 per month.
+
+      The weights-only copies are 0.8 TB each. Every 2,000 steps is about every 6.7 hours, so up to 216 copies and about 173 TB in 60 days. They cost about USD 3,460 per month at the end, and after the run I keep one in ten.
+
+      The storage cost is small compared with the cluster. One hour of 8,192 GPUs at USD 2 per GPU-hour is USD 16,000. Storage is the wrong place to save money, but it is the right place to have a deletion rule, because nobody deletes by hand.
+  - title: Restore, and proof that it works
+    text: |
+      Most failures take one node. The replacement node gets its part from the partner over the network. 5.5 GB at 25 GB/s take a fraction of a second. The other 1,023 nodes load from their own memory. The 8 minutes of restart are then the startup of processes and communicators, and I would attack them next with warm spare nodes and pre-built containers.
+
+      A wide failure, such as a power loss of many racks, needs the object store. Each node reads 5.5 GB. At an aggregate of 100 GB/s the 5.6 TB take about a minute. I test this rate before the run, because an untested restore is a guess.
+
+      Three tests make me trust the files:
+
+      - At each save, each part has a checksum, and the manifest lists them. A restore checks them.
+      - Once per day, I load the weights on enough nodes to run a fixed batch. I compare loss with a reference from that same batch and weight version, within a tested tolerance. A training loss from before the update uses different weights.
+      - In a planned recovery test, I stop one worker, restore the full state and time the next step. I check the sample IDs, optimizer update and loss against a control run.
+
+      A save can also hold bad state, for example after silent corruption on one GPU. The checksum does not see that. I compare the norm of the weights of each shard with the replicated copies where data parallel groups hold the same values, and I keep enough older checkpoints to go back past the start of a spike.
+  - title: Changes of world size
+    text: |
+      After a hardware loss the team may continue on 7,680 GPUs instead of 8,192. A checkpoint that is cut into 8,192 fixed pieces needs a map from the old pieces to the 7,680 new ranks.
+
+      I save each tensor with its global shape and the slice that each rank owns. A loader for another layout reads the slices that it needs. This costs some metadata and a little time at load, and it makes the checkpoint independent of the layout.
+
+      The data loader position must also move. I save the position as the number of samples consumed in a global order. A new world size then continues at the same sample with no repeat and no gap.
+turns:
+  - ask: The object store limits us to 2 GB/s for our account.
+    answer: |
+      A full save then takes $5600 / 2 = 2800$ seconds, 47 minutes. I upload one full state per hour, not every 10 minutes. The fast restart is unchanged, because it uses memory and local disk. What changes is the protection against a wide failure: it can now lose almost 107 minutes of work if a failure comes just before the next upload completes. I would compare that with the cost of a higher limit. If I can reproduce the bf16 copy exactly from the main weights, I omit it and save 1/7 of the bytes.
+  - ask: The model grows to 1 trillion parameters on 16,384 GPUs.
+    answer: |
+      The state grows to 14 TB, about 854 MB per GPU, which still fits easily in host memory. The failure interval halves to about 3 hours, so the best interval falls by $\sqrt{2}$ to under 10 minutes. The upload needs about 23 GB/s for a save every 10 minutes. I would check that the object store can take this, and otherwise upload every second save. The design holds. The restart time grows in importance, because failures come twice as often.
+  - ask: A loss spike appears at step 80,000. Researchers want to go back to step 76,000, which was 13 hours ago.
+    answer: |
+      My retention keeps one full state per 2 hours for the last day, so a state within 2 hours of step 76,000 exists. The restore comes from the object store and takes minutes. The team must also restore the loader position and decide if it skips the data that came before the spike. I would ask them to look at the data of those steps first, because a restart on the same data often gives the same spike.
+  - ask: Is any of this needed for a run on 256 GPUs?
+    answer: |
+      Much less. The job fails once in about 8 days, so the best interval is about 2.6 hours even with a 1-minute pause. A synchronous save to the shared file system is fine. I would keep the manifest, the checksums and the restore test. I budget time to find faults before I need the copy.
+rubric:
+  - id: sizing
+    criterion: Sizes the state, the failure rate and the interval
+    weight: 0.25
+    weak: Says to save every hour, with no reason.
+    senior: Computes 5.6 TB, the failure interval and an interval from the square-root rule.
+    staff: Also shows that the 3-hour interval costs about a quarter of the cluster, and compares the new pause, restart cost and delay before a copy is safe.
+  - id: write-path
+    criterion: Limits the pause during a save
+    weight: 0.25
+    weak: Writes faster to the shared file system.
+    senior: Copies to host memory and uploads in the background.
+    staff: Adds a partner copy for the common single-node failure, a manifest written last, and rate limits for the object store.
+  - id: retention
+    criterion: Chooses tiers and retention by user need and cost
+    weight: 0.15
+    weak: Keeps everything, or keeps only the last copy.
+    senior: Keeps several copies in tiers.
+    staff: Derives retention from the users (restart, spike, evaluation), prices it, and compares the price with an hour of the cluster.
+  - id: restore
+    criterion: Proves that a restore works
+    weight: 0.25
+    weak: Assumes that a written file can be read.
+    senior: Uses checksums and tests a restore.
+    staff: Compares a restored step with a control, times a failure test and detects bad state that a checksum cannot see.
+  - id: change
+    criterion: Handles changes of scale and layout
+    weight: 0.1
+    weak: Breaks when the number of GPUs changes.
+    senior: Mentions resharding.
+    staff: Saves global shapes and a global data position, and scales the design up and down with numbers.
+pitfalls:
+  - Forgetting the optimizer state and sizing 0.8 TB instead of 5.6 TB.
+  - Measuring only the cost of the save. The cost of a long interval does not appear in any dashboard.
+  - A checkpoint that is marked done before all parts are written.
+  - Testing the write path at full speed and never testing a restore.
+lessons: [checkpoint-storage, distributed-checkpoints, goodput-and-failure-math, elastic-and-fault-tolerant-training, memory-budget-of-a-step, silent-data-corruption, training-storage]

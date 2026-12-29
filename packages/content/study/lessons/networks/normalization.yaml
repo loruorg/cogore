@@ -1,0 +1,237 @@
+id: normalization
+track: networks
+title: Normalization
+minutes: 17
+depth: core
+summary: Compare batch, layer and RMS norm by where their statistics come from, and see how a norm changes the step size.
+requires: [initialization]
+outcomes:
+  - Compute layer norm and RMS norm by hand, and say which axes each norm uses.
+  - Predict the failures of batch statistics in small batches, in sequences and at inference.
+  - Explain why weight decay on a normalized layer controls its effective learning rate.
+sections:
+  - title: Reset the scale
+    text: |
+      A normalization layer measures the size of its input and divides by it. Before the learned gain and shift, this limits changes in scale. It cannot guarantee stable gradients through a deep network.
+
+      Layer norm works on the $d$ features of one token:
+
+      $$\text{LN}(x) = \gamma \odot \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta$$
+
+      The mean $\mu$ and variance $\sigma^2$ are over the features. $\gamma$ and $\beta$ are learned, one value for each feature. RMS norm drops the mean and the shift:
+
+      $$\text{RMS}(x) = \gamma \odot \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}}$$
+
+      Set all gains to 1, shifts to 0 and $\epsilon = 0$. For $x = (1, 3, 5, 7)$ the mean is 4 and the variance is 5. Layer norm gives $(-1.34, -0.45, 0.45, 1.34)$. The mean square is 21, so RMS norm gives $(0.22, 0.65, 1.09, 1.53)$. Before the learned gain, RMS norm keeps the direction of the vector. Different gains can change that direction.
+  - title: Where the statistics come from
+    text: |
+      | Norm | Averages over | Same in training and inference |
+      |---|---|---|
+      | batch norm | examples (and pixels), for each channel | no |
+      | layer norm, RMS norm | features of one token | yes |
+      | group norm | channels in each group and spatial positions per example | yes |
+
+      Batch norm makes the output of one example depend on the others in the batch. This has a price in four places. With 4 independent scalar samples, the standard error of the mean is half a standard deviation, so training is noisy. At inference there may be only one example, so it uses running averages from training, and a mismatch between the two gives a model that is good in training mode and bad in evaluation mode. On many GPUs the statistics are local, or you pay for a synchronization in each layer. In a sequence model, a mean over positions carries information from later tokens into earlier ones.
+
+      For text, layer norm avoids all four. In a convolution, batch norm also averages over spatial positions. Correlated pixels give fewer independent samples than the pixel count suggests. At inference you can fold fixed statistics into the preceding convolution.
+  - title: Scale invariance
+    text: |
+      Assume zero bias, no other use of the output, positive scale $c$, nonzero input spread and $\epsilon = 0$. If a norm uses current statistics after a linear layer, then multiplying the weights of this layer by $c$ changes nothing: the norm divides it out. So $L(cw) = L(w)$. Two facts follow.
+
+      The gradient is orthogonal to the weights. A move along $w$ does not change the loss, so the slope in this direction is zero. Each plain gradient step then makes the weights longer: $\lVert w - \eta g \rVert^2 = \lVert w \rVert^2 + \eta^2 \lVert g \rVert^2$.
+
+      The gradient shrinks as the weights grow: $g(cw) = g(w)/c$. The function changes as the weight vector changes direction. In one step, the direction changes by about $\eta \lVert g \rVert / \lVert w \rVert$. For plain gradient descent this falls with $\eta/\lVert w \rVert^2$. If the weights double, the effective learning rate falls by 4 times. For Adam with negligible epsilon and a common rescaling of the whole gradient history, the moments cancel the gradient scale, so the effective rate falls with $\eta/\lVert w \rVert$, by 2 times.
+
+      In a pre-norm transformer most matrices write into the stream before the next norm reads it, so they are not exactly invariant. The effect is weaker there, and it is still visible.
+  - title: Weight decay becomes a speed control
+    text: |
+      For an invariant weight, the penalty cannot make the function simpler, because the size has no meaning. Weight decay still has a strong effect. Gradient steps push the length up and decay pulls it down. For plain SGD without momentum, assume stable gradient statistics and small $\eta\lambda$. Near equilibrium, the growth $\eta^2\lVert g \rVert^2$ equals the shrinkage $2\eta\lambda\lVert w \rVert^2$. In this balance each step turns the weights by an angle of about
+
+      $$\alpha = \sqrt{2\eta\lambda}$$
+
+      With $\eta = 0.1$ and $\lambda = 5 \times 10^{-4}$ this is 0.01 radians. The size of the gradients drops out. The simulation uses a larger decay of 0.05 to show the effect in 800 steps. It starts from two lengths and both reach the same balance.
+
+      So $\eta$ and $\lambda$ act as a product. If you double the learning rate and halve the decay, the predicted angle stays the same. The time to reduce a small deviation from balance by a factor of $e$ in this model is about $1/(4\eta\lambda)$ steps, here 5,000. In a short run the balance never comes, and the initial scale of the weights decides the effective rate.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        rate, decay = 0.1, 0.05
+        for length in (0.5, 4.0):
+            w = rng.standard_normal(1000)
+            w *= length / np.linalg.norm(w)
+            for _ in range(800):
+                size = np.linalg.norm(w)
+                g = rng.standard_normal(1000)
+                g -= (g @ w) / size ** 2 * w          # orthogonal to w
+                g /= np.linalg.norm(g) * size         # shrinks as w grows
+                w = w - rate * g - rate * decay * w
+            angle = rate / np.linalg.norm(w) ** 2
+            print(length, f"length {np.linalg.norm(w):.2f} angle {angle:.2f}")
+        print(f"predicted {(2 * rate * decay) ** 0.5:.2f}")
+      output: |
+        0.5 length 1.00 angle 0.10
+        4.0 length 1.00 angle 0.10
+        predicted 0.10
+  - title: Costs and failures in practice
+    text: |
+      A norm takes about $4d$ FLOPs per token, compared with tens of $d^2$ for the matrices in a block. It can still take a few percent of the time because it reads and writes the whole activation. Fusing the norm with an adjacent operation removes most of that cost.
+
+      Keep the computation in 32-bit floats. The sum of squares overflows in 16-bit floats with 5 exponent bits as soon as one entry is of magnitude 256 or more, because $256^2 = 65536$ is over the limit. The same input fits in bf16, but a long sum can lose precision.
+
+      The constant $\epsilon$ is inside the root. If the mean square of the input falls to $10^{-6}$ and $\epsilon = 10^{-5}$, the norm no longer normalizes and the output shrinks. A conversion between frameworks with another $\epsilon$ then changes the results. Compare the scores of both versions on real text before you ship.
+
+      The placement decision: a norm before each branch keeps the residual path clean and can help gradients pass through deep stacks. A norm after the addition controls the size of the stream, but the path back through all blocks then crosses every norm. If attention scores grow, test query and key normalization. Compare stability and step time before changing the architecture.
+worked:
+  problem: |
+    Assume the scale-invariant model with plain SGD and no momentum. A convolutional network with batch norm trains with $\eta = 0.2$ and $\lambda = 10^{-4}$. The batch grows by 4 times, and you raise $\eta$ to 0.8 to match it. Find the angle of each update in balance before and after, the approximate time constants in steps in both cases, and the $\lambda$ that keeps the old angle at the new rate.
+  steps:
+    - "Before: $\\alpha = \\sqrt{2 \\cdot 0.2 \\cdot 10^{-4}} = 0.0063$ radians for each step."
+    - "Time constant: $1/(4 \\cdot 0.2 \\cdot 10^{-4}) = 12{,}500$ steps."
+    - "After: $\\alpha = \\sqrt{2 \\cdot 0.8 \\cdot 10^{-4}} = 0.0126$ radians, twice the old value. The rate grew by 4, and the angle grows with its square root."
+    - "Time constant: $1/(4 \\cdot 0.8 \\cdot 10^{-4}) = 3{,}125$ steps. In examples this is the same as before, because each step has 4 times more."
+    - "To keep the old angle at the new rate, the product $\\eta\\lambda$ must stay at $2 \\times 10^{-5}$, so $\\lambda = 2.5 \\times 10^{-5}$."
+  answer: The angle doubles from 0.0063 to 0.0126 radians when only the rate changes. Test the larger angle on a short run. The angle alone cannot predict which setting gives the best validation loss.
+exercise:
+  prompt: |
+    An image model scores 78 percent on the validation set in training mode and 61 percent in evaluation mode, with the same weights. It uses batch norm with 4 images for each GPU. Explain the gap, name a measurement that proves it, and compare three fixes by cost.
+  hint: Which numbers does batch norm use in each mode, and how good is an estimate from 4 images?
+  solution: |
+    In training mode each batch supplies its own mean and variance. In evaluation mode the layer uses running averages. With 4 images the network has learned to work with noisy local statistics, and the running averages can lag behind weights that move fast. The two modes then compute different functions.
+
+    Hold dropout off and vary only batch norm. With a copy of the weights, refresh the averages on 200 representative training batches. If the score rises toward 78 percent, stale averages explain much of the gap. Otherwise check data shift and compare local with synchronized statistics.
+
+    Fix one: recompute the averages before each evaluation. It costs some forward passes and no training. It repairs only stale averages.
+
+    Fix two: synchronize the statistics over GPUs. With 8 GPUs the statistics come from 32 images. It adds one small reduction for each norm layer in both directions, which can cost several percent of the step time.
+
+    Fix three: replace batch norm with group norm or layer norm. Those layers use the same statistics in both modes, but you must train again and tune again.
+
+    Try them in this order. A result measured in training mode is no valid report, because each prediction depends on the other images in its batch.
+questions:
+  - id: rms-by-hand
+    kind: number
+    prompt: "What is the first entry of the RMS norm of $(6, 0, 0, 8)$ with scale 1 and $\\epsilon = 0$?"
+    answer: 1.2
+    tolerance: 0.01
+    check: 6 / sqrt((36 + 64) / 4)
+    difficulty: 2
+    why: The mean square is 25 and its root is 5, so the entry is $6/5$. Dividing by the length 10 gives 0.6, which is a unit vector and not an RMS of 1.
+  - id: which-axes
+    kind: choice
+    prompt: An activation has shape (batch, tokens, width). Over which axes does layer norm compute its mean in a transformer?
+    choices:
+      - Batch and tokens
+      - Width
+      - Tokens and width
+      - Batch
+    answer: 1
+    difficulty: 1
+    why: Each token is normalized alone over its features. A mean that includes the token axis would give earlier positions information about later ones, which breaks causal training.
+  - id: overflow-limit
+    kind: choice
+    prompt: RMS norm with unit gain computes its sum of squares in fp16, whose largest value is 65,504. An activation has one entry of 300 and all others near 1. What is the result?
+    choices:
+      - The entry becomes 1 and the others are correct
+      - NaN on every entry, because a finite number is divided by zero
+      - A correct result, because the norm divides by the width
+      - All outputs become 0, because the root of the sum is infinite
+    answer: 3
+    difficulty: 2
+    why: "$300^2 = 90{,}000$ overflows to infinity. A finite number divided by infinity is 0, so the token is erased with no error. The division by the width comes too late. Compute the sum in 32-bit floats."
+  - id: effective-rate
+    kind: number
+    prompt: A scale-invariant weight has length 3 and trains with plain gradient descent and no weight decay. Later its length is 6 at the same learning rate. By what factor did the effective learning rate fall?
+    answer: 4
+    unit: times
+    tolerance: 0.01
+    check: (6 / 3) ^ 2
+    difficulty: 2
+    why: The gradient halves when the length doubles, and the same step turns a longer vector by a smaller angle. Both effects give a factor of 2. With Adam only the second one acts, and the factor would be 2.
+  - id: balance-angle
+    kind: number
+    prompt: "A scale-invariant layer uses plain SGD without momentum. It trains with a learning rate of 0.05 and a weight decay of 0.001. What approximate angle, in radians, do you predict at equilibrium?"
+    answer: 0.01
+    unit: radians
+    tolerance: 0.01
+    check: sqrt(2 * 0.05 * 0.001)
+    difficulty: 2
+    why: The angle is $\sqrt{2\eta\lambda}$. The gradient size does not appear, because the length of the weights adapts to it.
+  - id: remove-decay
+    kind: choice
+    prompt: "Plain SGD trains a batch-normalized network without momentum. Removing decay helps at first. Later the incoming weight norms double and training loss falls more slowly. What explains this pattern for scale-invariant weights?"
+    choices:
+      - "The weights grow and reduce the effective step"
+      - "The loss rises because the validation set is too small"
+      - "Running means now include the wrong set of examples"
+      - "The data gradient becomes parallel to the weights"
+    answer: 0
+    difficulty: 3
+    why: "With plain SGD, a gradient perpendicular to the weight increases its length. Growth lowers the effective rate even if the nominal rate is fixed. The gradient need not become parallel to the weight."
+  - id: sequence-batch-norm
+    kind: choice
+    prompt: A causal language model uses batch norm over batch and token positions. It also uses batch statistics during validation. Its validation loss is far better than expected, and generated text is poor. What is the most likely reason?
+    choices:
+      - "The running statistics update too slowly"
+      - "A small batch increases the variance of the loss"
+      - "Future tokens affect the batch statistics"
+      - "The learned gains change in evaluation mode"
+    answer: 2
+    difficulty: 3
+    why: The mean over positions carries future information that exists in evaluation and is missing when the model generates one token at a time. Noise in the loss would go in both directions and not only to better values.
+  - id: choose-a-norm
+    kind: choice
+    prompt: You train an object detector from scratch with 2 large images per GPU on 8 GPUs. Local batch statistics vary widely and you cannot add communication. Which choice do you defend first?
+    choices:
+      - Batch norm with local statistics, because it is the standard for images
+      - No normalization, because the batch is too small for any norm
+      - Batch norm in evaluation mode from the first step with random weights
+      - Group norm, because its statistics do not depend on the batch size
+    answer: 3
+    difficulty: 3
+    why: Statistics from 2 images are very noisy, and synchronization over 8 GPUs gives only 16 images and adds traffic. Group norm uses the channels of each image alone. Frozen batch norm is a good choice too, but only with weights and averages from a trained model.
+cards:
+  - id: rms-norm
+    kind: basic
+    front: "Write RMS norm."
+    back: "$\\gamma \\odot x / \\sqrt{\\text{mean}(x^2) + \\epsilon}$, over the features of one token. No mean is subtracted and there is no shift."
+  - id: batch-norm-modes
+    kind: cloze
+    front: "Batch norm uses {{batch statistics}} in training and {{running averages}} at inference."
+  - id: invariant-gradient
+    kind: basic
+    front: "$L(cw) = L(w)$. What do you know about the gradient?"
+    back: "It is orthogonal to $w$, and it shrinks in proportion to $1/\\lVert w \\rVert$."
+  - id: effective-rates
+    kind: basic
+    front: "How does the effective rate of a scale-invariant weight depend on its length?"
+    back: "$1/\\lVert w \\rVert^2$ for plain gradient descent, $1/\\lVert w \\rVert$ for Adam."
+  - id: balance-formula
+    kind: cloze
+    front: "In balance, plain SGD without momentum turns a scale-invariant weight by about {{the square root of $2\\eta\\lambda$}} radians."
+  - id: norm-precision
+    kind: basic
+    front: "Why compute a norm in fp32?"
+    back: "In fp16 one entry of magnitude 256 or more overflows the sum of squares, and the output becomes zero. In bf16 the sum loses precision."
+  - id: mode-gap
+    kind: basic
+    front: "A model is good in training mode and bad in evaluation mode. What do you suspect first?"
+    back: "Batch norm averages that are stale or that come from batches that are too small. Recompute them with fixed weights."
+interview:
+  - id: norm-and-decay
+    level: staff
+    prompt: Normalized layers do not care about the size of their weights. For a scale-invariant matrix, why use weight decay, and what breaks if you change it in the middle of a run?
+    strong:
+      - Separates the function, which is invariant, from the dynamics, which are not.
+      - Derives or states the balance between growth and decay, and that rate and decay act as a product.
+      - Predicts that a change of decay moves the weight length slowly and changes the effective step over a time that depends on rate and decay.
+      - Says that transformer matrices are only partly invariant, and proposes to measure the relative update size.
+    weak:
+      - Says that weight decay prevents overfitting and stops there.
+      - Claims that decay has no effect on normalized layers.
+    followUps:
+      - Which parameters do you exclude from weight decay?
+      - How would you see from logs that the balance has not been reached?

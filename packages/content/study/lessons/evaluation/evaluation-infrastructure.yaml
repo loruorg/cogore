@@ -1,0 +1,261 @@
+id: evaluation-infrastructure
+track: evaluation
+title: Evaluation infrastructure
+minutes: 18
+depth: advanced
+summary: Size a queue of thousands of runs, cache without false reuse and store enough to explain any number later.
+requires: [agent-evaluation]
+outcomes:
+  - Compute sandboxes, tokens per second and cost for an evaluation with a deadline.
+  - Write a cache key and a run record that make each score reproducible.
+  - Handle failures and long runs without a bias in the score.
+sections:
+  - title: Size the job
+    text: |
+      A release check has 500 tasks, 5 attempts and 2 systems: 5,000 runs. A mean run takes 18 minutes and uses 600,000 input tokens (90 percent from the prefix cache) and 15,000 output tokens.
+
+      | Resource | Calculation | Result |
+      |---|---|---|
+      | Sandbox time | 5,000 x 18 minutes | 1,500 hours |
+      | With 300 sandboxes | 1,500 / 300 | 5 hours |
+      | Output tokens | 5,000 x 15,000 = 75 million in 5 hours | 4,170 per second |
+      | New input tokens | 5,000 x 60,000 = 300 million | 16,700 per second |
+
+      At example prices of USD 3 per million new input tokens, 0.30 for cached ones and 15 for output, the model cost is $900 + 810 + 1{,}125 = 2{,}835$ USD. Sandboxes at USD 0.10 per hour add USD 150. The model is 95 percent of the bill, so save tokens before you save machines.
+
+      Little's law checks the plan: runs in progress = arrival rate times duration. To finish 1,000 runs per hour of 18 minutes each, you need 300 at the same time. If the model server slows down to half its speed under this load, the runs take longer, and the same 300 sandboxes finish fewer. Watch the token rate and the sandbox count together.
+  - title: The long tail sets the finish time
+    text: |
+      Suppose that 94 percent of 5,000 runs take 10 minutes and 6 percent take 120. The work is 83,000 minutes, so 300 workers need at least 277 minutes. In one random order the last run ends after 370 minutes, because some long runs start late and then run alone. With the longest first it is 280.
+
+      You know which tasks are long from the last run, so sort by past duration. Set a wall limit per run, for example 2 hours, and treat it as part of the test definition.
+
+      Give each user a fair share. One person who starts 20,000 runs at 17:00 blocks the release check. Use a queue for each priority (release, nightly, research) with a guaranteed minimum for each and free use of idle capacity. Limit each job by the slowest shared resource, which is usually the rate limit of the model server and not the CPU.
+
+      Workers must be easy to stop. Each run is one unit with an ID, a lease of some minutes that it renews, and a result written once. If a worker dies, the lease ends and another worker starts the run from the beginning.
+    code:
+      lang: python
+      text: |
+        import heapq
+        import random
+
+        def finish(times, workers=300):
+            free = [0] * workers
+            for minutes in times:
+                heapq.heapreplace(free, free[0] + minutes)
+            return max(free)
+
+        runs = [10] * 4700 + [120] * 300
+        random.Random(0).shuffle(runs)
+        print(round(sum(runs) / 300), finish(runs), finish(sorted(runs, reverse=True)))
+      output: |
+        277 370 280
+  - title: Cache the right thing
+    text: |
+      Cache model outputs and grades separately because generating outputs costs much more than grading them.
+
+      The key of an output holds everything that can change it: hash of the weights, engine version and precision, exact request tokens, sampling settings, tool and sandbox version, task ID and version, seed and attempt number. For fresh attempts, use new seeds and run IDs. A grade key needs the task, reference, grader version and all inputs to the grader. Two tasks can have the same output but different correct answers.
+
+      Two classic faults:
+
+      - The attempt number is missing. All 5 attempts return the same stored output, the measured noise is zero, and pass at 5 equals pass at 1.
+      - The key uses a name such as `model-latest` or a path. The weights change, the cache returns old answers, and the new model scores exactly like the old one. A gap of exactly 0.0 on all sets is a cache fault until you prove otherwise.
+
+      With the split, a repair of the grader costs minutes: 5,000 stored outputs are graded again with no model call. In a team where 10 people compare with the same baseline, reuse of the baseline runs can cut the bill by almost half. Do not reuse them forever. If the sandbox or the engine changes, the baseline must run again beside the candidate.
+  - title: Failures without bias
+    text: |
+      Plan for incomplete runs. With 5,000 runs and a fault rate of 3 percent, expect 150 faults. If faults are independent of success and count as failures, a true 60 percent appears as 58.2. Drop them and you may create a worse bias: long runs die more often, and long runs are the hard tasks, so the score goes up.
+
+      The rule: classify by cause, repeat infrastructure faults up to 3 times with a new sandbox, and report what remains. If more than 1 percent of the runs has no result, mark the whole evaluation as incomplete, and do not show a score.
+
+      Backoff needs a shared budget. When the model server returns "too many requests", 300 workers that all repeat after 1 second keep it down. Use exponential waits with jitter and a limit on the total rate. For a test of ability, record the wait separately. For a product deadline, include the wait in elapsed time. Otherwise a busy evening lowers the score.
+
+      Check that the score does not depend on the load. Run 100 tasks at 10 percent load and at full load. If they differ by more than noise, time limits or timeouts leak into the result.
+  - title: Provenance
+    text: |
+      For each score you must answer "what exactly was this?" a year later. Store one record per evaluation: hashes of the weights, the code commit of the harness, image digests, task set version, sampling settings, limits, prices, start time, person and purpose. Store one record per run: seed, attempt, status, error class, token counts, duration, grade and the pointer to the full trajectory.
+
+      At 2 MB per trajectory, one check of 5,000 runs takes 10 GB of storage, and 200 checks per year take 2 TB. For example, object storage at USD 0.023 per GB and month makes this USD 46 per month. Remove personal data and set a retention period. You will need the trajectories to investigate unexpected scores.
+
+      Results are never changed, only replaced by a new record that names the old one. Private test items inside trajectories need the same access rules as the test set.
+
+      If the task set, limits or grader version differ, the dashboard blocks the comparison and identifies the field that differs. People who do not know about the change then cannot compare the two results by mistake.
+  - title: Dashboards and priorities
+    text: |
+      A good front page shows for each candidate: the gap to the live model with an interval, the share of runs without a result, the rates of cut and unparsed outputs, cost, and a link to the flipped items. The flipped items are the most used page, because people learn from cases.
+
+      Do not color each fall red. With 30 independent unchanged sets, about half of the days show at least one false alarm at 2 standard errors below baseline. Color only what passed a confirming run.
+
+      With two engineers, build in this order:
+
+      1. One command that runs any set on any checkpoint and stores raw outputs and versions.
+      2. Grades apart from outputs, with a new grading of old outputs.
+      3. Retry classes and the "incomplete" state.
+      4. A queue with priorities.
+      5. The page with intervals and flipped items.
+
+      You can buy the sandbox runtime, workflow engine and object storage or use open source software. Keep control of task versions, graders and the rules for a valid comparison. They determine what the scores mean.
+
+      Measure the platform like a product. Useful targets are: time from a checkpoint to a smoke result below 15 minutes, a nightly result by 08:00 on 95 percent of the days, and below 1 percent of the runs without a result.
+worked:
+  problem: |
+    A nightly check has 800 tasks with 3 attempts. A mean run takes 12 minutes, with 8,000 output tokens and 250,000 input tokens, 80 percent cached. It must finish in 3 hours. Prices per million tokens are USD 3 for new input, 0.30 for cached input and 12 for output. Find the sandboxes at 85 percent use, the output token rate and the token cost per night and per 30-day month. What saves the most?
+  steps:
+    - "There are 2,400 runs, so $2400 \\cdot 12 = 28{,}800$ sandbox minutes."
+    - "In 180 minutes at 85 percent use you need $28{,}800/(180 \\cdot 0.85) = 188.24$. Round up to 189 sandboxes."
+    - "Output is $2400 \\cdot 8000 = 19.2$ million tokens, so 1,780 per second over 3 hours."
+    - "New input is $2400 \\cdot 50{,}000 = 120$ million tokens for USD 360. Cached input is 480 million for USD 144. Output costs USD 230."
+    - "The total is USD 734 per night and USD 22,000 per month."
+    - "If the cached share rises from 80 to 95 percent, new input falls to 30 million tokens (USD 90) and cached input rises to 570 million (USD 171). The total is USD 491."
+  answer: You need about 190 sandboxes and 1,780 output tokens per second, at USD 734 per night. A better cache share saves a third (USD 243 per night). A reduction to 2 attempts also saves a third, but it raises the error of the score.
+exercise:
+  prompt: |
+    A dashboard shows that candidate C beats the live model by 4.1 points. Yesterday the same candidate was 0.3 points ahead. The team finds: 6 percent of C's runs have no result today and were dropped, the grader was updated last night, and the live model's score comes from the cache of last week. Find the possible effect of each fact and write the rules that prevent this.
+  hint: For each fact ask if it touches both sides of the comparison equally.
+  solution: |
+    Dropped runs: only C lost 6 percent. If these were mostly long and hard tasks that C would fail, its score rises. Say C passes 60 percent overall but 15 percent of the dropped ones. Then the rest shows $(0.60 - 0.06 \cdot 0.15)/0.94 = 62.9$ percent, a gain of 2.9 points from nothing.
+
+    Grader: C was graded with the new version and the live model with the old one. If the new version accepts more formats, C alone gains. Score the stored outputs of both with the new version. This takes minutes and shows the size of the effect.
+
+    Cache: last week's sandbox image or engine can differ. If today's runs have a newer image with a fixed tool, C alone profits.
+
+    The change is 3.8 points. Missing runs could explain 2.9 in this example. Measure the other effects before assigning the rest. I would not report a number today. Order of work: grade both again, repeat the missing runs of C, then run 100 tasks of the live model fresh and compare them with the cached ones.
+
+    Rules: an evaluation with more than 1 percent missing runs is incomplete and shows no score. A comparison needs equal versions of tasks, grader, limits and image, or the page refuses it. A change of the grader starts a new grading of all active baselines. The page shows the age of the baseline.
+questions:
+  - id: sandboxes-needed
+    kind: number
+    prompt: You must finish 6,000 runs of 15 minutes each in 5 hours. How many sandboxes do you need at 100 percent use?
+    answer: 300
+    unit: sandboxes
+    tolerance: 0
+    check: 6000 * 15 / (5 * 60)
+    difficulty: 1
+    why: The work is 90,000 minutes and each sandbox gives 300. If run times vary, use their measured distribution to plan extra capacity.
+  - id: token-rate
+    kind: number
+    prompt: An evaluation has 4,000 runs with 9,000 output tokens each and must finish in 2 hours. What output rate must the model server sustain, in tokens per second?
+    answer: 5000
+    unit: tokens/s
+    tolerance: 0
+    check: 4000 * 9000 / 7200
+    difficulty: 1
+    why: 36 million tokens in 7,200 seconds are 5,000 per second. If your quota is 3,000, more sandboxes do not help and the job takes 3.3 hours.
+  - id: dropped-bias
+    kind: number
+    prompt: |
+      A system passes 50 percent of all tasks. Of the runs, 10 percent die, and these are hard tasks where it would pass only 10 percent. You drop them. What score do you report, in percent?
+    answer: 54.4
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (0.50 - 0.10 * 0.10) / 0.90
+    difficulty: 2
+    why: The remaining 90 percent hold 49 of the 50 points, so 49/90 = 54.4 percent. The score rises because hard tasks left. Repeat these runs, and mark the result as incomplete until they exist.
+  - id: grader-fix-cost
+    kind: choice
+    prompt: |
+      A bug in a cheap local grader affects 12 months of results: 150 evaluations with 5,000 runs each. Which design lets you repair the history for almost no money?
+    choices:
+      - Raw outputs stored with versions, apart from the grades
+      - A cache that keeps the final score for each model and task
+      - A nightly copy of the table of final scores
+      - A correction factor from a sample of 200 graded runs
+    answer: 0
+    difficulty: 2
+    why: With the raw outputs you run the new grader over 750,000 stored results. A cache of scores holds the wrong values. A copy of the database holds them twice. A factor repairs the mean, not the results per task, and it can differ for each model.
+  - id: identical-attempts
+    kind: choice
+    prompt: |
+      A new cache goes live. The next evaluation is 5 times cheaper, and each task passes either 5 of 5 or 0 of 5 attempts. Which fault best explains both changes?
+    choices:
+      - The model became deterministic after the engine update
+      - The cache key does not hold the attempt number
+      - The tasks are too easy or too hard for the model
+      - The grader stores its first decision for each task
+    answer: 1
+    difficulty: 2
+    why: The cost fell by the number of attempts and the variation is gone. Both signs fit one stored output that is used 5 times. A deterministic model would still pay for 5 generations. The same is true for a grader that repeats its decision.
+  - id: busy-evening
+    kind: choice
+    prompt: |
+      Scores of an agent set are 2 to 3 points lower when the nightly job runs beside a large research job. This test measures ability at fixed work. It has a 30-minute time limit. Logs show extra timeouts under load. What is the best repair?
+    choices:
+      - Run the set three times and take the best score
+      - Raise the wall limit to 4 hours for everybody on all nights
+      - Add 2.5 points to scores from busy nights
+      - Limit the agent by turns and tokens in place of time
+    answer: 3
+    difficulty: 3
+    why: The server is slower under load, so the wall clock cuts more runs. Budgets in turns and tokens do not depend on the load. Keep a generous wall limit only as protection. A limit of 4 hours hides the effect and lets broken runs hold sandboxes. The best of three is biased.
+  - id: first-build
+    kind: choice
+    prompt: |
+      A team of 40 researchers runs evaluations with private scripts. Numbers rarely agree. You have two engineers for three months. What do you build first?
+    choices:
+      - A dashboard that collects the numbers from all scripts in one place
+      - A scheduler that shares the GPUs fairly among the 40 people
+      - One runner with fixed task versions and stored outputs
+      - A larger set of benchmarks, so that errors average out
+    answer: 2
+    difficulty: 3
+    why: A common runner lets you check for differences in definitions. A dashboard would still show conflicting results, and more benchmarks would add to the disagreement. Share results once everyone uses the same runner.
+  - id: valid-comparison
+    kind: multi
+    prompt: You compare model weights at a fixed budget. The runner gives identical outputs at different levels of concurrency. Which differences make a direct comparison of the scores invalid?
+    choices:
+      - Grader version
+      - Output token limit
+      - Name of the person who started it
+      - Task set version
+      - Number of sandboxes, when limits are in turns and tokens
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: Grader, limits and tasks define what is measured. The person has no effect. The number of sandboxes changes the speed only, as long as no wall limit cuts runs under load.
+cards:
+  - id: littles-law-runs
+    kind: cloze
+    front: "Runs in progress = {{runs per hour}} times {{hours per run}}."
+  - id: output-key
+    kind: basic
+    front: What belongs in the cache key of a model output?
+    back: Weights hash, engine and precision, request tokens, sampling settings, tool and sandbox version, task ID and version, seed and attempt number.
+  - id: exact-zero
+    kind: basic
+    front: A new model scores exactly like the old one on every set. What do you suspect?
+    back: A cache or a path that still points to the old weights.
+  - id: grade-key
+    kind: basic
+    front: Why cache outputs and grades apart?
+    back: A new grader can use stored outputs without a new generation run.
+  - id: missing-runs
+    kind: basic
+    front: What do you do with runs that have no result?
+    back: Repeat infrastructure faults, never drop them. Above about 1 percent missing, the evaluation is incomplete and shows no score.
+  - id: longest-first
+    kind: basic
+    front: How do you shorten a batch with a long tail?
+    back: Start the longest tasks first, by past duration, and set a wall limit per run.
+  - id: wall-clock-leak
+    kind: basic
+    front: How can the load of the cluster change a score?
+    back: Through wall-time limits and timeouts. Limit agents by turns and tokens, and do not count queue time.
+  - id: compare-guard
+    kind: basic
+    front: When should a dashboard refuse a comparison?
+    back: When task set, grader, limits or sandbox version differ. It names the field.
+interview:
+  - id: platform-plan
+    level: staff
+    prompt: Design an evaluation platform for a lab that trains three models at once and wants a result for each checkpoint within an hour. You have a budget for 15 percent of the inference compute.
+    strong:
+      - Turns the goal into runs, tokens per second and sandboxes, and shows what fits in one hour.
+      - Splits a fast set for each checkpoint from a full set for candidates.
+      - Describes run records, cache keys, retry classes and the state for incomplete results.
+      - Handles priorities between teams and the shared rate limit of the model server.
+      - Names what to buy and what to own, and gives targets for the platform.
+    weak:
+      - Draws boxes for a queue and a database with no numbers.
+      - Forgets the noise of the fast set.
+    followUps:
+      - The fast set says plus 2 and the full set says minus 1. What does the platform show?
+      - One team uses 60 percent of the budget. What do you do?

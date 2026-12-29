@@ -1,0 +1,195 @@
+id: notification-service-burst
+title: Send a burst of service notices before they expire
+area: infrastructure
+kind: design
+minutes: 55
+summary: Deliver train cancellation notices during a citywide disruption while urgent boarding changes continue and a provider slows down.
+prompt: |
+  A rail operator sends boarding changes and service notices to phones. A citywide cancellation left some passengers with three alerts and others with none. Their boarding changes arrived too late. Design the notification service for the next disruption.
+clarify:
+  - ask: What is one notification? Can several subscriptions refer to the same passenger?
+    answer: A disruption matches 2.4 million route subscriptions belonging to 1.8 million distinct accounts. Send one combined notice per account and disruption revision. Each account has one selected device. A boarding change has its own trip and revision.
+  - ask: What counts as on time? Can we prove that the passenger read it?
+    answer: Count acceptance by the push provider. It gives no proof of display. In the first 240 s of arrivals, at least 99 percent of eligible boarding changes must be accepted within 10 s of each change. At least 99 percent of eligible disruption notices must be accepted within 240 s of publication. Stop sending expired revisions.
+  - ask: Which traffic continues through the incident?
+    answer: Boarding changes arrive at 2,000 logical notices/s throughout. Assume no other campaigns. For sizing assume uniform flow and eventual acceptance at 1.10 attempts per notice for both classes. Test correlated errors and delayed retries separately.
+  - ask: How fast can we find the audience?
+    answer: The subscription store scans 80,000 matching rows/s. A snapshot is available at publication. Split by account range so all matches for an account are together. For arithmetic assume uniform matches and no later opt-outs or invalid devices.
+  - ask: What limits the provider and our workers?
+    answer: One shared account permits 14,000 attempts/s including retries. A worker sustains 250 attempts/s at the observed mean provider time of 80 ms. We have 72 workers across three equal zones. New workers need 90 s to start.
+  - ask: How does the provider handle a lost reply?
+    answer: It accepts at most one send per key for 24 hours, even on concurrent attempts with the same payload. A lookup gives the acceptance time and has a separate quota. Timed-out sends use the send quota. It can request a delay before another attempt. Some errors mean the device registration is no longer valid.
+  - ask: How do preferences, corrections and cancellation work?
+    answer: Check current preferences and trip eligibility before dispatch. A newer revision supersedes an older pending one. A send starts at the last authorization check at the dispatch gateway. We can send a correction to a passenger who got an earlier version. A provider acceptance cannot be recalled.
+  - ask: What sizes and costs should I assume?
+    answer: Each queued recipient record is 400 bytes before indexes with three durable copies. A provider request carries 1 kB. The provider charges USD 0.40 per 1,000 attempts. Each allocated worker costs USD 0.25/hour. Use decimal units.
+plan:
+  - phase: Delivery contract
+    minutes: 6
+    aim: Define the recipient, start clock, last useful send time and evidence of success.
+    cue: "Who should get a notice? When is it too late, and how do we know it arrived?"
+  - phase: Burst budget
+    minutes: 10
+    aim: Compute the audience, provider demand, queue size and time left for failures.
+    cue: "How big does the queue get? How much time is left to handle failures?"
+  - phase: Fan-out
+    minutes: 10
+    aim: Build recoverable recipient tasks and protect preference changes.
+    cue: "I've changed my preferences while the job's running. Will you still send me a notice?"
+  - phase: Dispatch
+    minutes: 12
+    aim: Allocate rate and workers, limit retries and handle a lost provider reply.
+    cue: "How do you share the quota across workers? What if a provider never replies?"
+  - phase: Incident test
+    minutes: 9
+    aim: Simulate a lost zone and measure outcomes per logical notice.
+    cue: "We lose a zone. How do you check which notices got through?"
+  - phase: Changes
+    minutes: 8
+    aim: Handle a lower quota, corrections and a weaker provider contract.
+    cue: "What happens to the plan if the provider changes the deal?"
+numbers:
+  - label: Time to scan the audience
+    value: 30
+    unit: s
+    check: 2.4e6 / 80000
+  - label: Distinct recipient tasks per second during the scan
+    value: 60000
+    unit: notices/s
+    check: 1.8e6 / (2.4e6 / 80000)
+  - label: Storage for all disruption records with three copies
+    value: 2.16
+    unit: GB
+    check: 1.8e6 * 400 * 3 / 1e9
+  - label: Boarding demand including retries
+    value: 2200
+    unit: attempts/s
+    check: 2000 * 1.10
+  - label: Total disruption demand including retries
+    value: 1980000
+    unit: attempts
+    check: 1.8e6 * 1.10
+  - label: Disruption service time after reserving 3,000 attempts per second for boarding
+    value: 180
+    unit: s
+    check: 1.8e6 * 1.10 / (14000 - 3000)
+  - label: Unfinished notices at scan end with immediate uniform service
+    value: 1500000
+    unit: notices
+    check: 1.8e6 - 30 * (14000 - 3000) / 1.10
+  - label: Mean provider calls in flight at the full quota
+    value: 1120
+    unit: calls
+    check: 14000 * 0.08
+  - label: Minimum workers for full quota before failure
+    value: 56
+    unit: workers
+    check: ceil(14000 / 250)
+  - label: Disruption service time if one zone stays down and boarding keeps its reserve
+    value: 220
+    unit: s
+    check: 1.8e6 * 1.10 / (72 * 2 / 3 * 250 - 3000)
+  - label: Provider charge for the disruption alone
+    value: 792
+    unit: USD
+    check: 1.8e6 * 1.10 / 1000 * 0.40
+  - label: Extra monthly spend for 84 workers instead of 72
+    value: 2160
+    unit: USD
+    check: (3 * ceil(14000 / 250 / 2) - 72) * 0.25 * 24 * 30
+walkthrough:
+  - title: Count the people who need a notice
+    text: |
+      I start at the committed publication time. I give each incident a stable ID and each change a revision. The same train closure may match a passenger on three route subscriptions. I combine those matches into one disruption notice. The key is incident, revision, account and channel. For boarding I use trip, boarding revision, account and channel. A repeated publication of revision 7 returns the same campaign ID. A correction is revision 8.
+
+      The service has 2.4 million matches and 1.8 million recipients. Sending one request per match adds 600,000 logical notices. At 1.10 attempts each that costs 660,000 attempts or USD 264. It also adds exactly 60 s at 11,000 attempts/s. That consumes the entire time margin in the healthy plan.
+
+      I count one result per eligible recipient key. I compare the provider's acceptance time with publication. A reply received after 240 s can still prove that a disruption notice arrived at the provider on time. I report device receipts and opens separately where available. For this example at least 1,782,000 distinct recipients need timely acceptance. At most 18,000 can miss. I show invalid devices, suppressions, expired work and unknown outcomes separately. I fix eligibility at publication. I count later opt-outs as suppressed and report their effect on the original target. A timeout stays in the count. For boarding I follow all 480,000 arrivals through second 250. At least 475,200 must meet their own 10 s deadline.
+  - title: Find the delay in the first queue
+    text: |
+      Suppose one first-in, first-out queue receives all work. At 0 s the disruption starts. The scan emits 60,000 distinct recipients/s. With boarding traffic that is 62,000 logical arrivals/s. At an average 1.10 attempts per notice the provider can complete about 12,727 notices/s in uniform flow. At 5 s the queue has grown by about 246,364 notices. A boarding change arriving then waits roughly 19.36 s before service. The predicted wait already exceeds its 10 s deadline. More queue space cannot shorten that wait.
+
+      I give boarding a separate queue and reserve 3,000 attempts/s. Its expected use is 2,200/s. I leave 11,000/s for disruptions. That is 10,000 completed notices/s in the planning mix. The scan finishes in 30 s. If I send as accounts become ready, 300,000 notices finish during the scan and 1.5 million remain. The rest take 150 s. Waiting to finish the scan first would add 30 s.
+
+      The full recipient records take 720 MB before replicas and 2.16 GB with three copies. During the scan their logical write rate is 24 MB/s or 72 MB/s with copies. I budget 60,000 initial inserts/s and 2,000 boarding inserts/s. A claim and a result update per attempt add up to 28,000 writes/s at quota. That is 90,000 row writes/s. Clearing a queue flag for each new row adds another 62,000/s, for 152,000/s before indexes and scan retries. I test the busiest partition after a zone loss. The provider path at quota carries 14 MB/s of request bodies. The two stores have different limits. Adding provider workers cannot repair a slow subscription scan.
+  - title: Resume a broken audience scan
+    text: |
+      I commit the incident, revision, publication time, deadline and snapshot reference with a job to expand the audience. I split the snapshot into disjoint account ranges. Each worker finishes all matches for one account before it writes the combined notice. I sort the affected route IDs to make the content stable across retries. I keep a reference to a versioned template and its data. A retry must send the same intended text.
+
+      The recipient store has a unique key per notice. Each batch commits its recipient rows and progress together, or writes the rows first and repeats them safely before it advances the range cursor. A crash at account 851 cannot skip the unfinished part of that account. I record the last complete account and compare range counts with the snapshot. Each new row includes a pending enqueue flag. A relay clears the flag only after a durable queue acknowledgment. A repeated message must claim the same row. A recovery scan finds expired claims and requeues them. Otherwise a crash after taking a message could hide that recipient until expiry.
+
+      At the gateway, after any rate wait, I check the claim generation, deadline, current registration, trip, preferences and latest revision for each attempt. I suppress a pending notice if the passenger opted out or a correction replaced it. I serialize the final decision with changes to those records. I save its time and the exact device version and payload. A change after that point can race a provider call. I cannot recall a packet already accepted. I tell the product team exactly where the guarantee ends.
+
+      For a correction I keep evidence of who got the earlier version. I add them to the correction audience even if their old route no longer matches. I record each acceptance with a durable job to check for a newer revision. A late receipt for revision 7 can require a correction even after the revision 8 scan ends. Both paths claim the same revision 8 recipient key and check current permissions. A device that has already seen 8 must discard a late 7. I avoid storing raw device tokens in queue messages or traces.
+  - title: Limit actual sends across the fleet
+    text: |
+      A quota of 14,000 applies to every attempt, including a retry after a timeout. I allocate short grants of send credits to dispatchers. For example, a 100 ms interval permits 300 boarding starts and 1,100 disruption starts. I spread starts inside that interval and enforce the provider's actual rolling limit. I give each grant a unique ID and one interval. The gateway charges each start once against the remaining grant. It rejects spent or expired credits, including after a restart. If the allocator fails, workers use only already issued valid credits. I reserve worker slots and connections for boarding as well as rate. Each zone keeps capacity for 1,500 boarding attempts/s, or six workers. With all three zones healthy that reserves 18 workers. The other 54 can send 13,500 attempts/s, above the 11,000/s disruption limit. A zone loss leaves exactly 12 boarding workers and 36 disruption workers.
+
+      At 80 ms average time I expect 1,120 calls in flight at quota, or 20 per busy worker at 250/s. I need 56 workers to reach the limit. I keep a cap on in-flight calls and measure the provider's slow tail. If mean duration doubles with the same slot limit, throughput can halve even with spare credits. I release an attempt slot when the call ends and keep delayed retries off the active worker pool.
+
+      At second 40 a worker sends key K. At 40.08 s the provider accepts it. At 40.10 s the reply is lost. At second 41 the claim expires and another worker finds the row unresolved. I look up K. If the provider confirms acceptance, I record its time and receipt. If the result is unknown, I can repeat the same send with K within its 24-hour lifetime and the much shorter notice deadline. I check permission again and keep the original device and payload fixed. If the device changed, I resolve K first. I use a replacement key only after a final rejection that prevents any late copy of K from succeeding. A lookup that says unknown while the request is in flight gives no such proof. A stale worker cannot overwrite a confirmed result with a timeout. One worker lease alone cannot prevent a second external call.
+
+      I cap retries per key and per class. For example, reserving 1,000 of the 11,000 disruption attempts/s for retries leaves 10,000 first sends/s. If failures exceed that plan, I project the missed deadline from the pending counts. I use the provider's requested delay as a lower bound and add random spread. I skip an attempt if the earliest provider acceptance would miss the deadline. The reply can arrive later. I stop on a permanent registration error and retire only the matching registration version. I set a provider expiry from the remaining lifetime if supported. I cannot promise a display deadline from an acceptance receipt.
+  - title: Decide whether to buy twelve more workers
+    text: |
+      Losing one zone leaves 48 workers at 250/s or 12,000 attempts/s. After boarding reserves 3,000, disruption work gets 9,000/s. The full campaign needs 220 s if that rate holds. A scan that waits 30 s before sending would finish at 250 s. Streaming the scan now decides whether the design can pass. At 9,000/s the average split is about 8,182 first attempts/s and 818 retries/s. A fixed reserve of 1,000 retries/s would leave only 8,000 first attempts/s. I let first sends use idle retry slots while keeping the total below the limit. The 20 s margin is for the full campaign before claim delays, long retries and startup.
+
+      A balanced fleet of 28 workers per zone leaves 56 after a loss. Its 12 boarding workers and 44 disruption workers can reach the full quota at the assumed rate. There is no spare worker after the loss. Those 12 extra workers cost USD 2,160 in a 30-day month. One disruption costs USD 792 in provider attempts before boarding. I would test a smaller reserve first because a replacement can start after 90 s. With 90 s at 9,000/s and the rest at 11,000/s, the ideal completion time is 90 + (1,980,000 - 810,000) / 11,000, about 196.36 s. I need evidence that the surviving zones can start those replacements.
+
+      I would replay a zone loss during expansion, then slow the provider and lose a batch of replies. I measure time from publication to acceptance by notice ID. I require 99 percent on time in each class, at most one acceptance per logical notice and no new sends after expiry. I cut the lookup quota in the test. If I lose 5 percent of 14,000 replies/s, I need up to 700 first lookups/s before repeat queries. I track the oldest eligible boarding request, remaining disruption work divided by available rate and unresolved provider calls. I also stop the scan halfway, replace a revision and check which accounts receive a correction.
+
+      If the 72-worker test meets both targets through the agreed failures with margin, I keep it. If worker delay consumes the margin, I pay for the extra zone capacity. If the provider throttles first, more workers only add cost. I negotiate quota or change which notices qualify for a combined send.
+turns:
+  - ask: The provider cuts quota to 9,000 attempts/s for the full 4 minutes. Can we keep both targets?
+    answer: |
+      With 3,000 reserved for boarding only 6,000/s remain. The disruption needs 330 s at the stated mix. Even giving it all capacity above the expected 2,200/s leaves 6,800/s. In 240 s that covers about 1.48 million notices, below 1.782 million. Even at one attempt each, all 2.16 million slots cannot cover 1.782 million disruption accepts plus the boarding traffic due by then. Of 480,000 boarding notices at most 4,800 may fail. The first 460,000 need at least 455,200 slots. Together the targets require 2,237,200 slots by second 240, a shortfall of 77,200 even without retries. I need another permitted path, a smaller agreed audience or a later target. I keep boarding protected and report the projected miss before expiry.
+  - ask: A corrected route list arrives 60 s after publication. Half the original recipients no longer match. Can we delete the first job?
+    answer: |
+      At the planned rate about 600,000 notices may already have succeeded. I stop pending sends for the old revision, including claimed work still behind the rate limit. I resolve uncertain sends and retain the acceptance records. I compare those IDs with the corrected audience. I send a clear correction to affected prior recipients where permitted. I recalculate the deadline and work for the new revision. Deleting the first job would lose the evidence needed to correct a false alert.
+  - ask: The provider removes key support and cannot look up sends. Can the worker promise one delivery after a timeout?
+    answer: |
+      No. Acceptance with a lost reply and a lost request look identical. A retry can duplicate a notice. Skipping it can lose one. I would agree on the preferred failure per class, include a stable notice ID for clients that can suppress duplicates, and expose unknown results. I would require stronger provider support for an acceptance guarantee that rules out duplicate sends.
+  - ask: The provider requests a 20 s delay at second 225. What moves to the retry queue?
+    answer: |
+      The earliest new disruption attempt is at 245 s, after the 240 s deadline. I stop retries for those requests. I count final refusals as misses. For an uncertain send I still query its acceptance time. A late receipt can prove an on-time acceptance. I check the provider's scope before I send boarding traffic. If the delay applies to the entire account, a new boarding change cannot meet 10 s through that account.
+  - ask: One person now has three devices and we must reach every device. Size the worst case if everyone has three.
+    answer: |
+      The disruption needs 5.4 million logical device sends or 5.94 million attempts. At 11,000/s that takes 540 s even before any increase in boarding work. I add a device registration version to each key. I ask whether the target counts devices or accounts with all devices reached. I cannot promise 240 s without a new capacity plan.
+rubric:
+  - id: recipient
+    criterion: Defines a send and evidence of success
+    weight: 0.2
+    weak: Sends once per matched subscription and counts queue entries as delivered.
+    senior: Groups by account and revision and counts provider acceptance.
+    staff: Prices duplicate matches, keeps unknown results in the denominator and follows the last boarding arrivals through second 250.
+  - id: isolation
+    criterion: Keeps boarding changes within their deadline
+    weight: 0.25
+    weak: Adds workers behind one queue.
+    senior: Separates queues and reserves provider capacity for boarding.
+    staff: Computes how the shared queue fails in seconds. Reserves worker slots, counts retries and controls total send rate across restarts.
+  - id: replay
+    criterion: Handles crashes and repeated sends
+    weight: 0.2
+    weak: Assumes a worker claim prevents duplicate provider calls.
+    senior: Uses stable keys and resumes the audience scan.
+    staff: Handles partial accounts, a lost acceptance reply, stale workers and the limit of a provider without key lookup.
+  - id: freshness
+    criterion: Applies expiry, opt-outs and corrections
+    weight: 0.15
+    weak: Retries every notice until it succeeds.
+    senior: Checks current preferences and skips expired revisions.
+    staff: Checks expiry after the rate wait. Handles an old acceptance that arrives after the correction scan, without sending the correction twice.
+  - id: resilience
+    criterion: Makes a capacity decision under failure
+    weight: 0.2
+    weak: Sizes by daily volume.
+    senior: Estimates scan time, send duration and worker capacity after a loss.
+    staff: Computes the margin after a zone loss. Prices the extra workers and proves when even one attempt per notice exceeds the provider quota.
+pitfalls:
+  - Starting the 240 s clock after expansion ends.
+  - Assuming a 10 percent retry cost also bounds retries during a correlated failure.
+  - Reserving send credits while all connections are busy with disruption calls.
+  - Clearing the recipient record before a late provider reply can be reconciled.
+  - Sending the old revision after a delay because the worker already held a claim.
+lessons: [queues-and-streams, consistency-across-services, overload-and-failure, objectives-and-alarms, search-feed-and-chat]

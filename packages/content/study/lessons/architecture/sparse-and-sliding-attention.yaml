@@ -1,0 +1,204 @@
+id: sparse-and-sliding-attention
+track: architecture
+title: Sparse and sliding-window attention
+minutes: 21
+depth: advanced
+summary: Count visible pairs, trace which tokens can affect a prediction and decide which old keys a sparse decoder must keep.
+requires: [attention-masks]
+outcomes:
+  - Compute the pair count and the receptive field of a stack of local layers.
+  - Trace a causal path through a global token or a learned block selection.
+  - Separate a reduction in score products from a reduction in cache size.
+sections:
+  - title: Count the short rows at the start
+    text: |
+      In a causal sliding window of width $W$, count the query itself as one of the $W$ positions. For zero-based query $i$, allow keys from $\max(0,i-W+1)$ through $i$ in the same document. With $W=5$, query 3 sees keys 0 through 3. Query 8 sees 4 through 8. An interface that asks for the number of earlier tokens needs 4 here.
+
+      A document of length $T$ starts with rows of lengths 1, 2 and so on up to $W$. Later rows have length $W$. For $T\ge W$ the total number of pairs per head is
+
+      $$P=TW-\frac{W(W-1)}{2}.$$
+
+      The subtraction removes the missing keys at the start. For $T<W$ use the full causal triangle $T(T+1)/2$. At 4,096 tokens and width 256, a head sees 1,015,936 pairs. Full causal attention has 8,390,656. The projections still process 4,096 rows.
+
+      If a kernel masks a full score matrix after the product, it computes all $4096^2$ entries. A sparse kernel can skip whole tiles outside the band. A window from key 1 through 256 touches three aligned tiles of 128 keys. The last tile supplies only key 256. Count the tiles each worker processes, including partial tiles. Even when the total falls, one worker with a long list can delay the whole group.
+  - title: Trace a path through several layers
+    text: |
+      A window limits one read. At the next layer the oldest visible key can already contain information from an earlier window. With no other path between tokens, each layer extends the maximum distance by $W-1$. After $L$ layers the receptive field includes at most $1+L(W-1)$ positions, subject to the document boundary.
+
+      With width 5, row 20 in layer one reads rows 16 through 20. In layer two it can receive information from input row 12 by reading the new state at row 16. In layer three it can reach row 8. Row 7 has no path. For different contiguous windows, add the individual distances. Widths 3, 5 and 9 reach $2+4+8=14$ positions back.
+
+      A farthest distance alone can hide holes. If every layer reads only offsets 0, 2 and 4, row 20 can never receive information from row 19. Every sum of offsets is even. Fixed disjoint blocks also stay isolated at any depth unless another operation crosses a block boundary.
+
+      Check the graph and the trained model separately. In a test with one head, start with a 1 at the source and zeros elsewhere. At each layer average the visible input rows. A positive result at the query shows that a path exists. Test the trained model with similar competing records. A path through three layers permits a signal to arrive. It does not guarantee that the model preserves the signal.
+    code:
+      lang: python
+      text: |
+        def sources(end, layers):
+            rows = {end}
+            for offsets in reversed(layers):
+                rows = {i - gap for i in rows for gap in offsets if gap <= i}
+            return sorted(rows)
+
+        for offsets in (range(5), [0, 2, 4]):
+            print(sources(20, [offsets] * 3))
+      output: |
+        [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        [8, 10, 12, 14, 16, 18, 20]
+  - title: Give distant tokens a causal path
+    text: |
+      A global key is a position that later queries can always read. A global query can read its entire legal prefix. For example, a token at position 0 can be a permanent key for a start instruction. In a causal model it can never summarize a fact that arrives at position 400.
+
+      Suppose position 512 has both rules. It reads a fact at position 400 in layer one. Position 2,000 can read the updated state at 512 in layer two. A read of 512 in layer one would use the input to that layer, before the update. A fact at 513 needs a different path. Letting 512 read it would leak a future token.
+
+      Add global keys by taking the union with the window. At row 20 with width 5, global keys 0, 8 and 18 add only two entries. Key 18 already belongs to the window. With equal scores, key 18 should get $1/7$ of the weight. A duplicate would give it two of eight entries and a total weight of $2/8$.
+
+      A full attention layer gives every query a direct read of its prefix. It still needs the full history in that layer. Global queries at regular intervals can also need old keys. A future summary cannot read a key that the cache has already discarded.
+  - title: Learn which distant blocks to read
+    text: |
+      A learned selector can score a compact summary for each completed block against a query. Keep the best few blocks and run token attention over their keys and a recent window. For example, at a block boundary, group 16,384 earlier tokens into 128 blocks of 128. Reserve the last two blocks for local reads. Compare 126 older summaries and select four blocks. The query reads $256+4\times128=768$ earlier token keys, plus itself.
+
+      Charge the summary products, selection and scattered reads as well. Scoring every summary for every query still gives a quadratic term in sequence length at a fixed block size. A selector that scores every key with the original query at full width already pays for the dense score product.
+
+      Build a summary only from inputs the query may see. A summary of positions 128 through 255 can leak token 230 into the selection at 180. Masking the final token scores cannot undo an earlier change of block choice. Use completed blocks and handle the current partial block locally.
+
+      Hard selection gives no ordinary gradient through the block IDs. One training option adds a differentiable loss on the summary scores. For example, sample query rows and compute dense attention for each. Sum the weights within each candidate block. Normalize these sums over the candidate blocks to get a target distribution. Count that extra work. Check the fraction of known evidence blocks selected as well as final answer accuracy.
+  - title: Decide what can leave the cache
+    text: |
+      For a local layer with $W=256$, use a ring buffer. Store the key and value for position $i$ at slot $i\bmod 256$. Apply the window to token positions before you map them to slots. Row 1,024 can replace row 768 in slot 0. Writing row 1,025 into slot 1 before processing query 1,024 would erase row 769. That query still needs it. Delay the second write or save the old entry until the read finishes.
+
+      A learned selector that skips block 3 now can choose it again at the next step. Keep its full keys and values accessible, or budget for loading or recomputing them. Storing only its summary changes what a later selection can return.
+
+      Test a mixed decoder by logging the oldest available key per layer across a cache wrap. Compare a one-pass reference with a chunked run. Put evidence immediately inside and outside the local reach. Force selection of its block at a distant query. If this restores the answer, measure selector misses. If the block ID was already present, compare the gathered positions and values before changing the selector.
+worked:
+  problem: |
+    A decoder has 10 local layers with window 64 including the query and 2 full causal layers. A sequence has 512 tokens. Each position in each layer needs 1 KiB of KV data. Count legal pairs for one head summed over layers and the cache payload with 64 reserved entries per local layer. Compare with 12 full layers.
+  steps:
+    - One local layer uses $512\times64-64\times63/2=30{,}752$ pairs.
+    - One full layer uses $512\times513/2=131{,}328$ pairs.
+    - The mixed stack uses $10\times30{,}752+2\times131{,}328=570{,}176$ pairs.
+    - Twelve full layers use $12\times131{,}328=1{,}575{,}936$ pairs.
+    - Reserve $10\times64+2\times512=1664$ entries, or 1,664 KiB.
+    - Twelve full caches need $12\times512=6144$ KiB.
+  answer: The mixed design uses about 36.2 percent of the pairs and 27.1 percent of the cache. The short initial rows affect only the pair count.
+exercise:
+  prompt: |
+    A three-layer decoder has window 4 including self. Row 30 must use a fact at row 18. You may give row 24 a full causal read in one layer and let row 30 read row 24 in one layer. Specify the layers and a control that detects future leakage.
+  hint: Trace the state of row 24 before and after its full read.
+  solution: |
+    The local stack reaches only 9 places back. Give row 24 a full read in layer one. It can now receive the fact at 18. In layer two give row 30 an extra key at 24. The residual path can carry the result through layer three. Adding both edges only in layer one would not pass the newly gathered fact along the second edge.
+
+    Change token 25 while holding the earlier tokens fixed. The layer-one result at 24 must stay fixed. Also check that the special read at 30 keeps all keys after 30 hidden.
+questions:
+  - id: short-rows
+    kind: number
+    prompt: A causal window holds 24 positions including self. How many pairs does one head see in one document of 120 tokens?
+    answer: 2604
+    tolerance: 0
+    check: 120*24-24*23/2
+    difficulty: 2
+    why: The first 23 rows lack a total of 276 keys. Multiplying 120 by 24 counts those missing positions.
+  - id: varying-widths
+    kind: number
+    prompt: Four consecutive layers use contiguous causal windows of 8, 16, 8 and 32 including self. Far from the start, how many input positions including the current one can reach a row through these layers alone?
+    answer: 61
+    tolerance: 0
+    check: 1+7+15+7+31
+    difficulty: 2
+    why: Each layer extends the range by one less than its width. The current position enters the final count once.
+  - id: holes
+    kind: choice
+    prompt: Each layer reads offsets 0, 3 and 6 only. Which source can reach row 50 after exactly two layers?
+    choices: ["Row 49", "Row 43", "Row 41", "Row 35"]
+    answer: 2
+    difficulty: 2
+    why: A gap of 9 is 3 plus 6. A gap of 15 is a multiple of 3 but exceeds the two-layer limit of 12.
+  - id: shared-key
+    kind: number
+    prompt: Zero-based row 100 has a window of 10 including itself and permanent keys 0, 20, 90, 91 and 99. How many distinct keys can it read?
+    answer: 13
+    tolerance: 0
+    check: 10+5-2
+    difficulty: 2
+    why: Keys 91 and 99 already lie in the window. Key 90 sits immediately outside it.
+  - id: summary-path
+    kind: choice
+    prompt: Row 80 first gathers a distant fact in layer 4. When can row 200 first use that new summary through a direct read of row 80 in a standard sequential stack?
+    choices: ["Layer 4", "Layer 5", "Layer 6", "Layer 7"]
+    answer: 1
+    difficulty: 2
+    why: A layer reads its input states. Row 200 in layer 4 can see only the earlier state of row 80.
+  - id: selector-leak
+    kind: choice
+    prompt: In a deterministic run, changing only token 100 changes the list of blocks for query 70. The final attention scores obey the causal mask. Which fault can explain this?
+    choices:
+      - The selector reads a summary of rows 64 to 127
+      - The local window includes the current query position
+      - A selected block of earlier keys overlaps the window
+      - The selector uses fewer features per summary than per key
+    answer: 0
+    difficulty: 3
+    why: The summary includes token 100. A duplicate old key can distort the mix but cannot carry information from a future input by itself.
+  - id: eviction
+    kind: choice
+    prompt: A decoder reads two distant blocks per step. Any old block can win later. Which policy preserves its outputs without recomputation or external storage?
+    choices:
+      - Retain only the winners from the previous two steps
+      - Replace unselected blocks with their summary vectors
+      - Evict blocks after ten steps without a visit
+      - Keep the keys and values of all candidates
+    answer: 3
+    difficulty: 3
+    why: A later query may need every key in a previously missed block. A summary can select a block without retaining the values inside it.
+  - id: tile-count
+    kind: number
+    prompt: A query reads keys 125 through 260 inclusive. Tiles hold 64 consecutive keys and the first starts at zero. How many key tiles intersect this range?
+    answer: 4
+    tolerance: 0
+    check: floor(260/64)-floor(125/64)+1
+    difficulty: 2
+    why: The endpoints fall in tiles 1 and 4. Rounding the length up to three tiles misses the unaligned start.
+cards:
+  - id: left-edge
+    kind: basic
+    front: What is the first visible index of a width-W causal window including row i itself?
+    back: $\max(0,i-W+1)$ within one zero-based document.
+  - id: pair-count
+    kind: basic
+    front: How many causal pairs does a width-W window give per head for $T\ge W$?
+    back: $TW-W(W-1)/2$.
+  - id: local-span
+    kind: basic
+    front: How far back can L contiguous local layers of width W including self reach?
+    back: $L(W-1)$ token intervals.
+  - id: causal-summary
+    kind: basic
+    front: Why can a permanent key at position 0 never summarize later text in a causal decoder?
+    back: Its query cannot read later inputs.
+  - id: selection-causality
+    kind: basic
+    front: When must a learned block selector enforce causality?
+    back: Before choosing blocks, including when it forms their summaries.
+  - id: old-block
+    kind: basic
+    front: When can a layer discard a block without a way to recover it?
+    back: When no future query in that layer can use it.
+  - id: dense-mask
+    kind: basic
+    front: Why can a sparse mask leave the score product time unchanged?
+    back: The kernel may compute the full product before applying the mask.
+interview:
+  - id: sparse-regression
+    level: staff
+    prompt: A learned sparse decoder reads one eighth of the old keys per query. It still runs out of memory and misses facts near block boundaries. What do you test?
+    strong:
+      - Distinguishes keys selected now from all keys eligible for later reads.
+      - Counts summary work, partial tiles and actual persistent bytes per layer.
+      - Measures evidence block recall and forces the correct block to isolate selection from use.
+      - Changes future inputs to test the selector. Compares chunked and full results where a cache slot changes owner.
+      - Separates peak temporary memory from retained data. Budgets for reloading old blocks if they cannot stay on the device.
+    weak:
+      - Discards every block that did not win at the previous step.
+      - Treats a path to a fact as proof that the model uses it.
+    followUps:
+      - What changes if every fourth layer has full attention?
+      - How would you detect a duplicate key at a window boundary?

@@ -1,0 +1,235 @@
+id: kv-cache-memory
+track: inference
+title: KV cache memory
+minutes: 17
+depth: core
+summary: Size the KV cache for any attention variant, turn free memory into a batch limit and decide what to do when it runs out.
+requires: [multi-head-variants, latent-attention, prefill-and-decode]
+outcomes:
+  - Compute cache bytes per token for grouped, latent and windowed attention.
+  - Find the number of sequences that fit on a server, for a real length distribution.
+  - Choose between recompute, swap and lossy eviction when memory is full.
+sections:
+  - title: The size formula
+    text: |
+      Attention needs the keys and values of all earlier tokens. The server stores them once and reads them at each step. For full or grouped attention the size is
+
+      $$\text{bytes per token} = 2 \cdot L \cdot H_{kv} \cdot d_{head} \cdot b$$
+
+      The 2 counts keys and values, $L$ is the number of layers, $H_{kv}$ the number of key-value heads and $b$ the bytes per number. A 70B model with 80 layers, 8 key-value heads of size 128 and 16-bit storage needs $2 \cdot 80 \cdot 8 \cdot 128 \cdot 2 = 327{,}680$ bytes, or 320 KiB, for each token.
+
+      Assume 4 bytes of text per token. Its cache is about 80,000 times larger. A context of 8,192 tokens takes 2.7 GB. A context of 1,048,576 tokens takes 344 GB, more than an accelerator with 288 GB of HBM can hold.
+
+      The number of query heads is not in the formula, and neither is the feed-forward width. Two models with equal parameter counts can differ by 10 times in cache size.
+  - title: What each design costs
+    text: |
+      Take the same 80 layers with 64 query heads of size 128 and change only the cache. For the latent row, use a 61-layer mixture model with a 512-wide latent and 64 extra numbers for the rotary part.
+
+      | Design | Numbers stored per layer | Bytes per token at 16 bits |
+      |---|---|---|
+      | Full multi-head, 64 KV heads | 16,384 | 2,621,440 |
+      | Grouped, 8 KV heads | 2,048 | 327,680 |
+      | Multi-query, 1 KV head | 256 | 40,960 |
+      | Latent, 61 layers | 576 | 70,272 |
+
+      Windowed layers change the shape of the curve. A layer with a window of 4,096 tokens stops growing there. If 5 of 6 layers have this window and the context is 128,000 tokens, the cache holds $\tfrac16 + \tfrac56 \cdot \tfrac{4{,}096}{128{,}000} = 19$ percent of the full size.
+
+      State-space and linear-attention layers keep a state of constant size, for example a few MB per sequence, at any length. They also break habits: you cannot cut the state back to an earlier token, so prefix reuse needs saved snapshots.
+
+      These choices normally enter the model design before training. At deployment, also check for copies of KV heads across GPUs.
+  - title: From free memory to a batch limit
+    text: |
+      A server with eight 80 GB GPUs has 640 GB. Keep about 10 percent for activations, communication buffers and the allocator, so 576 GB remain. FP8 weights take 70 GB. The cache gets 506 GB, which is 1.54 million tokens at 327,680 bytes each.
+
+      Divide by the tokens that a sequence holds now, not by the longest context you allow. With a limit of 32,768 tokens you could promise room for only 47 sequences. If the real mean is 5,000 tokens, 308 sequences fit. The difference is why servers admit by current use and handle a full cache as a normal event.
+
+      During generation the mean context is shorter than the final context. A request with a prompt of 4,000 and an output of 1,000 holds 4,500 tokens on average during decode. Long requests also stay longer, so they are over-represented at any moment. Weight each length by its time in the server. A mix of 90 percent short requests (2,000 tokens, 5 s) and 10 percent long ones (60,000 tokens, 50 s) has a simple mean of 7,800 tokens. The mean over occupied slots is $(0.9 \cdot 5 \cdot 2{,}000 + 0.1 \cdot 50 \cdot 60{,}000) / (0.9 \cdot 5 + 0.1 \cdot 50) = 32{,}500$ tokens. A plan from the simple mean is wrong by 4 times.
+    code:
+      lang: python
+      text: |
+        def kv_bytes(layers, numbers_per_layer, bits=16):
+            return layers * numbers_per_layer * bits // 8
+
+        grouped = kv_bytes(80, 2 * 8 * 128)
+        latent = kv_bytes(61, 512 + 64)
+        free = 0.9 * 640e9 - 70e9
+        print(grouped, latent)
+        for tokens in (5_000, 32_500):
+            print(tokens, int(free // (tokens * grouped)))
+
+        mix = [(0.9, 5, 2_000), (0.1, 50, 60_000)]  # share, seconds, tokens
+        busy = sum(share * time for share, time, _ in mix)
+        print(round(sum(s * t * n for s, t, n in mix) / busy))
+      output: |
+        327680 70272
+        5000 308
+        32500 47
+        32526
+  - title: When the cache is full
+    text: |
+      Each running sequence asks for one more token per step, so a full server cannot simply wait. It must take memory back from somebody.
+
+      - Drop cached prefixes that no running request uses. This is free now and costs a later miss.
+      - Preempt a sequence and recompute. Free its cache, put it back in the queue and run prefill again over prompt plus output so far. For 6,000 tokens at 45,000 tokens/s this costs 133 ms of the server.
+      - Preempt and swap. Copy the cache to host memory and back. The same 6,000 tokens are 1.97 GB. At 50 GB/s on each of eight GPUs one way takes 5 ms.
+
+      Although the estimate favors swapping, an engine may still recompute. Recomputation needs no host pool and can use the prefix cache. Preemption should be rare. If preemptions exceed your limit, for example 1 percent of requests, fix admission first: keep a reserve of free blocks, for example 5 percent, and lower the number of sequences.
+
+      Watch for repeated preemption of the same request. The server admits it again, fills up and preempts it again. Token throughput falls even though the GPUs look busy.
+  - title: Make it smaller, in order of price
+    text: |
+      1. Reuse shared prefixes. No loss, and it often saves more than any format change.
+      2. Store 8 bits in place of 16. The raw payload halves. Allow room for scales. Test long contexts, because the errors act on every later token.
+      3. Go to 4 bits. If some key channels have large values, try a scale per channel. Quality depends on the model. Check retrieval and code tasks at full length.
+      4. Evict single tokens or merge them. The model then cannot read them again. This is a change of the model, and an average benchmark hides the lost line of a contract. Use it only when the product accepts it.
+
+      Before training, set a cache budget for the target context. Moving from 8 to 4 key-value heads is cheap to decide at that time and impossible to add later without new training.
+worked:
+  problem: |
+    You serve the latent-cache model (70,272 bytes per token, 671 GB of FP8 weights) on eight GPUs with 141 GB each. Keep 8 percent of memory in reserve. Assume one copy of the cache across the group. Ignore scale metadata. The slot-weighted mean context is 24,000 tokens. How many sequences fit? What changes with an 8-bit cache?
+  steps:
+    - "Total memory is $8 \\times 141 = 1{,}128$ GB. After the reserve, $0.92 \\times 1{,}128 = 1{,}037.8$ GB."
+    - "The weights take 671 GB, so 366.8 GB remain for the cache."
+    - "One sequence holds $24{,}000 \\times 70{,}272 = 1.687$ GB."
+    - "$366.8 / 1.687 = 217$ sequences."
+    - "At 8 bits use 0.843264 GB per sequence. Divide 366.76 by 0.843264 and round down to 434."
+    - "Check the other limit: reading 366.8 GB of cache per step at $0.7 \\times 8 \\times 4.8 = 26.9$ TB/s takes 13.6 ms before any weights. The full batch is usable only if the TPOT target allows it."
+  answer: 217 sequences fit at 16 bits and 434 at 8 bits. In both cases a full cache costs about 14 ms per step for the KV read alone, so capacity and TPOT must be checked together.
+exercise:
+  prompt: |
+    A server for the 70B model of this page allows contexts of 128,000 tokens. The team set the maximum number of sequences to 512. At night a customer starts 40 requests with 100,000 tokens each. Users of short chats see gaps of 10 s and the preemption counter climbs. Explain with numbers, and give a fix for tonight and one for next month.
+  hint: How many of these requests fit in 1.54 million tokens?
+  solution: |
+    Each long request holds 32.8 GB. The pool of 506 GB takes 15 of them, and 40 ask for room. The limit of 512 sequences never applies, because memory ends first.
+
+    Assume the server admits long requests while blocks are free. Then running sequences need new blocks, so it preempts. Each recompute of 100,000 tokens costs at least 2.2 s of the whole server, and this blocks the short chats.
+
+    Tonight: cap the number of tokens that long requests may hold, for example 40 percent of the pool, which is 6 at a time. Queue the rest. Keep 5 percent of the blocks free at admission.
+
+    Next month: send long contexts to their own pool with more memory per GPU, store the cache in 8 bits after a test on long documents, and price long contexts by the memory time they use.
+questions:
+  - id: bytes-per-token
+    kind: number
+    prompt: A model has 48 layers, 32 query heads, 4 key-value heads of size 128, and a 16-bit cache. How many bytes does the cache hold per token?
+    answer: 98304
+    unit: bytes
+    tolerance: 0.005
+    check: 2 * 48 * 4 * 128 * 2
+    difficulty: 1
+    why: "$2 \\cdot 48 \\cdot 4 \\cdot 128 \\cdot 2 = 98{,}304$. The 32 query heads are not stored. With them you would get 786,432, 8 times too much."
+  - id: sequences-that-fit
+    kind: number
+    prompt: A server has 400 GB free for the cache after weights and reserve. The cache holds 160,000 bytes per token. The mean context over occupied slots is 10,000 tokens. How many sequences fit?
+    answer: 250
+    unit: sequences
+    tolerance: 0.01
+    check: 400e9 / (160000 * 10000)
+    difficulty: 1
+    why: One sequence holds 1.6 GB, and 400 / 1.6 = 250. Use the current context and not the maximum context.
+  - id: window-saving
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Of 40 layers, 30 keep 2,000 tokens and 10 keep all 50,000. Each layer uses the same bytes per token. What percent of a full cache do you need?"
+    answer: 28
+    unit: percent
+    tolerance: 0.02
+    check: (10 * 50000 + 30 * 2000) / (40 * 50000) * 100
+    difficulty: 2
+    why: The 10 global layers hold 25 percent of the full cache. The 30 windowed layers add $0.75 \times 0.04 = 3$ percent. The global layers now dominate, so a smaller window brings little.
+  - id: slot-weighted
+    kind: number
+    prompt: 80 percent of requests hold 1,000 tokens for 2 s. 20 percent hold 20,000 tokens for 20 s. What is the mean number of tokens over occupied slots?
+    answer: 14571
+    unit: tokens
+    tolerance: 0.02
+    check: (0.8 * 2 * 1000 + 0.2 * 20 * 20000) / (0.8 * 2 + 0.2 * 20)
+    difficulty: 2
+    why: "Weight by share times duration: $(1{,}600 + 80{,}000) / 5.6 = 14{,}571$. The mean per request is 4,800, which ignores that long requests stay 10 times longer."
+  - id: preemption-rate
+    kind: choice
+    prompt: A server preempts 12 percent of its requests by recompute. GPU use is 98 percent, but output tokens per second fell by a quarter. What do you change first?
+    choices:
+      - Switch preemption from recompute to swap, so that no work is lost
+      - Admit fewer sequences and keep a reserve of free blocks
+      - Raise the memory fraction of the engine from 0.92 to 0.99
+      - Raise the maximum number of sequences so that the queue drains
+    answer: 1
+    difficulty: 3
+    why: Admission takes more work than memory can finish, so prefill runs twice. Swap can make each event cheaper but keeps the cause and the stalls. A higher fraction gives a few percent of room and risks an out-of-memory crash.
+  - id: lossy-eviction
+    kind: choice
+    prompt: A legal product reads contracts of 150,000 tokens. The cache is too large. A colleague proposes to drop the 70 percent of tokens with the lowest attention so far. The mean benchmark score falls by only 0.4 points. What do you answer?
+    choices:
+      - Accept, because 0.4 points is inside the noise of the benchmark
+      - Accept, if the dropped tokens are written to host memory for logging
+      - Refuse, because any change of a 16-bit cache breaks long contexts
+      - Test 8-bit KV and check retrieval of rare clauses before release
+    answer: 3
+    difficulty: 3
+    why: Low attention so far cannot rule out a later need for that clause. The mean score hides rare total losses, which are the main risk here. Eight bits halves the raw payload and retains each position. Test the effect of quantization too.
+  - id: design-choice
+    kind: choice
+    prompt: Two models have 70B parameters each. Model A has 64 query heads and 8 key-value heads. Model B has 128 query heads of half the size and 8 key-value heads of half the size. Layers and bits are equal. Which cache is smaller?
+    choices:
+      - Model B, at half the size, because its key-value heads are smaller
+      - Model A, because it has fewer query heads
+      - They are equal, because both have 8 key-value heads
+      - They are equal, because both have the same number of parameters and layers
+    answer: 0
+    difficulty: 2
+    why: The size depends on key-value heads times head size. Eight heads of 64 hold half of eight heads of 128. The count of key-value heads alone does not decide it.
+  - id: state-space-reuse
+    kind: choice
+    prompt: You replace most attention layers with state-space layers. The cache per sequence drops to a few MB. What becomes harder?
+    choices:
+      - Decoding long outputs, because the state grows with each token
+      - Reuse of a shared prefix at any cut point, because the state cannot be cut back
+      - Batching, because the state of each sequence has another size and needs its own step
+      - Sampling, because the state holds no probabilities
+    answer: 1
+    difficulty: 2
+    why: A recurrent state is one summary of all tokens so far. To restart at token 3,000 you need a snapshot taken there. KV entries belong to single tokens, so any prefix can be cut. The state itself has a constant size.
+cards:
+  - id: kv-formula
+    kind: cloze
+    front: "KV bytes per token = 2 × {{layers}} × {{key-value heads}} × {{head size}} × {{bytes per number}}."
+  - id: seventy-b
+    kind: cloze
+    front: "A 70B model with 80 layers and 8 KV heads of 128 stores about {{320 KiB}} per token at 16 bits, so 8,192 tokens take {{2.7 GB}}."
+  - id: latent-size
+    kind: basic
+    front: "How large is a latent cache with 61 layers, a latent of 512 and a rotary part of 64, at 16 bits?"
+    back: "$61 \\times 576 \\times 2 = 70{,}272$ bytes per token, about 69 KiB."
+  - id: slot-mean
+    kind: basic
+    front: "Which mean context do you use to size a server?"
+    back: "The mean over occupied slots: weight each request by the time it stays. Long requests count more."
+  - id: preempt-options
+    kind: basic
+    front: "The cache is full and a running sequence needs a block. What are the options?"
+    back: "Drop unused prefixes, preempt and recompute, or preempt and swap to host memory."
+  - id: preempt-signal
+    kind: cloze
+    front: "If preemptions exceed a target such as {{1 percent}} of requests, fix {{admission}} first."
+  - id: cut-in-order
+    kind: basic
+    front: "In what order do you shrink the cache of a finished model?"
+    back: "Prefix reuse, 8 bits, 4 bits with a scale per channel, and only then lossy eviction of tokens."
+interview:
+  - id: cache-before-training
+    level: staff
+    prompt: The research team asks you to review the architecture of the next model before training. It should sell a context of one million tokens. What do you ask about the cache?
+    strong:
+      - Computes bytes per token of the proposal and the memory for one full context.
+      - Compares grouped, latent, windowed and hybrid designs with numbers and with their quality risk.
+      - Adds the KV read per step to TPOT, and does not stop at capacity.
+      - Asks for the real distribution of context lengths and the price that customers accept.
+      - Plans small-scale ablations with long-context tests before the choice is fixed.
+    weak:
+      - Relies on later quantization without a memory budget or a quality test.
+      - Talks only about the number of parameters.
+    followUps:
+      - The proposal uses windows in 5 of 6 layers. What test would convince you that long retrieval still works?
+      - How does the choice change prefix reuse for agents?

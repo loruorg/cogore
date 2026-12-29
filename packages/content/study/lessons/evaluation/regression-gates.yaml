@@ -1,0 +1,264 @@
+id: regression-gates
+track: evaluation
+title: Regression gates
+minutes: 17
+depth: advanced
+summary: Build release gates that stop real losses, keep false alarms rare and notice a slow decline.
+requires: [sample-size-and-power, harness-effects]
+outcomes:
+  - Choose a margin and a sample size for a gate and compute how often a good model passes.
+  - Control false alarms over many sets with a second, fresh run.
+  - Handle flaky items, slow decline and pressure to override.
+sections:
+  - title: Three layers
+    text: |
+      A gate answers one question: is this candidate allowed to move on? Match the cost of the check to the size of the step.
+
+      | Layer | When | Size | Stops |
+      |---|---|---|---|
+      | Smoke | each change of model, prompt or server | 50 to 200 items, 10 minutes | broken templates, wrong weights, crashes |
+      | Nightly | each night on the main branch | about 2,000 items, a few hours | clear losses in one area |
+      | Release | each candidate | the full suite, 1 to 2 days | small losses, new risks, cost and latency |
+
+      Use the smoke test to catch large drops. If a bug takes a score from 70 to 20, a limit of minus 10 points and 100 items are enough. Do not use it to judge quality.
+
+      Test the served system, not only the checkpoint. Many regressions come from the quantized version, the new inference engine, or a changed prompt. Run the gate on the artifact that users will get.
+
+      Each gate has an owner, a written limit, and an action. A chart with no action is a decoration.
+  - title: The rule for a pass
+    text: |
+      "Not significantly worse" is a bad rule, because a small sample passes everything. "Must not be lower" is bad too, because an equal model fails half of the time.
+
+      Use a margin. The candidate passes when the lower 95 percent limit of the gap (one-sided) is above $-m$:
+
+      $$\hat d - 1.645\,SE > -m$$
+
+      The margin $m$ is the largest loss that you accept. An equal candidate passes with the probability $\Phi(m/SE - 1.645)$:
+
+      | Margin 2 points, SE | Equal model passes |
+      |---|---|
+      | 1.0 | 64% |
+      | 0.8 | 80% |
+      | 0.5 | 99% |
+
+      So the size follows from the margin. For $SE = 0.8$ with 10 percent of the items different between the two models, you need $n = 0.10/0.008^2 = 1{,}562.5$, so use 1,563 items. If you can afford only 400, an equal model needs a margin near 4 points to pass 80 percent of the time. If a loss of 4 points is unacceptable, increase the sample.
+
+      Set the margin per area by its cost. Two points on trivia may be fine. For "follows the safety policy" use a separate set and a margin near zero, with many items, and read each new failure.
+    code:
+      lang: python
+      text: |
+        from statistics import NormalDist
+
+        normal = NormalDist()
+        for se in (1.0, 0.8, 0.5):
+            print(se, [round(normal.cdf((2 + gap) / se - 1.645), 2) for gap in (0, -1, -2)])
+
+        alarm, sets = normal.cdf(-2), 30
+        print(round(1 - (1 - alarm) ** sets, 2), round(1 - (1 - alarm**2) ** sets, 3))
+      output: |
+        1.0 [0.64, 0.26, 0.05]
+        0.8 [0.8, 0.35, 0.05]
+        0.5 [0.99, 0.64, 0.05]
+        0.5 0.015
+  - title: Thirty sets, many alarms
+    text: |
+      An alarm at 2 standard errors below the baseline fires on 2.3 percent of the sets when nothing changed. With 30 independent sets, at least one alarm appears in 50 percent of the releases. After a month people press "ignore".
+
+      If you raise the limit to 3 standard errors, a false alarm appears in 4 percent of the releases, but a true loss of 3 standard errors is caught only half of the time.
+
+      Use two stages. An alarm at 2 standard errors starts a fresh run of this one set, with new items and new runs of both models. Require a second alarm. Assume independent errors across sets and stages. The false alarm rate per release falls to 1.5 percent. A true loss of 3 standard errors triggers both alarms in 71 percent of the cases. A second run on the same items with greedy decoding gives the same answers, so it confirms nothing.
+
+      Pool sets into areas such as code, math, safety and languages. Alarm on 6 area scores, and use the 30 sets to find the cause. If you use one noisy run as the baseline, its error affects every comparison. Use the mean of several runs of the live model.
+  - title: Flaky items
+    text: |
+      An item is flaky when the same system gives different results for reasons outside the system. Suppose that 200 independent checks must all pass and each one fails by chance in 2 percent of the runs. Then a perfect candidate passes in $0.98^{200} = 1.8$ percent of the cases.
+
+      Measure flakiness by running the live model 10 times. Sort the causes: the sandbox, the network, the clock, the grader, or the model's own sampling. The last is not a defect of the item. It needs a rate over attempts and not a single pass.
+
+      Put flaky items in quarantine with an owner and a date. A quarantine with no date grows until it holds the hard items, and the gate goes blind. Keep the count on the dashboard, and set a limit such as 3 percent.
+
+      Never repeat a run until it passes. With 3 tries, a candidate that truly fails half of the time passes in 87.5 percent of the cases.
+  - title: Slow decline
+    text: |
+      Each release may lose 0.5 points and pass a margin of 2. After six releases you lost 3 points, and no gate fired, because each one compared with the release before.
+
+      Compare with two baselines: the live model, and a fixed anchor such as the best release of the last year. Give the anchor its own margin for the sum. Plot each area against the anchor with its interval.
+
+      As people fix the failures they see, the gate score rises while performance in real use stays the same. Keep a holdout set that teams never see in detail, with new items each quarter. If the gate set gains 6 points and the holdout 1, check for tuning to the gate and compare the uncertainty of both gains.
+
+      For a single persistent loss among 64 merged changes, search by halves: 6 steps. Each step is a noisy test. If errors are independent and each test is wrong in 5 percent of the cases, all six are right in only 74 percent. Use a set where the loss is large, more attempts per step, and confirm at the end by taking the one change out.
+  - title: The override
+    text: |
+      A release date, a gain of 5 points in code, and a loss of 2.5 points in Japanese with a margin of 2. Somebody will ask for an exception, and sometimes they are right.
+
+      Decide in advance who may override, and what they must write: the loss, who is affected, the reason, the repair and its date. Publish it inside the company. If overrides are rare and documented, the gate keeps its meaning. If more than about 1 in 10 releases has one, the margins are wrong or the process is.
+
+      A gate also has a cost. A 2-day release suite on the critical path takes about 29 percent of a week. Ask of each set: which release did it stop in the last year, and was that right? Before you remove a rarely triggered check, consider the cost of a missed failure.
+
+      To catch failures that the gate misses, launch in stages. Start with 1 percent of users for a day, then increase to 10 percent for two days. Track live metrics such as retries, complaints and task completion. Keep a rollback ready that takes only minutes. Add each new failure to the nightly set.
+worked:
+  problem: |
+    A release gate has a margin of 1.5 points on a code set. The live model and candidates differ on 12 percent of the items. The current set has 800 items. How often does an equal candidate pass? How many items do you need so that it passes 90 percent of the time? Each item costs USD 0.40 per run, and the live model is already measured.
+  steps:
+    - "The standard error with 800 items is $\\sqrt{0.12/800} = 1.22$ points."
+    - "An equal candidate passes with $\\Phi(1.5/1.22 - 1.645) = \\Phi(-0.42) = 34$ percent."
+    - "For 90 percent you need $1.5/SE - 1.645 = 1.282$, so $SE = 1.5/2.927 = 0.512$ points."
+    - "The size is $0.12(2.927/0.015)^2 = 4{,}569.24$. Round up to 4,570 items."
+    - "The cost per candidate is $4570 \\cdot 0.40 = 1{,}828$ USD, against USD 320 now."
+  answer: About two of three equal candidates fail. It needs about 4,600 items (USD 1,830 per candidate), or a margin of 3.6 points with the present 800 items.
+exercise:
+  prompt: |
+    You inherit a gate with 45 sets. The rule is "no set may fall by more than 1 point". In the last 20 releases the gate failed every time, and every time a director approved an exception. Redesign it within one month. Say what you remove, the new rule and how you prove that it works.
+  hint: What is the chance that 45 noisy sets all stay above minus 1 point? How can you test a gate without waiting for new releases?
+  solution: |
+    First, the numbers. If a set has a standard error of 1.5 points, an equal model falls by more than 1 point in 25 percent of the cases. If the sets are independent, all 45 stay above in $0.75^{45}$, about 2 in a million. Correlated sets can give a very different rate.
+
+    Week 1: replay. Collect the item results of the 20 releases. For each set compute the standard error, the correlation with the others, and if it ever moved for a known reason. Ask support which releases really hurt users. Say these are 3 of 20.
+
+    Week 2: group the sets in 6 areas. Check sets with correlation above 0.95 for duplicate coverage. Pool small sets only if they test the same skill. Perhaps 25 remain.
+
+    Week 3: a new rule. Each area has a margin of 1.5 to 3 points on the lower limit, sized so that an equal model passes at least 95 percent per area. Safety has its own set, with a reading of every new failure. An alarm starts a fresh run.
+
+    Week 4: test by replay on releases held out from the redesign. Count missed bad releases and false alarms. A replay on the same 20 releases used for design gives an optimistic estimate. Also break a model on purpose, for example with a wrong template or 4-bit weights, and see that it fails.
+
+    An override needs a written reason, and I report the count each quarter. The director's signature must be rare again to mean something.
+questions:
+  - id: any-false-alarm
+    kind: number
+    figure:
+      kind: share
+    prompt: A gate watches 20 independent sets, and each has a false alarm rate of 2.5 percent. In what percentage of harmless releases does at least one alarm fire?
+    answer: 39.7
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (1 - 0.975^20)
+    difficulty: 1
+    why: $0.975^{20} = 60.3$ percent of the releases are quiet. A fresh second run of the set that fired brings the rate near $20 \cdot 0.025^2 = 1.2$ percent.
+  - id: gate-items
+    kind: number
+    prompt: Candidates differ from the live model on 8 percent of the items. You want a standard error of 0.6 points for the paired gap. How many whole items do you need? Use $n = D/SE^2$ and round up.
+    answer: 2223
+    unit: items
+    tolerance: 0
+    check: ceil(0.08 / 0.006^2)
+    difficulty: 2
+    why: 0.08/0.000036 is about 2,222.22. With 2,222 items the error still exceeds the target. The formula leaves out the small term of the squared gap. With unpaired scores at 70 percent you would need more than 11,000 for the same error.
+  - id: slow-loss
+    kind: number
+    prompt: Each release loses exactly 0.4 points, and the gate compares only with the previous release at a margin of 2 points. After how many releases is the total loss 4 points?
+    answer: 10
+    unit: releases
+    tolerance: 0.001
+    check: 4 / 0.4
+    difficulty: 1
+    why: No single step comes near the margin, so the gate stays green for all ten. A fixed anchor with its own margin would show the sum after about half of them.
+  - id: rerun-rule
+    kind: choice
+    prompt: |
+      One of 30 sets fires at minus 2.2 standard errors. The team plans to repeat the set with the same items at temperature zero. What do you say?
+    choices:
+      - Good, because temperature zero removes the noise from both runs
+      - Skip it, because one alarm in 30 sets is always chance
+      - Block the release, because the limit of 2 was passed
+      - Repeat on new items with fresh runs of both systems
+    answer: 3
+    difficulty: 2
+    why: A greedy rerun gives almost the same answers, so it confirms the luck as well as the loss. Fresh noise separates the two. One alarm in 30 is often chance, but a check costs little next to a real loss.
+  - id: margin-honesty
+    kind: choice
+    prompt: |
+      A gate has 300 items and a stated margin of 1 point. The paired standard error is 2 points. The rule uses a one-sided 5 percent test and passes any loss that is not significant. What does this gate do in practice?
+    choices:
+      - It stops all losses above 1 point
+      - It passes many candidates that lose 3 points
+      - It fails most candidates that are equal to the live model
+      - It works, if you repeat it three times
+    answer: 1
+    difficulty: 3
+    why: A loss counts as significant only above 1.645 x 2 = 3.29 points, so a true loss of 3 points passes in more than half of the cases. The stated margin of 1 has no relation to the rule. With a rule on the lower limit, the same set would fail most equal candidates, which is the opposite fault.
+  - id: gate-learned
+    kind: choice
+    prompt: |
+      Over a year the gate score rose from 71 to 83 percent. A hidden holdout of the same type rose from 70 to 73. User complaints are flat. What do you do first?
+    choices:
+      - Check for reuse and refresh exposed items
+      - Trust the gate, because it has more items than the holdout
+      - Tighten the margin of the gate to 0.5 points
+      - Move the holdout into the gate to raise its size
+    answer: 0
+    difficulty: 3
+    why: The gate gained 12 points and the holdout gained 3. The 9-point difference suggests tuning to the gate. Check uncertainty and coverage first. A tighter margin on a learned set protects nothing. Moving the holdout in would spend the only honest measure you have.
+  - id: served-artifact
+    kind: choice
+    prompt: |
+      A checkpoint passes the release gate. After launch, long answers in two languages degrade. The served model uses new 4-bit weights and a new inference engine. What is the main process fault?
+    choices:
+      - The gate had too few languages in its smoke layer
+      - The margin for languages was too wide for such a change
+      - The gate tested the checkpoint and not the served system
+      - The staged launch was too slow to find the loss
+    answer: 2
+    difficulty: 2
+    why: Quantization and the engine came after the gate, so no set could see their effect. More languages in the suite would also have passed the original checkpoint. Run the release layer on the artifact that users get.
+  - id: exception-request
+    kind: choice
+    prompt: |
+      A candidate gains 5 points in code and loses 2.6 points in Korean, margin 2, confirmed by a fresh run. Korean is 3 percent of the traffic, and its growth is a company goal. The launch is in two days. Tested language routing is available at low cost. Other gates pass. What do you propose?
+    choices:
+      - Ship to all, because 97 percent of the traffic gains
+      - Hold the release for everyone until Korean is repaired
+      - Raise the Korean margin to 3 points for this release
+      - Ship, but keep Korean traffic on the old model
+    answer: 3
+    difficulty: 3
+    why: Routing gives the gain to most users and protects the group that would lose. It costs a second model in service for some weeks, so it needs an end date. A changed margin after the result removes the meaning of the gate. Holding the full release is right only if routing is impossible.
+cards:
+  - id: margin-rule
+    kind: basic
+    front: When does a candidate pass a gate with margin m?
+    back: When the lower limit of the gap, d - 1.645 SE, is above -m.
+  - id: equal-pass-rate
+    kind: basic
+    front: How often does an equal candidate pass with margin m?
+    back: "$\\Phi(m/SE - 1.645)$. With m = 2 and SE = 0.8 it is 80 percent."
+  - id: thirty-sets
+    kind: cloze
+    front: "30 independent unchanged sets with alarms at 2 standard errors give a false alarm in {{50}} percent of the releases. With a fresh confirming run it is {{1.5}} percent."
+  - id: two-baselines
+    kind: basic
+    front: How do you catch a slow decline over many releases?
+    back: Compare with a fixed anchor release as well as with the live model.
+  - id: flaky-limit
+    kind: basic
+    front: What rules does a quarantine for flaky items need?
+    back: An owner and an end date for each item, a visible count and a limit such as 3 percent of the set.
+  - id: bisect-noise
+    kind: basic
+    front: You search 64 changes by halves and each independent test is right in 95 percent of the cases. How often is the result right?
+    back: "$0.95^6 = 74$ percent. Use more attempts per step and confirm by removing the change."
+  - id: test-the-artifact
+    kind: basic
+    front: What must the release gate run on?
+    back: The artifact that users get - quantized weights, inference engine, prompt and tools.
+  - id: prove-a-gate
+    kind: basic
+    front: How do you test a gate itself?
+    back: Replay past releases with known outcomes and break a model on purpose.
+interview:
+  - id: gate-from-scratch
+    level: staff
+    prompt: Three regressions reached users in the last quarter. You own quality for a model that ships every two weeks. What do you build first?
+    strong:
+      - Studies the three cases and asks at which layer each could have been seen.
+      - Builds a small gate on the served artifact with a margin that its size supports.
+      - Gives false alarm and miss rates in numbers and checks them by replay.
+      - Adds a staged launch with fast rollback, because no suite is complete.
+      - Defines the override and reports how often it is used.
+    weak:
+      - Collects as many benchmarks as possible.
+      - Demands that no metric may fall.
+    followUps:
+      - The gate makes releases four days slower. How do you defend or change it?
+      - A regression appears only for users with very long chats. How does it get into the suite?
+related:
+  concepts: [offline-evaluation, deployment]

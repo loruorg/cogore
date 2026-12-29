@@ -1,0 +1,49 @@
+id: top-k-and-nucleus-sampling
+title: Top-k and nucleus sampling
+minutes: 30
+level: warm-up
+summary: Sample one token from logits. Apply temperature, top-k and top-p in order and handle ties and cutoffs.
+needs: [numpy]
+brief: |
+  At each step, a decoder returns one logit per token in the vocabulary. A sampler chooses one token from that vector. Small errors can change the probabilities at every step with little visible effect on the text.
+
+  You write `softmax`, two filters and `sample`. A filter returns a copy of the logits with the removed tokens set to $-\infty$. So filters can follow each other, and the softmax at the end scales the rest to 1.
+
+  Apply temperature to one vector, then top-k. Find the nucleus among the remaining tokens. The checks compare the shares of 20,000 draws with the exact probabilities.
+tasks:
+  - title: A softmax that takes infinities
+    ask: Write `softmax`. Logits of 1000 must work, and a logit of $-\infty$ must give exactly 0.
+  - title: Top-k
+    ask: Write `keep_top_k`. Exactly k tokens stay, also when several logits are equal. The input stays as it is.
+  - title: The nucleus
+    ask: Write `keep_nucleus`. Keep the smallest set of the most probable tokens that reaches a total of p. The token that crosses p belongs to the set. At least one token always stays.
+  - title: The sampler
+    ask: Write `sample`. A temperature of 0 means the largest logit. For all other values use the order temperature, top-k, top-p, and draw with the generator that you get.
+hints:
+  - Test each filter with a vector of 4 probabilities that you can add up in your head.
+  - Sort once, with the largest first. For the nucleus, a running sum tells you which tokens you need.
+  - "A token is outside the nucleus when the mass in front of it, without its own, already reaches p. Then map the sorted places back to token IDs with the result of `argsort`."
+notes: |
+  Use the probability mass before each token to handle two edge cases. The token that crosses p has less than p in front of it, so it stays. The first token has 0 in front of it, so it stays for every p above 0. A test with the running sum that includes the token drops the crossing one. For p = 0.6 and the probabilities 0.5 and 0.3 it then keeps a single token, and the sampler becomes greedy without a warning.
+
+  A filter by threshold, `logits >= k-th largest`, keeps too many tokens when logits are equal. This happens in practice with low-precision logits, where many values round to the same number.
+
+  The order changes the result. Take the probabilities 0.5, 0.3, 0.15 and 0.05 with p = 0.7. With temperature 2 first, they become 0.38, 0.29, 0.21 and 0.12, and three tokens stay. With the nucleus first, two stay. Libraries differ here, so the same settings can give another distribution on another server.
+
+  `argpartition` finds the top k in $O(V)$, and a sort needs $O(V \log V)$. For a vocabulary of 128,000 and k = 50, take the top k first and sort only these.
+
+  What the checks catch:
+  - The nucleus without its last token.
+  - A mask in sorted order that goes onto unsorted logits.
+  - A filter that writes into the logits of the caller. The next step of the server then reads infinities.
+  - A nucleus that uses the probabilities from before top-k.
+
+  Follow-up questions for practice
+  - When does top-p fail? When the distribution is flat, the nucleus holds tens of thousands of tokens, and a bad token comes through now and then. Min-p keeps the tokens above a share of the largest probability, so it adapts to how sure the model is.
+  - How do you do it for a batch on a GPU? Add Gumbel noise to the filtered logits and take the argmax. This draws from the same distribution with no loop and no running sum.
+  - Which log probability do you return to the user? State it in the API: before or after temperature and filters. Training from samples needs the one of the policy that really drew the token.
+extend:
+  - Add min-p and a repetition penalty, and decide where they belong in the order.
+  - Write a version for a batch of 64 rows with its own temperature and p for each row, without a Python loop.
+  - Draw with Gumbel noise, and test that its shares equal those of your sampler.
+lessons: [sampling-and-constrained-decoding, tokens-to-logits, logs-and-exponents, ml-coding-round]

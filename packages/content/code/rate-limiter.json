@@ -1,0 +1,192 @@
+{
+  "id": "rate-limiter",
+  "title": "Rate limiter",
+  "difficulty": "hard",
+  "minutes": 75,
+  "concepts": ["token-bucket", "backpressure", "load-shedding", "concurrency", "coordination"],
+  "relatedLevels": ["guard-05", "guard-06", "queue-11", "store-09"],
+  "brief": "Build an in-process rate limiter for a public tide-table API. Each key gets its own limit, and algorithms plug in behind one interface. Later one call must pass several limits at once, and then four processes must share one limit.",
+  "story": "A small team runs an open API that gives tide times for 600 harbor towns. Most callers ask a few times each hour. One fishing app polls every 200 ms for each of its 3,000 users, and now every other caller times out. The team wants a limiter inside the API process before the next spring tide.",
+  "requirements": [
+    "One interface: tryAcquire(key, cost) returns a decision. A decision says allowed or denied, how many units are left, and when to retry if denied.",
+    "At least two algorithms behind that interface: a token bucket and a sliding window. A fixed window is optional.",
+    "Each key has a plan. A free key gets 60 units each minute with a burst of 10. A paid key gets 600 units each minute with a burst of 100. An unknown key gets the free plan.",
+    "Plans come from a config object. A new plan needs no code change.",
+    "Many threads can call tryAcquire for the same key at once. The limiter never allows more than the limit.",
+    "Read time from an injected clock. Tests move time by hand and never sleep.",
+    "Memory stays bounded. State for a key that is idle for 10 minutes is removed.",
+    "A call takes well under 1 ms and does not wait for calls on other keys."
+  ],
+  "outOfScope": [
+    "HTTP middleware, headers and status codes. Return a decision object.",
+    "Authentication. The key is a trusted string.",
+    "State that survives a restart.",
+    "A real shared store. Stage 3 uses an in-memory fake with the same interface.",
+    "Billing and usage reports."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "A limit for each key",
+      "ask": "Build the limiter interface, a token bucket, a sliding window, plans from config, idle eviction and an injected clock. Prove that parallel calls never pass the limit.",
+      "checks": [
+        "Both algorithms implement the same interface. Config picks the algorithm, and the hot path has no branch on the algorithm name.",
+        "Token bucket: a free key with a full bucket passes 10 calls at once, then 1 call each second. Call 11 at the same instant is denied with retry after 1 s.",
+        "Sliding window: 60 calls over 1 minute pass, and call 61 inside the same 60 s is denied. Calls across a window edge never pass 2 times the limit.",
+        "A test with 16 threads and 1,000 calls for one key at a frozen clock allows exactly the burst size.",
+        "Calls for key A do not wait on a lock that key B holds. Each key has its own lock or its own atomic update.",
+        "After the fake clock moves 10 minutes, idle keys are gone from memory and come back with a full plan."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Several limits for one call",
+      "ask": "The forecast endpoint is costly. A call must now pass three limits: the key plan, a limit for each endpoint, and one global limit of 2,000 units each second for the whole process. A forecast call costs 5 units. Free keys together may use at most half of the global limit. A denied call must not use units from any limit.",
+      "checks": [
+        "A composite limiter holds a list of limiters and implements the same limiter interface.",
+        "Cost is a parameter. A forecast call takes 5 units from each limit that applies.",
+        "When the global limit denies a call, the key and endpoint limits keep their units. A test reads the remaining counts after the denial.",
+        "The composite returns the longest retry-after of the limits that denied.",
+        "Free keys together never get more than 1,000 of the 2,000 global units in one second. The share is config, not an if on the plan name.",
+        "Two calls that race on the same two limits cannot deadlock. Locks are taken in a fixed order, or the code reserves and gives back."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Four processes, one limit",
+      "ask": "The API now runs as 4 processes behind a balancer. Each key limit must hold for the sum of all 4. Move limiter state behind a store interface. Write an in-memory fake store that adds 2 ms of delay and can fail on demand. Decide what each limit does when the store is down.",
+      "checks": [
+        "Limiter state goes through a store interface with one atomic operation, such as compare-and-set or increment with expiry. The algorithm code does not know which store it uses.",
+        "With 4 limiter instances that share one fake store, a key gets at most its limit in total, plus the overshoot that the notes state.",
+        "The design cuts store calls, for example with a local batch of tokens that each process takes from the store. The notes give the batch size and the worst-case overshoot.",
+        "Each limit has a set failure mode, fail open or fail closed. A test proves each mode with a failing store.",
+        "A store call that passes its timeout counts as a failure. The caller never waits longer than the timeout."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      { "name": "RateLimiter", "role": "Interface with one method: tryAcquire(key, cost) returns a Decision." },
+      { "name": "Decision", "role": "Value: allowed, remaining units and retry-after time." },
+      { "name": "TokenBucket", "role": "Algorithm. Keeps tokens and the last refill time for a key, and refills when it reads." },
+      { "name": "SlidingWindow", "role": "Algorithm. Counts units in the current and the previous window and weights the previous one." },
+      { "name": "Plan", "role": "Config value: rate, burst and window for one class of keys." },
+      { "name": "PlanResolver", "role": "Maps a key to its plan. An unknown key gets the default plan." },
+      { "name": "KeyStateTable", "role": "Concurrent map from key to state, with idle eviction." },
+      { "name": "CompositeLimiter", "role": "A limiter made of other limiters. Takes units from all of them or from none." },
+      { "name": "StateStore", "role": "Interface for state reads and atomic writes. A local store and a shared fake store implement it." },
+      { "name": "Clock", "role": "Time source. Tests use a fake clock." }
+    ],
+    "approach": "Start with the contract. The caller needs an answer and a hint, so `tryAcquire(key, cost)` returns a `Decision` with `allowed`, `remaining` and `retryAfter`. All other parts hide behind that interface.\n\nToken bucket. Keep two numbers for each key: `tokens` and `lastRefill`. On each call, add `(now - lastRefill) * rate` tokens, cap the sum at `burst`, then take `cost` if there are enough. This is lazy refill, and it needs no timer thread. Use fractional tokens or integer micro-units. Integer math that rounds down on every call makes a slow plan lose its refill.\n\nSliding window. A log of every timestamp is exact, but its memory grows with the limit. A counter for the current window and one for the previous window is small. Weight the previous count by the part of it that still overlaps the window. This is an estimate, and your notes must say how far off it can be. A plain fixed window lets 2 times the limit pass across a window edge, so alone it does not meet the requirement.\n\nState for each key. Keep a concurrent map from key to state. Update the state of one key with a lock for that key, or with compare-and-set on an immutable state object. One lock for the whole map makes every key wait for the busiest one. For eviction, keep `lastSeen` and let a cheap sweep remove idle keys. An evicted key comes back with a full bucket, the same as a key that was idle for 10 minutes.\n\nConfig. A `Plan` is data: rate, burst and window. A `PlanResolver` maps a key to a plan. The algorithm gets the plan as a parameter, so one bucket class serves every plan.\n\nStage 2. A `CompositeLimiter` is a `RateLimiter` that holds other limiters. The hard part is all or nothing. There are two valid ways:\n\n- Check all limits, then take from all. This needs every lock at once. Take them in one fixed order, for example global, endpoint, key, so no two calls wait on each other in a cycle.\n- Reserve from each limit in order. On the first denial, give back what you took. This needs a `release` on each limiter, and units are held for a short time.\n\nPut the free share of the global limit in its own limiter with its own plan, and add it to the composite only for free keys. The priority then lives in config.\n\nStage 3. Move state reads and writes behind a `StateStore`. The shared store must give one atomic step for each key, such as compare-and-set on a version, or increment with expiry. A remote call on every request adds delay and load. One common fix: each process takes a batch of tokens, for example 10, from the store and spends them locally. The cost is accuracy. With 4 processes and a batch of 10, a key can get up to 40 extra units in one refill period. State that number.\n\nDecide failure for each limit. Fail open keeps the API up when the store is down, but abusive keys get through. Fail closed protects the backend, but a store fault becomes an outage. One split: key limits fail open, and the global limit falls back to a local limit of one quarter of its size in each process.\n\nTest with a fake clock. Freeze time, fire 16 threads, and assert the exact count. Move time by exact steps and assert the refill. Use a store fake that can delay and fail on demand.",
+    "patterns": [
+      "Strategy for limiter algorithms",
+      "Composite limiter",
+      "Lazy refill on read",
+      "Compare-and-set on immutable state",
+      "Lock ordering to prevent deadlock",
+      "Local token batches from a shared store",
+      "Injected clock"
+    ],
+    "pitfalls": [
+      "A timer thread that refills every bucket. It costs CPU for idle keys and races with readers.",
+      "Read, compute and write in three steps with no lock or compare-and-set. Two threads both see one token and both pass.",
+      "A fixed window that is called a sliding window. It lets 2 times the limit pass at the edge.",
+      "Integer refill math that rounds down on every call, so a plan of 1 unit each second never refills.",
+      "One lock for the whole key map.",
+      "A composite that takes units from the key limit, then gets a denial from the global limit and never gives them back.",
+      "No plan for store failure, so the first store fault becomes an outage or an open door.",
+      "A clock that moves backward and adds tokens."
+    ],
+    "tradeoffs": [
+      "A token bucket allows bursts up to its depth and is cheap. A sliding window gives a smoother limit but uses more state or an estimate.",
+      "A lock for each key is simple. Compare-and-set does not block, but it needs a retry loop and immutable state.",
+      "Check all, then take, holds several locks at once. Reserve and give back holds units for a short time and needs a release path.",
+      "Local token batches cut store calls by the batch size, but a key can overshoot by the number of processes times the batch.",
+      "Fail open keeps the API up and lets abuse through. Fail closed stops abuse and turns a store fault into an outage."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "The limiter contract, the algorithms, the plans and the state are separate parts.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "One class mixes the algorithm, the config and the key map. The decision is a bare boolean.",
+        "solid": "A limiter interface, a Decision value, separate algorithm classes and a Plan config.",
+        "strong": "Also, state is separate from the algorithm, so the same algorithm runs on a local store or a shared store."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Each algorithm meets its limit at the boundaries and gives a correct retry-after.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "Refill math is wrong at a boundary, or a fixed window passes 2 times the limit.",
+        "solid": "Both algorithms meet their limits at the boundaries and return a correct retry-after.",
+        "strong": "Also, the sliding window error is stated, a cost larger than the burst is handled, and a clock that moves backward adds no tokens."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Parallel calls never pass a limit, keys do not block each other, and several limits cannot deadlock.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "Read, compute and write with no lock or compare-and-set. No parallel test.",
+        "solid": "A lock or compare-and-set for each key. A parallel test at a frozen clock gives the exact count.",
+        "strong": "Also, the composite cannot deadlock, and no global lock sits on the hot path."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "Algorithms, limits and stores plug in through interfaces and config.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "A new algorithm or limit needs edits in many places.",
+        "solid": "Algorithms and limits plug in through interfaces and config. The composite is a limiter too.",
+        "strong": "The store is an interface too. Stage 3 adds a shared store with no edit to the algorithm classes."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests prove refill, window edges, parallel counts, rollback and store failure with a fake clock.",
+      "weight": 0.1,
+      "signals": {
+        "weak": "No tests, or tests sleep.",
+        "solid": "Fake clock tests for refill, window edges and the parallel count.",
+        "strong": "Tests also cover composite rollback, each store failure mode and the store timeout."
+      }
+    },
+    {
+      "id": "communication",
+      "criterion": "The notes and debrief state the limits of the design with numbers.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "No notes on the limits of the design.",
+        "solid": "Notes say when to use each algorithm and how the composite stays all or nothing.",
+        "strong": "Notes give the worst-case overshoot with batches, the failure mode of each limit and the reason for each choice."
+      }
+    }
+  ],
+  "debrief": [
+    "Show where two threads race for the last token of one key. Why does only one of them get it?",
+    "The global limit denies a forecast call. Which limits lost units, and how did they get them back?",
+    "With 4 processes and your batch size, how many extra calls can one key get in the worst case?",
+    "The shared store is down for 30 s. What does each limit do, and why?",
+    "When would you pick the token bucket over the sliding window for this API?",
+    "The clock jumps back 5 s. What happens to the state of a key?"
+  ],
+  "hints": [
+    "Each key needs a small piece of state and a rule that updates it from the time since the last call.",
+    "Refill when you read, not on a timer. Then make the read, update and write one atomic step for each key.",
+    "Make the composite a limiter too. Take locks in one fixed order, or reserve and give back on a denial. For many processes, take tokens from the shared store in small batches."
+  ],
+  "selfReview": [
+    "Every algorithm implements the same interface and returns retry-after.",
+    "Refill happens on read, with no timer thread.",
+    "The update for one key is atomic, and keys do not share a lock.",
+    "A frozen-clock test with many threads allows exactly the limit.",
+    "A denied composite call leaves every limit as it was.",
+    "Each limit has a stated failure mode for a store fault.",
+    "The notes give the worst-case overshoot of the shared design."
+  ]
+}

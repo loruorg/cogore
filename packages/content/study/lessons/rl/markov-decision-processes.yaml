@@ -1,0 +1,231 @@
+id: markov-decision-processes
+track: rl
+title: Markov decision processes
+minutes: 15
+depth: foundation
+summary: Write a decision problem as states, actions, transitions, rewards and a discount, and check that the state is enough.
+requires: [probability-and-expectation]
+outcomes:
+  - Write a real control problem as a Markov decision process with numbers.
+  - Turn a discount into a horizon in steps and pick one for a task.
+  - Separate a true end from a time limit, and say what each does to the value.
+sections:
+  - title: The parts
+    text: |
+      A Markov decision process (MDP) has five parts and a distribution of start states.
+
+      | Part | Symbol | Example: a GPU node |
+      |---|---|---|
+      | State | $s$ | healthy or degraded |
+      | Action | $a$ | run a job or repair |
+      | Transition | $P(s' \mid s, a)$ | a healthy node that runs degrades with probability 0.1 per hour |
+      | Reward | $r(s, a)$ | 10 for a healthy hour, 4 for a degraded hour, -6 for a repair hour |
+      | Discount | $\gamma$ | 0.99 per hour |
+
+      A policy $\pi(a \mid s)$ gives a probability for each action in each state. The goal is the policy with the highest expected sum of discounted rewards. The reward specifies the goal without prescribing how to reach it.
+
+      The transition and the reward belong to the world. The policy belongs to you. In a simulator you can sample from $P$ but you rarely have it as a table.
+  - title: Check what the state predicts
+    text: |
+      The state is Markov when the next state and reward depend only on the current state and action. The past adds no information:
+
+      $$P(s_{t+1} \mid s_t, a_t) = P(s_{t+1} \mid s_0, a_0, \dots, s_t, a_t)$$
+
+      This is a property of the state you chose. The world did not promise it. If a node that failed twice this week fails again more often, then "degraded" alone is not Markov. Add the failure count and test again. A rolling count may also need the ages of past failures.
+
+      Test it with data. Take logged transitions, fit a predictor of the next state from $(s_t, a_t)$, then add $(s_{t-1}, a_{t-1})$. Check both reward and transition predictions on held-out episodes. Compare models of similar capacity. A gain of 0.1 nats with a standard error of 0.002 merits a trial with more history. It can also reflect a weak predictor. Check the effect on decisions.
+
+      A larger state has a price. Ten binary features make 1,024 states and twenty make 1,048,576. Each one needs visits before a table can learn it. Function approximation reduces that price because similar states share weights.
+
+      A state can also hold too much. A run ID or an exact time makes each state unique. A learner can then remember single episodes, and the values say nothing about new ones. Keep a feature only if two states that differ in it need a different action or have a different future. For example, test whether age in months predicts failures on nodes that were absent from training. A unique ID alone cannot do this.
+  - title: Trajectories and their probability
+    text: |
+      For a deterministic reward function, a policy and an MDP together make a distribution over trajectories $\tau = (s_0, a_0, r_0, s_1, a_1, \dots)$:
+
+      $$p_\pi(\tau) = p(s_0) \prod_{t} \pi(a_t \mid s_t)\, P(s_{t+1} \mid s_t, a_t)$$
+
+      For random rewards use the joint probability of the reward and next state. Only the $\pi$ factors contain your parameters when the environment and start distribution are fixed. This one fact makes learning possible without a model of the world, because the $P$ factors vanish when you take the gradient of the log.
+
+      For a separate comparison, use long-run average reward per hour. Assume a degraded node stays degraded until a one-hour repair restores it. If you repair as soon as it degrades, a cycle is on average 10 healthy hours and one repair hour. That gives $(10 \cdot 10 - 6) / 11 = 8.55$ per hour. If you never repair, the node ends in the degraded state and gives 4 per hour.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def run(repair, hours, seed=0):
+            rng, healthy, total = random.Random(seed), True, 0
+            for _ in range(hours):
+                if healthy:
+                    total += 10
+                    healthy = rng.random() >= 0.1
+                elif repair:
+                    total -= 6
+                    healthy = True
+                else:
+                    total += 4
+            return total / hours
+
+        print(round(run(True, 200_000), 1), round(run(False, 200_000), 1))
+      output: |
+        8.5 4.0
+  - title: Discount, horizon and the two kinds of end
+    text: |
+      The discounted return is $\sum_t \gamma^t r_t$. The weights add up to $1/(1-\gamma)$, which is called the effective horizon. It is 10 steps at 0.9, 100 at 0.99 and 1,000 at 0.999. A reward 500 steps away keeps $0.99^{500} = 0.7$ percent of its weight at $\gamma = 0.99$, so check whether it still outweighs earlier costs.
+
+      Choose the weight of a delayed outcome from the goal. For example, to retain half the weight after 300 steps use $\gamma = 0.5^{1/300}$, about 0.9977. A larger value can raise variance. A discount also changes the relative value of early costs and late rewards.
+
+      An episode can stop for two reasons. Termination is part of the world: the agent reached the goal or broke the machine, and no reward can follow. Truncation is a limit of your harness, such as 1,000 steps. After truncation the state still has a future value, so a target must add $\gamma V(s_{last})$. If you store both as one `done` flag, the agent learns that a good state near the time limit is worth nothing.
+  - title: Text generation as a decision process
+    text: |
+      For a language model, the state includes the prompt and all tokens so far. The action selects the next token and the transition appends it deterministically. The model often receives a single reward at the end. With a vocabulary of 128,000 there are 128,000 actions in each state, and an answer of 500 tokens is one of $128000^{500}$ paths.
+
+      The state is Markov by construction, because it holds the full history. The horizon is finite, so $\gamma = 1$ is the normal choice. For equal positive final rewards, a discount below 1 favors the shorter answer. For equal negative rewards it favors delay.
+
+      The level of the action is a design choice. With tools you can treat one token as an action or one whole turn as an action. A turn as an action gives a horizon of 10 to 50 steps in place of 20,000, so credit is easier to assign. The policy gradient still has to flow through tokens, because the model gives probabilities for tokens. One option is to keep token-level log probabilities and assign the reward or advantage per turn or per episode.
+
+      Before you train, decide in writing what the state holds, what ends an episode, and who pays for time. A missing time cost is the usual reason that an agent learns to wait.
+worked:
+  problem: |
+    A healthy node gives 10 per hour and degrades with probability $p$ per hour. A degraded node gives 4 per hour and does not recover alone. A repair takes one hour, costs 6 and makes the node healthy. Start healthy and assume $0 < p \le 1$. For which $p$ is "repair at once" better than "never repair" in the long run?
+  steps:
+    - A repair policy moves through cycles. The healthy part lasts $1/p$ hours on average, and the repair lasts 1 hour.
+    - The reward of one cycle is $10/p - 6$. Its length is $1/p + 1$ hours.
+    - The average reward is $(10/p - 6)/(1/p + 1) = (10 - 6p)/(1 + p)$.
+    - Set it equal to the 4 per hour of a degraded node. $10 - 6p = 4 + 4p$ gives $p = 0.6$.
+    - "Check with $p = 0.1$: $(10 - 0.6)/1.1 = 8.55$, which is above 4."
+  answer: Repair at once when the node degrades with a probability below 0.6 per hour. At 0.6 the policies tie. Above it, repair costs more on average than it returns.
+exercise:
+  prompt: |
+    You design an agent that restarts failed training jobs. Each step it sees the last log line and can wait, restart, or drain the node. Name the state you would use, the reward, the ends of an episode, and one fact that breaks the Markov property if the state is only the last log line.
+  hint: Two jobs can show the same last log line and need different actions.
+  solution: |
+    The last line "NCCL timeout" can be the first failure or the fifth. If a restart succeeds less often after five failures than after one, the line alone is insufficient. Add the count of restarts in the last hour, the node health counters, the age of the last checkpoint, and the time since the last action.
+
+    A reward that matches the goal is useful training minutes minus the cost of the drained node. Do not pay for the restart itself, because the agent would then restart healthy jobs. Charge every step a small cost for idle GPUs so that waiting is not free.
+
+    Termination: the job finishes or is cancelled. Truncation: the harness stops after a fixed number of steps. Store them in separate flags, and keep the value of the last state for the truncated case.
+questions:
+  - id: effective-horizon
+    kind: number
+    prompt: The discount is 0.995 per step. What is the effective horizon in steps?
+    answer: 200
+    unit: steps
+    tolerance: 0.01
+    check: 1 / (1 - 0.995)
+    difficulty: 1
+    why: The weights $\gamma^t$ add up to $1/(1-\gamma) = 200$. The half-life of the weights is shorter, about 138 steps, because the sum also counts the long tail.
+  - id: late-reward-weight
+    kind: number
+    prompt: A task pays 1 at index 300 and zero elsewhere. The first reward has index 0. With a discount of 0.99, what is the discounted return at the start?
+    answer: 0.049
+    tolerance: 0.02
+    check: 0.99 ^ 300
+    difficulty: 2
+    why: $0.99^{300} = 0.049$. The reward is still visible but 20 times smaller. At 0.999 it would keep 0.74 of its weight.
+  - id: average-reward
+    kind: number
+    prompt: A healthy machine earns 20 per hour and fails with probability 0.05 per hour. A failed machine needs a repair that takes 4 hours and costs 10 per hour. What is the long-run average reward per hour?
+    answer: 15
+    unit: per hour
+    tolerance: 0.01
+    check: (20 / 0.05 - 4 * 10) / (1 / 0.05 + 4)
+    difficulty: 2
+    why: A cycle has 20 healthy hours with a total of 400 and 4 repair hours with a total of -40. That is 360 over 24 hours. If you forget that the repair hours also take time, you get 18.
+  - id: which-factors
+    kind: choice
+    prompt: You take the gradient of the log probability of a trajectory with respect to the policy parameters. Which terms remain?
+    choices:
+      - The policy terms and the transition terms, because both shape the path
+      - The policy terms only, because the world does not depend on your parameters
+      - The reward terms and the policy terms, because the reward sets the direction
+      - The start-state term and the policy terms, because the policy meets the start state
+    answer: 1
+    difficulty: 2
+    why: The log turns the product into a sum, and the start and transition terms are constant in the parameters. Even for random rewards, the fixed reward law adds no policy derivative. The sampled return enters later as a weight.
+  - id: time-limit
+    kind: choice
+    prompt: A continuing task has positive future value at the cutoff. A robot walks well until the harness stops each episode at 1,000 steps. The code marks step 1,000 as `done` and uses a target of only the last reward there. What does the value function learn?
+    choices:
+      - Nothing wrong, because each episode really has 1,000 steps
+      - Too high a value for states near step 1,000, because the last reward counts twice
+      - Too low a value for good states, because the target drops their future
+      - A higher variance but the correct mean, because the cut is random
+    answer: 2
+    difficulty: 2
+    why: The limit belongs to the harness and is not in the state, so the same good pose sometimes gets a target with no future. The mean is biased down. The first choice holds only if the step number is part of the state and the task really ends there.
+  - id: markov-test
+    kind: choice
+    prompt: "You predict the next state from (state, action) with a held-out loss of 0.80 nats. With the previous step added, the loss is 0.62 nats. The standard error of the difference is 0.01. What do you do first?"
+    choices:
+      - Raise the discount so that the agent looks further ahead
+      - Collect more data, because the two losses differ by chance
+      - Lower the learning rate of the policy, because the state is noisy
+      - Add a summary of the history to the state
+    answer: 3
+    difficulty: 3
+    why: The gain is 18 standard errors, so test a history summary against a stronger current-state predictor. A discount changes the goal and cannot give the agent information that it does not see.
+  - id: text-mdp
+    kind: multi
+    prompt: A model appends one token per action to the full prefix. All tokens are allowed and generation has a fixed maximum length. Which statements are true?
+    choices:
+      - The transition is deterministic
+      - The state is Markov, because it is the full prefix
+      - The discount must be below 1 for the return to be finite
+      - The number of actions equals the vocabulary size
+      - The reward must be given at every token
+    answers: [0, 1, 3]
+    difficulty: 2
+    why: The prefix grows by the chosen token, with no chance involved. The horizon is finite, so a discount of 1 is safe. One reward at the end is a valid reward function that is zero elsewhere.
+  - id: pick-discount
+    kind: choice
+    prompt: An agent runs 40-step repair tasks. You want to keep at least 70 percent of the delayed reward relative to an immediate cost. The key action often comes at step 3 and its result shows at step 38. A colleague proposes a discount of 0.9 because training is then more stable. What is the best reply?
+    choices:
+      - Accept it, because 0.9 is a common value for short tasks
+      - Accept it, but multiply the final reward by 10 so that it reaches step 3
+      - Use 0.99 or 1 to preserve enough of the delayed reward
+      - Reject it, because a discount below 1 never has a use in tasks that end
+    answer: 2
+    difficulty: 3
+    why: At 0.9 the weight is $0.9^{35} \approx 0.025$. At 0.99 it is about 0.703. Reduce the variance with a baseline in place of the discount. Multiplying only the final reward by 10 restores only 25 percent of its weight at step 3 and can overpay later actions. A discount below 1 can still help to cut variance in finite tasks, so the last choice is too strong.
+cards:
+  - id: five-parts
+    kind: basic
+    front: "Name the five parts of a Markov decision process."
+    back: "States, actions, transition probabilities, rewards and a discount. A start-state distribution completes it."
+  - id: markov-property
+    kind: basic
+    front: "What does the Markov property say?"
+    back: "Given the current state and action, the past adds no information about the next state and reward."
+  - id: effective-horizon
+    kind: cloze
+    front: "The effective horizon is {{$1/(1-\\gamma)$}}. At $\\gamma = 0.99$ it is {{100}} steps."
+  - id: termination-truncation
+    kind: basic
+    front: "What does a value target add at termination, and what at truncation?"
+    back: "Termination: nothing, the future is zero. Truncation: $\\gamma V(s_{last})$, because the future still exists."
+  - id: not-markov
+    kind: basic
+    front: "How do you test from logs that a state is not Markov?"
+    back: "Predict the next state with and without the previous step. A repeatable gain suggests missing history. Check rewards too and rule out a weak predictor."
+  - id: text-state
+    kind: cloze
+    front: "In text generation the state is {{the full prefix}}, the action is {{the next token}} and the transition is {{deterministic}}."
+  - id: choose-discount
+    kind: basic
+    front: "How do you choose the discount?"
+    back: "For a delay of $D$ steps and a desired weight $w$, use $\\gamma = w^{1/D}$. Check how this changes the preferred policy."
+interview:
+  - id: frame-an-agent
+    level: senior
+    prompt: Frame a customer support agent with tools as a decision process. What are the state, the action, the reward and the end of an episode?
+    strong:
+      - Puts the full message and tool history in the state, and says that the customer's real intent is hidden.
+      - Compares a token as action with a turn as action, and says where log probabilities and credit live in each case.
+      - Gives a reward that measures the final state of the ticket, plus a cost for time or turns.
+      - Separates a solved ticket from a turn limit.
+    weak:
+      - Uses the length or tone of the reply as the reward without a link to the result.
+      - Treats the time limit as a failure state without saying so.
+    followUps:
+      - How do you check that the state is enough?
+      - What changes if the customer can come back the next day?

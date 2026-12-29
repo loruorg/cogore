@@ -1,0 +1,235 @@
+id: embeddings-clusters-pca
+track: ml
+title: Embeddings, clusters and PCA
+minutes: 17
+depth: core
+summary: Compare vectors with the right distance, run k-means and PCA by hand and avoid false structure in 2D maps.
+requires: [vectors-and-similarity, low-rank-and-svd]
+outcomes:
+  - Choose a distance and a normalization, and say what each one ignores.
+  - Do a k-means iteration and a two-dimensional PCA by hand.
+  - Test if clusters are real before you name them.
+sections:
+  - title: Distances on embeddings
+    text: |
+      An embedding maps an item to a vector so that close vectors mean similar items. "Close" needs a definition:
+
+      | Measure | Ignores | Typical use |
+      |---|---|---|
+      | Dot product $a \cdot b$ | length can increase a positive score | retrieval models trained with it |
+      | Cosine $a \cdot b/(\lVert a\rVert \lVert b\rVert)$ | length | text and image embeddings |
+      | Euclidean $\lVert a-b \rVert$ | nothing | k-means, physical features |
+
+      For vectors of length 1 they agree: $\lVert a-b\rVert^2 = 2 - 2\cos(a,b)$. A cosine of 0.8 is a distance of 0.63. So normalize once, and exact comparisons give the same order. If a retrieval model was trained with the dot product, normalization throws away information such as popularity. Use the measure of the training.
+
+      A cosine value has no universal scale. For example, two unrelated texts may score 0.6 or more, because all vectors share a common direction. Random directions in 768 dimensions would give values near 0 with a standard deviation of $1/\sqrt{768} = 0.036$. Subtract the mean vector of your corpus, then look at the scores of 1,000 random pairs. A threshold such as "duplicate above 0.95" must come from labeled pairs of your own data and model.
+  - title: K-means
+    text: |
+      K-means looks for $k$ centers with the smallest sum of squared distances from each point to its center. Repeat two steps: assign each point to the nearest center, then move each center to the mean of its points. Neither step can raise the sum. The procedure stops at a local minimum that can depend on the initial centers.
+
+      The k-means++ start picks each new center with a probability proportional to the squared distance from the nearest center so far. Run it several times and keep the lowest sum.
+
+      One iteration costs about $nkd$ multiply-adds. For 100 million vectors, 10,000 centers and 768 dimensions that is $7.7 \cdot 10^{14}$. A GPU that sustains 20 TFLOP/s, two operations each, needs 77 seconds for the arithmetic. The data is 307 GB in 32-bit floats, so storage below 4 GB/s can take longer. For centers alone a sample is enough: 256 points per center means 2.6 million vectors, 40 times cheaper.
+
+      K-means prefers round clusters of similar size. It cuts a long cluster in two and gives small ones to a large neighbor. On unit vectors, normalize the centers after each step (spherical k-means).
+    code:
+      lang: python
+      text: |
+        points, centers = [1, 2, 4, 9, 10, 12], [1.0, 2.0]
+        while True:
+            groups = [[], []]
+            for x in points:
+                groups[min((0, 1), key=lambda i: (x - centers[i]) ** 2)].append(x)
+            cost = sum((x - c) ** 2 for g, c in zip(groups, centers) for x in g)
+            print([round(c, 2) for c in centers], groups, round(cost, 2))
+            new = [sum(g) / len(g) for g in groups]
+            if new == centers:
+                break
+            centers = new
+      output: |
+        [1.0, 2.0] [[1], [2, 4, 9, 10, 12]] 217.0
+        [1.0, 7.4] [[1, 2, 4], [9, 10, 12]] 40.48
+        [2.33, 10.33] [[1, 2, 4], [9, 10, 12]] 9.33
+  - title: How to test for distinct clusters
+    text: |
+      The optimum cost cannot rise when $k$ grows, and it is zero at $k = n$. An elbow in the curve is often a matter of taste. K-means also returns $k$ clusters for a uniform cloud. Use tests that can fail:
+
+      1. Stability. Cluster two random halves of the data, assign a third set with both, and compare the partitions with the adjusted Rand index (0 is chance, 1 is equal). Compare the result with a baseline and a preset target.
+      2. A null model. Shuffle each column on its own, which destroys the relations. Similar costs give little evidence for groups that depend on relations between columns. A cluster in one column can survive the shuffle.
+      3. Use. If the clusters choose a route, a sampling weight or a message, measure that decision. A partition can be useful even when nature has no groups.
+
+      The last point settles many debates. For data selection you want even coverage, and 10,000 arbitrary cells do that well. For a claim such as "we have five types of users" you need the first two tests.
+
+      DBSCAN and HDBSCAN find dense regions of any shape and leave outliers without a label. They need no $k$, but a density setting, and high dimensions can reduce density contrast. Test PCA before clustering.
+  - title: PCA
+    text: |
+      PCA finds the orthogonal directions with the most variance. Center the data, take the covariance $C = X^\top X/(n-1)$ and its eigenvectors. The eigenvalue is the variance along its direction. In practice, call an SVD on the centered $X$: the right singular vectors are the directions, and the variance is $s^2/(n-1)$.
+
+      Two features with the covariance matrix $\begin{pmatrix}5&4\\4&5\end{pmatrix}$ have eigenvalues 9 and 1 with directions $(1,1)/\sqrt2$ and $(1,-1)/\sqrt2$. One number per row, the sum of both centered features divided by $\sqrt2$, keeps 90 percent of the variance.
+
+      Three traps:
+
+      - Without centering, the mean can dominate the first direction.
+      - Without scaling, the feature with the largest unit wins. A length in millimeters has a million times the variance of the same length in meters.
+      - The direction that separates your classes can have 1 percent of the variance. PCA before a classifier can remove the signal.
+
+      For embeddings, going from 768 to 128 dimensions cuts memory by 6. Measure recall at 10 against the exact result and not the variance kept. Models trained with nested prefixes let you cut the vector with no PCA.
+  - title: What t-SNE and UMAP can and cannot show
+    text: |
+      Both methods place points in 2D so that near neighbors stay near. They give up almost everything else.
+
+      - The size of a cluster means nothing, because t-SNE makes dense and loose groups look alike.
+      - The distance between clusters means little, and it changes with the start.
+      - Random noise can form clumps. With perplexity 5 on 500 random points you may see islands.
+      - In t-SNE the perplexity (for example 5 to 50) sets how many neighbors count. A structure that shows only at one value is suspicious.
+
+      Use the map to find questions: a clump of odd points, mislabeled rows, a batch effect. Color it by data source and by date before you color it by your hypothesis. Then test the finding in the original space. To test linear separation, fit a classifier on the original features and score it on held-out points.
+
+      For example, compare the held-out score with scores from 100 random permutations of the labels.
+worked:
+  problem: |
+    You find near-duplicates in 10 million text embeddings with 1,024 dimensions. To compare all pairs is too expensive. You cluster into 10,000 cells with k-means and compare only inside each cell. Estimate the number of pair comparisons, the saving, and the price in missed pairs. Assume equal cells, and that 6 percent of the true duplicate pairs lie on two sides of a border.
+  steps:
+    - "All pairs: $n^2/2 = 5 \\cdot 10^{13}$ comparisons."
+    - "Each cell holds 1,000 points, so it has about $5 \\cdot 10^5$ pairs. With 10,000 cells the total is $5 \\cdot 10^9$."
+    - "The reduction is about 10,000 times, close to the number of cells."
+    - "Each comparison is about 2,048 operations, so the total is $10^{13}$. A device that sustains 20 TFLOP/s needs 0.5 seconds. All pairs need about 5,100 seconds."
+    - "One k-means assignment on all points costs $10^7 \\cdot 10^4 \\cdot 2048 = 2.048 \\cdot 10^{14}$ operations, or 10.24 seconds on the same device."
+    - "For example, 20 iterations on 2.56 million points cost 20 × 2.62 = 52.4 s. Add one full assignment at 10.24 s and 0.51 s for the pairs."
+  answer: With this fit budget the arithmetic takes about 63 s against 5,120 s for exact search, a factor of 81. The cells retain 94 percent of true pairs at best. Measure memory traffic and test adjacent cells if you need higher recall.
+exercise:
+  prompt: |
+    A teammate shows a t-SNE map of user embeddings with seven clean islands and proposes seven product segments. List the three tests you ask for, in order, with a pass mark for each. Then say what you would do if only the last one passes.
+  hint: One test for the picture, one for the partition and one for the decision.
+  solution: |
+    First, run the map with three seeds and with perplexity 10, 30 and 100, and color it by signup month, country and app version. Pass: the same users stay together, and no single technical column explains the islands. A new app version often explains one or two.
+
+    Second, cluster in the original space with $k = 7$ on two random halves and compare the labels of a third set. Pass: an adjusted Rand index above 0.8. Repeat with shuffled columns, where the value should be near 0.
+
+    Third, test the use. Do the segments predict something held out, such as retention after 60 days, better than plan and tenure do? Pass: a gain larger than two standard errors.
+
+    If only the third test passes, the segments are useful but arbitrary. Use the continuous embedding or a score in the model that makes the decision. Do not give the groups names and personas, because the borders will move at the next retrain.
+questions:
+  - id: cosine-to-distance
+    kind: number
+    prompt: Two vectors of length 1 have a cosine of 0.92. What is their Euclidean distance?
+    answer: 0.4
+    tolerance: 0.01
+    check: sqrt(2 - 2 * 0.92)
+    difficulty: 1
+    why: The squared distance is $2 - 2 \cdot 0.92 = 0.16$. The distance is 0.4 and not 0.08, so a cosine near 1 can still be a visible distance.
+  - id: kmeans-update
+    kind: number
+    prompt: One-dimensional points are 0, 1, 4, 8 and 9. The centers are 1 and 5. After one assignment and one update, what is the new position of the second center?
+    answer: 7
+    tolerance: 0.005
+    check: (4 + 8 + 9) / 3
+    difficulty: 2
+    why: The point 4 is 3 away from the first center and 1 from the second, so it goes to the second. The mean of 4, 8 and 9 is 7. The value 8.5 comes from a wrong assignment of the point 4 to the first center.
+  - id: kmeans-flops
+    kind: number
+    prompt: One k-means assignment runs over 50 million vectors with 512 dimensions and 4,096 centers. Count 2 operations per dimension. How many seconds does it take at a sustained 30 TFLOP/s?
+    answer: 6.99
+    unit: s
+    tolerance: 0.02
+    check: 2 * 50e6 * 512 * 4096 / 30e12
+    difficulty: 2
+    why: The work is $2nkd = 2.1 \cdot 10^{14}$ operations. The 102.4 GB of 32-bit vectors take longer to read if storage delivers less than 14.6 GB/s.
+  - id: pca-share
+    kind: number
+    prompt: Two features have variance 10 each and covariance 6. What percentage of the total variance does the first principal component keep?
+    answer: 80
+    unit: "%"
+    tolerance: 0.005
+    check: 100 * (10 + 6) / (10 + 10)
+    difficulty: 2
+    why: The eigenvalues are 10 + 6 = 16 and 10 - 6 = 4, with a sum of 20. The first keeps 80 percent. The correlation of 0.6 is a different number.
+  - id: map-claim
+    kind: choice
+    prompt: On a t-SNE map, cluster A is twice as wide as cluster B and far from cluster C. Which conclusion is safe?
+    choices:
+      - A has more variance than B in the original vectors
+      - A is less similar to C than to B
+      - The widths alone do not establish original variance
+      - A holds about twice as many points as B
+    answer: 2
+    difficulty: 1
+    why: t-SNE adapts to local density, so widths are not comparable, and distances between groups depend on the start. Count the points directly to find the size of each group.
+  - id: similarity-cutoff
+    kind: choice
+    prompt: |
+      Your duplicate filter uses a cosine above 0.90. You change to a newer embedding model with a better retrieval benchmark, and the filter now removes 40 percent of the corpus in place of 6. What is the right response?
+    choices:
+      - Keep it, because the better model finds more real duplicates
+      - Set the cutoff again from labeled pairs
+      - Raise the cutoff until it removes 6 percent again
+      - Go back, because the new model has collapsed
+    answer: 1
+    difficulty: 3
+    why: Cosine values have no shared scale between models. Label a few hundred pairs across the score range and choose the cutoff for the precision you need. Matching the old 6 percent assumes that the old filter was right.
+  - id: pca-kills-signal
+    kind: choice
+    prompt: |
+      A classifier on 300 scaled features has an AUC of 0.88. After PCA to 20 components with 95 percent of the variance kept, it falls to 0.71. What explains it?
+    choices:
+      - PCA may have discarded low-variance signal
+      - PCA needs more than 95 percent of the variance to be stable
+      - The components are correlated with each other
+      - PCA was fitted without the labels, so it overfits
+    answer: 0
+    difficulty: 2
+    why: PCA keeps variance and never looks at the label. A direction with 1 percent of the variance can hold most of the class difference. The components are uncorrelated by construction, and a method that ignores labels cannot overfit them.
+  - id: choose-partition
+    kind: choice
+    prompt: |
+      You must draw a varied sample of 1 million documents from 1 billion. K-means with 10,000 clusters has a low stability score of 0.45 across runs. What do you do?
+    choices:
+      - Reduce k until the stability passes 0.8, for example 12 clusters
+      - Replace k-means by t-SNE and sample from the map
+      - Drop clustering, because unstable clusters carry no information
+      - Use the 10,000 cells, and check coverage and downstream quality
+    answer: 3
+    difficulty: 3
+    why: The goal is even coverage of the space, not a claim about natural groups. Arbitrary cells still spread the sample. Twelve stable clusters are far too coarse for this use. Judge the result against a random sample of the same size.
+cards:
+  - id: unit-distance
+    kind: cloze
+    front: "For unit vectors the squared distance equals {{2 - 2 cos}}."
+  - id: random-cosine
+    kind: basic
+    front: What is the standard deviation of the cosine of two random directions in d dimensions?
+    back: "$1/\\sqrt d$. For 768 dimensions it is 0.036."
+  - id: kmeans-steps
+    kind: basic
+    front: What are the two steps of k-means and the cost of one iteration?
+    back: Assign each point to the nearest center, then move each center to the mean. The cost is about n k d multiply-adds.
+  - id: kmeans-uniform
+    kind: basic
+    front: K-means returned 8 clusters. Does that show that 8 groups exist?
+    back: No. It returns k clusters for any cloud. Test stability on halves and compare with shuffled columns.
+  - id: pca-recipe
+    kind: basic
+    front: How do you compute PCA in practice?
+    back: Center (and usually scale) the columns, then take the SVD. The right singular vectors are the directions and $s^2/(n-1)$ the variances.
+  - id: pca-two
+    kind: cloze
+    front: "Two features with variance v and covariance c have eigenvalues {{v + c}} and {{v - c}}."
+  - id: tsne-limits
+    kind: basic
+    front: What must you not read from a t-SNE map?
+    back: Cluster size, distance between clusters, and the number of real groups.
+interview:
+  - id: segments-from-map
+    level: senior
+    prompt: You inherit a pipeline that clusters all customer messages each week and names the clusters with a language model. Leaders use the counts as trends. What can go wrong and what do you change?
+    strong:
+      - Says that clusters move at each run, so counts of a name are not comparable between weeks.
+      - Freezes centers or a labeled taxonomy, assigns new messages to it, and tracks the share that fits nothing.
+      - Measures the names against human labels on a sample.
+      - Reviews the taxonomy on a schedule and recomputes history when it changes.
+    weak:
+      - Tunes k without checking whether names still refer to the same groups.
+      - Trusts the names because they read well.
+    followUps:
+      - How do you find a new topic early?
+      - The embedding model is retired next month. What is your plan?

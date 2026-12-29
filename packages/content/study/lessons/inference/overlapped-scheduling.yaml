@@ -1,0 +1,243 @@
+id: overlapped-scheduling
+track: inference
+title: Overlapped scheduling
+minutes: 18
+depth: advanced
+summary: Plan step N+1 on the CPU while the GPU runs step N, handle tokens that are not known yet and measure the gap that is left.
+requires: [continuous-batching, streams-and-launch-overhead]
+outcomes:
+  - Compute the step time with and without overlap and identify the remaining limit.
+  - Trace a finished, an aborted and a constrained sequence through two steps in flight.
+  - Measure the idle gap on the device and choose the next fix.
+sections:
+  - title: The gap between two steps
+    text: |
+      In a simple engine, the GPU runs step $N$ and then waits while the CPU reads the tokens and checks which sequences ended. The CPU updates the blocks, picks the next batch and builds its tensors before it launches step $N+1$.
+
+      With a GPU time $g$ and a CPU time $c$ the cycle is $g + c$. For $g = 12$ ms and $c = 4$ ms it takes 16 ms, and the GPU is idle for 25 percent. If $c$ stays fixed, a faster GPU raises the idle share.
+
+      Most of this CPU work does not need the new tokens. The scheduler knows that each running sequence gets one more token. It knows the next position and which sequences need a new block. So it can prepare step $N+1$ while step $N$ runs. The cycle becomes
+
+      $$t = \max(g, c) + h$$
+
+      where $h$ is a short hand-over, for example 0.2 ms. The cycle falls from 16 to 12.2 ms, and throughput rises by 31 percent.
+
+      A small model with $g = 3$ ms and $c = 4$ ms goes from 7 to 4.2 ms, and the GPU still waits 29 percent of the time. The CPU is now the slow part, so reduce CPU work or the handover time. The code below charges the same 0.2 ms to both modes. The examples above charge it only to overlap.
+    code:
+      lang: python
+      text: |
+        def run(cpu, gpu, overlap, steps=1000, handover=0.2):
+            """Milliseconds per step, and the idle share of the GPU."""
+            host = device = idle = 0.0
+            for _ in range(steps):
+                if not overlap:
+                    host = max(host, device)         # wait for the tokens first
+                host += cpu                          # finish a step, plan the next
+                start = max(host, device) + handover
+                idle += start - device
+                device = start + gpu
+                if overlap:
+                    host = max(host, start)          # plan at most one step ahead
+            return f"{device / steps:.1f} ms, idle {idle / device:.0%}"
+
+        for cpu, gpu in ((4, 12), (4, 3), (1, 12)):
+            print(cpu, gpu, "|", run(cpu, gpu, False), "|", run(cpu, gpu, True))
+      output: |
+        4 12 | 16.2 ms, idle 26% | 12.2 ms, idle 2%
+        4 3 | 7.2 ms, idle 58% | 4.2 ms, idle 29%
+        1 12 | 13.2 ms, idle 9% | 12.2 ms, idle 2%
+      caption: CPU and GPU milliseconds, then serial order, then overlap. Both orders pay the hand-over.
+  - title: Placeholders for tokens that do not exist yet
+    text: |
+      Step $N+1$ needs the tokens of step $N$ as its input. The CPU does not have them when it builds the batch. It writes a placeholder and a note: this input is the output of slot 17 of the last step.
+
+      The GPU keeps the sampled tokens of step $N$ in a buffer on the device. The first operation of step $N+1$ gathers its inputs from there. The token never travels to the CPU and back before it is used. A copy goes to the CPU in the background, for the text stream and the stop checks.
+
+      The engine must now separate two counts for each sequence: tokens that are confirmed and tokens that are in flight. Positions, block allocation and length limits use the sum. The text for the user, the stop checks and the prefix cache use only confirmed tokens.
+
+      A prompt can also run in chunks. Reserve space for the chunk in flight. The next chunk can read it only after its writes finish. The last chunk produces the first output token, and the first decode step takes it from the device buffer.
+
+      One order of work per cycle: while step $N$ runs, the CPU processes the results of step $N-1$, plans step $N+1$ and launches it behind step $N$ in the queue. When step $N$ ends, the next step is already there.
+
+      In the lab the CPU needs 4 ms and the GPU needs 8 ms. There is no handover cost. Full overlap cuts the cycle from 12 to 8 ms. The third GPU step ends at 28 ms. A queued fourth step still runs until 36 ms. Flush discards its output.
+    lab: overlap-timeline
+  - title: The end comes one step late
+    text: |
+      The CPU learns that a sequence ended with token $N$ when step $N+1$ is already running, and that step computes one more token for it. The engine throws this token away.
+
+      With one step queued ahead, an unexpected stop can waste one slot for one step. For 400 useful decode steps the wasted share is $1/401$, about 0.25 percent. For 2 useful decode steps it is $1/3$. Count only steps on this GPU. If prefill already emitted the first of 2 output tokens, only 1 useful decode step remains and the waste is $1/2$. A known length limit lets the CPU omit the next step.
+
+      Step $N+1$ writes KV for the input from step $N$, even when that input was the stop token. If a new owner fills the same block on another stream, a late write can corrupt the new cache. One ordered stream serializes these writes. For reuse across streams, wait for the final access or make the new stream wait on its completion event.
+
+      Check the extra token in two places. It must not reach the user, and the engine must not publish a block that includes unconfirmed positions. A stop string adds delay: the CPU finds it only after it has turned the tokens into text, perhaps two tokens later. Hold back the text that could be the start of a stop string.
+  - title: Four cases that break the simple picture
+    text: |
+      Abort. A client disconnects while its sequence is in flight. Mark it as dead, keep it out of the next plan and wait for the step in flight before you free anything.
+
+      Preemption. The scheduler suspends a sequence that has a token in flight. Keep its blocks reserved until all accesses finish. The token arrives later and belongs to a state that is gone. Give each sequence an epoch number that rises at each preemption, and drop results with an old epoch. Without it a token can appear twice.
+
+      Constrained output. The mask for token $N+1$ depends on token $N$, which the CPU does not have at launch. Split the step. The forward pass of step $N+1$ needs only the token, and the GPU has it. The mask is needed only at the end, for the sampling. So the CPU has the whole forward pass to read token $N$, advance the grammar and send the mask. If the mask is late, the sampling waits, and later batches on the same stream can also wait.
+
+      Speculation. The next position depends on how many tokens the GPU accepts. Reserve room for the longest draft and its bonus, let the GPU compute the positions from its own accept count, and correct the counters on the CPU one step later.
+
+      For a weight change, drain all work first. Before a weight update or a shutdown, stop planning, let the steps in flight finish, process their results, and only then replace weights or release resources. Invalidate incompatible KV and finish or restart live requests at the version change.
+  - title: Measure the gap that is left
+    text: |
+      A utilization counter can report the share of a sample period with at least one active kernel. This hides the length and cause of individual gaps. Measure on the device: take the time from the last kernel of step $N$ to the first kernel of step $N+1$. Log its median and its p99, next to the CPU time per phase.
+
+      Then choose by the numbers:
+
+      - The gap is close to $c$ plus any handover. Overlap is off, or something forces a wait. Look for a read of a GPU value on the CPU, such as a `.item()` in the sampler.
+      - The gap is close to $c - g + h$ and the CPU is slower than the GPU. Cut the CPU work: move tokenization, text output and network to other processes, build the tensors in one block, send only the changes since the last step.
+      - The median is small and the p99 is 10 ms. Look for garbage collection, a lock, or a neighbor on the same cores. Pin the engine process.
+
+      Another tool is to launch $K$ steps for one plan. If the whole 4 ms CPU plan can serve $K = 4$ steps, the planning cost per step is 1 ms. The price is higher waste, up to 3 tokens per finished request, and a new request waits for the end of the group. Overlap gives most of the gain without this delay, so prefer it, and keep $K = 1$ for chat.
+
+      Check the trace again after each feature change. A CPU decision that depends on the last output can restore a gap even with overlap enabled.
+worked:
+  problem: |
+    A decode server keeps 128 slots full. Each request needs 250 useful decode steps after the first token from prefill. Include the stop token in those steps. The GPU needs 9 ms per step. The CPU needs 1.5 ms for results, 1.5 ms to schedule and 1 ms to build and launch. Compare useful decode tokens/s in serial mode with no handover and in overlap mode with a 0.2 ms handover. Repeat for a classifier with 2 useful decode steps. Overlap wastes one slot step per request after a stop. Round final rates to tens.
+  steps:
+    - "Serial cycle: $9 + 4 = 13$ ms. The rate is $128 / 0.013 = 9{,}850$ tokens/s, and the GPU is idle for 31 percent."
+    - "Overlap: $\\max(9, 4) + 0.2 = 9.2$ ms. The slots make $128 / 0.0092 = 13{,}910$ tokens/s."
+    - "One of 251 tokens per request is thrown away: $128{,}000 \\times 250 / (9.2 \\times 251) \\approx 13{,}860$ tokens/s. The gain is 41 percent."
+    - "Classifier: each request holds its slot for 2 useful steps and 1 wasted step. The useful rate is $128{,}000 \\times 2/(9.2 \\times 3) \\approx 9{,}280$ tokens/s."
+    - "The serial engine gives 9,850 tokens/s for the classifier, so overlap loses 6 percent there."
+  answer: Overlap raises the chat server from 9,850 to 13,860 tokens per second. For 2 useful decode steps it is 6 percent slower than the serial order, unless the classifier uses a fixed length limit, which the CPU can plan for.
+exercise:
+  prompt: |
+    A team turns on overlapped scheduling. Throughput rises by 25 percent. A week later support has 30 reports in which an answer contains a few words that belong to nothing in the prompt. They come from the busiest hours. Restarted requests are fine. A separate stream copies new prefixes into free blocks. Which fault fits, how do you prove it with a test, and what is the fix? Also say why the fault is rare.
+  hint: What does the GPU still write after the CPU knows that a sequence has ended?
+  solution: |
+    Test for early block reuse. The CPU sees the stop token of sequence S after step $N+1$ was launched. It frees the blocks of S and gives one to a new request R. Step $N+1$ then writes the key and value of the stop token of S into that block. If the copy stream for R has already filled that position, one position of its cache is wrong.
+
+    Three conditions make this failure rare. The block must be used again within one step, the late write must come after the write of R, and the position must matter for the answer. In busy hours the free list is short, so blocks are used again at once.
+
+    Use a small pool and return the last freed block first. Delay the decode write. Copy a known prefix into the same block on the other stream. Log the owner and completion events. Compare the block with the expected bytes before the next read. Greedy text alone can differ because the batch changed.
+
+    Record completion events for every stream that uses a block. Wait for them before the next owner writes. Repeat the forced test and check that the bytes now match. Apply the same rule to abort and preemption. Measure the number of blocks that remain reserved.
+questions:
+  - id: overlap-cycle
+    kind: number
+    prompt: The GPU needs 8 ms per step and the CPU 5 ms. The hand-over takes 0.3 ms. For equal useful output per step, by how many percent does overlap raise the throughput against a serial engine that has no hand-over?
+    answer: 56.6
+    unit: percent
+    tolerance: 0.02
+    check: ((8 + 5) / (max(8, 5) + 0.3) - 1) * 100
+    difficulty: 2
+    why: "The cycle falls from 13 to 8.3 ms, and $13 / 8.3 = 1.566$. The idle share of the serial engine is 38 percent, which is another number: the gain is measured against the shorter cycle."
+  - id: wasted-share
+    kind: number
+    prompt: After prefill, each request takes 49 useful decode steps including a stop token that the CPU sees one step late. What percent of the decode steps of a request are wasted?
+    answer: 2
+    unit: percent
+    tolerance: 0.01
+    check: 1 / (49 + 1) * 100
+    difficulty: 1
+    why: Each request holds its slot for one step more than its answer needs, so 1 of 50 steps is wasted. Dividing by 49 excludes the wasted step from the total.
+  - id: cpu-is-slower
+    kind: choice
+    prompt: A small model needs 2.5 ms per step on the GPU. The CPU needs 6 ms, including 3 ms for text and parsing. Batch size must stay fixed. Overlap is on and works. TPOT is 6.2 ms and the target is 4 ms. What helps?
+    choices:
+      - A second GPU with a tensor split, because it cuts the GPU time
+      - Moving parsing and text output off the CPU path
+      - A larger hand-over buffer between the CPU and the GPU
+      - A smaller batch, because the KV read per step then gets shorter
+    answer: 1
+    difficulty: 2
+    why: "The cycle is the larger of the two times, which is the CPU. A faster GPU step changes nothing, and neither does a shorter KV read. Removing 3 ms leaves a cycle of about 3.2 ms if the handover stays at 0.2 ms."
+  - id: free-too-early
+    kind: choice
+    prompt: The CPU sees a stop token of step 41 while step 42 writes that sequence's last block. There is no later use or wait on the new owner's stream. When may it give the blocks of this sequence to another request?
+    choices:
+      - At once, because the sequence has ended
+      - After step 41 has returned all its tokens
+      - After the text has been sent to the user
+      - After the final writes of step 42 finish
+    answer: 3
+    difficulty: 2
+    why: "Step 42 still holds the sequence and writes one key and value into its blocks. The launched step cannot be changed. Before it ends, a new owner of the block could lose data."
+  - id: grammar-mask
+    kind: choice
+    prompt: A schema mask for the next token depends on the token before it, which the CPU does not have when it launches the step. There is room for only one mask per sequence. The forward pass and sampling are separate. How do you keep the overlap?
+    choices:
+      - Launch the forward pass, and send the mask before the sampling at its end
+      - Build one mask in advance for each token that the model could have chosen before
+      - Use the mask of the last step, because a schema changes slowly
+      - Sample without a mask and repair the text on the CPU
+    answer: 0
+    difficulty: 3
+    why: "The forward pass does not need the mask, so the CPU has several milliseconds to read the token and build it. The mask of the last step permits the wrong symbols. Precomputing distinct masks for every possible result exceeds the space limit."
+  - id: gap-reading
+    kind: choice
+    prompt: A device trace of a decode server shows 12 ms of kernels and then 4.2 ms with none, in every cycle. The CPU needs 4 ms per cycle. The handover takes 0.2 ms. Overlap is enabled. The host trace shows that planning waits for a CPU read of the last token. What explains the gap?
+    choices:
+      - The batch is too small, so the GPU runs out of work in each cycle
+      - The device needs 4.2 ms to launch the first kernel
+      - Some feature forces the serial order in spite of the setting
+      - The CPU is slower than the GPU, so overlap cannot help
+    answer: 2
+    difficulty: 2
+    why: "The gap equals 4 ms of CPU work plus 0.2 ms of handover. Waiting for the token puts that work back in series. The CPU needs 4 ms and the GPU 12, so a working overlap would hide it. A small batch makes the kernels shorter and does not create a pause between steps."
+  - id: many-steps
+    kind: choice
+    prompt: A chat service has a CPU time of 3 ms and a GPU time of 10 ms, and works in serial order. A new request must reach a planning decision within 25 ms when a slot is free. Overlap adds 0.2 ms per cycle. A colleague proposes 8 steps per plan. How do you raise throughput within the limit?
+    choices:
+      - Group 8 steps to cut CPU time to 0.375 ms per step
+      - Use one plan per step and overlap it with the current step
+      - Group 4 steps to cut CPU time to 0.75 ms per step
+      - Do nothing, because 3 ms are less than the GPU time
+    answer: 1
+    difficulty: 3
+    why: "A plan for 8 steps can block admission for 80 ms and waste 7 steps after a stop. Even 4 steps can block admission for 40 ms. Overlap brings the cycle to about 10.2 ms with one wasted token. The serial order loses 23 percent of the time, so doing nothing is expensive."
+  - id: one-cycle
+    kind: order
+    prompt: Step N+1 starts before the CPU reads the stop from N. The CPU finishes planning N+2 during N+1. The engine drops extra output before it frees blocks. Put the events in order.
+    items:
+      - The GPU samples the stop token in step N
+      - Step N+1 starts and takes the token from the device buffer
+      - The CPU reads the token and marks the sequence as finished
+      - The CPU plans step N+2 without this sequence
+      - Step N+1 ends and its extra token is dropped
+      - The blocks of the sequence return to the free list
+    difficulty: 2
+    why: "The next step is in the queue before the CPU sees the token. The blocks stay reserved until this step has ended, because it still writes into them."
+cards:
+  - id: cycle-formula
+    kind: cloze
+    front: "Step cycle in serial order: {{GPU time + CPU time}}. With overlap: {{max(GPU time, CPU time) + hand-over}}."
+  - id: placeholder
+    kind: basic
+    front: "How does step N+1 get tokens that the CPU has not seen?"
+    back: "The CPU writes a placeholder with the slot number. The GPU gathers the real token from the output buffer of step N on the device."
+  - id: late-end
+    kind: basic
+    front: "What can one step of overlap waste per request?"
+    back: "One slot for one decode step when a sequence ends with a stop token. Nothing when it ends by the length limit, because the CPU counts ahead."
+  - id: free-rule
+    kind: cloze
+    front: "With overlap, blocks return to the free list only after {{the final read or write on every stream has finished}}."
+  - id: epoch
+    kind: basic
+    front: "Why does each sequence need an epoch number with overlap?"
+    back: "A token in flight can arrive after a preemption. Results with an old epoch are dropped, or a token appears twice."
+  - id: where-gap
+    kind: basic
+    front: "How do you measure the scheduling gap?"
+    back: "On the device: from the last kernel of one step to the first kernel of the next. The GPU use of a monitoring tool shows neither its length nor its cause."
+interview:
+  - id: idle-between-steps
+    level: senior
+    prompt: Our GPU is idle for 4 ms between decode steps of 10 ms. Explain how you remove the gap and what can go wrong.
+    strong:
+      - Lists the CPU work in the gap and shows which part really needs the new tokens.
+      - Explains placeholders, the device buffer for tokens and the two counters per sequence.
+      - Names the extra token after a stop and the late write into freed blocks.
+      - Preserves block ownership on abort or preemption. Identifies any CPU decision that must wait for a token.
+      - Computes the gap left when the CPU takes longer. Checks whether wasted steps cancel the gain for short answers.
+    weak:
+      - Wants a faster GPU.
+      - Turns the flag on and does not check the output for errors.
+    followUps:
+      - How would you test that no block is used after it was freed?
+      - The gap comes back after you enable tool calls with a schema. Where do you look?

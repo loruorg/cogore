@@ -1,0 +1,278 @@
+id: disaggregated-serving
+track: inference
+title: Disaggregated serving
+minutes: 21
+depth: frontier
+summary: Run prefill and decode on separate pools, price the KV transfer, plan the ratio and see when one pool is better.
+requires: [chunked-prefill, multi-gpu-serving]
+outcomes:
+  - Compute the KV transfer time and the bandwidth that a prefill node needs.
+  - Size both pools from traffic and utilization.
+  - Choose the signal, the limits and the group width for scaling each pool.
+  - Reject the design when the fleet is small or the hit ratio is high.
+sections:
+  - title: Two phases, two pools
+    text: |
+      Prefill wants compute and a small number of large jobs. Decode wants memory bandwidth, room for the cache and a large, calm batch. On a shared server they disturb each other. Chunked prefill limits the disturbance, but each step still splits its time between them.
+
+      Disaggregated serving gives each phase its own servers. A request goes to a prefill server, which computes the cache and the first token. The cache travels to a decode server, which makes the other tokens.
+
+      Long prompts no longer stretch the gaps between tokens. You can choose the batch size, tensor split and hardware for each pool and pay separately to meet the TTFT and TPOT targets.
+
+      The model still needs the same arithmetic. Batching can change weight traffic and the transfer adds network traffic. What can rise is goodput, the throughput that meets both latency targets.
+    lab: split-serving
+  - title: The transfer
+    text: |
+      A prompt of 4,000 tokens for the 70B model has a cache of $4{,}000 \times 327{,}680 = 1.31$ GB. A node with eight 400 Gbit/s cards sends 400 GB/s at best, so the cache moves in 3.3 ms. One card alone needs 26 ms. At 25 Gbit/s it takes about 420 ms. That misses a 50 ms gap target without overlap.
+
+      | Model | Cache for 4,000 tokens | At 400 GB/s | At 50 GB/s |
+      |---|---|---|---|
+      | 70B, 8 key-value heads | 1.31 GB | 3.3 ms | 26 ms |
+      | 671B, latent cache | 0.28 GB | 0.7 ms | 5.6 ms |
+
+      Check both the time for one transfer and the sustained data rate. A prefill node that computes $R_p = 45{,}000$ tokens/s creates $45{,}000 \times 327{,}680 = 14.7$ GB/s of cache. This needs 118 Gbit/s, all the time. It is well inside eight cards and far too much for one slow card.
+
+      Once layer 1 finishes, its cache is complete. The server can hide the transfer time by sending the cache of layer 1 while layer 2 runs. Only the last layers add to the latency. Transfers go directly from GPU memory to GPU memory over RDMA. A copy through host memory adds two more steps and loads the CPU memory.
+  - title: Plan the ratio
+    text: |
+      Let $\lambda$ be requests per second, $P$ the uncached prompt tokens and $N$ the decode tokens after the first. With node rates $R_p$ and $R_d$ and a target use $u$:
+
+      $$n_p = \frac{\lambda P}{u R_p}, \qquad n_d = \frac{\lambda N}{u R_d}$$
+
+      $R_d$ is not a constant. It is the rate at the batch that still meets the TPOT target. Prefill often needs a lower $u$ than decode, because its queue goes straight into TTFT.
+
+      With $\lambda = 20$, $P = 4{,}000$, $N = 500$, $R_p = 45{,}000$, $R_d = 5{,}360$ (a batch of 32) and $u = 0.75$: $n_p = 2.4$ and $n_d = 2.5$. You buy 3 and 3. The rounding costs 24 percent of extra hardware. At 10 times the traffic you need 23.7 and 24.9, and the rounding costs 1 percent.
+
+      The code counts only tokens after the first in its output argument. The ratio moves with the product. If users start to send long documents, $P$ doubles and decode stands idle while prefill has a queue. If the cache hit ratio rises from 0 to 80 percent, prefill falls to a fifth. Either plan a share of nodes that can change their role within a minute or two, or let decode nodes take short prefills themselves.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        def pools(rate, prompt, output, hit=0.0, use=0.75):
+            prefill = rate * prompt * (1 - hit) / (use * 45_000)
+            decode = rate * output / (use * 5_360)
+            waste = (ceil(prefill) + ceil(decode)) / (prefill + decode) - 1
+            return round(prefill, 1), round(decode, 1), round(100 * waste)
+
+        print(pools(20, 4_000, 500))
+        print(pools(200, 4_000, 500))
+        print(pools(200, 8_000, 500))
+        print(pools(200, 4_000, 500, hit=0.8))
+      output: |
+        (2.4, 2.5, 24)
+        (23.7, 24.9, 1)
+        (47.4, 24.9, 1)
+        (4.7, 24.9, 1)
+  - title: Scale each pool on its own signal
+    text: |
+      Use the pool rates above for a first estimate. Then check each queue and the latency target for that phase. A GPU can stay busy when a single long request occupies it. Its busy time alone cannot tell you how many requests are waiting.
+
+      For prefill, start with arriving uncached tokens per second. Two requests can add 200 and 60,000 tokens. When cached lengths vary, measure time per token by depth. Add the estimated work in the queue. If finished caches fill memory, check decode capacity before adding prefill nodes.
+
+      For decode, count active sequences and queued work. Check KV space and the gap between tokens. For example, at a fixed mix of lengths, suppose a node can serve 64 sequences at the gap target. At 75 percent of this limit it can serve 48. For 1,900 active sequences, $1{,}900/48 \approx 39.58$ gives 40 nodes before a queue reserve. Longer contexts can lower the limit.
+
+      Set separate limits for growth and removal. For example, grow above 80 percent of tested capacity. Consider removal at or below 65 percent only if the projected use stays below 75 percent. With 5 equal groups at 65 percent, removing one raises use to $65 \times 5/4 = 81.25$ percent. Keep all 5. Set a minimum and maximum size and allow at most one removal in 5 minutes.
+
+      Stop new admissions to a group before removal. Let active requests finish. If a request lasts more than 2 minutes, for example, check whether the engine can migrate its cache and sampling state. Otherwise keep the group until it drains.
+
+      When a group shares experts, scale by a whole group. Suppose each token uses 8 of 256 experts. With 4,096 prefill tokens per GPU, each GPU contributes 128 assignments per expert on average. A group of 8 gives 1,024. With 64 decode sequences per GPU and one token per sequence, groups of 8 and 48 give 16 and 96 assignments per expert. Test a wider decode group against communication time and the cost of adding 48 GPUs at once. Check slot divisibility. With 256 experts and 48 GPUs, 6 slots per GPU leave 32 slots for copies.
+  - title: When one pool wins
+    text: |
+      - A small fleet. With 2 to 6 nodes the rounding, the spare node for each pool and the loss of a role after a failure cost more than the interference.
+      - Short prompts. With 300 tokens, prefill takes 7 ms. It fits between two decode steps, and the transfer and the second scheduler are overhead.
+      - A high hit ratio. An agent that adds 1,000 tokens to a cached 80,000 needs at least 22 ms at this rate before extra attention cost. If prefill runs elsewhere, that node needs the old cache too, or 26 GB must travel back. Run such short pieces on the decode node that holds the cache.
+      - Loose targets. Offline work has no gap target, so chunked prefill in one pool gets the most from each GPU. The mixed step uses compute and memory at the same time, and separate pools cannot.
+      - Slow networks, as shown by the 25 Gbit/s case.
+
+      A split can win with a large fleet, long uncached prompts, strict targets for both TTFT and TPOT, or a mixture model whose decode group must be very wide.
+
+      Replay the same arrivals on both layouts. Count completed requests that meet both targets and include the gap before token 2.
+  - title: New failures
+    text: |
+      The two pools form a pipeline with a buffer, and the buffer is GPU memory. When decode is full, finished caches wait on the prefill node and hold memory there. Then prefill stops too. Admit a request only when a decode node has reserved room for it, before prefill starts.
+
+      A request now has two owners. If the decode node dies in the middle of a transfer, the prefill node must know if it can free the cache. Use a lease with a time limit, and count the blocks that nobody claimed.
+
+      Both sides must agree about model version, precision, block size, tensor split and position scheme. If prefill uses 4 GPUs and decode uses 8, the transfer must cut the heads again. A version mismatch gives fluent nonsense with no error. Put a hash of the configuration in the first message and refuse a mismatch.
+
+      Measure the hand-over as its own span: time from the end of prefill to the first decode step. It holds the transfer, the wait for a slot and the scheduler. Set a budget from the gap target. A 40 ms gap allows only 25 ms here if decode takes 15 ms. When users report a slow second token, this is the place to look.
+worked:
+  problem: |
+    A service gets 60 requests per second with 6,000 uncached prompt tokens and 400 decode tokens after the first. The cache has 200,000 bytes per token. A prefill node computes 50,000 tokens/s and a decode node 8,000 tokens/s at the TPOT target. Plan for 70 percent use. Find the nodes, the network flow per prefill node and the transfer time with 200 GB/s per node.
+  steps:
+    - "Prefill: $60 \\times 6{,}000 = 360{,}000$ tokens/s. Divide by $0.7 \\times 50{,}000 = 35{,}000$. This gives 10.3, so 11 nodes."
+    - "Decode: $60 \\times 400 = 24{,}000$ tokens/s. Divide by $0.7 \\times 8{,}000 = 5{,}600$. This gives 4.3, so 5 nodes."
+    - "Flow: $360{,}000 \\times 200{,}000$ bytes = 72 GB/s in total. Per prefill node it is $72 / 11 = 6.5$ GB/s."
+    - "Flow into a decode node: $72 / 5 = 14.4$ GB/s. This is the busier side, and it uses 7 percent of 200 GB/s."
+    - "One cache has 1.2 GB. At 200 GB/s it takes 6 ms. Prefill takes $6{,}000 / 50{,}000 = 120$ ms, so a transfer per layer hides almost all of it."
+  answer: 11 prefill and 5 decode nodes. The network carries 72 GB/s in total, 14.4 GB/s on average per decode node, and one cache moves in 6 ms. The network is not the limit here.
+exercise:
+  prompt: |
+    A team with 6 nodes runs a shared pool with chunked prefill. TTFT p95 is 0.9 s (target 1 s) and the p99 gap between tokens is 45 ms (target 40 ms). Prompts have 5,000 tokens with a hit ratio of 60 percent. Somebody proposes 3 prefill and 3 decode nodes. Give your view and a cheaper plan.
+  hint: What does the current budget per step cost, and how much prefill work is there after hits?
+  solution: |
+    Only 2,000 tokens per request are uncached, so prefill is about 44 ms per request on a 45,000 tokens/s node. The service misses one target by 12.5 percent.
+
+    With 3 and 3 nodes, each failure takes a third of one phase. The fixed split fits only one traffic mix, and hits need the old cache on the prefill side. That is a lot of new risk for 5 ms.
+
+    Cheaper plan: lower the token budget per step until the p99 gap is below 40 ms. TTFT has 0.1 s of room. Check that the smaller budget still carries the uncached tokens per second. Then find the requests with the longest uncached prompts and limit them to one at a time per node.
+
+    If TTFT breaks its target, raise the hit ratio with prefix-aware routing before you split. Look at two pools again when the fleet has some tens of nodes or when uncached prompts grow to 20,000 tokens.
+questions:
+  - id: transfer-time
+    kind: number
+    prompt: A prompt has 12,000 tokens and the cache takes 150,000 bytes per token. The transfer reaches 100 GB/s. How long does it take in ms?
+    answer: 18
+    unit: ms
+    tolerance: 0.01
+    check: 12000 * 150000 / 100e9 * 1000
+    difficulty: 1
+    why: The cache has 1.8 GB, and 1.8 / 100 is 18 ms. A link of 100 Gbit/s would need 144 ms, so watch bits and bytes.
+  - id: flow-per-node
+    kind: number
+    prompt: A prefill node computes 40,000 tokens/s and the cache has 250,000 bytes per token. Which network rate in Gbit/s does the node need at full load?
+    answer: 80
+    unit: Gbit/s
+    tolerance: 0.01
+    check: 40000 * 250000 * 8 / 1e9
+    difficulty: 2
+    why: The node creates 10 GB/s of cache, which is 80 Gbit/s. If the network is slower, prefill stops when its memory is full of unsent caches.
+  - id: prefill-nodes
+    kind: number
+    prompt: 100 requests per second bring 5,000 prompt tokens each, and 60 percent of these tokens hit the cache. A prefill node computes 40,000 tokens/s and should run at 80 percent. How many prefill nodes do you need, before rounding?
+    answer: 6.25
+    unit: nodes
+    tolerance: 0.01
+    check: 100 * 5000 * 0.4 / (0.8 * 40000)
+    difficulty: 2
+    why: 200,000 uncached tokens/s over 32,000 per node gives 6.25, so you buy 7. If you use all prompt tokens you get 15.6.
+  - id: shrink-check
+    kind: number
+    prompt: A decode pool has 6 equal groups at 66 percent use. The load stays the same. What is the use in percent after you remove one group?
+    answer: 79.2
+    unit: percent
+    tolerance: 0.01
+    check: 66 * 6 / 5
+    difficulty: 2
+    why: "The same load lies on 5 groups, so use rises by a factor of 6/5. If the pool grows at 80 percent, the next small peak brings the group back. A small pool must wait for a lower use before it shrinks."
+  - id: scale-signal
+    kind: choice
+    prompt: The token hit ratio falls from 85 to 70 percent. Prompt tokens per second, decode load and node rates stay fixed. Ignore rounding and spare capacity. How do the required pool sizes change at the same target use?
+    choices:
+      - Both pools grow, because the service has more work per request
+      - Prefill capacity doubles and decode capacity stays fixed
+      - Both stay fixed because the total prompt rate is unchanged
+      - The decode pool grows, because it must read more uncached tokens
+    answer: 1
+    difficulty: 2
+    why: The uncached share rises from 15 to 30 percent. At a fixed rate per node, prefill needs twice the capacity. The prompt rate alone hides this change. Decode load is unchanged by assumption.
+  - id: what-improves
+    kind: choice
+    prompt: A team moves the same GPUs from a shared pool with chunked prefill to separate pools. Which benefit can they test for?
+    choices:
+      - A higher peak throughput, because each GPU does only the work that fits it best
+      - Fewer FLOPs per request, because prefill runs only once
+      - More requests that meet both latency targets, if the ratio fits the traffic
+      - Less network traffic, because the caches stay in GPU memory
+    answer: 2
+    difficulty: 1
+    why: The main model FLOPs stay the same, and a transfer is added. The phases stop competing for the same GPU, so goodput under two targets can rise. In a shared pool prefill also runs only once.
+  - id: agent-turns
+    kind: choice
+    prompt: Agents hold sessions of 100,000 tokens and add 800 tokens per turn. Only the decode node holds the cache and has 40 ms free. It processes this suffix at 45,000 tokens/s. A transfer takes 300 ms. Where should the 800 tokens of prefill run?
+    choices:
+      - On the decode node that holds the session cache
+      - On any prefill node, because prefill nodes have the higher compute rate
+      - On a prefill node that first computes the 100,800 tokens again
+      - On the host CPU of the decode node, to keep its GPUs free
+    answer: 0
+    difficulty: 2
+    why: The piece takes about 18 ms where the cache already is. Any other node needs the 100,000 old tokens first, which is a transfer of tens of GB or seconds of compute.
+  - id: small-fleet
+    kind: choice
+    prompt: A company has 4 nodes, mostly 600-token prompts with rare long ones, a prefill rate of 40,000 tokens/s, and targets of 1 s for TTFT and 50 ms for TPOT. They ask you to split the pools as the large labs do. What do you answer?
+    choices:
+      - Split 2 and 2, because interference grows with the number of users
+      - Keep one pool and chunk the rare long prompts
+      - Split 1 and 3, because decode needs more nodes than prefill
+      - Keep one pool and turn off chunking, because prompts are short
+    answer: 1
+    difficulty: 3
+    why: At 40,000 tokens/s a 600-token prefill adds 15 ms, and a split leaves few nodes per phase after a failure. Chunking stays on, because it also protects against the rare long prompt.
+  - id: prefill-memory-full
+    kind: choice
+    prompt: "In a split system, TTFT suddenly rises to 20 s. Prefill GPUs are idle, and their memory is full. Decode nodes run at their batch limit. What is the right fix?"
+    choices:
+      - Add prefill nodes, because the queue stands in front of prefill
+      - Raise the network rate, because caches wait for the transfer
+      - Lower the block size, so that more caches fit on the prefill nodes
+      - Reserve decode room before prefill, and add decode capacity
+    answer: 3
+    difficulty: 3
+    why: Decode is the bottleneck. Finished caches cannot leave, so they block the prefill nodes. More prefill nodes fill up in the same way. The reservation keeps the queue at the front, where you can refuse or route.
+  - id: garbage-after-handover
+    kind: choice
+    prompt: After a rolling update, 10 percent of the answers start with one good token and continue with fluent nonsense. Faults occur only on mixed-version pairs. What do you suspect?
+    choices:
+      - The sampler of the decode nodes uses a wrong temperature
+      - The network drops packets, so parts of some caches are zero
+      - The two nodes disagree on model version or KV layout
+      - The TPOT target is too strict, so tokens are skipped
+    answer: 2
+    difficulty: 2
+    why: The first token comes from the prefill node and is good. The cache then meets a model or layout that does not match. RDMA transfers have checksums and report errors. A configuration hash in the hand-over stops this.
+cards:
+  - id: split-gain
+    kind: basic
+    front: "What does splitting prefill and decode improve?"
+    back: "Goodput under two latency targets, and the free choice of batch, split and hardware per phase. Peak throughput may not improve."
+  - id: transfer-formula
+    kind: cloze
+    front: "KV transfer time = {{prompt tokens × KV bytes per token}} / {{network bandwidth}}."
+  - id: flow-formula
+    kind: cloze
+    front: "A prefill node must send {{prefill rate × KV bytes per token}}. At 45,000 tokens/s and 320 KiB this is about {{15 GB/s}}."
+  - id: pool-size
+    kind: basic
+    front: "How do you size the two pools?"
+    back: "Uncached prompt tokens per second over (use × prefill rate), and decode tokens per second after the first over (use × decode rate at the TPOT target)."
+  - id: pool-signals
+    kind: cloze
+    front: "For a stable mix, start with {{uncached tokens per second}} for prefill and {{active sequences}} for decode. Check queues and KV space."
+  - id: shrink-rule
+    kind: basic
+    front: "When may a serving pool shrink?"
+    back: "For example, consider removal at or below 65 percent use if the projected use stays below 75 percent. Check the queue and drain the group first."
+  - id: width-per-pool
+    kind: basic
+    front: "How wide is the expert-parallel group in each pool?"
+    back: "Test a narrow group for large prefill batches. A wider decode group can increase assignments per expert. Check communication, traffic and the cost of a larger capacity step."
+  - id: split-loses
+    kind: basic
+    front: "Name four cases in which one shared pool is better."
+    back: "A small fleet, short prompts, a high prefix hit ratio, and offline work without latency targets."
+  - id: hide-transfer
+    kind: basic
+    front: "How does an engine hide the KV transfer?"
+    back: "It sends each layer as soon as it is computed, while the next layer runs, directly from GPU to GPU."
+  - id: reserve-first
+    kind: basic
+    front: "What stops finished caches from blocking the prefill nodes?"
+    back: "Reserve room on a decode node before prefill starts."
+interview:
+  - id: propose-split
+    level: staff
+    prompt: Should we split prefill and decode? Lead the discussion for our service.
+    strong:
+      - Asks for uncached prompt length, output length, targets, fleet size and network.
+      - Quantifies the interference today and what chunked prefill can still fix.
+      - Computes the transfer time, the constant flow and the pool ratio.
+      - Plans for a moving ratio and for failure of nodes in each role.
+      - States that the gain is goodput and defines how to measure it.
+    weak:
+      - Proposes the split because large labs do it.
+      - Forgets the prefix cache of sessions.
+    followUps:
+      - The ratio you need changes from 1:2 in the morning to 2:1 at night. What do you build?
+      - Would you buy different GPUs for the two pools?

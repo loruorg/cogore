@@ -1,0 +1,182 @@
+{
+  "id": "logging-service",
+  "title": "Logging library",
+  "difficulty": "medium",
+  "minutes": 55,
+  "concepts": ["observability", "async-work", "bounded-queue", "backpressure", "log-sampling"],
+  "relatedLevels": ["queue-01", "queue-11", "watch-04", "signal-13"],
+  "brief": "Write a small logging library for ferry gate boxes. It has levels, named loggers, several sinks and two line formats. A slow disk must never stop a gate from opening, and no error line may vanish without a count.",
+  "story": "Each dock on a ferry line has a ticket gate that runs on a small box with an SD card. The gate code prints its debug lines straight to the card. Last winter one card slowed to 40 ms for each write, the scan loop stalled, and a line of cars waited 12 minutes in the rain. Before the summer timetable starts, the crew needs a logging library that lets the gate keep scanning during slow writes.",
+  "requirements": [
+    "Five levels in a fixed order: debug, info, warn, error, fatal. A logger skips each line below its minimum level.",
+    "A skipped line costs almost nothing. The library does not build the message text for a line that it skips.",
+    "Named loggers with dotted names, such as gate.scanner and gate.motor. A logger with no level of its own takes the level of its nearest parent.",
+    "Three sinks: console, file and an in-memory sink for tests. One logger can write to several sinks. Each sink has its own minimum level.",
+    "Two formats: one plain text line, and one JSON object on each line. Each sink has one format.",
+    "A log record holds the time, level, logger name, thread name, message and key-value fields.",
+    "Many threads can log at once. Two lines never mix inside one output line.",
+    "A failure in a sink never throws into the code that logs. The library counts sink errors."
+  ],
+  "outOfScope": [
+    "Network sinks and log shipping to a server.",
+    "File rotation by size or date. One file is enough.",
+    "Config files. Build the setup in code.",
+    "Search, storage or a viewer for the logs.",
+    "Traces and metrics."
+  ],
+  "stages": [
+    {
+      "id": "s1",
+      "title": "Levels, sinks and formats",
+      "ask": "Build the synchronous library: levels, named loggers with parent levels, sinks with their own level, and two formats. Make it safe for many threads.",
+      "checks": [
+        "With gate set to warn and gate.motor not set, an info call on gate.motor writes nothing and an error call writes one line.",
+        "The message supplier or template is not evaluated for a skipped line. A test proves it with a counter inside the supplier.",
+        "One error line goes to the console as text and to the file as JSON. The JSON line parses and has time, level, logger, thread, message and fields.",
+        "A test with 8 threads that each log 10,000 lines finds exactly 80,000 whole lines in the memory sink.",
+        "A sink that throws on write does not stop the other sinks, and the sink error count goes up by 1.",
+        "Sink and Formatter are interfaces. A new sink needs no change in Logger."
+      ]
+    },
+    {
+      "id": "s2",
+      "title": "Never block the gate",
+      "ask": "The SD card can stall for 40 ms on each write. A log call must return in well under 1 ms. Move sink writes to a background writer with a bounded buffer. Decide what a full buffer does. Warn, error and fatal lines must never be lost without a trace.",
+      "checks": [
+        "A log call puts a record in a bounded buffer and returns. A test with a sink that sleeps 40 ms on each write shows that the call returns in under 1 ms.",
+        "The buffer has a fixed capacity. Memory does not grow without limit when a sink stalls.",
+        "The full-buffer rule is a separate, named policy: block, drop newest, drop oldest, or drop by level. A new policy needs no edit in Logger.",
+        "When the buffer is full, debug and info lines drop first. Warn, error and fatal lines wait or take the place of a lower line. They are never dropped in silence.",
+        "A drop counter exists for each level. The writer logs one summary line with the counts when space returns.",
+        "flush() waits until every accepted line is written. close() drains the buffer, stops the writer thread and returns. A log call after close does not hang."
+      ]
+    },
+    {
+      "id": "s3",
+      "title": "Sample and keep the story",
+      "ask": "During an incident the gate writes 2,000 info lines each second and the card fills. Keep at most 50 debug and info lines each second for each logger, and keep every warn and error line. When an error happens, the crew also wants the last 200 lines from before it at every level, also debug lines that the sinks normally skip.",
+      "checks": [
+        "A sampler limits debug and info lines for each logger name to a set count in each second of the injected clock. It never drops warn, error or fatal.",
+        "For each second with sampled-out lines, one summary line gives the logger name and the drop count.",
+        "A ring buffer keeps the last 200 records at every level. Its memory is fixed, and it overwrites the oldest record.",
+        "When an error line arrives, the ring buffer contents go to the file sink once, in order, with a marker line, before the error line.",
+        "The sampler and the ring buffer plug in as filters or sink wrappers. The core Logger class changes in at most one place.",
+        "With no ring buffer set, the level check still skips a debug line with no record built."
+      ]
+    }
+  ],
+  "writeup": {
+    "entities": [
+      { "name": "Level", "role": "Ordered enum of the five levels. Code compares levels by rank." },
+      { "name": "LogRecord", "role": "Immutable value: time, level, logger name, thread name, message and fields." },
+      { "name": "Logger", "role": "Named entry point. Checks the level, builds a record and hands it on." },
+      { "name": "LoggerRegistry", "role": "Creates loggers by name and keeps the effective level of each one from its nearest parent." },
+      { "name": "Formatter", "role": "Turns one record into one string. Text and JSON are two implementations." },
+      { "name": "Sink", "role": "Writes lines to one target. Has its own minimum level and one formatter." },
+      { "name": "RecordFilter", "role": "Optional step between logger and sinks that keeps or drops a record. The sampler is one." },
+      { "name": "AsyncDispatcher", "role": "Owns the bounded buffer, the writer thread and the full-buffer policy." },
+      { "name": "OverflowPolicy", "role": "Decides what happens to a new record when the buffer is full." },
+      { "name": "Clock", "role": "Time source for records and sampling. Tests use a fake clock." }
+    ],
+    "approach": "Split each log call into three steps: decide, describe and deliver.\n\nDecide happens in `Logger` on the caller thread. It compares the line level with the effective level of the logger and returns at once if the line is lower. Take the message as a template with arguments, or as a supplier function, so a skipped line builds no string. Keep the effective level in each logger and update it when a level in the name tree changes. A walk up the dotted name on every call is too slow.\n\nDescribe turns the call into an immutable `LogRecord`. Read the time from an injected `Clock` and the thread name here, on the caller thread. Later steps can run on another thread, and there the time and thread are wrong.\n\nDeliver sends the record to each `Sink`. A sink has its own level and one `Formatter`. Wrap each sink write in a try block. Count the failure and go on to the next sink. A logging fault must never stop the gate.\n\nIn stage 1, deliver runs on the caller thread. Put each sink write under a lock for that sink, so lines do not mix. One global lock lets a slow file block the console too.\n\nStage 2 moves deliver to a writer thread. Put an `AsyncDispatcher` between loggers and sinks. It holds a bounded buffer, for example 8,192 records. The caller only adds to the buffer. The writer thread takes records out in order and writes them. An `OverflowPolicy` decides what a full buffer does:\n\n- Block: no loss, but the gate waits for the card again.\n- Drop newest: fast, but the line that describes the fault is lost.\n- Drop by level: drop debug and info first, keep warn and above.\n\nDrop by level fits the gate. Count every dropped line by level, and write one summary line when space returns. A silent drop is the worst result, because the crew cannot tell a quiet gate from a broken one.\n\nGive the dispatcher a lifecycle. `flush()` waits for every accepted record. `close()` stops new records, drains the buffer and joins the writer thread. Call `close()` at process exit, or the last lines before a crash are lost.\n\nStage 3 adds filters. A filter sits between describe and deliver and returns keep or drop. The sampler is one filter. It keeps a count for each logger name and clock second, and lets through at most the limit for debug and info.\n\nThe ring buffer is a second part. It stores the last 200 records in a fixed array and writes them out when an error arrives. It needs debug records that the level check used to skip. So the effective level becomes the lowest of the sink levels and the ring buffer level. Keep the old fast path when no ring buffer is set, and say in your notes what a debug call now costs.\n\nTest with a memory sink, a slow sink and a fake clock. The slow sink sleeps on each write and proves that the caller does not wait. The fake clock moves sampling windows with no sleep.",
+    "patterns": [
+      "Strategy for formatters, sinks and the overflow policy",
+      "Producer and consumer with a bounded buffer",
+      "Chain of filters between logger and sinks",
+      "Decorator for a sink that adds behavior",
+      "Ring buffer with fixed memory",
+      "Lazy message building with a supplier"
+    ],
+    "pitfalls": [
+      "The message string is built before the level check, so debug lines cost CPU when they are off.",
+      "An unbounded queue. A stalled sink then fills memory, and the process dies with the logs still in RAM.",
+      "The time or thread name is read on the writer thread, so every line shows the wrong thread.",
+      "One global lock around all sinks, so a slow file blocks the console.",
+      "No flush at shutdown. The last lines before a crash are the ones the crew needs most.",
+      "Drops with no counter.",
+      "A sink exception that reaches the caller and stops the gate loop."
+    ],
+    "tradeoffs": [
+      "Block on a full buffer and no line is lost, but the stall comes back. Drop and the gate stays fast, but data is lost. Drop by level keeps the lines that matter most.",
+      "A bigger buffer absorbs longer stalls, but a crash loses more lines that are still in it.",
+      "Synchronous writes keep order with the caller and need no thread. Async writes free the caller but need a lifecycle and a flush.",
+      "A ring buffer of debug records makes an error easy to explain, but every debug call now builds a record.",
+      "Format on the caller thread spreads the CPU cost. Format on the writer thread keeps the caller fast, but the record must be immutable."
+    ]
+  },
+  "rubric": [
+    {
+      "id": "modeling",
+      "criterion": "Levels, records, loggers, sinks and formatters are separate parts with clear jobs.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "One Logger class prints strings. Levels are bare strings or ints with no order type.",
+        "solid": "Level, LogRecord, Logger, Sink and Formatter are separate. Records are immutable.",
+        "strong": "Also, a registry keeps effective levels by name, and the boundary between the caller thread and the writer thread is clear in the types."
+      }
+    },
+    {
+      "id": "extensibility",
+      "criterion": "New sinks, formats, overflow rules and filters plug in with no edit to the core path.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "A new sink or format needs edits in Logger.",
+        "solid": "Sink, Formatter and the overflow policy are interfaces. New types need no change in Logger.",
+        "strong": "Filters, sink wrappers and policies compose. The sampler and the ring buffer plug in with no change to the core path."
+      }
+    },
+    {
+      "id": "concurrency",
+      "criterion": "Callers never wait for a slow sink, memory stays bounded, and no line mixes or vanishes without a count.",
+      "weight": 0.25,
+      "signals": {
+        "weak": "Lines can mix, or the async writer loses lines at shutdown, or the queue has no bound.",
+        "solid": "A bounded buffer and one writer thread. Callers do not wait on the sink. flush and close drain the buffer.",
+        "strong": "The full-buffer policy is explicit and protects warn and above. Drops are counted and reported. close is safe to call twice, and a log call after close does not hang."
+      }
+    },
+    {
+      "id": "correctness",
+      "criterion": "Levels resolve through parents, sinks filter by their own level, and records carry the right time and thread.",
+      "weight": 0.15,
+      "signals": {
+        "weak": "Parent levels or sink levels are wrong, or a sink error reaches the caller.",
+        "solid": "Levels resolve through parents, each sink filters by its own level, and sink errors are counted.",
+        "strong": "Also, time and thread are read on the caller thread, and lines from one logger keep their order."
+      }
+    },
+    {
+      "id": "testing",
+      "criterion": "Tests prove levels, formats, thread safety, the non-blocking path and drop counts.",
+      "weight": 0.2,
+      "signals": {
+        "weak": "No tests, or a person reads the console to check.",
+        "solid": "Tests use a memory sink and check levels, formats and an 8-thread run.",
+        "strong": "Tests also use a slow sink to prove the caller does not wait, a full buffer to prove drop counts, and a fake clock for sampling."
+      }
+    }
+  ],
+  "debrief": [
+    "Show the line where a skipped debug call returns. What work has the call done at that point?",
+    "The buffer is full and an error line arrives. Walk through exactly what happens.",
+    "Why did you pick that buffer size? What does a bigger one cost at a crash?",
+    "The process gets a stop signal. Which lines reach the file, and which are lost?",
+    "Where would a network sink with a 2 second timeout fit in your design, and what would it change?",
+    "The ring buffer needs debug records. How did that change the cost of a debug call?"
+  ],
+  "hints": [
+    "Split a log call into the work the caller must do now and the work that can wait.",
+    "Put a fixed-size buffer between the loggers and the sinks. Give one function the job of handling a full buffer.",
+    "Read time and thread name into an immutable record on the caller thread. Let one writer thread format and write. Drop debug and info first, count every drop, and drain the buffer on close."
+  ],
+  "selfReview": [
+    "A skipped line builds no message string.",
+    "Records are immutable and carry their own time and thread name.",
+    "A new sink or format needs no edit to Logger.",
+    "The buffer has a fixed capacity, and the full-buffer rule is in one place.",
+    "Warn, error and fatal lines are never dropped without a count.",
+    "close() drains the buffer and stops the writer thread.",
+    "A sink failure never reaches the caller.",
+    "Tests use a slow sink and a fake clock. The test thread does not sleep to wait for lines."
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "title": "Coding agent",
+  "brief": "An agent that fixes issues in a code repository: it calls a model and tools in a loop. Make it run its steps, run generated code in a sandbox, survive a crash, stop tasks that never end, and wait for a person before it merges.",
+  "focus": "Agent reliability",
+  "burnIn": "A tool slows down: the test service runs 4 times slower for 15 s at 0:20. Your final board runs once more with a new traffic seed.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "A step runner for the agent loop",
+      "brief": "60 issues arrive at once. Each fix is a task of 4 steps: plan, edit, run tests, open a pull request. The agent calls two models and two tools. Run every task to the end within 25 s. Budget: 40 USD/mo.",
+      "pager": null,
+      "hints": [
+        "No task finishes. Nothing drives the steps of a task.",
+        "An agent loop needs a step runner. It keeps the state of each task and calls the agent for the next step.",
+        "Add a step runner. Link issues to it, the runner to the agent, and the agent to all 4 tools."
+      ],
+      "explanation": "Issues went straight to the agent, and nothing tracked the steps of a task, so no task ran. A step runner keeps the step of each task, calls the agent, and moves on when the step ends. 60 tasks of 4 steps then finish in 17 s.",
+      "concept_card": "An agent is a loop: call the model, call a tool, record the result, repeat. A step runner owns the state of the loop, so each task knows its next step. 60 tasks of 4 steps finished in 17 s, bound by model and tool latency, not by CPU.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Run generated code in a sandbox",
+      "brief": "The agent also runs the code that it writes, in bursts of 8 runs/s with 5 idle minutes between bursts. Generated code must not share a worker with the issue tasks. Keep code-run p99 under 250 ms. Budget: 48 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Code runs and issue tasks must not share a worker. A run has nowhere to go.",
+        "A sandbox isolates the code, but after 5 idle minutes it needs about 300 ms to boot.",
+        "Run the code in an agent sandbox. Keep 2 sandboxes warm."
+      ],
+      "explanation": "Code from a model is untrusted, so it must not run in the agent worker. A sandbox isolates it, but after 5 idle minutes it needs about 300 ms to boot: p99 340 ms on the first runs of each burst. A warm pool of 2 keeps booted sandboxes ready: p99 88 ms.",
+      "concept_card": "Untrusted code needs its own isolated runtime. A sandbox starts in 20 ms when warm and 300 ms after 5 idle minutes. A warm pool of 2 cut the p99 of code runs from 340 ms to 88 ms.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Resume after a crash",
+      "brief": "The agent host crashes at 0:08 for 10 s while 60 tasks run. Finish every task by 0:45, run no step twice, and lose nothing. Keep code-run p99 under 250 ms. Budget: 48 USD/mo.",
+      "pager": null,
+      "hints": [
+        "After the crash, tasks start again at step 1 and 51 steps run twice.",
+        "The runner must save each finished step. A step that was running at the crash can still repeat, unless it is safe to retry.",
+        "On the step runner, turn on the durable journal and idempotency."
+      ],
+      "explanation": "The runner kept progress in memory: after the crash every task began again and 51 steps ran twice. A durable journal records each finished step. With the journal alone, 2 steps that were running at the crash still ran again. An idempotency key makes a repeat do nothing: 0 repeats and every task done in 35 s.",
+      "concept_card": "Durable execution saves each finished step, so a crash repeats no finished step: 51 repeats became 2. The 2 steps that were running at the crash can still run again, so make steps safe to retry with an idempotency key: 0 repeats.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "Cap the tries",
+      "brief": "A task that the model cannot solve fails on every try, and each try is a model call. A second agent takes such tasks. Park a stuck task within 40 s and lose nothing. Keep every earlier target. Budget: 70 USD/mo.",
+      "pager": null,
+      "hints": [
+        "The stuck task is tried again and again, or it vanishes after its last try.",
+        "A queue redelivers a failed task up to a limit. Each try takes about 9 s. A parked task needs a place to wait for a person.",
+        "Put a queue before the second agent with 3 tries and dead letters."
+      ],
+      "explanation": "With a limit of 100 tries the stuck task never ends. The default 5 tries park it after 43 s, too slow for 40 s. Without dead letters the task is lost after its last try. 3 tries with dead letters park it in 25.5 s and keep it for a person.",
+      "concept_card": "A loop guard caps the work on a task that cannot succeed. Each try takes about 9 s and one model call. 100 tries never end, 5 tries take 43 s, 3 tries take 25.5 s. Dead letters keep the failed task for a person, so nothing is lost.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    },
+    "s5": {
+      "title": "Approve before merge",
+      "brief": "Safe merges arrive at 10/s for 200 s and take 0.5 s. 300 risky merges each wait 2 min for a person. They share one queue. Keep safe queue lag under 5 s, finish risky merges within 260 s, no repeats. Budget: 90 USD/mo.",
+      "pager": null,
+      "hints": [
+        "Safe merges wait behind risky merges that wait for a person.",
+        "A merge that waits 2 min holds a queue slot for 2 min. If its lease is shorter, the queue hands it out again.",
+        "Give risky merges their own queue with a lease over 2 min, and an approval step before the forge."
+      ],
+      "explanation": "In one shared queue, 300 risky merges hold the executor slots for 2 min each and safe merges stall. Risky merges need a queue of their own and an approval step. A lease of 30 s hands out each waiting merge again: 345 repeats. A lease of 300 s keeps each merge once: safe lag 0.8 s, risky merges done in 120 s.",
+      "concept_card": "A person is a slow worker. A merge that waits 2 min for approval must not share a queue with merges of 0.5 s, and its lease must outlast the wait: a 30 s lease repeated 345 merges, a 300 s lease repeated none. A separate approvals queue kept safe merges at 0.8 s lag.",
+      "options": null,
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

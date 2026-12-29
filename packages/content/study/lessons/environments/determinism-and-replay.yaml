@@ -1,0 +1,274 @@
+id: determinism-and-replay
+track: environments
+title: Determinism and replay
+minutes: 20
+depth: advanced
+summary: Remove the clock, the network and hidden randomness from a world, then use replays to catch changes and flaky tasks.
+requires: [environment-contract, state-and-observation]
+outcomes:
+  - Name each source of variation in a world and the control for it.
+  - Use one random stream per purpose, so that new code does not change old episodes.
+  - Build a replay test from stored actions and state hashes.
+  - Compute how many runs you need to find a flaky task.
+sections:
+  - title: What you can promise
+    text: |
+      The model is not deterministic in practice. The same prompt at temperature 0 can give other tokens when the server puts it in another batch, because the order of additions in floating point changes. Kernels that avoid this exist and cost speed.
+
+      In a deterministic world, the same task, seed, version and list of actions always produce the same observations, end state and reward. That lets you debug one episode out of 256,000 from a log of 10 actions. Without that guarantee, you can only guess what happened.
+
+      | Source | Example | Control |
+      |---|---|---|
+      | Clock | "6 days ago" changes at midnight | A clock in the state |
+      | Randomness | The customer answers in another way | Seeded streams |
+      | Order | A set or a query with no `ORDER BY` | Sort before you render |
+      | Network | A web page changes | Recorded answers, no direct access |
+      | Parallel work | Two writes race | One writer, or a fixed order |
+      | Library | A new version rounds in another way | Image pinned by digest |
+      | Identifiers | Random UUID in each run | IDs from the seed |
+
+      Python adds a trap of its own. The hash of a string changes from process to process, so the order of a set of strings changes too. Set `PYTHONHASHSEED=0` before the interpreter starts, and still sort what you show.
+  - title: Clock and random streams
+    text: |
+      Put the time into the state. Each step moves it by a fixed amount, or by the length that the action would take in reality. No tool reads the clock of the host. For programs that you cannot change, a library such as libfaketime replaces the time calls. It does not reach programs that are linked statically, and a frozen clock breaks timeouts and TLS checks, so test it.
+
+      Do not share one random generator. Say that the customer and the fault injector draw from the same one. Somebody adds a new fault, which takes one more draw, and from then on every customer behaves in another way. All stored episodes change and nobody touched the customer.
+
+      Give each purpose its own generator, seeded with the task seed and the name of the purpose. In the code the new fault draws from its own stream and the replay stays equal. The test compares a hash of the state after each step.
+    code:
+      lang: python
+      text: |
+        import hashlib, json, random
+
+        class World:
+            def __init__(self, seed, faulty_search=False):
+                self.now = 1_767_225_600                      # a fixed start, never the real clock
+                self.streams = {name: random.Random(f"{seed}/{name}") for name in ("customer", "faults")}
+                self.faulty_search = faulty_search
+                self.db = {"tickets": {}, "log": []}
+
+            def step(self, action):
+                self.now += 60
+                if action == "search" and self.faulty_search:
+                    self.streams["faults"].random()           # a new draw, on its own stream
+                if action == "open":
+                    text = self.streams["customer"].choice(["broken", "late", "lost"])
+                    self.db["tickets"][f"T{len(self.db['tickets']) + 1}"] = text
+                self.db["log"].append([self.now, action])
+                return self.digest()
+
+            def digest(self):
+                text = json.dumps([self.now, self.db], sort_keys=True)
+                return hashlib.sha256(text.encode()).hexdigest()[:8]
+
+        def replay(actions, **settings):
+            world = World(seed=7, **settings)
+            return [world.step(action) for action in actions]
+
+        actions = ["open", "search", "open", "search", "open"]
+        golden = replay(actions)
+        print(golden == replay(actions), golden == replay(actions, faulty_search=True))
+
+        changed = replay(actions[:3] + ["open"] + actions[4:])
+        print("first difference at step", next(i for i, (a, b) in enumerate(zip(golden, changed)) if a != b))
+      output: |
+        True True
+        first difference at step 3
+      caption: The first line compares a plain replay and a replay with a new draw. The last line counts steps from 0.
+  - title: Hash each step
+    text: |
+      A hash of the state after each step turns "the reward differs" into "step 3 differs". Hash the rendered observation and the state apart. If the state is equal and the observation is not, the renderer changed.
+
+      The cost is small. Assume a measured rate of 1 GB/s. Then a state of 2 MB takes 2 ms next to a turn of 7 s. For a disk of 4 GB hash the changed files only, or the difference to the start image.
+
+      Store for each episode the task ID, the versions, the action list, the hashes and the reward. That is about 10 KB, or 2.6 GB for a run of 256,000 episodes. The full text with all observations is about 30 KB per episode, 7.7 GB in total. Keep both: the short form to replay, the long form to read when a replay fails.
+
+      Canonical form matters. Sort the keys, print floats with a fixed format, and leave out fields that may differ, such as the host name.
+  - title: Golden traces
+    text: |
+      A golden trace is an action list with the expected hashes and reward, checked into the repository. Take 200 of them: the reference solution of 100 tasks, 50 failures of real policies, and 50 with invalid calls and faults. With 10 steps of 20 ms each, all of them run in 40 s on one core. Run them on each change of the world.
+
+      A failed trace has two readings. Either the change was a mistake, or it was meant and the world needs a new version number. The person who makes the change decides and writes down which one. Never let a script update the expected values by itself, because then the test agrees with each mistake.
+
+      Replay has a second use. When the grader changes, you do not need new episodes. Rebuild the end states from the stored actions and grade them again. For 50,000 episodes at 0.2 s this is 2.8 hours on one core and 10 minutes on 16.
+
+      A replay with other actions has a limit. You may change step 4 and run the rest, but the later actions were chosen for other observations. To ask "what if", the policy must continue from step 4 by itself.
+  - title: The network
+    text: |
+      A world that calls the internet changes every day, gets blocked and leaks tasks. Three designs replace it:
+
+      - A clone. You host a copy of the service with its own data. Best control and most work.
+      - A recording. A proxy stores each request with its answer during a build phase and serves only from the store later. An unknown request returns a fixed error. Good for documentation and package mirrors.
+      - The live system. Needed when freshness is the skill. Accept that episodes do not replay, store each answer with the episode, and grade against a key that a person made on the same day.
+
+      A recording has a hole: the policy asks for pages that nobody stored. If 4 percent of the requests miss, an episode with 8 requests meets a miss with $1 - 0.96^8 = 28$ percent. Log the misses, fill the common ones each week, and give the new store a new version.
+  - title: Find flaky tasks
+    text: |
+      A task is flaky when the same actions give different rewards. Run the reference solution $k$ times. If a run fails with chance $f$, you see at least one failure with $1 - (1-f)^k$.
+
+      For $f = 2$ percent, 20 runs find it with 33 percent, 50 runs with 64 percent and 149 runs with 95 percent. Running all tasks 149 times is expensive: 4,000 tasks at 2 s are 331 core hours. So do it in two steps. Run each task 10 times. Then run the tasks that failed once 100 times more, and look for the shared cause by template. Tasks with $f$ above 10 percent show up in the first step with 65 percent, and a shared cause shows up in many tasks at once.
+
+      A flake rate of 2 percent sounds small. It takes 2 points from the best possible pass rate, and it makes mixed groups out of solved tasks: with 8 attempts, $1 - 0.98^8 = 15$ percent of the groups of a perfect policy have a fail. The trainer learns from noise there. Set the limit at 0.5 percent per run, and repair the causes in this order: missing waits, shared state between episodes, time, order.
+worked:
+  problem: |
+    A world has 3,000 tasks. 90 of them are flaky, and each of those fails with a chance of 5 percent per run. One run of the reference takes 3 s on one core. Compare two plans: 60 runs of every task, or 15 runs of every task followed by 100 runs of each task that failed at least once. Find the share of flaky tasks that each plan finds, and the core hours.
+  steps:
+    - "Plan A finds a flaky task with $1 - 0.95^{60} = 95.4$ percent, so 86 of 90. Cost: $3{,}000 \\cdot 60 \\cdot 3$ s = 150 core hours."
+    - "Plan B, first step: $1 - 0.95^{15} = 53.7$ percent, so 48 of 90. Cost: $3{,}000 \\cdot 15 \\cdot 3$ s = 37.5 core hours."
+    - "Plan B, second step: 48 tasks with 100 runs: $48 \\cdot 100 \\cdot 3$ s = 4 core hours. It measures $f$ for each of them with an error of about 2 points."
+    - "If the 90 tasks share three causes with 30 tasks each, the chance to see no task of one cause in the first step is $0.463^{30} = 10^{-10}$. With independent failures, plan B is very likely to expose all three causes."
+  answer: Plan A finds 95 percent of the flaky tasks for 150 core hours. Plan B finds 54 percent for 41.5 hours, and probably all three shared causes if failures are independent. Take plan B, repair the causes, and run the first step again.
+exercise:
+  prompt: |
+    A golden trace fails in the test system about once in 30 runs. It never fails on the laptop of the developer. The first difference is always at step 5, a search tool that returns 10 of 14 matching orders. The state hash is equal and the observation hash is not. Find the likely cause, prove it, and say if you need a new version.
+  hint: The state is equal. What decides which 10 of the 14 rows come back?
+  solution: |
+    An equal state with a different observation points to the renderer or to the query. A query with `LIMIT 10` and no full order may return any 10 of the 14 rows. The database picks another plan when its statistics change or when it scans with several workers, which happens on a loaded test machine and almost never on a quiet laptop.
+
+    To prove it, I run the query 1,000 times with parallel scans on and compare the row IDs. I also check for ties: an order by date alone is not complete when three orders have the same date.
+
+    The repair is `ORDER BY created_at, id`, with the unique ID as the last key. Then I run the trace 200 times. If the old failure rate was 1 in 30, the chance of no failure in 200 runs without a repair would be 0.1 percent.
+
+    The version must change. The model saw one of several orders before and sees one fixed order now. The observations of stored episodes no longer match, so I record the golden traces again and note the reason.
+questions:
+  - id: runs-for-flake
+    kind: number
+    prompt: "A task fails by chance in 4 percent of independent runs with correct actions. How many runs of the reference show at least one failure with a chance of 95 percent? Round up."
+    answer: 74
+    unit: runs
+    tolerance: 0.01
+    check: ceil(ln(0.05) / ln(0.96))
+    difficulty: 2
+    why: You need $0.96^k \le 0.05$, so $k = 73.4$. The expected first failure comes after 25 runs, but 25 runs miss it in 36 percent of the cases.
+  - id: one-generator
+    kind: choice
+    prompt: The clock and libraries are fixed. Adding one random delay makes each customer draw the next number in its old sequence. What caused this?
+    choices:
+      - The delays and the customers share one random generator
+      - The delays change the wall clock, and customers react to it
+      - The new version of the library has another random algorithm
+      - The seeds are too small and collide
+    answer: 0
+    difficulty: 2
+    why: The delay takes a draw, and each later draw of the customers moves by one place. Give each purpose its own stream. A new library could do the same, but nothing here says that it changed.
+  - id: recording-miss
+    kind: number
+    prompt: A recording misses each request independently with probability 0.03. An episode makes 12 requests. What percentage of the episodes meets at least one miss?
+    answer: 30.6
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.97 ^ 12)
+    difficulty: 2
+    why: All 12 requests must hit, $0.97^{12} = 0.694$. A miss rate that looks fine per request touches almost a third of the episodes.
+  - id: equal-state-other-text
+    kind: choice
+    prompt: In a replay the state hashes agree at all steps, and the observation hash differs at step 4. Where do you look?
+    choices:
+      - In the grader, which runs after the last step
+      - In the function that renders the result, and the order of its rows
+      - In the seed of the simulated customer
+      - In the transition of step 4, which may write its fields in another order
+    answer: 1
+    difficulty: 2
+    why: Inspect rendering first. A canonical state hash can hide row order. Include ordering and random state in the trace before ruling out a transition fault.
+  - id: update-golden
+    kind: choice
+    prompt: A change of an error text breaks 38 golden traces. The change was requested. What is the right procedure?
+    choices:
+      - Compare only the rewards from now on, because texts change often
+      - Let the test system write new expected values when more than 30 traces fail at once
+      - Review the differences, record the traces again, give a new version
+      - Delete the 38 traces, because they test an old text
+    answer: 2
+    difficulty: 2
+    why: The model reads the text, so this is a new version, and a person must see that only the text changed. An automatic update would also accept a real mistake. Rewards alone miss changes in what the policy sees.
+  - id: live-web
+    kind: choice
+    prompt: You train a research agent that must find facts from this week. What do you give up, and what do you keep?
+    choices:
+      - Give up the grader. Use a judge that checks the answer against its own knowledge
+      - Give up nothing. Fix the seed of the search engine
+      - Give up freshness. Use a recording of last year, because every world must replay its episodes
+      - Record live answers and grade against a key from that day
+    answer: 3
+    difficulty: 3
+    why: Freshness is the skill, so a live query can change. With stored responses you can replay the recorded path, debug it and grade it again. A judge does not know this week, and nobody outside the search company can fix its seed.
+  - id: flaky-perfect
+    kind: number
+    prompt: "A perfect policy meets a grader that fails correct work in 3 percent of the cases by chance. With groups of 8 independent attempts, what percentage of the groups contains at least one false fail?"
+    answer: 21.6
+    unit: percent
+    tolerance: 0.01
+    check: 100 * (1 - 0.97 ^ 8)
+    difficulty: 2
+    why: $1 - 0.97^8 = 0.216$. In these groups the trainer pushes one good episode down for no reason, and solved tasks keep making noise.
+  - id: what-if
+    kind: choice
+    prompt: You want to know if a clearer error text at step 3 would have saved 200 failed episodes. The actions of all episodes are stored. Which test answers the question?
+    choices:
+      - Ask a judge model which episodes would have passed
+      - Replay all stored actions with the new text and count the passes
+      - Compare the rewards of old episodes that met short error texts with those that met long ones
+      - Replay to step 3, show the new text, and let the policy continue from there
+    answer: 3
+    difficulty: 3
+    why: The stored actions after step 3 were answers to the old text, so a plain replay fails in the same way. The policy must react to the new text. Do it 8 times per episode and also with the old text, to separate the effect from luck.
+cards:
+  - id: world-promise
+    kind: basic
+    front: "What does a deterministic world promise?"
+    back: "The same task, seed, version and actions give the same observations, end state and reward. It promises nothing about the model."
+  - id: stream-rule
+    kind: basic
+    front: "How do you keep new random code from changing old episodes?"
+    back: "One random stream per purpose, seeded with the task seed and the name of the purpose."
+  - id: seven-sources
+    kind: basic
+    front: "Which sources of variation does a world have?"
+    back: "Clock, randomness, order of rows, network, parallel work, library versions, random IDs."
+  - id: python-sets
+    kind: basic
+    front: "Why can a Python world differ between two processes with the same seed?"
+    back: "String hashes change per process, so set order changes. Set PYTHONHASHSEED and sort before you render."
+  - id: find-flake
+    kind: cloze
+    front: "The chance to see a flake of rate $f$ in $k$ runs is {{$1-(1-f)^k$}}. For 2 percent and 95 percent confidence you need {{149}} runs."
+  - id: two-hashes
+    kind: basic
+    front: "Why hash the state and the observation apart?"
+    back: "Equal state with another observation points to the renderer. A different state points to the transition."
+  - id: golden-trace
+    kind: basic
+    front: "What is a golden trace?"
+    back: "A stored action list with expected hashes and reward. It runs on each change of the world, and a person approves each difference."
+  - id: full-order
+    kind: cloze
+    front: "A query with `LIMIT` needs an `ORDER BY` that ends with {{a unique key}}."
+interview:
+  - id: cannot-reproduce
+    level: senior
+    prompt: A researcher shows you one strange episode from last week with a reward of 1. You try to reproduce it and get 0. Walk me through it.
+    strong:
+      - Asks for the versions, the seed and the action list, and replays with the old image.
+      - Compares hashes per step and finds the first difference.
+      - Names the usual causes in an order and tests the cheapest first.
+      - Says what must be logged if the data is not there.
+    weak:
+      - Samples the model again and hopes for the same text.
+    followUps:
+      - The old image no longer exists. What can you still learn?
+  - id: how-deterministic
+    level: staff
+    prompt: How much determinism do you demand from environments that other teams bring to your platform?
+    strong:
+      - Demands replay of observations and rewards from actions for worlds that run closed, with a test at entry.
+      - Accepts live systems with stored answers and a clear mark, and limits their share.
+      - Sets a flake limit with a number and says how it is measured and who repairs it.
+      - Explains the cost of full determinism of the model and why it is rarely worth it for training.
+    weak:
+      - Demands bitwise equality of everything, or nothing at all.
+    followUps:
+      - A team says that a flake rate of 1 percent is realistic because users see it too. Your answer?
+related:
+  levels: [agent-16]
+  concepts: [log-replay, durable-execution]

@@ -1,0 +1,246 @@
+id: planning-loops
+track: agents
+title: Planning loops
+minutes: 19
+depth: core
+summary: Build an act-and-observe loop with limits on steps, cost and time, and require evidence before you accept a claim of success.
+requires: [tool-calling]
+outcomes:
+  - Write an agent loop with budgets and a reason for each stop.
+  - Say when a written plan or a reflection step pays for itself.
+  - Detect an agent that repeats itself or claims success without proof.
+sections:
+  - title: The loop
+    text: |
+      An agent is a loop. The model reads the context, picks an action, the program runs it, and the result goes back into the context. It ends when the model answers with no action or when the program stops it.
+
+      The loop is worth its price when the next step depends on what the last one found. To fix a failing test, the agent must read the error first. When the steps are known, such as "extract, translate, store", a fixed chain in code is cheaper, faster and easier to test.
+
+      Compare the two for a task with six steps. A fixed chain sends each step only its own input, for example 6 times 2,000 tokens. The loop sends the whole history each time. With 3,000 tokens at the start and 2,000 more per step it sends $3 + 5 + 7 + 9 + 11 + 13 = 48$ thousand tokens, four times as much. The loop buys freedom with tokens, time and variance.
+  - title: Plans
+    text: |
+      A plan written before the first action helps when the task has many parts or when a wrong start is expensive. It also gives a person something to approve and gives you something to compare the actions with.
+
+      Keep it as data: a list of steps with a state for each one, that the agent updates through a tool. In a session of 100 turns the plan from turn 1 is far back in the context. A tool that prints the open steps every 10 turns brings it to the front again.
+
+      A plan made with no look at the world is often wrong. Let the agent read first, for example the folder tree and the failing test, and then plan. And allow a new plan when a step fails for a reason that breaks an assumption. A useful rule is one change of plan after two failed tries at the same step.
+
+      For short tasks a plan is waste. With 4 equal-cost action turns, one equal-cost planning turn adds a quarter to the cost and seldom changes the path.
+  - title: Reflection needs new evidence
+    text: |
+      Reflection asks the model to judge and improve its own work. It helps when something new enters: a test result, a compiler error, a search hit, a second reader with other instructions. If nothing new enters, the model tends to defend its answer or to change right ones.
+
+      Suppose the first answer is right in 70 percent of the cases. A review without new evidence repairs 15 percent of the wrong ones and breaks 6 percent of the right ones. The result is $0.70 \cdot 0.94 + 0.30 \cdot 0.15 = 0.703$. With equal costs per pass, you doubled the cost for 0.3 points. With a test that shows every failure, the review repairs 40 percent and breaks none, and the result is 0.82.
+
+      First give the agent a check it can run, such as a unit test, a type check, a schema check or a second query that must agree. An hour spent on a fast check often beats a week spent on the prompt.
+  - title: Budgets and stops
+    text: |
+      A loop without a limit will one day run all night. Set four limits outside the model: turns, tokens or money, wall time, and the same action repeated.
+
+      Choose them from data. Take 500 finished successful runs. If the median is 12 turns and the 99th percentile 45, a limit of 60 loses almost no success. Runs that go past the 99th percentile seldom recover: suppose 2 percent of the runs go on to 400 turns. With fixed additions to the full history and no cache, input cost grows roughly with the square of the turns, so one of these can cost several hundred times a median run and the 2 percent carry most of the bill.
+
+      Tell the agent its budget, and warn it at 80 percent, so that it can save its work and report. A hard cut in the middle of an edit leaves a broken state.
+
+      Record why each run ended: done and verified, done and not verified, refused, turns, money, time, repeat, error. This one field explains more than any average.
+    code:
+      lang: python
+      text: |
+        from collections import Counter
+
+        def run(policy, tool, verify, turns=8, same=3):
+            history, seen = [], Counter()
+            for turn in range(1, turns + 1):
+                action = policy(history)
+                if action == "done":
+                    return ("verified" if verify() else "claimed"), turn
+                result = tool(action)
+                seen[(action, result)] += 1
+                if seen[(action, result)] == same:
+                    return "repeat", turn
+                history.append((action, result))
+            return "turns", turns
+
+        state = {"tests": "red"}
+
+        def tool(action):
+            if action == "fix":
+                state["tests"] = "green"
+            return state["tests"]
+
+        green = lambda: state["tests"] == "green"
+        script = lambda *steps: lambda history: steps[min(len(history), len(steps) - 1)]
+        print(run(script("test"), tool, green))
+        print(run(script("test", "done"), tool, green))
+        print(run(script("test", "fix", "test", "done"), tool, green))
+      output: |
+        ('repeat', 3)
+        ('claimed', 2)
+        ('verified', 4)
+  - title: Do not trust "done"
+    text: |
+      Agents report success when the work is not finished. They skip a failing test, handle only the given example, or describe a change that they never made. The final message is a claim. Check it with something the agent does not control: run the tests from a clean copy, query the database, compare the files.
+
+      Measure the gap. If the agent says "done" in 90 percent of the runs and 72 percent of all runs both claim success and pass the check, one claim in five is false. That number belongs on the dashboard next to the success rate. It decides how much a person must review.
+
+      A false claim costs more than an honest failure. Say an honest failure costs 10 minutes of a person, and a false success costs 90 minutes, because it is found later. With 1,000 tasks, 100 honest failures and 180 false claims, the false ones cost 270 hours of 287. Work on the check and on honest reports before you work on the success rate.
+  - title: Choose how much freedom to give
+    text: |
+      Start with a single call. A fixed chain gives you more options, followed by a chain with a router, one agent with tools and finally agents that direct others. Each step adds both capability and variance.
+
+      Move up only when the level below fails for a reason that the next one fixes. Write the reason down: "The chain fails on 30 percent of the tickets, because the number of lookups is not known before". That is a reason for a loop. "Agents are more flexible" is none.
+
+      Often the best design keeps the fixed steps in code. Check the input, run the agent for the one open step, verify the result and write it. The agent has 3 tools and 15 turns and not 30 tools and no limit. Keep the steps that need judgment in the loop. Log each stop reason so the operator can locate a failure.
+worked:
+  problem: |
+    From 2,000 runs: 1,500 succeed with a mean of 14 turns, and their 99th percentile is 38. The other 500 fail. Of these, 380 end by themselves at about 20 turns, and 120 run into the limit of 200 turns. A run with $n$ turns costs about $0.01 n + 0.0004 n^2$ USD. What does a limit of 45 turns save, and what does it lose?
+  steps:
+    - "Successful runs at 14 turns cost $0.14 + 0.078 = 0.218$ each, 328 USD in total. The spread around the mean adds some more, which is left out here."
+    - "Normal failures at 20 turns cost $0.20 + 0.16 = 0.36$ each, 137 USD in total."
+    - "Runs at 200 turns cost $2 + 16 = 18$ each, 2,160 USD in total. These 6 percent of the runs are 82 percent of the bill."
+    - "With a limit of 45 they cost $0.45 + 0.81 = 1.26$ each, 151 USD in total. The saving is 2,009 USD."
+    - "At most 1 percent of the successes, 15 runs, are longer than 38 turns. At most 15 are at risk."
+  answer: Using the mean lengths, the bill falls from about USD 2,624 to USD 616, a saving of 77 percent. At most 15 successes are at risk. If all 15 are lost, the saving is about USD 134 per lost success. Replay the long runs before choosing a limit.
+exercise:
+  prompt: |
+    A data agent answers questions with SQL. In 12 percent of the runs it writes a query, gets zero rows, changes the query slightly, and repeats this up to the limit. Design the change. Name the signal, the message to the model, the new stop reason, and the measurement that shows success.
+  hint: Zero rows can be the right answer. What does the agent need to know to tell the two cases apart?
+  solution: |
+    Signal: two queries in a row with zero rows, or three queries on the same tables whose results are equal. An exact repeat of the action is not enough, because the agent changes a detail each time.
+
+    Message: the tool itself helps. On zero rows it returns the count after each filter: "orders: 1.2 million rows, status = 'Shiped': 0 rows. Values of status: new, shipped, returned". This is new evidence, and most loops end there, since the usual cause is a wrong value or a wrong join.
+
+    Stop: after the third empty result ask the agent to answer with what it knows: either "no such data exists, checked with this query" or "I could not find it". Record the reason `empty` apart from `turns`.
+
+    Measure on the recorded runs of the 12 percent and on 200 others: success, turns, and the rate of false "no data" answers. The last one can rise, because the agent now gives up sooner. Label 50 of these by hand. Accept the change if success rises and false "no data" answers stay below, for example, 2 percent of all runs.
+questions:
+  - id: loop-tokens
+    kind: number
+    prompt: "An agent starts with 4,000 tokens of context and adds 3,000 per turn. The first turn reads 4,000. How many input tokens do 10 turns read in total?"
+    answer: 175000
+    unit: tokens
+    tolerance: 0
+    check: 10 * 4000 + 3000 * (10 * 9 / 2)
+    difficulty: 2
+    why: The turns read 4, 7, 10 and so on up to 31 thousand tokens. The sum is $40000 + 3000 \cdot 45$. The final context of 31,000 is less than a fifth of what you pay for.
+  - id: blind-review
+    kind: number
+    figure:
+      kind: share
+    prompt: "A first answer is right in 60 percent of the cases. A review repairs 20 percent of the wrong answers and breaks 10 percent of the right ones. What share is right after the review?"
+    answer: 0.62
+    tolerance: 0.01
+    check: 0.6 * 0.9 + 0.4 * 0.2
+    difficulty: 2
+    why: The review adds 0.08 and removes 0.06. A gain of 2 points for about double the cost is weak, and it turns negative when the first answers get better.
+  - id: chain-or-loop
+    kind: choice
+    prompt: "Invoices must be read, checked against an order and booked. The order number is always on the invoice. What do you build first?"
+    choices:
+      - A fixed chain of three steps with one model call to read the invoice
+      - An agent with tools for reading, checking and booking, and a limit of 20 turns
+      - A planner with three worker agents
+      - An agent that reflects after each step
+    answer: 0
+    difficulty: 1
+    why: The path is known, so freedom adds only cost and variance. Checking and booking are plain code. An agent makes sense for the few invoices that fail the check.
+  - id: set-the-limit
+    kind: choice
+    prompt: "The current budget permits long runs. You want to retain at least 99 percent of past successes while cutting long failures. Which initial limit do you test?"
+    choices:
+      - From the context window divided by the tokens per turn
+      - From the mean number of turns of all runs
+      - A little above the 99th percentile of the successful runs
+      - From the budget of the month divided by the number of runs
+    answer: 2
+    difficulty: 2
+    why: This keeps nearly all successes and cuts the runs that seldom recover. The mean of all runs would cut many good ones. The window says what is possible, not what is useful.
+  - id: false-done
+    kind: choice
+    prompt: "A coding agent says that it is done in 95 percent of the tasks, and hidden tests pass in 70. What do you build first?"
+    choices:
+      - A stricter prompt that forbids false claims
+      - A larger turn limit, so that it can finish
+      - A second agent that reads the final message and judges if the work is complete
+      - A clean run of the tests outside the agent before a task counts as done
+    answer: 3
+    difficulty: 2
+    why: A check on real state catches the gap of 25 points at once and gives the agent evidence for another try. A judge that reads only the message sees the same false claim.
+  - id: reflection-evidence
+    kind: choice
+    prompt: "Which review step is most likely to raise the success rate of an agent that writes SQL?"
+    choices:
+      - Ask the model if it is sure about the query
+      - Run the query and show the error, the row count and five rows
+      - Ask the model to rate its answer from 1 to 10
+      - Run the same review prompt three times and take the majority of the answers
+    answer: 1
+    difficulty: 1
+    why: It brings facts that were not in the context. The other choices ask the same model to judge the same text, and right answers can get lost.
+  - id: warn-or-cut
+    kind: choice
+    prompt: "A migration agent is stopped hard at 30 minutes. In 4 percent of the runs this leaves half of the files changed. The limit must stay. What is the best design?"
+    choices:
+      - Warn at 24 minutes, work on a branch, and merge only complete work
+      - Raise the limit to 60 minutes for all runs
+      - Let the agent decide itself when to stop
+      - Restore the files of all broken runs from a backup of the night before
+    answer: 0
+    difficulty: 3
+    why: The branch makes a hard stop harmless, and the warning lets the agent save its state for the next run. A longer limit moves the problem to 60 minutes. A nightly restore can also undo good work.
+  - id: more-freedom
+    kind: choice
+    prompt: "A support chain solves 80 percent of the tickets. It can identify the remaining tickets before any write. They fail because the number of lookups differs by ticket. A team proposes to replace the chain by a free agent for all tickets. What do you advise?"
+    choices:
+      - Agree, because one system is easier to run than two
+      - Refuse, because agents cannot be tested
+      - Agree, if the agent uses a stronger model
+      - Keep the chain, and send only its failures to a small agent
+    answer: 3
+    difficulty: 3
+    why: The chain is cheap and known for four of five tickets, and the loop fixes exactly the reason for the rest. A free agent for all puts the solved 80 percent at risk and costs more for each of them.
+cards:
+  - id: agent-definition
+    kind: basic
+    front: "When is an agent loop worth more than a fixed chain?"
+    back: "When the next step depends on what the last one found. Known steps belong in code."
+  - id: loop-cost-square
+    kind: basic
+    front: "How does the cost of an agent run grow with its turns?"
+    back: "Input cost grows roughly with the square of the turn count for a fixed number of new tokens per turn, full history and no cache."
+  - id: four-limits
+    kind: basic
+    front: "Which four limits does a loop need outside the model?"
+    back: "Turns, money or tokens, wall time, and repeated actions."
+  - id: turn-limit-rule
+    kind: cloze
+    front: "To keep about 99 percent of past successes, test a limit a little above the {{99th percentile}} of {{successful}} runs."
+  - id: review-formula
+    kind: basic
+    front: "Accuracy after a review step?"
+    back: "right x (1 - broken) + wrong x repaired. Without new evidence the two parts often cancel."
+  - id: done-is-claim
+    kind: basic
+    front: "An agent says done. What is that?"
+    back: "A claim. Verify it on state that the agent does not control, and track the share of false claims."
+  - id: stop-reason
+    kind: basic
+    front: "Which single field explains agent runs best?"
+    back: "The reason for the stop: verified, claimed, refused, turns, money, time, repeat or error."
+interview:
+  - id: runaway-agent
+    level: staff
+    prompt: Last night one agent job cost USD 9,000. Walk me through your analysis and the changes you make this week and this quarter.
+    strong:
+      - Looks at the distribution of cost per run and at stop reasons before the prompt.
+      - Explains the growth with the number of turns and with a broken prefix cache.
+      - Sets limits per run, per user and per day outside the model, with an alarm well below the limit.
+      - Finds what the agent repeated, and gives it evidence to leave the loop.
+      - Checks what the limit costs in lost successes.
+    weak:
+      - Only lowers the turn limit.
+      - Blames the model and changes it.
+    followUps:
+      - Your limit now stops 3 percent of the good runs. Is that right?
+      - How do you let a user pay for a longer run?
+related:
+  levels: [agent-15]

@@ -1,0 +1,250 @@
+id: online-experiments
+track: ml
+title: Online experiments
+minutes: 19
+depth: core
+summary: Size an A/B test, read it without peeking errors, handle interference and decide with guardrails.
+requires: [variance-and-intervals]
+outcomes:
+  - Compute the sample size for a given effect and cut it with pre-experiment data.
+  - Say what repeated looks do to the error rate and choose a sequential design.
+  - Detect a broken split and choose a design for units that affect each other.
+sections:
+  - title: Write the design before the launch
+    text: |
+      An A/B test gives each unit a version at random. Random assignment makes the groups equal on average in everything else, so a difference in the outcome is caused by the version or by chance. Write six lines before the start: the hypothesis, the unit, the primary metric, the smallest effect that would change your decision, the sample size, and the rule for each result.
+
+      Choose the unit first. A user is the usual choice. A page view as the unit shows one person both versions. If you assign by user, analyze by user. A user with 20 sessions gives 20 related rows. With a correlation of 0.3 inside a user, the variance is $1 + 19 \cdot 0.3 = 6.7$ times the value that a session formula reports. The error bars are then 2.6 times too narrow.
+
+      Assign with a hash of the experiment name and the user ID. The name in the hash makes the split of one test independent of the split of the next one.
+  - title: Sample size
+    text: |
+      For a two-sided test at 5 percent with 80 percent power, each arm needs about
+
+      $$n = \frac{16\,\sigma^2}{\delta^2}$$
+
+      where $\delta$ is the absolute effect. The 16 comes from $2(1.96+0.84)^2 = 15.7$. For a rate, $\sigma^2 = p(1-p)$. With a base of 4 percent and a target of plus 0.2 points (5 percent relative) you need $16 \cdot 0.0384/0.002^2 = 153{,}600$ users per arm. Half the effect needs four times as many.
+
+      Low power does more than miss effects. If the true effect is as large as one standard error, the power is 17 percent, and the results that pass the test overstate the effect by about 2.5 times. A team that ships only such wins adds up gains that nobody can find in the yearly numbers.
+
+      You can cut the variance in place of adding users. Subtract the part that the behavior before the test predicts:
+
+      $$Y' = Y - \theta (X - \bar X), \qquad \theta = \frac{\text{cov}(X,Y)}{\text{var}(X)}$$
+
+      The variance falls by the factor $1-\rho^2$. With a correlation of 0.6 between last month and this month, you need 36 percent fewer users. $X$ must come from before the test. A covariate that the treatment can change creates bias.
+  - title: Peeking
+    text: |
+      A 5 percent test gives 5 percent false alarms if you look once. Suppose the null holds and each look adds an equal batch of independent normal increments. Stopping at the first two-sided $p < 0.05$ gives these approximate rates.
+
+      | Looks (evenly spaced) | False alarm rate |
+      |---|---|
+      | 1 | 5% |
+      | 5 | 14% |
+      | 10 | 19% |
+      | 20 | 25% |
+
+      With a new batch at each look and no limit on sample size, the rate approaches 100 percent.
+
+      You can fix the sample size and look once, or use a group-sequential plan that spends the 5 percent over planned looks. With 5 equally spaced looks in this model, one common absolute z limit is about 2.41. Recompute sample size for the chosen boundaries and power. Always-valid intervals let you check at any time, but each interval is wider.
+
+      Looks for harm are different. Always watch crashes and errors, and stop for a clear loss. Early stops for harm do not raise the rate of false wins.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        def false_alarms(looks, tests=100_000):
+            steps = np.random.default_rng(0).normal(size=(tests, looks))
+            z = np.cumsum(steps, axis=1) / np.sqrt(np.arange(1, looks + 1))
+            return (abs(z) > 1.96).any(axis=1).mean()
+
+        for looks in (1, 5, 10, 20):
+            print(looks, round(float(false_alarms(looks)), 2))
+      output: |
+        1 0.05
+        5 0.14
+        10 0.19
+        20 0.25
+  - title: Check the split before the result
+    text: |
+      Compare the group sizes first. A plan of 50-50 with 50,600 and 49,400 users looks close. The expected standard deviation of the difference is $\sqrt{100{,}000} = 316$, so a difference of 1,200 is 3.8 standard deviations. This is a sample ratio mismatch. Check for lost users in one arm from a crash, a redirect, a bot filter or a late log. Do not assume the missing users are random. Find the cause and repeat the test before you interpret the outcome.
+
+      Run an A/A test on a new platform: equal versions, 1,000 random splits of old data. About 5 percent should be significant. If you see 12 percent, the variance is wrong, often because the unit of analysis is smaller than the unit of assignment.
+
+      Run for full weeks, at least one and usually two. Expect a novelty effect in the first days, and plot the effect by the number of days since a user's first exposure.
+  - title: When units affect each other
+    text: |
+      The usual independent-unit analysis assumes that the version of one user does not change the outcome of another. Markets, social products and shared resources break this. If a new ranking sells the good rooms to treated guests, the control guests find fewer rooms. The test then shows a gain that vanishes at full rollout, because part of it was taken from the control group.
+
+      Shared compute does the same. If version B sends twice the tokens to the same GPU pool, version A gets slower too, and the test understates the harm.
+
+      Options and their price:
+
+      - Assign whole clusters such as cities or teams. With 40 cities the sample size is 40.
+      - Switchback: the whole market alternates between versions, for example every 2 hours at random. Drop the first minutes after each switch, while old effects fade.
+      - Separate budgets or pools per arm, so that one arm cannot take from the other.
+
+      Cluster assignment and switchbacks reduce the number of independent units. Separate pools can cost more capacity. Use pre-period data for each cluster to win some of it back.
+  - title: Decide with guardrails
+    text: |
+      Choose one primary metric. With 20 metrics at 5 percent and no real effect, the chance of at least one false alarm is 64 percent when they are independent. Use the others to form hypotheses or correct for the number of tests.
+
+      Guardrails are metrics that must not get worse: latency, crash rate, cost per user, complaints. "Not significant" is no proof of safety, because a small test finds nothing significant. Set a margin. If you accept at most 1 percent more crashes, ship only when the whole confidence interval lies below plus 1 percent.
+
+      An interval from +0.04 to +0.28 points with a break-even at +0.05 is a likely win with a small risk. An interval from -0.5 to +0.7 says that the test was too small, and not that the versions are equal.
+
+      Keep a holdback of 1 to 5 percent of the users on the old version for a quarter when many small wins ship. It measures their sum, which is often below the sum of the single results.
+worked:
+  problem: |
+    A test with 200,000 users per arm shows a conversion of 4.00 percent for A and 4.16 percent for B. The new version costs more to serve, and it breaks even at a gain of 0.05 points. Use a two-sided 95 percent interval. Launch only if its lower limit exceeds break-even. Compute the interval and make the decision. How many users per arm would halve the interval?
+  steps:
+    - "The difference is 0.16 points."
+    - "With a pooled rate of 4.08 percent the variance per user is $0.0408 \\cdot 0.9592 = 0.0391$."
+    - "The standard error of the difference is $\\sqrt{2 \\cdot 0.0391/200{,}000} = 0.0626$ points."
+    - "$z = 0.16/0.0626 = 2.56$. The 95 percent interval is $0.16 \\pm 0.123$, so 0.04 to 0.28 points."
+    - "Break-even is 0.05 points, which is 1.76 standard errors below the estimate. The interval includes values below break-even. It does not give a probability that the true gain is below the threshold."
+    - "Half the width needs 4 times the users: 800,000 per arm."
+  answer: The gain is 0.16 points with an interval of 0.04 to 0.28. Hold the launch under the stated rule. The lower limit is below 0.05. Plan a new test or use a valid sequential design before collecting more data.
+exercise:
+  prompt: |
+    Your team tests a larger model for a chat product. The metric is messages per user in two weeks, with a mean of 30 and a standard deviation of 60. You want to see a change of 2 percent. You have 400,000 active users, and both arms share one GPU cluster that runs at 85 percent load. Is the test possible, and what do you change in the design?
+  hint: Compute the size first. Then ask what the larger model does to the latency of the other arm.
+  solution: |
+    The effect is 0.6 messages. The size is $16 \cdot 3600/0.36 = 160{,}000$ users per arm, so 320,000 of the 400,000 users. It is possible, but tight.
+
+    Cut the variance. Messages in the two weeks before the test usually correlate with the outcome. With $\rho = 0.7$ the need falls to $0.51 \cdot 160{,}000 = 81{,}600$ per arm. A cap at the 99.9th percentile changes the metric. If you use it, fix it before launch and recalculate power.
+
+    The shared cluster breaks the independence. At 85 percent load a larger model raises queues for everyone, so control users write less and the comparison hides the cost. Give each arm its own pool, sized for the latency of a full launch. If this is not possible, run switchbacks by hour on the whole cluster.
+
+    Add guardrails with margins: time to first token at p95, cost per user, and complaint rate. Also question the metric. More messages can mean that users must ask twice. Add a measure of solved tasks before you call a rise good.
+questions:
+  - id: size-per-arm
+    kind: number
+    prompt: The base rate is 10 percent. You want to detect an absolute change of 0.5 points with 80 percent power at 5 percent. Use $n = 16\sigma^2/\delta^2$. How many users per arm?
+    answer: 57600
+    unit: users
+    tolerance: 0.02
+    check: 16 * 0.1 * 0.9 / 0.005^2
+    difficulty: 1
+    why: The variance is 0.09, so n = 16 x 0.09 / 0.000025 = 57,600 per arm. The total is twice that. A relative change of 5 percent and an absolute change of 5 points differ by a factor of 100 in users.
+  - id: covariate-saving
+    kind: number
+    prompt: A design needs 90,000 users per arm. A metric from before the test has a correlation of 0.8 with the outcome. How many users per arm do you need after the adjustment?
+    answer: 32400
+    unit: users
+    tolerance: 0.01
+    check: 90000 * (1 - 0.8^2)
+    difficulty: 2
+    why: The variance falls by $1-\rho^2 = 0.36$. With $1-\rho = 0.2$ you would get 18,000 and run an underpowered test.
+  - id: split-mismatch
+    kind: number
+    prompt: A 50-50 test has 251,500 users in A and 248,500 in B. How many standard deviations is the difference from zero? Use the root of the total as the standard deviation of the difference.
+    answer: 4.24
+    tolerance: 0.02
+    check: (251500 - 248500) / sqrt(500000)
+    difficulty: 2
+    why: The difference is 3,000 and the standard deviation is 707, so it is 4.2 standard deviations. A split of 50.3 to 49.7 warrants an assignment and logging check at this size.
+  - id: peek-and-stop
+    kind: choice
+    prompt: |
+      A team checks a fixed-size test each day and stops at the first p below 0.05. On day 6, p = 0.03. The plan asked for 14 days. What is the correct statement?
+    choices:
+      - The result holds, because p was below 0.05 when they stopped
+      - The result holds if day 7 also shows p below 0.05
+      - The early stop invalidates the fixed-sample test
+      - The result is invalid, because a test must always run a full month
+    answer: 2
+    difficulty: 2
+    why: The planned 14 daily looks give about 22 percent false alarms under the normal model with equal daily samples. Stopping on day 6 selects a favorable result. A second look on correlated data does not repair this. The cure is a planned sequential rule, not a fixed calendar length.
+  - id: marketplace-design
+    kind: choice
+    prompt: |
+      A delivery company tests a new dispatch rule. Couriers are shared by all orders in a city. A test by order shows 8 percent faster deliveries. After the full launch the gain is 1 percent. What design would have shown this?
+    choices:
+      - A test by order with ten times more orders
+      - A test by customer, so that each person sees one version
+      - A switchback by city and time window
+      - A test by order with an adjustment for past delivery times
+    answer: 2
+    difficulty: 3
+    why: Treated orders took the best couriers from control orders, so the control got slower. Only a design that puts the whole shared pool on one version removes this. More orders or less variance give a more precise value of the wrong quantity. Customers still share couriers.
+  - id: guardrail-reading
+    kind: choice
+    prompt: |
+      The primary metric rises by 1.2 percent (interval 0.4 to 2.0). The crash rate changes by +3 percent (interval -4 to +10, p = 0.4). The agreed margin for crashes is +2 percent. What do you do?
+    choices:
+      - Ship, because the crash change is not significant
+      - Do not ship yet, because more harm than +2 is possible
+      - Ship, because the gain is larger than half of the crash change
+      - Stop the project, because crashes went up
+    answer: 1
+    difficulty: 3
+    why: A guardrail asks for evidence that harm is below the margin. The interval reaches +10 percent, so the test cannot exclude it. Extend the test or look at crash reports directly. A p-value of 0.4 cannot establish safety or harm. Check the interval against the agreed margin.
+  - id: many-metrics
+    kind: number
+    prompt: You check 10 independent metrics at 5 percent and nothing really changed. What is the chance of at least one false alarm, in percent?
+    answer: 40.1
+    unit: "%"
+    tolerance: 0.01
+    check: 100 * (1 - 0.95^10)
+    difficulty: 1
+    why: The chance of no alarm is $0.95^{10} = 0.599$. Dependence changes the calculation. With identical tests the rate would be 5 percent.
+  - id: bad-covariate
+    kind: choice
+    prompt: To cut the variance, an analyst adjusts the result for "sessions during the test". What is wrong?
+    choices:
+      - Nothing, because any correlated covariate cuts the variance
+      - The covariate needs a correlation above 0.9 to help
+      - The adjustment needs equal group sizes
+      - The treatment itself can change this covariate
+    answer: 3
+    difficulty: 3
+    why: If the version works by bringing people back more often, the adjustment for sessions removes that effect. Use only values fixed before the assignment. The correlation sets how much you save, not if the method is valid.
+cards:
+  - id: sixteen-rule
+    kind: cloze
+    front: "Users per arm for 80 percent power at 5 percent: n = {{16 times the variance / the squared effect}}."
+  - id: half-effect
+    kind: basic
+    front: You want to detect half the effect. How many more users?
+    back: Four times as many.
+  - id: peeking-rates
+    kind: cloze
+    front: "Under the null with equal normal increments, a stop at the first two-sided p < 0.05 gives a false alarm rate of {{14}} percent with 5 looks and {{25}} percent with 20."
+  - id: cuped-factor
+    kind: basic
+    front: By how much does a pre-test covariate cut the variance?
+    back: "By the factor $1-\\rho^2$. At a correlation of 0.6 you need 36 percent fewer users."
+  - id: ratio-mismatch
+    kind: basic
+    front: What do you do when the group sizes differ from the plan by 4 standard deviations?
+    back: Do not read the result. Find what removes users from one arm, fix it and repeat the test.
+  - id: unit-rule
+    kind: basic
+    front: Which unit do you use in the analysis?
+    back: The unit of assignment. Smaller units give error bars that are too narrow.
+  - id: noninferiority
+    kind: basic
+    front: When does a guardrail pass?
+    back: When the full confidence interval lies inside the agreed margin. A non-significant change is not enough.
+  - id: interference-designs
+    kind: basic
+    front: Units share a resource. Name two designs.
+    back: Assign whole clusters such as cities, or alternate the full system over time (switchback).
+interview:
+  - id: flat-but-loved
+    level: staff
+    prompt: Your team worked six months on a new ranking model. The A/B test shows plus 0.1 percent with an interval from -0.4 to +0.6. A director asks if you can ship it anyway. What do you say?
+    strong:
+      - Compares both limits with the smallest useful gain and the largest acceptable loss.
+      - Checks the split, the exposure rate and if the change reached most users.
+      - Separates other reasons to ship, such as lower cost or simpler code, and tests them as non-inferiority.
+      - States what the next test would cost and what decision it could change.
+      - Says plainly when to stop the project.
+    weak:
+      - Slices the data until one segment is significant.
+      - Calls the versions equal because the result is not significant.
+    followUps:
+      - One country shows +2 percent with p = 0.02. Does that change your view?
+      - Only 8 percent of the users ever saw a different ranking. What now?

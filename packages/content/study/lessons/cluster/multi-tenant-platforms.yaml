@@ -1,0 +1,229 @@
+id: multi-tenant-platforms
+track: cluster
+title: Multi-tenant platforms
+minutes: 20
+depth: advanced
+summary: Run one cluster for many research teams with shared pools, fair quotas, isolation and a default path that people choose.
+requires: [job-scheduling]
+outcomes:
+  - Show with numbers why one shared pool beats a pool per team.
+  - Divide GPUs and CPUs fairly between teams with different needs.
+  - Measure a platform by the time from an idea to a result.
+sections:
+  - title: The platform is a product
+    text: |
+      The users are researchers. They want to test an idea today. The cluster team often reports use and uptime, which are facts about machines. The users feel something else: the time from a changed line of code to a first loss curve.
+
+      Measure this path: edit to start of the job, queue wait by job size, start to first step, share of jobs that fail in the first 10 minutes, and time to a clear error message.
+
+      Suppose 200 researchers start 5 small jobs per day and wait 9 minutes for each. That is 150 hours per day. At USD 150 per hour of a researcher the upper bound is USD 22,500 per day, the price of 312.5 GPUs at USD 3 per hour. A pool of 100 GPUs that is kept partly empty for quick jobs can be the best use of these GPUs. A report on utilization calls it waste.
+  - title: One pool or many
+    text: |
+      Teams ask for their own GPUs, because then nobody can take them. Queueing theory shows the price. Say each of 4 teams has 10 slots for short jobs. Assume independent Poisson arrivals, exponential job times with a mean of one hour and a single queue per pool in arrival order. Each job uses one slot. With 8 busy slots on average per team, a job has to wait with a probability of 41 percent, and the mean wait is 12 minutes.
+
+      Put the 40 slots into one pool with the same load. The use is still 80 percent. Now 12 percent of the jobs wait, and the mean wait is under 1 minute. The peaks of one team meet the gaps of another.
+
+      The saving can fall when demand peaks together, for example before a conference deadline. And one large job breaks the picture, because it can take the whole pool. Share the pool for small jobs, put a limit on the size of a job in it, and plan large runs separately.
+    code:
+      lang: python
+      text: |
+        def wait(slots, busy, minutes=60):
+            blocked = 1.0
+            for k in range(1, slots + 1):
+                blocked = busy * blocked / (k + busy * blocked)
+            use = busy / slots
+            queued = blocked / (1 - use + use * blocked)
+            return round(100 * queued), round(queued * minutes / (slots - busy), 1)
+
+        print("own pool", wait(10, 8))
+        print("shared pool", wait(40, 32))
+      output: |
+        own pool (41, 12.3)
+        shared pool (12, 0.9)
+      caption: Percent of jobs that wait, and the mean wait in minutes
+  - title: Fair shares of several resources
+    text: |
+      Equal shares are simple with one resource. With GPUs, CPU cores and memory, teams need different mixes. Dominant resource fairness looks at the largest share that a team holds of any resource and makes these shares equal.
+
+      Take 1,000 GPUs and 40,000 cores. A task of team A needs 1 GPU and 4 cores, so its largest share is in GPUs: 0.1 percent per task. A task of team B needs 1 GPU and 100 cores for data work. Its largest share is in cores: 0.25 percent per task. Equal shares give A 2.5 tasks for each task of B. The GPUs run out at $a + b = 1000$, so A gets 714 tasks and B 286. Their main shares are 71.4 and 71.5 percent. They use 31,456 cores, so the CPU limit holds.
+
+      Fairness needs a time window. Usage of the last weeks, with a decay of 7 to 14 days, lets a team with a deadline use more now and pay back later. Beyond the formula, somebody must decide that one program matters more this quarter. Do this in the open, in the form of a share with an end date. If it happens in private messages to the cluster team, the formula is dead.
+  - title: Isolation
+    text: |
+      Tenants of one company still need walls. There are four kinds:
+
+      - Performance: one job that lists a million files slows the file system for all. Set limits for requests per user, separate the priority of storage traffic, and give whole nodes to large jobs.
+      - Failure: a bad job must not break a node for the next one. Clean GPU memory, processes and temporary files after each job, and run a one minute health check.
+      - Data and weights: the file with the main model weights has the highest value. Give access by role, log each read, and let no notebook copy them out.
+      - Cost: each GPU-hour has an owner, a project and a purpose.
+
+      Small work does not need a full GPU. Multi-instance GPU (MIG) splits supported GPUs into isolated instances with separate memory and compute. An A100 supports up to 7. They still share host resources. Time slicing alone does not reserve separate memory capacity. Untrusted code, for example code that a model wrote, needs a sandbox with its own kernel or a virtual machine and no route to the weights.
+  - title: Golden paths
+    text: |
+      On the golden path, one command starts a training job with a tested image, the right rank order, checkpoints, metrics, a watchdog and a cost tag. Researchers can choose another approach when necessary and take responsibility for the result.
+
+      Its power is the default. If 90 percent of jobs keep the default, a change to restart behavior affects 9 jobs in 10. Each default is a decision about thousands of jobs, so measure adoption. If only 40 percent use the path, it is missing something. Ask the other 60 percent before you add a rule.
+
+      Offer few options. Ten launch scripts by ten teams mean ten ways to be slow, and each new network library must be tested in all of them. Give up some freedom at the layer below the experiment (image, launcher, storage layout) to keep freedom in the experiment itself.
+  - title: Idle GPUs and hard conversations
+    text: |
+      Find idle GPUs by power or by kernel activity and not by allocation. Say 400 GPUs sit in notebooks, and on average they work 2 of 24 hours. The idle part is 8,800 GPU-hours per day, which costs USD 26,400 at USD 3 per hour.
+
+      Act in steps: a message after 30 minutes without activity, a saved session and release after 2 hours, and a start that restores the session in under a minute. The last part decides if people accept it. They hold GPUs because a new one takes too long.
+
+      Show each team its use, cost and waste each week. Do not charge real money at first. Numbers with a name change behavior, and a billing system makes teams cut useful experiments.
+
+      If a request serves one team for one quarter, let that team implement it through a documented interface. The platform team should handle a change that saves 5 minutes on each of 1,000 daily jobs. Publish this rule with the ranked list.
+worked:
+  problem: |
+    Four teams have 50 slots each for single-slot jobs with exponential run times of one hour on average. Independent Poisson arrivals keep 40 slots busy per team on average. You consider one pool. At most 10 percent of the jobs may wait. From the queueing formula, a pool with 160 busy slots needs 179 slots for this. Each slot is a node with 8 GPUs at USD 3 per GPU-hour. What does the pool save, and which objection must you answer?
+  steps:
+    - "Separate: 4 x 50 = 200 slots at 80 percent use. With 40 of 50 slots busy, 9 percent of the jobs wait."
+    - "Shared: at 178 slots, 10.8 percent wait. At 179, 9.3 percent wait. Use is 160/179 = 89 percent."
+    - "Saving: 21 nodes x 8 GPUs x USD 3 x 8,760 h = USD 4.4 million per year."
+    - "The objection: a team with a deadline fears that others fill the pool. A guarantee answers it: each team can always get 40 slots within 15 minutes, by preemption of borrowed slots."
+    - "A second check: all four teams may peak in the same week. If the load rises to 179, the pool has no margin and the queue grows without limit. Keep a way to rent or to stop low priority work."
+  answer: One pool needs 21 fewer nodes to meet the same wait target, about USD 4.4 million per year. It works only with a guaranteed share and a plan for a common peak.
+exercise:
+  prompt: |
+    You inherit a platform for 300 researchers on 6,000 GPUs. Allocation is 98 percent. A survey says that the platform is the largest obstacle to research. Teams copy launch scripts from each other, and 35 percent of the jobs fail in the first 10 minutes. You have 8 engineers and two quarters. Write the plan and the numbers you would promise.
+  hint: Which failures would a check before the queue find? What does an early failure cost the user, not the GPU?
+  solution: |
+    First two weeks: measure the path from edit to first step, the wait by job size, the classes of the early failures and the idle share of allocated GPUs. Sit with five teams and watch them start a job.
+
+    First quarter: remove the early failures. A check before the queue (paths, image, shapes on one batch, quota) runs in a minute on one GPU. Release one launcher with tested defaults and move the three largest teams to it together with them. Open a pool of 128 GPUs for jobs up to 30 minutes and 8 GPUs, with a target start time below 1 minute. Check notebook activity before you count on those GPUs. If too few are idle, start with a smaller pool.
+
+    Second quarter: guaranteed shares with borrowing, release of idle sessions with quick restore, and a weekly report per team.
+
+    Promises: early failures from 35 to 10 percent, median time from edit to first step below 5 minutes for small jobs, 70 percent of jobs on the default launcher, useful GPU time up by 10 points. Allocation may fall from 98 to 94 percent, and I would tell the leadership this in advance.
+
+    What I would not do: a new scheduler, a web portal, or a ban on own scripts. They take the two quarters and touch none of the measured pain.
+questions:
+  - id: waiting-cost
+    kind: number
+    prompt: 150 researchers start 6 jobs per day each and wait 8 minutes for each start. An hour of a researcher costs USD 140. What does the waiting cost per day, in USD?
+    answer: 16800
+    unit: USD
+    tolerance: 0.01
+    check: 150 * 6 * 8 / 60 * 140
+    difficulty: 2
+    why: 900 waits of 8 minutes are 120 hours. At USD 3 per GPU-hour this money pays for 233 GPUs all day. People do other work while they wait, so treat it as an upper estimate.
+  - id: idle-notebooks
+    kind: number
+    prompt: 250 GPUs are held by notebooks and do work in 3 of 24 hours. The price is USD 3 per GPU-hour. What does the idle time cost per day, in USD?
+    answer: 15750
+    unit: USD
+    tolerance: 0.01
+    check: 250 * (24 - 3) * 3
+    difficulty: 2
+    why: 21 idle hours on 250 GPUs are 5,250 GPU-hours. Allocation reports all of them as used.
+  - id: dominant-share
+    kind: number
+    prompt: A cluster has 800 GPUs and 32,000 cores. A task of team A needs 1 GPU and 10 cores. A task of team B needs 1 GPU and 120 cores. With equal dominant shares and all GPUs in use, how many tasks does team B get?
+    answer: 200
+    unit: tasks
+    tolerance: 0
+    check: 800 / (1 + 800 * 120 / 32000)
+    difficulty: 2
+    why: "A holds a/800 of the GPUs. B holds 120b/32000 of the cores. Equal shares give $a = 3b$, and $a + b = 800$ gives $b = 200$. Cores in use are 6,000 + 24,000 = 30,000, so GPUs run out first. An equal split of 400 tasks each would need 52,000 cores."
+  - id: why-pool
+    kind: choice
+    prompt: Four teams with separate pools at 80 percent use merge them into one pool with the same total load. Why does the mean wait fall?
+    choices:
+      - Jobs run faster, because a larger pool has more nodes
+      - The use of the pool falls
+      - Random peaks of one team meet free slots of another
+      - The scheduler has fewer queues to search
+    answer: 2
+    difficulty: 1
+    why: The use stays at 80 percent and the jobs are the same. Only the relative size of the random variation falls. If all teams peak at the same time, the gain disappears.
+  - id: utilization-target
+    kind: choice
+    prompt: The leadership sets a target of 98 percent utilization for the pool of short interactive jobs. What is the likely effect?
+    choices:
+      - Long queues, because a full pool has no room for random peaks
+      - Lower cost per experiment with no other change
+      - Fewer failed jobs, because the nodes and their caches are always warm
+      - Shorter jobs, because users save time
+    answer: 0
+    difficulty: 2
+    why: Waiting grows without limit as the load comes near the capacity. For interactive work, the wait costs more than the empty GPUs. Give this pool a target for start time, and give the utilization target to the batch pool.
+  - id: isolation-kind
+    kind: choice
+    prompt: A team runs code written by a model as part of a reinforcement learning job. Which isolation does it need?
+    choices:
+      - A separate quota in the scheduler
+      - A normal container on a shared node with access to the shared file system
+      - Time slices of one GPU for each program
+      - A small virtual machine without credentials or a route to the weights
+    answer: 3
+    difficulty: 2
+    why: The code is untrusted. A normal container shares the kernel of the host, and the shared file system holds data and weights. Quotas and time slices divide resources and do not stop an escape.
+  - id: low-adoption
+    kind: choice
+    prompt: The new standard launcher is used by 35 percent of the jobs after two quarters. The others use their own scripts, which fail twice as often. What do you do first?
+    choices:
+      - Block all other launchers from next month
+      - Ask the largest non-users what is missing and repair the top two reasons
+      - Write better documentation and hold a training session for each of the teams
+      - Accept it, because researchers need freedom
+    answer: 1
+    difficulty: 3
+    why: The higher failure rate can reflect harder jobs. Check for missing features and slow debugging before you set a rule. A block moves the pain and creates hidden ways around it. Documentation helps only if nobody knew the launcher.
+  - id: private-exception
+    kind: choice
+    prompt: A senior researcher asks you privately to put a job first in the queue. The work seems important. What is the best answer?
+    choices:
+      - Do it once, because important work should not wait
+      - Refuse and close the conversation
+      - Send it through the published process, which decides within hours
+      - Give the researcher permanent high priority to avoid more such requests
+    answer: 2
+    difficulty: 3
+    why: Exceptions are necessary, and hidden ones end the trust in the queue. A fast and visible process serves the case and keeps the rule. A refusal alone pushes the request to somebody else. Permanent priority makes the next request worse.
+cards:
+  - id: platform-metric
+    kind: basic
+    front: "Which metric describes a research platform best for its users?"
+    back: "Time from a code change to the first result, split into queue, start and early failures."
+  - id: pool-example
+    kind: basic
+    front: "With Poisson arrivals and exponential job times at 80 percent use, how do 4 pools of 10 slots compare with one of 40?"
+    back: "41 against 12 percent of jobs wait. The mean wait for one hour jobs is 12 minutes against 1."
+  - id: drf-rule
+    kind: basic
+    front: "What does dominant resource fairness make equal?"
+    back: "For each team, the largest share that it holds of any one resource."
+  - id: mig-parts
+    kind: cloze
+    front: "MIG splits an A100 into up to {{7}} parts with separate memory. Time slicing alone gives {{no}} reserved memory capacity."
+  - id: golden-path
+    kind: basic
+    front: "What is a golden path?"
+    back: "An optional default way to run a job, with tested image, saves, metrics and restart. Its adoption shows its quality."
+  - id: idle-reclaim
+    kind: basic
+    front: "What makes users accept that idle GPUs are taken back?"
+    back: "A saved session that comes back in under a minute."
+  - id: guarantee-borrow
+    kind: basic
+    front: "What must a team get before it gives up its own pool?"
+    back: "A guaranteed share within a published time, with borrowed GPUs taken back by preemption."
+interview:
+  - id: platform-strategy
+    level: staff
+    prompt: Two teams have built their own training platforms on their own GPUs. You are asked to merge them into one. How do you go about it, and what could make you stop?
+    strong:
+      - Starts with the needs and measured pain of both groups and not with the architecture.
+      - Shows the value of pooling in waiting time and money, and gives guarantees to those who lose control.
+      - Merges the layers with the least conflict first, such as images, storage and health checks, then the scheduler.
+      - Moves one real team at a time and keeps a way back.
+      - Names a result that would stop the merge, such as slower launches for the flagship run.
+    weak:
+      - Picks one platform as the winner and sets a date.
+      - Speaks about technology and never about users.
+    followUps:
+      - One team refuses to join. What do you offer, and when do you escalate?
+      - How do you know after a year that the merge was right?
+related:
+  concepts: [tenant-isolation, priority-with-fairness, bulkheads]

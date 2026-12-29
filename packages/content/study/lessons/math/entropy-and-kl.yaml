@@ -1,0 +1,252 @@
+id: entropy-and-kl
+track: math
+title: Entropy and KL divergence
+minutes: 18
+depth: core
+summary: Measure uncertainty, the cost of a wrong model and shared information, and pick the direction of KL that does what you want.
+requires: [probability-and-expectation, logs-and-exponents]
+outcomes:
+  - Compute entropy, cross-entropy and KL for small distributions, in nats and bits.
+  - Choose forward or reverse KL from the behavior you need, and predict mode covering or mode seeking.
+  - Estimate KL between two policies from samples and know which estimator to trust.
+sections:
+  - title: Entropy is the average surprise
+    text: |
+      The surprise of an outcome with probability $p$ is $-\ln p$. Entropy is its mean under the distribution:
+
+      $$H(p) = -\sum_x p(x) \ln p(x)$$
+
+      A fair coin has 1 bit. A distribution over 4 outcomes with probabilities $\frac12, \frac14, \frac18, \frac18$ has $0.5 \cdot 1 + 0.25 \cdot 2 + 2 \cdot 0.125 \cdot 3 = 1.75$ bits. A uniform distribution over $V$ outcomes has the largest possible value, $\ln V$. One certain outcome has 0.
+
+      Entropy in bits bounds the average length of a lossless prefix code from below. Coding long blocks of independent symbols can approach this limit per symbol. For a language model it is the part of the loss that no model can remove: the true randomness of the next token. For real text this value is unknown, so you must fit the height of the floor in a loss curve.
+
+      The entropy of the model's own output is a cheap signal in training. It falls as the model grows confident. In reinforcement learning on a language model, a fast collapse of the entropy of sampled tokens often comes before a stall, because the policy stops exploring. Log it for every run.
+  - title: Cross-entropy and KL
+    text: |
+      If data come from $p$ and you code them with a model $q$, the average cost is the cross-entropy:
+
+      $$H(p, q) = -\sum_x p(x) \ln q(x) = H(p) + D_{\text{KL}}(p \,\|\, q)$$
+
+      The extra cost is the KL divergence:
+
+      $$D_{\text{KL}}(p \,\|\, q) = \sum_x p(x) \ln \frac{p(x)}{q(x)}$$
+
+      It is 0 only when $q = p$, and positive otherwise. For $p = (0.7, 0.2, 0.1)$ and $q = (0.5, 0.25, 0.25)$: $H(p) = 0.802$, $H(p,q) = 0.901$ and the KL is 0.099 nats.
+
+      Training a language model minimizes $H(p, q)$ over the data. $H(p)$ does not depend on the model, so this is the same as minimizing $D_{\text{KL}}(p \| q)$. Two runs on the same text with the same tokenizer and masks can be compared by loss. Their distance to the truth is unknown, because $H(p)$ is unknown.
+
+      KL is not a distance. It has no symmetry: in the example the reverse direction gives 0.117. And if $q(x) = 0$ where $p(x) > 0$, it is infinite. If a target receives zero probability, its loss is infinite.
+  - title: Two directions, two behaviors
+    text: |
+      Suppose the target $p$ has two separate peaks and the model $q$ can make only one. Each direction punishes a different mistake.
+
+      Forward KL, $D(p \| q)$, weights the log ratio by $p$. Where $p$ is large and $q$ is tiny, the cost explodes. So $q$ must cover every place where $p$ has mass. For a single normal approximation to two equally weighted normal peaks, the best fit is wide and sits between the two, and it puts mass where $p$ has almost none. This is mode covering. Maximum likelihood uses this direction.
+
+      Reverse KL, $D(q \| p)$, weights by $q$. Places where $p$ is large and $q$ is zero cost nothing. Places where $q$ has mass and $p$ has none give infinite KL. For well-separated peaks, $q$ often picks one peak and fits it well. This is mode seeking.
+
+      Take two equally weighted normal distributions with means $-3$ and $+3$ and standard deviation 1. For a normal model with mean 0 and variance 10, numerical integration gives forward KL of 0.462 and reverse KL of 0.938 nats. A normal model with mean 3 and variance 1 gives 8.311 and 0.689 nats. The latter is close to $\ln 2$ because the two peaks overlap very little.
+
+      The KL penalty in reinforcement learning on a language model is usually $D(\pi \| \pi_{\text{ref}})$, with the samples from the policy. It penalizes text that the reference finds very unlikely, and it lets the policy drop modes of the reference. Distillation that samples from the student and minimizes reverse KL can reduce diversity. Pick the direction from the failure that you can accept.
+  - title: Mutual information
+    text: |
+      Mutual information measures how much knowing one variable lowers the uncertainty of another:
+
+      $$I(X,Y) = H(Y) - H(Y \mid X) = D_{\text{KL}}\big(p(x, y) \,\|\, p(x)p(y)\big)$$
+
+      It is zero exactly when $X$ and $Y$ are independent, and it detects both linear and nonlinear dependence. Suppose $Y$ is a fair bit and $X$ is a copy of it that flips with probability 0.1. $H(Y) = \ln 2 = 0.693$ nats. $H(Y \mid X)$ is the entropy of a 0.9 and 0.1 coin, 0.325. So $I = 0.368$ nats, or 0.53 bits.
+
+      The idea behind contrastive training is a bound on mutual information. For one true pair and $N-1$ independent negatives drawn from the marginal, the InfoNCE lower bound is $\ln N$ minus the expected classification loss. It cannot exceed $\ln N$ nats. A batch of 4,096 caps the estimate at 8.3 nats. Larger batches allow a larger value to be seen. This is one reason why such training uses very large batches.
+
+      Estimates of mutual information from samples in high dimension are unreliable. Use them to compare settings in one experiment, and never as an absolute value.
+  - title: Estimate KL from samples
+    text: |
+      For two policies over long answers, you cannot sum over all sequences. You sample $x$ from $q$ and average a function of $r = p(x)/q(x)$. Assume both policies give positive probability to the same outcomes. Here are three estimators of $D(q \| p)$, with $\ln r$ computed from log-probabilities:
+
+      | Estimator | Unbiased | Never negative | Spread |
+      |---|---|---|---|
+      | $-\ln r$ | yes | no | high |
+      | $\frac{1}{2}(\ln r)^2$ | no | yes | low near agreement |
+      | $(r - 1) - \ln r$ | yes | yes | low when $r$ is near 1 |
+
+      The first one is the plain definition. Single samples are often negative, and that confuses people who expect a divergence to be positive. The third one adds $r - 1$, which has mean 0 under $q$, so it stays unbiased, and each term is at least 0. If sampling truncates $q$ where $p$ has mass, the added term no longer has mean zero. Its spread grows fast when the two policies differ a lot, because $r$ can be huge.
+
+      For sequence KL, take the conditional KL at each prefix sampled from the policy. Sum through the end token and average across sampled sequences. Exclude padding and use the same tokenizer. A KL of 0.02 nats for each token is 20 nats over an answer of 1,000 tokens. Values for each token and for each sequence differ by the length, so name the unit on the dashboard.
+    code:
+      lang: python
+      text: |
+        import random
+        from math import exp, log
+
+        random.seed(0)
+        # q is the sampling policy, p is the reference, on 3 outcomes
+        q, p = [0.6, 0.3, 0.1], [0.5, 0.3, 0.2]
+        exact = sum(a * log(a / b) for a, b in zip(q, p))
+        k1 = k3 = negative = 0.0
+        n = 200_000
+        for _ in range(n):
+            x = random.choices(range(3), weights=q)[0]
+            log_r = log(p[x] / q[x])
+            k1 += -log_r
+            k3 += exp(log_r) - 1 - log_r
+            negative += -log_r < 0
+        print(f"exact {exact:.4f}  plain {k1 / n:.4f}  third {k3 / n:.4f}")
+        print(f"share of negative plain terms {negative / n:.2f}")
+      output: |
+        exact 0.0401  plain 0.0398  third 0.0402
+        share of negative plain terms 0.10
+worked:
+  problem: |
+    A reference policy gives the answers A, B and C the probabilities 0.5, 0.3 and 0.2. After training, the policy gives 0.85, 0.10 and 0.05. Compute the entropy of each, the KL in both directions, and say which direction the mean log ratio of policy to reference on policy samples measures.
+  steps:
+    - "Entropy of the reference: $-(0.5 \\ln 0.5 + 0.3 \\ln 0.3 + 0.2 \\ln 0.2) = 0.347 + 0.361 + 0.322 = 1.030$ nats."
+    - "Entropy of the policy: $-(0.85 \\ln 0.85 + 0.10 \\ln 0.10 + 0.05 \\ln 0.05) = 0.138 + 0.230 + 0.150 = 0.518$ nats."
+    - "$D(\\pi \\| \\pi_{\\text{ref}}) = 0.85 \\ln 1.7 + 0.10 \\ln 0.333 + 0.05 \\ln 0.25 = 0.451 - 0.110 - 0.069 = 0.272$ nats."
+    - "$D(\\pi_{\\text{ref}} \\| \\pi) = 0.5 \\ln 0.588 + 0.3 \\ln 3 + 0.2 \\ln 4 = -0.265 + 0.330 + 0.277 = 0.342$ nats."
+    - "Samples come from the policy, so the penalty estimates $D(\\pi \\| \\pi_{\\text{ref}}) = 0.272$."
+  answer: The entropy fell from 1.03 to 0.52 nats. The penalty sees 0.272 nats, and the other direction is 0.342. The penalty gives a small cost for dropping B and C, because the policy rarely samples them. If you want the policy to keep the alternatives of the reference, this penalty is the wrong tool.
+exercise:
+  prompt: |
+    A distilled student matches the teacher well on common prompts, and its outputs are less diverse. The team used token-level reverse KL on samples from the student. A colleague proposes forward KL on teacher samples. Predict the change in behavior, name one cost of each option, and give one measurement that decides.
+  hint: Which direction punishes the student for missing an answer that the teacher likes?
+  solution: |
+    Forward KL on teacher samples punishes the student wherever the teacher puts mass and the student does not. The student has an incentive to spread its mass to cover all teacher modes, so diversity can rise. Where the student is too small to fit all modes, it may put mass between them, and some of its samples can be poor answers that the teacher would never give.
+
+    Costs: reverse KL with student samples needs generation from the student during training, which is slow, and it may lose diversity. Forward KL on teacher samples is cheap if the teacher samples are made once, but the student trains on teacher prefixes, so its errors on its own outputs are not seen.
+
+    Measurement: sample 20 answers for each of 200 prompts from both students. Measure the quality of each answer with a grader, and the diversity, for example the number of distinct final answers or the mean pairwise similarity. Decide on the curve of quality against diversity that the product needs, and not on the loss of either.
+questions:
+  - id: entropy-bits
+    kind: number
+    prompt: A source sends 8 symbols with equal probability. What is its entropy in bits?
+    answer: 3
+    unit: bits
+    tolerance: 0.001
+    check: log2(8)
+    difficulty: 1
+    why: A uniform distribution over $V$ outcomes has $\log_2 V$ bits. In nats it would be 2.08.
+  - id: kl-by-hand
+    kind: number
+    prompt: "What is $D_{\\text{KL}}(p \\| q)$ in nats for $p = (0.5, 0.5)$ and $q = (0.9, 0.1)$?"
+    answer: 0.5108
+    unit: nats
+    tolerance: 0.01
+    check: 0.5 * ln(0.5/0.9) + 0.5 * ln(0.5/0.1)
+    difficulty: 2
+    why: The terms are $0.5 \ln 0.556 = -0.294$ and $0.5 \ln 5 = 0.805$. The reverse direction gives 0.368, so the order matters.
+  - id: cross-entropy-split
+    kind: number
+    prompt: A model has a cross-entropy of 2.10 nats per token on some text. The true entropy of the text is 1.65 nats per token. How large is the KL from the truth to the model?
+    answer: 0.45
+    unit: nats
+    tolerance: 0.01
+    check: 2.10 - 1.65
+    difficulty: 1
+    why: Cross-entropy is entropy plus KL. In practice the entropy of text is unknown, which is why the loss alone cannot say how far a model is from the best possible one.
+  - id: mutual-information
+    kind: number
+    prompt: "$Y$ is a fair bit. $X$ is a copy of $Y$ that flips with probability 0.2. What is $I(X,Y)$ in bits?"
+    answer: 0.2781
+    unit: bits
+    tolerance: 0.01
+    check: 1 + 0.8 * log2(0.8) + 0.2 * log2(0.2)
+    difficulty: 2
+    why: "$H(Y) = 1$ bit and $H(Y \\mid X)$ is the entropy of a 0.8 and 0.2 coin, 0.722 bits. A flip rate of 20 percent leaves only 28 percent of the information."
+  - id: which-direction-rl
+    kind: choice
+    prompt: In policy training, the penalty is the mean over samples from the policy of the log ratio of policy to reference. Which change removes the direct contribution of a reference answer to this sum?
+    choices:
+      - Set the policy probability of that answer to zero
+      - Raise its probability above the reference value
+      - Spread policy mass equally across all reference answers
+      - Increase the entropy without removing any answer
+    answer: 0
+    difficulty: 2
+    why: This is $D(\pi \| \pi_{\text{ref}})$, weighted by the policy. An answer that the policy never samples has no direct term. Moving its mass to other answers can still raise KL, so modes of the reference can vanish. Text that the reference finds unlikely gets a large log ratio and a large cost.
+  - id: zero-probability
+    kind: choice
+    prompt: A model uses a softmax that is cut to the top 50 tokens during training, and every other token gets probability exactly zero. What happens to the training loss?
+    choices:
+      - It becomes slightly larger, by about the missing mass
+      - It does not change, because the missing tokens are rare
+      - It becomes infinite when a target is outside the top 50
+      - It becomes smaller, because the remaining mass is spread over fewer tokens
+    answer: 2
+    difficulty: 2
+    why: The loss is $-\ln q$ of the target, and $-\ln 0$ is infinite. Forward KL cannot accept zeros where the data have mass. Cut sampling is fine at inference, and the training loss must use the full distribution.
+  - id: negative-kl
+    kind: choice
+    prompt: A dashboard shows a KL between policy and reference of -0.003 nats per token for some steps. The estimate is the mean log ratio of policy to reference over a small batch of policy samples. Both have full support. What is the right reading?
+    choices:
+      - The code has a sign error, because KL can never be negative
+      - The policy is closer to the reference than the reference is to itself
+      - The batch is too small, so increase it until the value is positive
+      - Sampling noise can give a negative batch mean
+    answer: 3
+    difficulty: 3
+    why: "Single terms of $-\\ln r$ are often negative, and with a true value near 0 the mean can be too. One negative batch cannot prove a sign error. Compare with an exact sum on a small case. The estimator $(r - 1) - \\ln r$ avoids negative terms with no bias."
+  - id: distill-choice
+    kind: choice
+    prompt: A small student must answer math questions with one correct answer. The teacher often gives several solution paths. The student mixes paths into invalid answers that the teacher gives near-zero probability. Which loss directly penalizes those student samples?
+    choices:
+      - Forward KL on teacher samples, so that the student covers all paths
+      - Reverse KL on student samples, to penalize unlikely mixtures
+      - Maximum entropy of the student, so that it explores more paths
+      - Squared error between the logits, because it is symmetric
+    answer: 1
+    difficulty: 3
+    why: "Reverse KL weights the log ratio by student probability. It penalizes invalid paths with high student and low teacher probability. Forward KL weights them by the tiny teacher probability. Neither guarantees correctness. The price of reverse KL is the cost of sampling from the student during training."
+  - id: contrastive-cap
+    kind: number
+    prompt: An InfoNCE loss picks the right partner among the candidates of a batch of 1,024 pairs. What is the largest mutual information in nats that this loss can show?
+    answer: 6.931
+    unit: nats
+    tolerance: 0.01
+    check: ln(1024)
+    difficulty: 2
+    why: The bound is $\ln N$ for $N$ candidates. If the true value is higher, the loss cannot show it. A batch of 16,384 raises the cap to 9.7 nats.
+cards:
+  - id: entropy-def
+    kind: basic
+    front: "Define entropy and give its largest value for $V$ outcomes."
+    back: "$H(p) = -\\sum p \\ln p$. The largest value is $\\ln V$, for the uniform distribution."
+  - id: ce-split
+    kind: cloze
+    front: "Cross-entropy $H(p, q)$ = {{$H(p)$}} + {{$D_{\\text{KL}}(p \\| q)$}}."
+  - id: forward-kl
+    kind: basic
+    front: "What does forward KL, $D(p \\| q)$, do when $q$ is too simple?"
+    back: "It penalizes missing modes of $p$ and can put mass between them. Maximum likelihood uses it."
+  - id: reverse-kl
+    kind: basic
+    front: "What does reverse KL, $D(q \\| p)$, do when $q$ is too simple?"
+    back: "It can seek one mode and fits it well. It allows modes of $p$ to be dropped."
+  - id: rl-penalty-direction
+    kind: basic
+    front: "Which KL direction does the usual RL penalty with policy samples measure?"
+    back: "$D(\\pi \\| \\pi_{\\text{ref}})$, the policy weighted by itself."
+  - id: k3-estimator
+    kind: basic
+    front: "For policies with the same support, which sample estimator of KL is unbiased and never negative?"
+    back: "$(r - 1) - \\ln r$ with $r = p(x)/q(x)$ and $x$ from $q$."
+  - id: mi-def
+    kind: basic
+    front: "Define mutual information in two ways."
+    back: "$H(Y) - H(Y \\mid X)$, or the KL from the joint to the product of the marginals."
+  - id: contrastive-bound
+    kind: cloze
+    front: "A contrastive loss with $N$ candidates can show at most {{$\\ln N$}} nats of mutual information."
+interview:
+  - id: kl-penalty-design
+    level: staff
+    prompt: You tune a model with reinforcement learning and a KL penalty to the reference. Reward goes up, and outputs become short and similar. Explain what the KL term does and does not prevent, and what you would change.
+    strong:
+      - Names the direction and says that it allows the policy to drop modes of the reference.
+      - Measures entropy of sampled tokens and diversity of answers, and compares them with the reference.
+      - Separates the KL for each token from the KL for each sequence, and checks how length interacts with the penalty.
+      - Proposes changes with their costs, such as an entropy term, a different coefficient, or rewards that value diversity, and says how to judge them.
+    weak:
+      - Raises the KL coefficient and expects the diversity to return.
+      - Treats KL as a symmetric distance.
+    followUps:
+      - How would you estimate the KL per sequence with low spread?
+      - What if the reference itself is not diverse?

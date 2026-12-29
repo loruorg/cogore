@@ -1,0 +1,224 @@
+id: web-crawl-to-text
+track: data
+title: From a web crawl to training text
+minutes: 18
+depth: core
+summary: Extract the body of a web page, check its language and estimate the token yield from a crawl archive.
+requires: [probability-and-expectation]
+outcomes:
+  - Choose an archive format that lets you repeat a failed extraction.
+  - Locate a loss of text in decoding, page layout or language identification.
+  - Estimate the token yield from a sample with unequal shares of each source.
+sections:
+  - title: Choose the input record
+    text: |
+      A crawler can fetch one page on 12 dates and never reach another page on the same site. It follows links from a set of starting addresses. Pages with many links to them have more ways into the crawl. Count distinct hosts and page addresses as well as fetches. A second pass over the same hosts may add few new articles.
+
+      A web archive (WARC) file stores records. A response record can include the HTTP headers and body. Requests and crawl metadata have their own records. A revisit record can point to a prior capture of the same content. Count it separately. Check the WARC-Truncated field. A server can return status 200 even if the crawler stops after the first megabyte.
+
+      Some archives also supply WAT files with metadata and links, and WET files with extracted text. Start with WET for a quick count of words. Use the response bytes if you must recover table rows or fix a character error. The text export may have lost the evidence.
+
+      Suppose 1 million records include 420,000 responses. Only 300,000 contain complete HTML with status 200 from sources you can use. Record the archive ID, record ID, byte offset and fetch time. Keep the extraction version with the result so a retry can replace its own output.
+  - title: Decode the bytes once
+    text: |
+      An archive can compress a record that holds a compressed HTTP body. Check what the reader has already done. Decompress the record and read the HTTP message. Remove any remaining transfer coding, such as chunk framing, before you undo the content encoding. The HTML character decoder needs the resulting bytes. A text decoder that receives a gzip stream can produce broken text before the first tag.
+
+      Use an HTML parser that handles encoding detection. For a normal page, check for a byte order mark, then a supported encoding in the HTTP header, then an early declaration in the markup. Log the selected encoding and any conflict. Keep a sample of allowed input bytes for tests.
+
+      For example, the UTF-8 bytes `C3 A9` give one letter, é. A Windows-1252 decoder accepts both bytes and gives two characters. Neither is a replacement character. Counting only U+FFFD misses this error. Compare common character sequences by host with a known good sample. Inspect the raw bytes when the distribution changes.
+
+      Suppose 294,000 of the 300,000 HTML bodies pass the decode checks. That is 98 percent. Group the other 6,000 by failure reason. If the archive holds damaged bytes, look for another capture. If the reader picked the wrong encoding, decode the same bytes again.
+  - title: Preserve the order of the content
+    text: |
+      Build a tree from the HTML. Keep structured metadata separate. If a 12-word headline appears in both the metadata and the article, emit it once. Exclude scripts and style rules from the text. Mark candidate blocks such as headings, paragraphs, list items and tables. A long block of sentences with few links is a likely part of an article. Short linked phrases that recur in the same place across a host often form a menu. This repeated material is boilerplate.
+
+      Compare blocks across different articles on the host. For example, a block occurs on 970 of 1,000 pages. If it links to the same 15 sections at the top of each page, drop it. If it names the units of a table, keep it with the cells. A frequency rule alone loses the units.
+
+      Emit a line break between rows. Preserve indentation inside code and keep the caption next to the table. For a table with columns `size` and `delay`, test that `8 MB` stays with `12 ms`. A column at a time gives valid words in the wrong order.
+
+      Say 245,000 pages yield a body. That leaves 49,000 empty results after decoding. Check the empty results against the original HTML. A page that loads all its text through a script has no article for this parser to find.
+  - title: Identify the language of the body
+    text: |
+      Suppose a page has 180 English menu words and a 60-word report in Polish. The menu supplies 75 percent of the words before extraction. A language classifier that uses short character sequences can pick English with a high score. Apply it to the body. Use the page language tag as a check when it exists.
+
+      Keep the best label, the score and the gap to the next label. A score of 0.8 need not mean that 80 percent of such predictions are right. Have fluent readers check samples by script and length. Set a threshold for each group from the errors you can accept. Leave short uncertain strings unassigned.
+
+      If a page has two long sections in different languages, score them separately and keep the common parent ID. Count the page once even if you emit two records. Separate code from prose for this check. Repeated keywords can change the label of a short explanation.
+
+      Suppose 196,000 of the 245,000 pages have text in the target languages above the threshold. Record separate counts for other languages and uncertain results. A rise in uncertain results on one host can point to a menu that the extractor still keeps.
+  - title: Estimate the output of a full pass
+    text: |
+      The example yields 196,000 pages per million input records. Each step uses its own input count. Multiply the conditional fractions to get the overall fraction. No assumption of independent stages is necessary.
+
+      | Output | Count | Percent of previous count |
+      |---|---:|---:|
+      | Responses | 420,000 | 42 |
+      | Eligible HTML | 300,000 | 71.43 |
+      | Decoded HTML | 294,000 | 98 |
+      | Extracted bodies | 245,000 | 83.33 |
+      | Target pages | 196,000 | 80 |
+
+      Track page count and UTF-8 bytes at each text stage. Run the training tokenizer on each sample before and after a filter. At 500 tokens per retained page, the language check leaves 98 million tokens before quality checks and duplicate removal. Each input record yields 98 tokens on average. If the compressed input took 20 GB, that is 4.9 million tokens per GB.
+
+      For a forecast, sample across dates and hosts. Compute tokens per input record for each group, with zero for failures. Multiply by the full input count of that group. An equal sample from a large host and a small host gives them equal weight unless you correct it. Resample whole hosts to estimate the uncertainty when pages share a layout.
+    code:
+      lang: python
+      text: |
+        groups = [
+            (900_000, [0, 0, 120, 80]),
+            (100_000, [400, 0, 320, 480]),
+        ]
+        total = 0
+        for records, sample in groups:
+            rate = sum(sample) / len(sample)
+            total += records * rate
+            print(records, rate)
+        print(int(total))
+      output: |
+        900000 50.0
+        100000 300.0
+        75000000
+      caption: Each group has four sample records. The larger group supplies nine times as many input records.
+worked:
+  problem: A crawl has 8 million responses from forums and 2 million from manuals. In a sample of 1,000 responses from each, 300 forum pages and 750 manual pages survive. The survivors average 240 and 800 tokens respectively. Estimate the total and the error from pooling the samples.
+  steps:
+    - Each forum response yields 300 times 240 divided by 1,000, or 72 tokens.
+    - Each manual response yields 750 times 800 divided by 1,000, or 600 tokens.
+    - The forums supply 8 million times 72, or 576 million tokens. The manuals supply 2 million times 600, or 1.2 billion.
+    - The sum is 1.776 billion tokens. Pooling gives (72 + 600) / 2 = 336 tokens per response.
+    - The pooled forecast is 3.36 billion tokens. Subtract 1.776 billion and divide by 1.776 billion to get 89.2 percent.
+  answer: Expect about 1.776 billion tokens. The pooled estimate is 89.2 percent too high because manuals supply half the sample and only one fifth of the crawl.
+exercise:
+  prompt: A release changes the parser and the language classifier. The body count rises from 80,000 to 84,000 on the same 100,000 captures. Pages that pass the target language check fall from 72,000 to 63,000. Compute both conditional pass rates. Design a test that separates a change in body text from a change in the classifier.
+  hint: Save both body versions by capture ID. Vary one stage at a time.
+  solution: |
+    The rates are 72,000 / 80,000 = 90 percent and 63,000 / 84,000 = 75 percent. Keep the intersection of the two body ID sets for a paired test. Count new and lost IDs separately.
+
+    Run both classifiers on both body versions at a fixed threshold. For each classifier, compare the two extracts. For each extract, compare the two classifiers. If only the new combination loses pages in one language, inspect the text that changed on those hosts. Check for menus and lost paragraphs. Check the new and lost groups before you assign the full drop to that cause.
+questions:
+  - id: archive-choice
+    kind: choice
+    prompt: An export put all table headers ahead of all values. Which input can show the original HTML cell boundaries?
+    choices:
+      - The WET text with line breaks
+      - The WARC response with its body
+      - The WAT list of links and header fields
+      - The request record with its capture time
+    answer: 1
+    difficulty: 1
+    why: The response body contains the cell tags. The WET export can keep line breaks after it has lost those tags.
+  - id: successive-rates
+    kind: number
+    prompt: Of 2 million responses, 70 percent are eligible. Extraction keeps 90 percent of these. The language check keeps 60 percent of extracted pages. How many pages remain?
+    answer: 756000
+    unit: pages
+    tolerance: 0
+    check: 2e6 * 0.7 * 0.9 * 0.6
+    difficulty: 2
+    why: Extraction gives 1.26 million bodies. The 60 percent applies to these bodies. Applying it to all responses gives 1.2 million pages.
+  - id: silent-error
+    kind: choice
+    prompt: Accented letters become pairs of odd characters on one host. There are no replacement characters. What do you check first?
+    choices:
+      - The Unicode normalization form of the output
+      - The language score of each paragraph
+      - The rate of unknown tokens in the output
+      - The selected encoding and input bytes
+    answer: 3
+    difficulty: 2
+    why: A single-byte encoding can accept both bytes of a UTF-8 letter. Unicode normalization can change the form of an accent. It cannot recover the original letter from two misread bytes.
+  - id: archive-rate
+    kind: number
+    prompt: You read 50 GB of compressed input. The 400,000 retained pages average 625 tokens each. How many million tokens do you get per GB of input?
+    answer: 5
+    unit: million tokens per GB
+    tolerance: 0
+    check: 400000 * 625 / 1e6 / 50
+    difficulty: 2
+    why: Divide 250 million tokens by 50 GB. The 625 tokens per page use a different denominator.
+  - id: repeated-block
+    kind: choice
+    prompt: A filter drops a repeated row from almost every table on one host. The row names the units. How can you keep the meaning and still remove menus?
+    choices:
+      - Keep table headers and check link density in menus
+      - Drop all blocks that occur in the top tenth of a page
+      - Raise the frequency cutoff to the share of pages with tables
+      - Keep the first copy of the row in each archive file
+    answer: 0
+    difficulty: 3
+    why: A header belongs with each table. A frequency cutoff cannot separate a common header from a menu with the same count.
+  - id: two-bodies
+    kind: choice
+    prompt: A host splits each page into a variable number of sections in two languages. You need bytes per language and a count of unique pages. What do you store?
+    choices:
+      - One label per page and the total byte count per host
+      - An unrelated ID, label and byte count for each section
+      - Section labels and byte counts with one ID per page
+      - The first section label and the full length of each page
+    answer: 2
+    difficulty: 3
+    why: The shared ID lets you count a page once. With unrelated IDs you can count sections, but you cannot tell which ones belong to the same page.
+  - id: sample-weight
+    kind: number
+    prompt: Two groups supply 75 and 25 percent of input records. Their samples average 40 and 200 tokens per input record, including failures. What is the overall mean?
+    answer: 80
+    unit: tokens per record
+    tolerance: 0
+    check: 0.75 * 40 + 0.25 * 200
+    difficulty: 2
+    why: The groups contribute 30 and 50 tokens per record. An equal mean of 120 assumes equal group sizes.
+  - id: lost-pages
+    kind: choice
+    prompt: On the same captures the body count and language pass rate stay fixed. Output tokens fall by 40 percent. Which check best detects lost article endings?
+    choices:
+      - Compare the mean language score for each script
+      - Check each final paragraph against its source by ID
+      - Count response records by status and compressed length
+      - Compare the number of unique hosts in the two outputs
+    answer: 1
+    difficulty: 3
+    why: Pairing each result with its source exposes truncation. Input lengths cannot show which part of the body survived extraction.
+cards:
+  - id: response
+    kind: basic
+    front: Which archive record can you use to repeat HTML extraction?
+    back: A WARC response with the original body and HTTP headers.
+  - id: layers
+    kind: basic
+    front: When do you decode HTML bytes into characters?
+    back: After you remove archive compression, HTTP transfer coding and content encoding, if present.
+  - id: wrong-letters
+    kind: basic
+    front: Why can a wrong encoding give zero replacement characters?
+    back: The wrong decoder can assign a valid character to each input byte.
+  - id: menu
+    kind: basic
+    front: Why remove navigation before language identification?
+    back: A long menu in another language can dominate the score of a short article.
+  - id: yield
+    kind: basic
+    front: How do you combine the fractions that survive successive filters?
+    back: Multiply them. Each fraction uses the input of its own stage.
+  - id: zero
+    kind: basic
+    front: How many tokens does a failed page contribute to the mean per input record?
+    back: Zero. Keep the page in the denominator.
+  - id: sample
+    kind: basic
+    front: How do you forecast tokens from a sample of each host?
+    back: Multiply tokens per input record on each host by its full input count. Sum the products.
+interview:
+  - id: new-extractor
+    level: staff
+    prompt: A new extractor gives 30 percent more tokens for the same archive. You have time to review 200 pages before the next run. How do you decide whether to switch?
+    strong:
+      - Compares output for the same capture IDs. Separates new bodies from longer bodies.
+      - Samples large gains and losses by host and language. Reserves a random sample to estimate the overall effect.
+      - Checks article endings, units, code indentation and repeated menus against the source.
+      - Weights the change in useful tokens by the full input mix. Keeps the old version if repeated menus explain the gain and more tables lose their units.
+    weak:
+      - Accepts a gain in tokens without a check of the added text.
+      - Looks only at pages that pass both versions.
+    followUps:
+      - How would you detect a fault that affects every page on one small host?
+      - What can you still check if you have only the text export?

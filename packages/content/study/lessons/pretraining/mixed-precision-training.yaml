@@ -1,0 +1,215 @@
+id: mixed-precision-training
+track: pretraining
+title: Mixed precision training
+minutes: 22
+depth: advanced
+summary: Trace a gradient through scaled arithmetic, preserve small weight changes and test an FP8 training step against a higher precision reference.
+requires: [low-precision-formats, weight-decay-and-clipping]
+outcomes:
+  - Find a range of loss scales that protects both ends of a gradient distribution.
+  - Distinguish loss of a gradient from loss of an update.
+  - Test FP8 scaling, accumulation and recovery after a large activation.
+sections:
+  - title: Follow one weight through a step
+    text: |
+      In a linear layer $Y=XW$, the backward pass uses the output gradient $G$ in two products. It sends $GW^\top$ to the previous layer and sends $X^\top G$ to the optimizer. These products use different inputs. A precision test that checks only $Y$ misses both uses of $G$.
+
+      Start with an FP32 parameter. Cast a copy to BF16 for the products. Accumulate the dot products in FP32 and choose an output type for each result. For example, return BF16 activations to the next layer and collect weight gradients in FP32 across microbatches. Check the kernel settings. An FP32 output buffer cannot recover terms that a kernel lost in a narrower partial sum. TF32 can reduce the precision of the products while the FP32 weights still take 4 bytes each.
+
+      For a projection with 4,096 inputs, one forward output sums 4,096 products. With 16,384 token positions, one entry of the weight gradient sums 16,384 products. With 8 such passes the optimizer sees contributions from 131,072 positions. Record the type at each sum, including the sum across devices. Test cancellation with inputs of both signs.
+
+      Keep the sums of squares in normalization, softmax reductions and the loss in FP32 for a reference run. A row of 2,048 values of 8 has a square sum of 131,072. The mean square is only 64. A direct FP16 sum can overflow before the division.
+  - title: Find a usable loss scale
+    text: |
+      Multiply the scalar loss by a positive number $S$ in FP32 before backward. Each gradient from that loss gains the same factor in exact arithmetic. Divide the accumulated gradients by $S$ in wide precision before the optimizer uses them. Automatic casting and loss scaling are separate operations.
+
+      Suppose an FP16 path discards subnormal values. To keep the smallest gradient magnitude $g$ in the normal range and the largest $G$ within the finite range, use
+
+      $$2^{-14}/g \le S \le 65504/G$$
+
+      For $g=2^{-24}$ and $G=16$, the interval is 1,024 through 4,094. Choose 2,048 for a trial. The smallest value becomes $2^{-13}$ and the largest becomes 32,768. Include intermediate gradients in this check. A large intermediate can overflow even if the final weight gradient is small.
+
+      If $G$ rises to 128, the upper limit falls to 511.75. No single scale satisfies both limits. Use BF16 or FP32 on the affected path. BF16 has eight exponent bits and usually needs no loss scaling. A loss scale cannot repair an overflow in the forward pass because the multiplication comes later.
+  - title: Change the scale between updates
+    text: |
+      Consider two equal microbatches with gradients 3 and -3 before averaging. Scaling both by 512 gives a sum of zero. If the second uses 256 instead, the sum becomes 768. Dividing by 256 and then by 2 gives 1.5. Once you add terms at different scales, one final division cannot restore their relative weights.
+
+      Use one scale across all microbatches and replicas for an update. After the last contribution, remove the scale once and test for nonfinite values across the job. If all ranks report finite gradients, apply the gradient cap and take the step. If one rank reports overflow, all ranks discard the accumulation. Keep the weights, optimizer moments and update count unchanged. A schedule based on successful updates must also wait. To retry, lower the scale and replay the batch from the same state.
+
+      For example, halve the scale on a backward overflow and double it after 500 successful steps. Reset the success count after each scale change. Save the scale and count at each checkpoint. Test a restart at count 499 because a missing count changes when the next increase occurs. Inject an overflow on one rank. Check that every rank retries at the same learning rate. Log failed attempts separately.
+  - title: Preserve the update between casts
+    text: |
+      A BF16 master weight stores the rounded result of each change. In the interval from 2 up to 4 the spacing is $2^{-6}=0.015625$. Start at 3 and add $1/256$ on each step. Round to nearest after each addition. Every step returns 3, even with an exact gradient and an FP32 addition.
+
+      With an FP32 master weight, the third update reaches 3.01171875. Its BF16 working copy becomes 3.015625. The optimizer reads the master again on step 4. Reconstructing it from the working copy at a restart loses the remainder.
+
+      An alternative uses stochastic rounding. For a desired value one quarter of the way to the upper neighbor, choose that neighbor with probability 0.25. The mean write is correct for this value. Each write has noise. Test small layers across seeds and save the rounding generator state for replay. Keeping a separate FP32 master costs 4 bytes per weight. For 3 billion weights that is 12 GB. An optimizer that already updates FP32 model parameters needs no second FP32 copy.
+    code:
+      lang: python
+      caption: The grid here applies only inside the interval from 2 to 4.
+      text: |
+        def cast(x):
+            return round(x * 64) / 64
+
+        master = direct = 3.0
+        for step in range(1, 5):
+            master += 1 / 256
+            direct = cast(direct + 1 / 256)
+            print(step, direct, master, cast(master))
+      output: |
+        1 3.0 3.00390625 3.0
+        2 3.0 3.0078125 3.0
+        3 3.0 3.01171875 3.015625
+        4 3.0 3.015625 3.015625
+  - title: Test FP8 on both passes
+    text: |
+      One FP8 scheme uses E4M3 for activations and weights and E5M2 for output gradients. E5M2 has more range and fewer fraction bits. For each operand, multiply by its own scale before conversion. With scalar multipliers $s_X$ and $s_W$, divide the wide product result by $s_Xs_W$. Keep higher precision copies for updates.
+
+      For E4M3 with maximum magnitude 448, a current maximum of 14 permits a multiplier of 32. Current scaling must find that maximum before conversion. Delayed scaling uses previous maxima. If the next maximum is 56, the scaled value reaches 1,792. A saturating cast returns 448. After division by 32 the recovered value is only 14. A finite-value alarm will miss this error.
+
+      Suppose you use the largest of the past 16 maxima. The value 56 sets the next multiplier to 8. Watch for small values that round to zero until 56 leaves the history. Save the current scales and this history for replay. Smaller blocks can isolate the outlier at the cost of more scales.
+
+      Compare one fixed batch against BF16. Record saturation and zero fractions by tensor and compare both backward products. Restore one suspect product to BF16 at a time. Then compare validation loss at equal tokens and time to reach it. If a 90 ms step saves 18 ms in products and adds 12 ms for conversion, the net saving is 6 ms.
+worked:
+  problem: |
+    An FP16 backward pass discards subnormals. The smallest required magnitude is $2^{-22}$ and the largest is 40. Choose the largest safe power of two for the loss scale. After an input change the largest magnitude reaches 160. Show the retries if you halve the scale on each overflow.
+  steps:
+    - The lower bound is $2^{-14}/2^{-22}=256$.
+    - The upper bound is $65504/40=1637.6$. The largest power of two inside the interval is 1,024.
+    - At the new maximum, $160(1024)=163840$. Discard the attempt.
+    - At 512 the largest result is 81,920. Discard this attempt too.
+    - At 256 the largest result is 40,960. The smallest becomes $2^{-14}$, exactly the smallest normal.
+  answer: Start at 1,024. After the change, two retries bring the scale to 256. Only the last attempt contributes to the update.
+exercise:
+  prompt: |
+    A new kernel keeps FP32 gradients. The training loss matches the reference for 20 steps. After a restart the FP8 run diverges on a rare source. The BF16 working weights match before the first resumed step. Design a short replay to separate master weight rounding from stale FP8 scales.
+  hint: Compare values before the first product and before the first write.
+  solution: |
+    Take an uninterrupted run through the same batches as a control. Compare the full FP32 master weights and moments at the save point with the restored values. Equal BF16 copies can hide differences smaller than a rounding interval.
+
+    Hold master weights fixed and replay the first forward pass with saved and reset scale histories. Compare maxima, saturation counts and the first differing product. Then supply the same recorded FP32 gradients to both optimizer copies. Compare the FP32 changes before the cast. A mismatch in this second test survives without any FP8 product.
+questions:
+  - id: lower-bound
+    kind: number
+    prompt: An FP16 path discards subnormals. Its smallest normal is $2^{-14}$. What minimum multiplier takes a gradient of $2^{-27}$ to the normal range before rounding?
+    answer: 8192
+    tolerance: 0
+    check: 2^(-14)/2^(-27)
+    difficulty: 2
+    why: Divide the normal threshold by the gradient. The threshold for a retained subnormal would give a smaller scale.
+  - id: clipped-input
+    kind: number
+    prompt: An FP8 cast multiplies by 16 and saturates at 448. What value does the inverse scale recover for a positive input of 45?
+    answer: 28
+    tolerance: 0
+    check: min(45*16,448)/16
+    difficulty: 2
+    why: The cast limits 720 to 448. The inverse multiplier cannot recover the lost 272 scaled units.
+  - id: product
+    kind: number
+    prompt: You multiply the two operands by 8 and 32 before an exact matrix product. A result entry is 1,536 before scale removal. What is its unscaled value?
+    answer: 6
+    tolerance: 0
+    check: 1536/(8*32)
+    difficulty: 2
+    why: Each term contains both multipliers. Dividing by their sum would give 38.4 and leave a scale error.
+  - id: accumulation
+    kind: choice
+    prompt: A worker uses scale 512 for the first half of a batch and 256 for the rest. Only the combined gradient buffer remains. Which method recovers the intended gradient for arbitrary contributions?
+    choices:
+      - Divide by the mean scale of 384
+      - Double the buffer and divide by the first scale
+      - Clear the buffer and replay at one safe scale
+      - Correct the learning rate using the last scale
+    answer: 2
+    difficulty: 3
+    why: The buffer has lost the separate contributions. A mean scale works for special cases such as identical gradients and equal counts.
+  - id: stalled
+    kind: choice
+    prompt: An FP32 optimizer computes nonzero changes. Every write to its only BF16 weight rounds back to the old value. Which change preserves a series of such updates?
+    choices:
+      - Carry the updated FP32 weight into the next step
+      - Increase the loss scale on each step
+      - Accumulate only the gradient norm in FP32
+      - Convert the rounded weight to FP32 after each write
+    answer: 0
+    difficulty: 2
+    why: The master must retain the residual between writes. Casting a rounded result back to FP32 cannot recreate that residual.
+  - id: delayed
+    kind: choice
+    prompt: The first large activation after a source change saturates. For the next 15 batches small values round to zero more often. No gradient overflows. What do you inspect first?
+    choices:
+      - The count of successes for dynamic loss scaling
+      - The order of clipping and Adam moment updates
+      - The decay of the learning rate after warmup
+      - The recent activation maxima for delayed FP8 scaling
+    answer: 3
+    difficulty: 3
+    why: A large value first exceeds a stale range and then widens it. The loss scale acts after forward activations have formed.
+  - id: forward
+    kind: choice
+    prompt: An FP16 sum of squares overflows during the forward pass. Each square and the final mean fit. Which change directly addresses this failure?
+    choices:
+      - Lower the loss scale before backward
+      - Use FP32 for the sum before taking the mean
+      - Store the mean in FP32 after the division
+      - Lower the cap on the final gradient norm
+    answer: 1
+    difficulty: 3
+    why: The partial sum exceeds the range. A wider destination after the division still receives an invalid value.
+  - id: random-round
+    kind: number
+    figure:
+      kind: share
+      step: 0.01
+    prompt: "Round 2.005 to 2 or 2.015625 at random. What probability of rounding up keeps the mean at 2.005?"
+    answer: 0.32
+    tolerance: 0.001
+    check: (2.005-2)/(2.015625-2)
+    difficulty: 2
+    why: The distance from the lower value is 32 percent of the gap. The complementary probability selects the lower value.
+cards:
+  - id: products
+    kind: basic
+    front: Which two backward products follow $Y=XW$ for output gradient $G$?
+    back: $GW^\top$ for the inputs and $X^\top G$ for the weights.
+  - id: scale
+    kind: basic
+    front: How long must a shared loss scale stay fixed?
+    back: Through all contributions to one accumulated gradient.
+  - id: forward-range
+    kind: basic
+    front: Why does a lower loss scale fail to fix a forward overflow?
+    back: The overflow precedes the multiplication of the loss.
+  - id: master
+    kind: basic
+    front: What information does an FP32 master weight retain after a BF16 cast?
+    back: Small changes that fall between BF16 values.
+  - id: history
+    kind: basic
+    front: What extra state does delayed FP8 scaling need for replay?
+    back: The active scales and the history used to compute the next scales.
+  - id: saturation
+    kind: basic
+    front: Which FP8 error can replace a large input with a smaller finite value?
+    back: Saturation at the largest representable magnitude.
+  - id: two-scales
+    kind: basic
+    front: Two matrices use scalar multipliers $a$ and $b$ before conversion. What divisor restores the product scale?
+    back: $ab$.
+interview:
+  - id: gradient-path
+    level: staff
+    prompt: A new kernel matches forward loss in BF16 and FP8. After 2,000 updates, FP8 is worse on long inputs. How do you decide which operations to keep in FP8?
+    strong:
+      - Compares both backward products on the same long batch with fixed weights.
+      - Checks partial sums, saturation, zeros and scale history before and after an outlier.
+      - Compares each product with its reference using relative norm error. Checks individual heads for errors that the layer mean hides.
+      - Tests the master write separately with a common gradient.
+      - Repeats the affected products in higher precision and measures time to the same validation target.
+    weak:
+      - Accepts finite gradients as proof of accurate arithmetic.
+      - Raises the global loss scale to correct a forward cast.
+    followUps:
+      - What if the error appears only after restore?
+      - How do you test a path that drops subnormals?

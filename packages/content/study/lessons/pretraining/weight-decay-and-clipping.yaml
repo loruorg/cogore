@@ -1,0 +1,213 @@
+id: weight-decay-and-clipping
+track: pretraining
+title: Weight decay and gradient clipping
+minutes: 20
+depth: advanced
+summary: Estimate how decay changes a weight norm, clip one global gradient across shards and diagnose a rise in the clip rate.
+requires: [adamw, normalization]
+outcomes:
+  - Estimate cumulative shrinkage and an equilibrium weight norm.
+  - Test parameter groups and compute a global clip factor across shards.
+  - Use gradients before clipping to isolate a change in training.
+sections:
+  - title: Count how often decay acts
+    text: |
+      A decoupled decay coefficient $\lambda$ removes a fraction $\eta_t\lambda$ of each old weight on update $t$. Set the task update to zero to isolate this effect. The fraction of the initial weight left after $T$ updates is
+
+      $$F=\prod_{t=1}^T(1-\eta_t\lambda)\approx \exp\left(-\lambda\sum_{t=1}^T\eta_t\right)$$
+
+      The approximation uses $\ln(1-x)\approx-x$ for small $x$. The next term is $-x^2/2$. Check the sum of these terms over the run. For 10,000 updates at $\eta\lambda=0.01$ the omitted terms already add about -0.5 to the log fraction. Use the exact product or sum the logs if the error matters.
+
+      With a constant rate of 0.0005 and decay of 0.08, each step retains 0.99996. After 25,000 steps the fraction is about 0.368. Adding the fractions removed at each step as if the old weight never changed would predict zero.
+
+      Double the batch at the same token budget and hold the rate fixed. Now 12,500 steps leave about 0.607. To match the shrinkage from two old steps exactly, use $\lambda'=[1-(1-\eta\lambda)^2]/\eta=0.1599968$. Twice the coefficient gives 0.16, a close approximation. It does not match the gradient history or the number of changes in direction.
+
+      For a variable rate, log the cumulative sum of the applied rates for each group. Two runs with equal peaks and different decay windows can put very different amounts of shrinkage on their weights.
+  - title: Estimate the norm at equilibrium
+    text: |
+      Let $a=1-\eta\lambda$ and let $u$ be the signed change from the optimizer after rate scaling, excluding decay. The new vector is $aw+u$. Its squared length obeys
+
+      $$\|aw+u\|^2=a^2\|w\|^2+2a\,w^\top u+\|u\|^2$$
+
+      In a scale-invariant layer, multiplying a vector by a positive scalar leaves the loss unchanged. Differentiating along that direction gives a gradient perpendicular to the vector. Without decay, a perpendicular step increases the squared norm by its own squared length. Decay can offset this growth.
+
+      Suppose $0<a<1$ and the cross term averages to zero. Keep the rate constant and call the mean squared step $s^2$. At equilibrium the expected squared norm $R^2$ stays the same across updates. Solve $R^2=a^2R^2+s^2$ to get
+
+      $$R=\frac{s}{\sqrt{1-a^2}}\approx\frac{s}{\sqrt{2\eta\lambda}}$$
+
+      With $s=0.002$ and $\eta\lambda=0.00005$, the root mean square norm is about 0.2. A perpendicular step of length 0.002 changes the direction by about $0.002/0.2=0.01$ radians. A smaller norm makes the same step turn the vector more.
+
+      Adam's coordinate scales and past momentum can produce a radial component even for a perpendicular gradient. Log $w^\top u$ and $\|u\|^2$. If the cross term is comparable to the squared step, include it in the balance. Avoid fitting a steady norm during warmup.
+  - title: Test the parameter groups
+    text: |
+      A starting policy applies decay to the dense projection matrices and excludes biases and normalization gains. A gain of 1 sets a scale for the next operation. With no task update, the 25,000 step example would reduce it to 0.368. That changes the signal even if the input to normalization has the same distribution.
+
+      Treat embeddings as a separate decision. With dense updates, an infrequent row can shrink for many steps between useful gradients. Track norms by token frequency and score rare tokens on held-out data. If a lookup table also supplies the output projection, both uses share one weight. Assign it to one group and test one decay policy at a time.
+
+      Check membership by parameter identity and module role. A name filter can miss a custom normalization layer. Verify that each trainable parameter occurs once. In a copy of the model, clear moments and supply zero gradient buffers. After one update at rate 0.01 with decay 0.1, a selected weight of 3 should be 2.997. An excluded gain of 1 should stay at 1.
+  - title: Clip the gradient of the full step
+    text: |
+      Let $g$ contain the gradient of the global mean loss for every distinct parameter. Accumulate all microbatches and combine replica contributions. Remove any loss scale and apply the correct token divisor. Check for nonfinite entries before you compute a clip factor. Multiplying infinity by zero gives a NaN. If one shard has a nonfinite entry, signal all ranks to skip the update together. Otherwise some weights can advance while others keep their old state.
+
+      Check the norm itself for overflow. For example, 300 fits in FP16, but its square of 90,000 exceeds the FP16 maximum of 65,504. Convert to FP32 before squaring. Sum the squares within each device and then across distinct shards. If the result is nonfinite, stop the update and check the reduction.
+
+      For a positive limit $c$ and nonzero finite gradient, use $k=\min(1,c/\|g\|_2)$. Multiply every component by $k$ before the moments update. Leave an all-zero gradient unchanged. This operation preserves direction. Clamping each entry separately can change direction and can leave the full norm above the limit.
+
+      If two workers own distinct shards with norms 5 and 12, sum their squared norms to get 169. The global norm is 13. A cap of 6.5 gives a factor of 0.5 on both. Clipping each shard separately leaves norms of 5 and 6.5. Together they give $\sqrt{25+42.25}\approx8.20$, above the cap. If each worker instead holds a complete identical gradient, count one copy. Summing two copies would inflate the norm by $\sqrt{2}$.
+
+      The cap bounds the input to AdamW. The optimizer divides by a history of gradient sizes and adds decay separately. Measure the actual weight change if the risk is an excessive step.
+  - title: Read the rate of clipping
+    text: |
+      Define the clip rate as the fraction of finite updates with $\|g\|_2>c$. Count rejected nonfinite steps separately. For example, suppose the fraction rises from 12 of 400 updates to 300 of 400. The rate rose from 3 to 75 percent. A graph of the norm after clipping can stay flat at the cap through most of the second window.
+
+      Compare the median and upper tail of the raw norms and the distribution of the scale factor. A norm of 1.01 at cap 1 retains about 99 percent, while a norm of 100 retains 1 percent. Both add one to the clip count.
+
+      If all layers jump by the accumulation factor after a loop change, check the loss divisor first. If one layer leads the jump on a particular source, replay a batch with the old weights and inspect that layer. Raising the cap changes how much each spike enters the moments. Test any new cap on a replay before using it on the full run.
+worked:
+  problem: |
+    Two disjoint gradient shards have norms 48 and 64 after replica averaging. The loss scale is 8. The token divisor is already correct. Clip at 2.5. Calculate the new shard norms and the error if you clip before removing the scale.
+  steps:
+    - Divide the shard norms by 8 to get 6 and 8.
+    - The unscaled global norm is $\sqrt{6^2+8^2}=10$.
+    - Use the same multiplier $2.5/10=0.25$ on both shards.
+    - The new norms are 1.5 and 2. Check $\sqrt{1.5^2+2^2}=2.5$.
+    - Clipping the scaled gradient would cut its norm from 80 to 2.5. Dividing by 8 afterward leaves 0.3125.
+  answer: The correct shard norms are 1.5 and 2. Clipping first makes the gradient norm eight times too small.
+exercise:
+  prompt: |
+    A run clips each of two equally weighted microbatch gradients at 1 and then averages them. The gradients for a scalar are 9 and -3. Compare with clipping after averaging. Design a test that also catches duplicate counting across identical replicas.
+  hint: Check the sign and size before and after clipping. Compare one replica with two.
+  solution: |
+    Local clipping gives 1 and -1. Their mean is zero. Averaging first gives 3, which clips to 1.
+
+    Repeat both microbatches on a second replica and average replica contributions. The raw mean stays 3. If the norm code counts both identical copies, it reports $3\sqrt{2}$ and returns about 0.707 on each. Check the raw norm, the shared multiplier and the final gradient on each replica.
+questions:
+  - id: fraction
+    kind: number
+    figure:
+      kind: share
+    prompt: "Apply only decoupled decay for 10,000 updates at rate 0.001 and decay coefficient 0.05. What fraction of the weight remains?"
+    answer: 0.60652
+    tolerance: 0.001
+    check: (1-0.001*0.05)^10000
+    difficulty: 2
+    why: The multiplier 0.99995 acts on each new value. Subtracting 0.5 from the initial fraction ignores compounding.
+  - id: norm
+    kind: number
+    prompt: The old vector gets a multiplier of 0.99 per step. The task change has root mean square length 0.03. The mean cross term is zero. What is the equilibrium root mean square weight norm?
+    answer: 0.21266
+    tolerance: 0.002
+    check: 0.03/sqrt(1-0.99^2)
+    difficulty: 2
+    why: Balance squared lengths using $1-0.99^2$. Dividing by $1-0.99$ would describe a change along the weight.
+  - id: factor
+    kind: number
+    figure:
+      kind: share
+      step: 0.01
+    prompt: "Three gradient shards have norms 2, 3 and 6. What common multiplier clips the global norm to 2.8?"
+    answer: 0.4
+    tolerance: 0.001
+    check: 2.8/sqrt(2^2+3^2+6^2)
+    difficulty: 2
+    why: Add the squares to get 49. Adding the lengths to get 11 would assume all gradients lie on the same axis.
+  - id: gain
+    kind: choice
+    prompt: An RMSNorm gain that should be exempt from decay starts at 1 with zero moments and a zero gradient buffer. At rate 0.01 it becomes 0.999. The matrix decay coefficient is 0.1. What do you inspect first?
+    choices:
+      - The bias correction counter
+      - The cap on the full gradient norm
+      - The decay coefficient in the gain group
+      - The precision of the gradient norm reduction
+    answer: 2
+    difficulty: 3
+    why: The factor matches $1-0.01(0.1)$. Bias correction cannot create a nonzero moment from zeros.
+  - id: double-count
+    kind: choice
+    prompt: Four replicas each hold the same full mean gradient of norm 7. Which norm should the global clip operation use?
+    choices:
+      - "7"
+      - "14"
+      - "28"
+      - "3.5"
+    answer: 0
+    difficulty: 2
+    why: Each parameter contributes once. Adding all four squared norms would give 14 after the square root.
+  - id: after-clip
+    kind: choice
+    prompt: The norm after clipping stays at 1 for most steps in two runs. Which measurement distinguishes frequent mild clipping from frequent severe clipping?
+    choices:
+      - The largest norm after clipping
+      - The fraction of steps exactly at the cap
+      - The final norm of the full weight vector
+      - The distribution of gradient multipliers
+    answer: 3
+    difficulty: 3
+    why: A factor near 1 removes little and 0.01 removes 99 percent. The frequency at the cap loses this difference.
+  - id: unexpected-growth
+    kind: choice
+    prompt: The root mean square weight norm at equilibrium is twice the estimate for perpendicular steps. The rate, decay and mean squared task change match the estimate. What term should you measure next?
+    choices:
+      - The sum of squared entries of each raw gradient
+      - The mean dot product of weight and task change
+      - The trend in validation loss
+      - The number of entries in each weight matrix
+    answer: 1
+    difficulty: 3
+    why: Twice the norm means four times the squared norm. The mean cross term must add three times the mean squared task change. The raw gradient can be perpendicular while the adaptive change is not.
+  - id: tied
+    kind: choice
+    prompt: A token embedding shares its parameter with the output matrix. Your policy excludes the former and decays the latter. How should the optimizer handle this?
+    choices:
+      - Select one decay policy for the shared parameter
+      - Update both names with independent moment histories
+      - Split the gradient across the two groups
+      - Alternate the two groups on successive microbatches
+    answer: 0
+    difficulty: 3
+    why: Both uses contribute to one gradient and one weight. Splitting the gradient across two Adam histories can give two full adaptive steps because the scale cancels in each ratio.
+cards:
+  - id: product
+    kind: basic
+    front: What determines the approximate shrinkage from small decoupled decay steps?
+    back: The exponential of minus the decay coefficient times the sum of applied rates.
+  - id: balance
+    kind: basic
+    front: What balances decay for perpendicular task updates at equilibrium?
+    back: The mean squared task change equals the mean decrease in squared norm due to decay.
+  - id: exclusions
+    kind: basic
+    front: Which parameter types often start with zero weight decay?
+    back: Biases and normalization gains.
+  - id: shards
+    kind: basic
+    front: How do you combine the L2 norms of disjoint gradient shards?
+    back: Add their squares and take one square root.
+  - id: timing
+    kind: basic
+    front: When should global clipping act?
+    back: After accumulation, reduction and removal of the loss scale, before the optimizer updates its moments.
+  - id: rate
+    kind: basic
+    front: What is the clip rate among finite updates?
+    back: The fraction whose gradient norm exceeds the cap before clipping.
+  - id: limit
+    kind: basic
+    front: Why can an AdamW update exceed a gradient cap?
+    back: The cap limits the gradient. AdamW scales it with past moments and applies decay separately.
+interview:
+  - id: cap-change
+    level: staff
+    prompt: After you split optimizer state across devices, the clip rate jumps from 4 to 90 percent. Training loss still falls. How do you decide whether to continue?
+    strong:
+      - Replays identical data with the old and new layouts and checks the unscaled mean gradient.
+      - Checks whether gradients also changed layout. A split of moments alone should leave the norm unchanged.
+      - Compares raw norms on the same batch. Counting $r$ identical copies inflates the norm by $\sqrt{r}$.
+      - Checks the order of accumulation, unscaling and clipping.
+      - Pauses on a reduction mismatch. If the norms agree, compares clip factors, layer changes and validation loss before accepting a new cap.
+    weak:
+      - Raises the threshold to recover the old percentage.
+      - Treats the post-clip norm as evidence that the gradient did not change.
+    followUps:
+      - Which measurements would distinguish a data shift from a reduction fault?
+      - How would you test the weight decay groups after the split?

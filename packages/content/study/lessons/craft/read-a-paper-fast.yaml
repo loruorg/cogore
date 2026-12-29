@@ -1,0 +1,224 @@
+id: read-a-paper-fast
+track: craft
+title: Read a paper in 12 minutes
+minutes: 19
+depth: advanced
+summary: Trace a claim to one result, reproduce the number and tell an interviewer what evidence would change your recommendation.
+requires: [next-token-loss, evaluation-design]
+outcomes:
+  - Find the experiment that supports a claim and state its limits.
+  - Recover a result from recorded values and compare it with a fair baseline.
+  - Give a short recommendation and a test that could reverse it.
+sections:
+  - title: Minutes 0 to 2, write a claim you can check
+    text: |
+      Suppose an interviewer hands you a paper and asks whether to try the training method on the next run. You have 12 minutes to read and 3 minutes to answer. First ask what the team wants to save. A method can save optimizer steps and cost more GPU time.
+
+      Take a fictional abstract. "Our update rule speeds up training by 40 percent." Find the sentence that defines speed. In this example the main figure plots validation loss against optimizer steps. A small mark at 2.4 nats per token gives the target. The caption says that the curves show one run each.
+
+      Write a narrower claim. "On this model and split, the new run first reports a loss at or below 2.4 after 40 percent fewer updates." Leave a space for the baseline name and the two counts. Underline "first reports". The figure cannot tell you what happened between checks.
+
+      If the interviewer wants a decision about tonight's run, add its limit now. For example, the team needs at least 10 percent less elapsed time on 64 GPUs. That gives you a reason to search for the batch size and the timing table before you read the update equations.
+  - title: Minutes 2 to 5, follow the evidence
+    text: |
+      Read the axes, the caption and the row that defines the control. Check the appendix for the evaluation interval and which runs the figure omits. Use the method section to find what changes in one update. Suppose the new rule smooths gradients over several steps. A larger batch of independent examples also reduces variation in a mean gradient. Look for a control at that batch size.
+
+      For example, the run log gives these exact values. Both runs use the same tokenizer and validation tokens. Each entry gives the mean loss in nats per valid target.
+
+      | Step | Old rule | New rule |
+      |---|---|---|
+      | 4,000 | 2.54 | 2.45 |
+      | 6,000 | 2.48 | 2.39 |
+      | 8,000 | 2.43 | 2.38 |
+      | 10,000 | 2.40 | 2.37 |
+
+      Assume all earlier checks were above 2.4. The control first qualifies at 10,000 and the new run at 6,000. The saving is 4,000 divided by 10,000, or 40 percent. At equal time per update, the speed ratio would be 10,000 / 6,000, or 1.67. That would make training about 67 percent faster. A claim of 40 percent higher speed would imply a time saving of only $1 - 1/1.4$, or 28.6 percent.
+  - title: Minutes 5 to 7, reproduce the result
+    text: |
+      Recompute from the rows before you look at the reported percentage. Check whether the stopping rule uses "below" or "at most". In the example a strict test would leave the old run without a qualifying observation. If you have only a rounded plot, ask for full precision. A loss of 2.404 can appear as 2.40.
+
+      Write a small check that also handles a run that misses the target. The third run stops after step 8,000. Reporting 8,000 as its time to target would reward it for stopping early.
+
+      Tell the interviewer how much you reproduced. "I can recover the percentage from the recorded losses. I have not repeated training." For an independent check, ask for the starting weights, data order, update code, evaluation split and settings. Record the first qualifying check and the spend for every run. Keep a run that fails in the cost count.
+
+      Sparse checks put a limit on precision. Even if the loss falls at every step, the new run can first qualify anywhere from step 4,001 through 6,000. With a noisy curve it can cross early and rise again before a check.
+    code:
+      lang: python
+      text: |
+        def first_check(rows, limit):
+            return next((step for step, loss in rows if loss <= limit), None)
+
+        old = [(4000, 2.54), (6000, 2.48), (8000, 2.43), (10000, 2.40)]
+        new = [(4000, 2.45), (6000, 2.39), (8000, 2.38), (10000, 2.37)]
+        a, b = (first_check(run, 2.4) for run in (old, new))
+        print(a, b, first_check(old[:-1], 2.4))
+        print(round(100 * (a - b) / a))
+      output: |
+        10000 6000 None
+        40
+  - title: Minutes 7 to 10, check the baseline
+    text: |
+      Suppose the control used 1 million valid tokens per step and the new run used 2 million. By the first qualifying check, the old run had consumed 10 billion tokens and the new run 12 billion, an increase of 20 percent.
+
+      On the same 64 GPUs the steps up to each first pass averaged 0.8 and 1.5 seconds, including evaluation pauses. Total time was 8,000 and 9,000 seconds. The new run took 12.5 percent longer. Assume both timings include all setup. Ask for the times to each qualifying check. A mean over the full run can include later steps with a different cost.
+
+      Turn to the baseline's tuning record. If the team tried 12 learning rates for the new method and reused an old default, ask for an equal search budget. A poor setting can make the old rule look slow. If you only want to decide what to run tonight, compare the best configurations you can use now. To attribute the change to the update rule, hold batch size fixed and tune both rules fairly.
+
+      Look for independent starts. A second plot of the same log gives no new training run. Resampling 10,000 validation items can estimate variation across items for two fixed models. It cannot show how training changes with a new seed. To measure training variation, repeat both rules with several starting seeds. Match the initial weights and data order within each pair.
+  - title: Minutes 10 to 12, prepare the reply
+    text: |
+      Write the result that would reverse your advice. For a 10 percent saving against 8,000 seconds the new run must finish in at most 7,200 seconds. If it still takes 6,000 updates, it needs at most 1.2 seconds per update, with all pauses included.
+
+      Interviewer. "Do we drop the method?"
+
+      Candidate. "I would keep the old rule tonight. I reproduced the 40 percent step reduction. The new run takes 1,000 seconds longer on the same 64 GPUs. The batch also changed, so I cannot assign that cost to the rule. I would change my recommendation if matched runs reach the same quality in 7,200 seconds or less and pass our downstream tests."
+
+      Use the rest of the reply to price the check. Repeating those two runs up to their first passing checks would cost about 302 GPU-hours at the same times. That is 17,000 seconds times 64 GPUs divided by 3,600. Start with the missing large-batch control if you can afford only one run. One pair can expose a timing mistake. It gives little evidence about the risk of a failed start.
+
+      Score the reply out of four. Give one point each for the exact claim, the recovered number, a specific weakness in the comparison and a result that changes the decision. "I need more runs" earns no point without the comparison you need.
+worked:
+  problem: |
+    A table claims 25 percent less time to target. The baseline first passes at 8,000 steps of 900 ms on 32 GPUs. The candidate first passes at 6,000 steps of 900 ms on 48 GPUs. Setup takes 600 seconds for each run with all GPUs reserved. Each GPU-hour costs the same. Reproduce the claim and find the largest whole GPU count that stays within the old bill at the stated time.
+  steps:
+    - The timed parts take 8,000 times 0.9, or 7,200 seconds, and 6,000 times 0.9, or 5,400 seconds.
+    - The reduction is 1,800 / 7,200, or 25 percent. Including setup gives 7,800 and 6,000 seconds, a 23.1 percent reduction.
+    - The baseline costs 32 times 7,800 / 3,600, or 69.33 GPU-hours. The candidate costs 48 times 6,000 / 3,600, or 80 GPU-hours.
+    - For the same bill at one price per GPU-hour, divide 32 times 7,800 GPU-seconds by 6,000 seconds. The limit is 41.6 GPUs.
+    - Round down to 41 GPUs. At 42 the run would cost 70 GPU-hours.
+  answer: The table excludes setup. The candidate costs about 15.4 percent more for the full run. The limit of 41 assumes the same runtime and a feasible layout. Measure both before recommending a smaller allocation.
+exercise:
+  prompt: |
+    A result uses the best of six runs at 72 percent and a control at 69 percent. In a supplement the six scores are 64, 67, 68, 68, 69 and 72. The team can afford one run in production. Give your verdict in 3 sentences.
+  hint: Compare the success of a selection procedure with what you know about a single draw.
+  solution: |
+    "The best run beat the control by 3 points, but the six scores average 408 / 6, or 68 percent. One control run gives no estimate of its spread. I would compare both rules over paired starts on fresh data and report how often a single run clears our target."
+
+    Ask whether the six runs differ by seed or by settings. A setting chosen on separate development data can be reused. A lucky start on the final test gives no such recipe.
+questions:
+  - id: clock
+    kind: number
+    prompt: The old rule takes 12,000 updates at 500 ms each. A new rule takes 8,000 at 690 ms. Both reach the same target. What percent of elapsed time does the new rule save? Ignore setup.
+    answer: 8
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (1 - 8000 * 690 / (12000 * 500))
+    difficulty: 2
+    why: The times are 6,000 and 5,520 seconds. The step count falls by a third, but each new step costs more.
+  - id: evidence
+    kind: choice
+    prompt: A plot marks every check for one run per rule. Both reach the target loss. The axes show validation loss and valid training tokens. Which claim can you check from that plot alone?
+    choices:
+      - Which rule reaches the target with fewer GPU-hours on the same cluster
+      - Which optimizer needs less memory at the same global batch size
+      - Which update rule has the higher chance of finishing on a fresh seed
+      - Which plotted run first reports the target at a lower token count
+    answer: 3
+    difficulty: 1
+    why: The axes support a token comparison for those runs. Even on the same cluster, seconds per token can differ.
+  - id: required-time
+    kind: number
+    prompt: A baseline takes 5,000 seconds including startup. A candidate must save at least 16 percent. Startup costs it 200 seconds. It needs 8,000 equal steps and no other time. What is the largest step time in milliseconds?
+    answer: 500
+    unit: ms
+    tolerance: 0.001
+    check: (5000 * (1 - 0.16) - 200) * 1000 / 8000
+    difficulty: 2
+    why: The full limit is 4,200 seconds. Only 4,000 remain for steps. A limit of 525 ms would leave no time for startup.
+  - id: rounded
+    kind: choice
+    prompt: The rule requires loss strictly below 1.80. A table rounds to two decimal places and prints 1.80. How do you score the row?
+    choices:
+      - Mark it as a miss because the table shows equality
+      - Check the unrounded loss or a flag set before rounding
+      - Use the next printed row as the exact time of first success
+      - Count it as a pass because the rounded loss reached the target
+    answer: 1
+    difficulty: 2
+    why: Both 1.799 and 1.801 can print as 1.80. A strict comparison on the rounded number can change the result.
+  - id: attribution
+    kind: choice
+    prompt: A new rule uses a larger batch. You have that run and an old rule run at the smaller batch. Which one extra run tests whether the new rule helped at the larger batch, with settings fixed apart from the rule?
+    choices:
+      - The old rule at the smaller batch with another initialization
+      - The new rule at the smaller batch with the same data order
+      - The old rule at the larger batch with the same seed and data order
+      - The new rule at the larger batch with a different learning rate
+    answer: 2
+    difficulty: 3
+    why: The missing control must match the batch of interest. Trying the new rule at the smaller batch tests a different effect if rule and batch interact.
+  - id: censor
+    kind: choice
+    prompt: Four of ten runs ended at the 8-hour limit without reaching the target. The other six reached the target and stopped after a mean of 5 hours. Which statement can you defend?
+    choices:
+      - Half of all ten runs must have succeeded by hour 5
+      - The ten attempts took a mean of 6.2 hours to reach the target
+      - Six reached the target and all ten consumed 62 hours in total
+      - The four failed runs would all pass with an extra 3 hours each
+    answer: 2
+    difficulty: 3
+    why: Six times 5 plus four times 8 gives 62 hours spent. The mean spend of 6.2 hours includes failures with no observed time to target. Even among successes, a mean of 5 hours does not tell you how many finished by hour 5.
+  - id: replication
+    kind: choice
+    prompt: You ran your own script on the published per-task predictions and got the exact reported score. Which part did you verify?
+    choices:
+      - The score follows from those predictions under your scoring rule
+      - The training procedure can recover the reported weights
+      - The same system will match that score on an independent sample
+      - A fresh run of the model will generate exactly those predictions
+    answer: 0
+    difficulty: 2
+    why: You checked the calculation from fixed inputs. Generating them again requires the model and its settings. New data tests a separate claim about transfer.
+  - id: selection
+    kind: choice
+    prompt: A team picked the best checkpoint from 40 by its score on the final set. You want one estimate for that chosen checkpoint on unseen tasks. What do you do?
+    choices:
+      - Compare the winner to the median of all 40 on the selection set
+      - Average the top five scores on the original set to reduce noise
+      - Use the original set again with a new order for the task IDs
+      - Test that fixed checkpoint on fresh tasks from the same population
+    answer: 3
+    difficulty: 3
+    why: Changing the order of the final set leaves the information used for selection intact. Use a fresh sample to test the frozen choice.
+cards:
+  - id: axes
+    kind: basic
+    front: Where do you look first to check a claimed speed gain?
+    back: The axes, units and stopping rule of the experiment that supports it.
+  - id: step-time
+    kind: cloze
+    front: Total training time equals step count times {{mean step time}} plus {{time outside the steps}}.
+  - id: first-check
+    kind: basic
+    front: What can a sparse loss log tell you about time to target?
+    back: The first observed qualifying check. It can miss an earlier crossing.
+  - id: stalled
+    kind: basic
+    front: How do you report a run that never reached its target?
+    back: Report the failure and its cost. Keep time to target unknown.
+  - id: baseline
+    kind: basic
+    front: What control tests a new update rule at a larger batch?
+    back: The old rule at that same batch on matched data with a fair tuning budget.
+  - id: evidence-limit
+    kind: basic
+    front: What does a successful calculation from saved predictions establish?
+    back: You recovered the reported score from those predictions.
+  - id: reversal
+    kind: basic
+    front: What makes a recommendation open to a test?
+    back: A stated result that would change the choice.
+interview:
+  - id: speed-claim
+    level: staff
+    prompt: A team reports twice the training speed from a plot of loss against updates. We have one day of cluster time to check the claim. What do you read and what do you run?
+    strong:
+      - Finds the target, the unit of work and the baseline settings.
+      - Recomputes the ratio and looks for changed batch size, device count or omitted pauses.
+      - States whether the check tests the cause of a gain or the best available configuration.
+      - Sets a time limit for each run. Compares loss at equal spend if one run misses the target. States what would justify a larger test.
+    weak:
+      - Quotes the ratio as a saving in GPU-hours.
+      - Proposes a full repeat without checking whether it fits the day.
+    followUps:
+      - The baseline never crosses the target. What do you compare now?
+      - Both runs reuse the same validation data for tuning. Which claim survives?

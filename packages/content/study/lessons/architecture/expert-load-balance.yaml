@@ -1,0 +1,201 @@
+id: expert-load-balance
+track: architecture
+title: Balance the load on experts
+minutes: 22
+depth: advanced
+summary: Size an expert buffer, measure overload before any drops and choose between a balance loss, a routing bias and expert dropout.
+requires: [mixture-of-experts]
+outcomes:
+  - Count excess routes and distinguish them from tokens that lose all routed work.
+  - Compute a balance loss and apply a bias update to the next batch.
+  - Separate persistent collapse from unstable choices and short bursts of work.
+sections:
+  - title: Count assignments before the limit
+    text: |
+      A routing group contains the tokens that compete for the same set of expert slots. Suppose $T$ valid tokens each select $k$ of $E$ routed experts. The group makes $Tk$ requests. A fixed buffer with capacity factor $c$ can reserve this many slots per expert.
+
+      $$C=\left\lceil cTk/E\right\rceil.$$
+
+      For 600 tokens, top two, 12 experts and $c=1.1$, the mean is 100 and the limit is 110. If two experts receive 142 and 121 requests and the others stay below the limit, $32+11=43$ requests overflow. The group has 1,320 slots for 1,200 requests. Free slots at other experts cannot run these rows with the chosen weights.
+
+      Record the requested counts $n_i$ before enforcing the limit. Sum $\max(0,n_i-C)$ over experts. Dividing 43 by 1,200 gives a route overflow rate of 3.58 percent. A token can lose both choices only if both overloaded experts drop it. The two lists of 32 and 11 dropped rows can have 0 to 11 rows in common. Match the sequence and row indices in the lists. A vocabulary ID can occur at many positions.
+
+      A second pass can process the excess with the intended weights at the cost of a longer step. Rerouting to a different expert can change the output. At inference, a second copy of the same expert can take some rows without changing the intended function. It needs space for another copy of the weights. Dropping all routed work for a token can still leave the residual and shared paths intact. Check quality by source and token position. A first-come rule can penalize late rows. With dropout off and capacity fixed, run one row alone and again after enough requests to fill its expert. Compare the requested and executed routes before you compare outputs.
+  - title: Detect collapse at the right scale
+    text: |
+      Four experts receive requests for 90, 10, 90 and 10 rows in one group. The mean is 50. The population standard deviation is 40, so the coefficient of variation is $40/50=0.8$. The busiest expert has 1.8 times the mean. A limit of 60 makes the recorded execution counts 60, 10, 60 and 10. They hide 60 lost routes.
+
+      In the next group, reverse the pattern. The requested totals now show 100 for every expert. Each group still has 60 excess routes. Plot the peak divided by the mean for each group and layer. Track the fraction of groups in which each expert gets no rows. Compare devices too. If the two busy experts share one device and the other two share a second, the devices get 180 and 20 requests. Pair a busy expert with a quiet one on each device and both get 100. Placement can even out device loads while all 60 excess routes remain.
+
+      When routing collapses, the router keeps choosing the same few experts across many different inputs. More tokens contribute to their gradients, while idle experts get fewer chances to improve. Test a fixed set of varied prompts over successive checkpoints. Persistent empty experts on this set call for a training check. A spike on one topic alone could come from useful specialization. Measure the effect on that topic before forcing equal loads on every sequence.
+  - title: Give the router a balance gradient
+    text: |
+      One auxiliary loss uses the fraction of assignments $f_i=n_i/(Tk)$ and the mean router probability $p_i$ over valid tokens. Compute the probabilities with a softmax over all experts before selection. Both vectors sum to 1. Add a term with coefficient $\alpha$ to the task loss.
+
+      $$L_{\text{bal}}=\alpha E\sum_i f_i p_i.$$
+
+      Treat $f_i$ as fixed in the backward pass. Its discrete counts describe where the work went. The derivative with respect to $p_i$ is $\alpha E f_i$. Moving probability mass from a busy expert to an idle one then reduces the term. The gradient can reach an expert score even when that expert did not win.
+
+      For two experts with $f=(0.9,0.1)$ and $p=(0.7,0.3)$, the term before the coefficient is $2(0.63+0.03)=1.32$. Uniform counts give 1 for any probability vector. Uniform probabilities also give 1 for any counts. With top one, all scores could tie and a fixed tie rule could send every token to expert 0. Inspect actual counts even when the term is near 1.
+
+      The term can even fall below 1. With two experts and top one, let A have probabilities 0.51, 0.51 and 0.01 on three tokens. Then A wins twice, yet its mean probability is only $1.03/3$. With $f_A=2/3$ and $f_B=1/3$, the term before the coefficient is about 0.896.
+
+      A large coefficient can move the router away from a choice that helps prediction. Log task loss separately. Compare a smaller coefficient at the same token count and inspect both overflow and task loss on rare inputs.
+  - title: Change the selection bias without a loss
+    text: |
+      A loss-free controller adds a bias $b_i$ to each expert's score for selection. Compute the mixture gates from the original scores of the winners. After a batch, lower the bias of each busy expert and raise that of each idle or lightly used expert. For example, use the update
+
+      $$b_i\gets b_i+\eta\,\operatorname{sign}(Tk/E-n_i).$$
+
+      The lab uses top one for 12 tokens. At capacity factor 1, A gets six requests and B, C and D each get two. Three requests overflow. Select Balance once after Reset. The bias for A falls by 0.15. Each other bias rises by 0.15. For the first three tokens the original gap was 0.2. Their second choices now lead by 0.1. Each moves to a different expert. The other three A tokens had gaps of 1 and stay with A.
+
+      Use completed counts to update the next batch. If a later token changes the bias used by an earlier token in the same sequence, the earlier prediction can depend on the future. Freeze the controller when you test one checkpoint. Save its biases with the model. Resetting them changes the selection rule even if every matrix matches.
+    lab: expert-router
+  - title: Separate unstable routing from intentional dropout
+    text: |
+      On a fixed probe set, record the gap between ranks $k$ and $k+1$ and the fraction of rows whose selected set changes. If 600 of 1,000 rows have gaps below 0.002, opposite bias changes of 0.001 each can reverse many choices. Counts can alternate between two groups of winners. Replay the same scores with the bias fixed, then with a smaller update. If identical inputs still change routes with fixed bias, check score precision and the tie rule.
+
+      Expert dropout deliberately removes choices during training. In one version, mask two of eight experts for the group before top two. The six eligible experts now receive $8/6$ times the previous mean load. For 240 tokens that means 80 routes per eligible expert instead of 60. Ensure at least two choices remain and size the buffers for the eligible set. Exclude masked experts from any target that expects uniform use among eligible experts.
+
+      This trains other experts on the same task. It can hurt a rare task that needs one specialist. Disable dropout for the fixed probe. Compare the full model and a test with one expert unavailable. Random removal before selection and a drop after a buffer fills have different effects on the number of executed routes.
+worked:
+  problem: |
+    A top-two router sends 80 tokens to four experts. Requested loads are 64, 48, 32 and 16. The capacity factor is 1.15. Mean full-softmax probabilities are 0.35, 0.30, 0.20 and 0.15. Compute overflow, the auxiliary term at coefficient 0.02 and one separate bias update of size 0.005 from zero.
+  steps:
+    - The group makes 160 assignments. Their mean per expert is $160/4=40$.
+    - The limit is $\lceil 1.15 \times 40\rceil=46$ per expert.
+    - Overflow is $18+2=20$ routes, or $20/160=12.5$ percent.
+    - Divide the original counts by 160 to get $f=(0.4,0.3,0.2,0.1)$.
+    - The dot product is $0.14+0.09+0.04+0.015=0.285$. Multiply by $4 \times 0.02$ to get 0.0228.
+    - Compare each count with 40. Lower the first two biases by 0.005 and raise the last two by 0.005.
+  answer: There are 20 excess routes. The loss method adds 0.0228. The bias method gives $(-0.005,-0.005,0.005,0.005)$ for the next selection.
+exercise:
+  prompt: |
+    With top one, two consecutive groups of 100 tokens request (80,20) and (20,80). Each expert has 60 slots per group. A dashboard shows equal loads and no overflow because it sums both groups before checking capacity. Fix the measurement and design a test for a quality change caused by dropping later rows first.
+  hint: Keep the group boundaries. Change the dispatch order without changing the hidden rows.
+  solution: |
+    The first group loses 20 routes on expert A. The second loses 20 on B. Record 40 of 200 requests as excess and a peak-to-mean ratio of 1.6 in each group. The combined count of 100 per expert hides both events.
+
+    Save the input rows and their original positions. Reverse the dispatch order within each group, then restore the output order. Record the dropped row indices. Compare task loss by original position with a run that executes all routes. If the errors move with the dropped rows, test a second pass and measure its time.
+questions:
+  - id: round-limit
+    kind: number
+    prompt: A group has 125 valid tokens, top three, 10 routed experts and a capacity factor of 1.2. How many slots per expert does the ceiling rule reserve?
+    answer: 45
+    tolerance: 0
+    check: ceil(125*3*1.2/10)
+    difficulty: 2
+    why: The factor acts on 37.5 assignments per expert. Taking the ceiling of the mean first would give 38 and a final limit of 46.
+  - id: empty-slots
+    kind: number
+    figure:
+      kind: share
+      step: 1
+    prompt: "Four experts get 73, 61, 38 and 28 requests. Each can process 55. Without rerouting, what percent overflow?"
+    answer: 12
+    unit: percent
+    tolerance: 0.001
+    check: 100*((73-55)+(61-55))/(73+61+38+28)
+    difficulty: 2
+    why: The first two queues lose 24 of 200 requests. The 220 total slots do not form a common pool.
+  - id: term
+    kind: number
+    prompt: Three experts receive assignment fractions (0.5, 0.3, 0.2) and mean probabilities (0.6, 0.2, 0.2). What is the auxiliary loss $\alpha E\sum_i f_i p_i$ at coefficient 0.01?
+    answer: 0.012
+    tolerance: 0.001
+    check: 0.01*3*(0.5*0.6+0.3*0.2+0.2*0.2)
+    difficulty: 2
+    why: The dot product is 0.4. Multiply by three experts and then by 0.01. Omitting the expert count would give 0.004.
+  - id: ties
+    kind: choice
+    prompt: Every token has four equal scores and top one always chooses A. Why does the balance term divided by its coefficient equal 1?
+    choices:
+      - Tied scores force the balance gradient to zero
+      - Uniform probabilities hide the skew in the dot product
+      - The capacity limit equalizes the counts in the loss
+      - The term uses only the winning expert's normalized gate
+    answer: 1
+    difficulty: 3
+    why: The dot product of (1,0,0,0) and four quarters is one quarter. The gradient can still move probability away from A because the count vector is uneven.
+  - id: next-batch
+    kind: choice
+    prompt: In a loss-free controller, expert A is above the mean and B is below. How should the next batch use their biases if only selection uses the bias?
+    choices:
+      - Lower A and raise B, then mix with original scores
+      - Raise A and lower B, then mix with original scores
+      - Lower A and raise B, then mix with the biased scores
+      - Lower both and renormalize the biases over experts
+    answer: 0
+    difficulty: 2
+    why: Reduce the chance that A wins. Bias in the mixture can change the weights even when the same experts win.
+  - id: two-misses
+    kind: choice
+    prompt: With top two, 13 routes overflow on A and 9 on B. All other routes run. How many tokens at most can lose both choices if all excess routes drop?
+    choices: ["22", "13", "11", "9"]
+    answer: 3
+    difficulty: 2
+    why: Each double loss needs a distinct lost B route and a lost A route. Dividing the total by two ignores the smaller count on B.
+  - id: bias-cycle
+    kind: choice
+    prompt: The busiest expert alternates every step on fixed inputs. Most score gaps are below twice the bias step. Which test isolates the controller?
+    choices:
+      - Increase buffer capacity and compare accepted counts
+      - Repeat the run with additional random expert masks
+      - Replay scores with smaller and zero bias steps
+      - Average the requested counts over two more steps
+    answer: 2
+    difficulty: 3
+    why: Replay keeps the expert preferences fixed while you vary the update. A larger buffer can hide overflow while the winners still alternate.
+  - id: eligible-count
+    kind: number
+    prompt: During training, expert dropout masks 3 of 15 experts for the whole group. Each of 360 tokens still selects two. What is the mean load on each eligible expert?
+    answer: 60
+    tolerance: 0
+    check: 360*2/(15-3)
+    difficulty: 2
+    why: Only 12 experts can receive the 720 routes. Dividing by 15 includes three that cannot win.
+cards:
+  - id: slots
+    kind: basic
+    front: What capacity per expert follows from T tokens, top k, E experts and factor c?
+    back: $\lceil cTk/E\rceil$ slots.
+  - id: requested
+    kind: basic
+    front: When should you count routes to diagnose overload?
+    back: Before any drop, reroute or limit.
+  - id: overflow
+    kind: basic
+    front: How many assignments exceed capacity C for requested counts n?
+    back: $\sum_i\max(0,n_i-C)$.
+  - id: balance-gradient
+    kind: basic
+    front: Which vector receives the gradient in the balance loss based on assignment fractions and mean probabilities?
+    back: The mean probabilities. Treat the hard assignment fractions as fixed.
+  - id: bias-direction
+    kind: basic
+    front: Which way does a loss-free controller move the selection bias of a busy expert?
+    back: Down for the next batch.
+  - id: cutoff
+    kind: basic
+    front: Which score gap measures sensitivity of the top-k set to small changes?
+    back: The gap between ranks k and k plus 1.
+  - id: dropout-budget
+    kind: basic
+    front: What sets the mean load when expert dropout masks whole experts before selection?
+    back: Divide the assignment count by the number of eligible experts.
+interview:
+  - id: even-totals
+    level: staff
+    prompt: A training run has even expert totals over each hour. Step time varies by a factor of two and one source has worse loss. How would you test whether routing causes both?
+    strong:
+      - Measures requested loads by group, layer, device and source before applying limits.
+      - Counts tokens with no routed output and checks their positions and loss.
+      - Replays a fixed input with all routes executed and checks whether the loss gap closes.
+      - Compares rows, bytes and time per device. Tests a new placement with the same routes to separate load from link speed.
+      - Checks the cutoff gaps and separates persistent idle experts from bias oscillations.
+    weak:
+      - Raises the balance coefficient on the evidence of step time alone.
+      - Checks only the counts after applying capacity.
+    followUps:
+      - Which remedy keeps the original expert function for every token?
+      - What should happen to the controller during evaluation?

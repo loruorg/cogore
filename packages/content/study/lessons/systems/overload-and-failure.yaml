@@ -1,0 +1,219 @@
+id: overload-and-failure
+track: systems
+title: Keep a slow dependency from stopping checkout
+minutes: 21
+depth: advanced
+summary: Set deadlines, limit retries and isolate optional work so a slow photo service cannot stop grocery orders.
+requires: [one-machine-first, queues-and-streams]
+outcomes:
+  - Compute how many calls reach a failing service and how fast its queue grows.
+  - Set a retry budget from spare capacity and the remaining time.
+  - Choose which requests to refuse and which results can lose detail.
+sections:
+  - title: A photo request takes the last checkout slot
+    text: |
+      A grocery app shares 400 request slots between basket previews and checkout. In this example 3,000 previews/s each fetch a product photo link and hold a slot for 40 ms on average. Another 500 checkouts/s each hold a slot for 160 ms. In steady flow the two groups need 120 and 80 slots on average. Half the pool looks free.
+
+      At 0 ms the photo service stops responding. Suppose the previews already in flight stay blocked and checkouts continue to use 80 slots. At 50 ms another 150 previews have arrived. About 350 slots are busy. At 67 ms the last free slot goes to a preview. The first new photo call has a 1 s timeout. A checkout at 70 ms now waits behind previews even though it needs no photo.
+
+      The blast radius is the set of operations the fault can stop. Here it includes checkout. With no queue limit, memory becomes the next constraint. For example, at a net increase of 2,500 waiting requests/s and 32 KiB of state per request, 8 s adds 625 MiB. A process restart drops checkout replies along with photos. Clients that repeat their orders can add work after the photo service recovers.
+
+      Measure busy slots and wait times by operation. Low CPU use during the outage is plausible. The workers spend their time waiting for a socket.
+  - title: Follow the copies of one request
+    text: |
+      Put a client, a gateway and a preview worker in series. Each allows one retry. Suppose failures return after 10 ms, every layer retries immediately after its child gives up and the service stays down. One preview now makes eight calls.
+
+      | Start times at the photo service | Source |
+      |---|---|
+      | 0 and 10 ms | First worker attempt and its retry |
+      | 20 and 30 ms | Gateway repeats the worker call |
+      | 40, 50, 60 and 70 ms | Client repeats the whole request |
+
+      At 3,000 new previews/s, the retry policy alone permits 24,000 attempts/s if callers have enough slots. This is a retry storm. If the photo service recovers to 4,000 calls/s while that traffic continues, the offered rate exceeds capacity by 20,000/s. Even a short excess can fill its queue and cause another round of timeouts. Slow failures can also overlap if a parent gives up before its child stops.
+
+      Give the preview worker sole control of the retry. It knows that the lookup is safe to repeat. A checkout write needs a stable order key and a way to recover the result after a lost reply. A validation failure needs a corrected request. Retrying it spends capacity without changing the outcome.
+  - title: Spend time and attempts separately
+    text: |
+      Give a preview 240 ms from the client. Reserve 60 ms for transport and display and 50 ms for the required basket read. That leaves at most 130 ms for a serial photo lookup. Set a 50 ms limit for the first attempt, including connection setup. Allow one more 50 ms attempt after a random delay from 0 to 30 ms. A 40 ms queue wait cuts the allowance to 90 ms. If the first call uses 50 ms, skip the second. Only 40 ms remain even with zero delay. Choose the attempt limit from measured latency. For example, a 50 ms limit on a healthy service with 2 percent of calls above it creates 60 timeouts/s at 3,000/s.
+
+      Pass the remaining budget with each call. Subtract time in queues and in transit. Use a local monotonic clock for elapsed time. Cancel downstream work on expiry and check whether workers actually stop. A socket timeout alone may leave a server computing a result nobody can use.
+
+      For longer retry sequences, use capped exponential backoff. For example, double the delay ceiling from 30 to 60 to 120 ms, then keep it at 120 ms. Draw a fresh random delay below each ceiling. This jitter spreads calls that would otherwise arrive together. It cannot cut their total count.
+
+      Set a second limit across the fleet. Allow one retry credit per 20 first attempts, with at most 30 stored credits. At 3,000/s that gives 150 retries/s in steady flow. A full bucket can add 30 more in a short burst. Divide the credits among workers or enforce them at one shared boundary. Ten workers each configured with a fixed refill of 150/s would allow 1,500 retries/s. If each earns one credit per 20 local first attempts, the total refill stays at 150/s. Split the 30 stored credits too.
+  - title: Limit the damage before the queue grows
+    text: |
+      Reserve 140 of the 400 slots for checkouts and cap previews at 260. This bulkhead keeps one class from taking every slot. Give checkout its own connection allowance at the database too. Two queues using one exhausted connection pool still fail together. Check memory and CPU limits under both loads.
+
+      Put a smaller limit on photo calls. If 160 calls already run, omit the link. At 50 ms per timed-out call the pool can start about 3,200 calls/s. If cancellation takes another 50 ms, the same slots allow only 1,600/s. Count a slot as busy until the work ends.
+
+      A circuit breaker stops calls to an unhealthy dependency. For example, open it for 5 s when at least 40 of the last 50 completed calls time out. While open, return the basket without photos. Then allow five trial calls across the affected pool. Reopen on a failed trial. Raise the limit only after all five trials pass. Ignore a late success from an earlier trial group. Spread probes across time and scope the breaker to the failing region. A global switch can remove photos from healthy regions.
+
+      Load shedding means refusing work before it uses a scarce resource. For example, 260 preview slots at 3,000/s allow about 87 ms of mean occupancy. If the basket takes 50 ms and photos take another 50 ms, even the first attempt puts the pool over that limit. Skip photos early when slots run low. This is graceful degradation. Keep price and stock checks mandatory and return busy if they fail. Count missing photos separately.
+  - title: Price the reserve
+    text: |
+      Suppose each additional worker offers 40 slots at USD 0.30/hour. Keeping 80 extra slots for 30 days costs 2 times 0.30 times 720 = USD 432. If each completed checkout contributes USD 3, those workers must recover 144 otherwise lost orders per month to cover their cost. A delayed order that succeeds later does not count as lost.
+
+      At the usual 160 ms per checkout, 140 reserved slots can sustain at most 875 checkouts/s. At 300 ms, that falls to about 467/s, below the 500/s peak. A fixed split then refuses orders even if previews have idle slots. I would allow checkout to borrow free preview slots and stop new previews first. Keep the reverse direction closed during an incident.
+
+      Test the choice by sending arrivals on schedule for 2 minutes. Delay photos for 15 s, then restore them. Compare unique orders completed within target, duplicate charges, missing pictures and time to empty each queue. If the main loss comes from the stock database, spending USD 432 on request slots may add more wait at that database.
+worked:
+  problem: |
+    After one zone fails, two zones each accept 1,800 photo calls/s. Keep 10 percent of that capacity free. Previews arrive at 3,100/s. Each makes one photo call and 8 percent ask for one retry. Find a safe sustained retry rate and the number of retry requests to skip in 30 s.
+  steps:
+    - Two zones give 3,600 calls/s. The operating limit is 0.90 times 3,600 = 3,240/s.
+    - First attempts use 3,100/s. Only 140/s remain for retries.
+    - Demand for retries is 0.08 times 3,100 = 248/s. Reject 248 - 140 = 108/s.
+    - In 30 s the workers skip 3,240 retry requests. The retry share must stay at or below 140 / 3,100, about 4.52 percent.
+  answer: Limit retries to 140/s across both zones. A fixed 5 percent allowance permits 155/s and spends part of the reserve. Reduce the limit further if calls get slower.
+exercise:
+  prompt: |
+    The photo service recovers. The breaker lets every one of 600 workers send 5 probes at the same instant. A recovering server can accept 300 probes/s. Design the first 20 s of recovery while all other photo calls remain blocked.
+  hint: Separate the number of distinct trial calls needed from the number of workers.
+  solution: |
+    The synchronized test sends 3,000 calls. Even with no new arrivals it needs 10 s of service. With a 50 ms timeout most probes can fail in the queue.
+
+    Give one worker a short lease to run trials. Check its lease number and rate at the gateway. Otherwise a paused worker can resume after a replacement takes over. For example, send 10 evenly spaced calls/s for 5 s, then 50/s for 5 s and 150/s for 10 s if responses stay within 50 ms. The test sends 1,800 calls over 20 s. Bound concurrent calls, stop on renewed failure and include every serving zone. Restore normal traffic in steps once the trial succeeds.
+questions:
+  - id: calls-at-bottom
+    kind: number
+    prompt: Three layers allow 2, 3 and 2 total attempts per incoming call respectively. At 600 original calls/s, what sustained rate reaches the leaf if all attempts run and fail?
+    answer: 7200
+    unit: calls/s
+    tolerance: 0
+    check: 600 * 2 * 3 * 2
+    difficulty: 2
+    why: Each parent repeats the full work of its child. Adding the attempt counts misses the nested calls.
+  - id: photo-clock
+    kind: choice
+    prompt: A preview has 85 ms left. Display needs 35 ms. A retry needs a full 45 ms allowance after a selected 15 ms delay. What meets the policy if photos are optional?
+    choices:
+      - Start the retry after the delay and reduce display time
+      - Give the photo service a fresh 85 ms timeout
+      - Return the basket now and omit the optional photo link
+      - Run the retry now and keep the selected delay for the next request
+    answer: 2
+    difficulty: 2
+    why: Only 50 ms remain for a 60 ms plan. Skipping the chosen delay would defeat the rule that spreads simultaneous retries.
+  - id: idle-slots
+    kind: number
+    figure:
+      kind: blocks
+      max: 150
+      step: 1
+    prompt: "Of 300 slots, other work holds 90. A failure traps 60 calls plus 2,000 new calls/s. At this steady rate, how many ms until the pool fills?"
+    answer: 75
+    unit: ms
+    tolerance: 0.001
+    check: (300 - 90 - 60) / 2000 * 1000
+    difficulty: 2
+    why: Only 150 slots are free when the failure starts. Counting all 210 preview slots would ignore the trapped calls.
+  - id: budget-fleet
+    kind: number
+    prompt: One shared bucket starts with 25 credits. Every 16 new calls add one credit. For 4 s there are 2,400 new calls/s and enough failed requests to consume all credits. How many retries can start in that period?
+    answer: 625
+    unit: retries
+    tolerance: 0
+    check: 25 + 4 * 2400 / 16
+    difficulty: 2
+    why: Refill gives 600 credits and the initial balance gives 25 more. There is one initial balance across the fleet.
+  - id: keep-orders
+    kind: multi
+    prompt: Preview queries occupy every database connection. Checkout has idle worker slots. Which changes can directly preserve database access for checkout under the same load?
+    choices:
+      - Reserve a separate set of database connections for checkout
+      - Double the checkout worker limit without changing the shared pool
+      - Add random delay to previews after they acquire a connection
+      - Cap active preview connections below the shared pool limit
+    answers: [0, 3]
+    difficulty: 3
+    why: Both connection limits leave space for checkout if the database has spare processing capacity. More workers still wait for a connection. Waiting with a connection extends the shortage.
+  - id: stuck-open
+    kind: choice
+    prompt: Each zone has a separate photo backend. One zone fails. Healthy zones lose photos too. Which change limits the effect and tests recovery without a burst?
+    choices:
+      - Pace recovery probes with a separate breaker per zone
+      - Open the shared breaker longer and probe from all clients
+      - Increase the shared timeout until the failed zone recovers
+      - Reset every breaker when the first healthy zone replies
+    answer: 0
+    difficulty: 3
+    why: A zone needs evidence about its own backend. A healthy zone cannot prove that the failed one can serve traffic again.
+  - id: recover-order
+    kind: order
+    prompt: Put this breaker policy in order after a healthy period. The probe stage runs only when the open interval ends.
+    items:
+      - Observe the threshold number of failed normal calls
+      - Open the breaker and omit photos for the full interval
+      - Admit a small group of trial calls
+      - Check the results of those trials against the latency limit
+      - Increase normal traffic in steps after success
+    difficulty: 2
+    why: Time alone says nothing about capacity. Sending the entire queue before the trial results can cause another failure.
+  - id: lag-after-fix
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "A service handles 1,200 calls/s. Keep all 900 new calls/s. Which is the highest retry rate shown that lets the backlog shrink?"
+    choices:
+      - "A · 450 calls/s"
+      - "B · 300 calls/s"
+      - "C · 100 calls/s"
+      - "D · 250 calls/s"
+    answer: 3
+    difficulty: 3
+    why: "At 250 retries/s, the total is 1,150/s. That leaves room for 50 old calls/s. At 300 retries/s, the backlog stays constant."
+  - id: cancel-cost
+    kind: choice
+    prompt: A pool has 160 slots. Each failed call takes 50 ms to time out, then holds its slot for 50 ms of cleanup. In steady flow, 2,000 new calls/s arrive. What keeps the queue from growing?
+    choices:
+      - Disable retries and admit all 2,000 calls/s
+      - Skip at least 400 first calls/s even with no retries
+      - Allow 100 retries/s from a shared bucket of credits
+      - Spread the 2,000 first calls evenly across each second
+    answer: 1
+    difficulty: 3
+    why: Each slot serves 10 calls/s, so 160 slots can serve at most 1,600/s. Disabling retries alone leaves 400/s of excess demand. Allow extra space for variation.
+cards:
+  - id: multiply
+    kind: basic
+    front: What bounds attempts at the end of a nested retry chain?
+    back: Multiply total attempts per layer, including each first attempt.
+  - id: credits
+    kind: basic
+    front: What does a fleet retry budget limit?
+    back: Added work across callers, even if each caller retries only once.
+  - id: jitter
+    kind: basic
+    front: What does jitter change?
+    back: It spreads retry times. It does not cap their number.
+  - id: bulkhead
+    kind: basic
+    front: What makes a worker bulkhead ineffective?
+    back: Both classes can still exhaust a shared resource such as database connections.
+  - id: open
+    kind: basic
+    front: What does an open circuit breaker do?
+    back: It stops ordinary calls to the affected dependency until a recovery trial.
+  - id: abandon
+    kind: basic
+    front: When should a caller skip an otherwise safe retry?
+    back: When delay, work and reply cannot fit the remaining time or no retry credit remains.
+interview:
+  - id: idle-capacity
+    level: staff
+    prompt: A hard checkout reserve costs USD 900 per month in idle capacity. Product wants previews to use it. What would you allow?
+    strong:
+      - Asks whether lending slots would remove any cost. At USD 3 per order a real saving of USD 900 covers at most 300 lost orders a month.
+      - Bounds time to reclaim borrowed slots and tests a hung photo backend.
+      - Checks database connections and memory as well as worker slots.
+      - Sets a condition for disabling loans before checkout latency rises.
+    weak:
+      - Uses mean occupancy as a guarantee that slots can be reclaimed.
+      - Adds a longer queue for both classes.
+    followUps:
+      - What changes if cancellation takes 2 s?
+      - Which request would you refuse first during a zone loss?
+related:
+  levels: [guard-01, guard-02, guard-04, guard-13, guard-06]
+  code: [rate-limiter]

@@ -1,0 +1,240 @@
+id: ml-design-round
+track: craft
+title: The ML design round
+minutes: 25
+depth: advanced
+summary: Start with the design goal, estimate costs before drawing the system and price each trade-off as you examine the riskiest part.
+requires: [ml-system-design, prefill-and-decode]
+outcomes:
+  - Split 45 minutes into phases and reach a sized design by minute 15.
+  - Size prefill, decode and memory for a service and name the bound that decides the design.
+  - Pick the part that deserves depth and defend what you leave out.
+sections:
+  - title: A frame that you can hold in your head
+    text: |
+      The prompt is wide on purpose: "design code completion for our editor", "design the evaluation platform", "design a pretraining data pipeline". The interviewer grades how you make it narrow.
+
+      One split of 45 minutes that works:
+
+      | Minutes | Output |
+      |---|---|
+      | 0 to 5 | Goal, users, one success metric, two limits |
+      | 5 to 12 | Numbers: load, tokens, memory, cost |
+      | 12 to 20 | The whole path in five to eight boxes |
+      | 20 to 37 | One or two parts in depth |
+      | 37 to 45 | Failure, evaluation, rollout, what you would cut |
+
+      Ask only questions whose answer changes the design. "Must a suggestion arrive in 300 ms" decides model size, caching and region. "Which cloud do you use" changes nothing that you will draw today. If you get no answer, state an assumption and write it down where both can see it.
+  - title: Estimates before boxes
+    text: |
+      Take code completion for 1 million daily developers with 200 requests each. That is 200 million requests per day, 2,300 per second on average and about 7,000 at a peak of three times the mean. Each request has 2,000 prompt tokens and 30 output tokens.
+
+      Prefill must handle $7000 \cdot 2000 = 14$ million tokens per second. A dense 7B model needs about $2 \cdot 7 \cdot 10^9 = 14$ GFLOP per token. An H100 has 989 TFLOP/s in dense BF16. At 40 percent of that it prefills about 28,000 tokens per second. Without reuse you need 500 GPUs.
+
+      Most of the prompt is the same as a second ago. If a prefix cache serves 80 percent of the tokens, 100 GPUs are enough.
+
+      Decode must handle 210,000 tokens per second. The 7 GB of FP8 weights allow at most $3350 / 7 = 480$ steps per second on one GPU. At batch 32 and half of that limit you get 7,700 tokens per second, or 28 GPUs.
+
+      These six lines decide the design. Prefill dominates and reuse is the lever. The first deep topic is therefore the prefix cache and the routing that keeps a user on the GPU that holds it.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        def gpus(users, per_day, peak, prompt, output, params, hit, batch):
+            rate = users * per_day / 86_400 * peak
+            prefill = 989e12 * 0.4 / (2 * params)          # tokens/s, one H100
+            decode = 3.35e12 / params * 0.5 * batch        # tokens/s, 1 byte per weight
+            return ceil(rate * prompt * (1 - hit) / prefill), ceil(rate * output / decode)
+
+        for hit in (0.0, 0.8, 0.9):
+            print(hit, gpus(1e6, 200, 3, 2000, 30, 7e9, hit, 32))
+      output: |
+        0.0 (492, 28)
+        0.8 (99, 28)
+        0.9 (50, 28)
+  - title: Draw the whole path once
+    text: |
+      Give each box a job, an owner of its state and one number. For completion: the editor with a debounce of about 75 ms, a gateway with limits, a router with user affinity, the model workers with their prefix cache, a filter for the output, and a log of accepted and rejected suggestions.
+
+      Say what crosses each line. A request of 2,000 tokens is about 8 KB. The KV cache of the same prompt is far larger. With 32 layers, 8 key-value heads of width 128 and 2 bytes, it is $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 131$ KB per token, so 262 MB. Send the smaller request to the cache and leave the cache in place.
+
+      Include the path that improves the model: the log, labels, evaluation, a gate, the rollout. Many candidates draw a perfect server and no way to know if version 2 is better than version 1. For completion, the offline test is exact match on held-out edits and the online metric is the share of suggested characters that remain after 30 seconds. The plain acceptance rate rises when you show fewer or shorter suggestions, so it can go up while the product gets worse.
+  - title: Trade-offs with a price
+    text: |
+      "It depends" is a weak answer until you say on what, and what each side costs.
+
+      Take the choice of a 7B or a 30B model. The larger one needs 4.3 times the compute per token. Using the unrounded rates, 99 prefill GPUs become 422. At USD 3 per GPU hour that is USD 700,000 more per month. In exchange it may lift the kept characters, for example from 24 to 27 percent. Say what would settle it: an A/B test on 5 percent of users for two weeks, with a limit on p95 latency. Say also the middle way, which is the small model for all requests and the large one when the user pauses for more than 500 ms.
+
+      State your decision and give the cost of the best alternative you rejected. Explain what evidence would change your mind. This takes 20 seconds and helps the interviewer take notes.
+  - title: Where to go deep
+    text: |
+      At senior level the interviewer often picks the deep topic. At staff level you are expected to pick it and to say why. Use risk: the part with the largest cost of being wrong times the chance that you are wrong.
+
+      In completion the server is well known. The larger risk is that a stale or cross-user cache leaks code between customers, or that affinity routing makes hot GPUs. So go deep there: cache keys that include the tenant, an eviction rule, a load limit after which the router gives up affinity, and the price of that miss. One miss costs 2,000 tokens of prefill, about 70 ms on one GPU at 28,000 tokens per second. For a full prefix hit, a queue over 71 ms costs more than a miss on an idle GPU. Use only the saved tokens for a partial hit. Use that comparison to decide where to route the request.
+
+      Depth means a mechanism, a number and a failure. If you can add only names of products, choose another part.
+  - title: Marks of a staff answer
+    text: |
+      Three moves appear in strong staff rounds. The first is to change the problem: "with a debounce of 75 ms and cancellation, about a third of the requests never reach the server, so I start there". The share is an assumption, and you say so.
+
+      The second is to plan in stages. Version 1 in six weeks with one region, one model and a manual rollback. Then a trigger for each later part, such as "a second region when p95 network time is above 80 ms for a tenth of the users".
+
+      The third is to name what you do not build. No custom kernels, no fine-tuning for each customer, no own vector store. Give the reason in one line.
+
+      Practice until the frame needs no thought. Then your attention is free for the person in front of you, who will change a requirement at minute 25 to see what you do. The right move is to say which numbers change, which boxes survive and which one falls.
+worked:
+  problem: |
+    Design the rollout fleet for reinforcement learning on code tasks. The trainer needs 2,048 finished episodes per step and a step should take 5 minutes. Assume generation and sandbox work overlap across episodes. A sandbox is held for 90 s per episode. Each episode generates 6,000 tokens. The full 300 s is available for rollouts. One GPU generates 2,500 tokens per second over all its sequences. Size the parts and pick the deep topic.
+  steps:
+    - "Tokens per step: $2048 \\cdot 6000 = 12.3$ million. In 300 s this is 41,000 tokens per second."
+    - "GPUs for generation: $41000 / 2500 = 16.4$, so 17 at full use. With 70 percent use plan 24."
+    - "Sandbox time per step: $2048 \\cdot 90 = 184320$ s. In 300 s this needs 614.4 busy sandboxes on average. At 60 percent use plan 1,024."
+    - "At 2 vCPU each that is 2,048 vCPU. For example at USD 0.04 per vCPU hour it costs about USD 82 per hour, against USD 72 for 24 GPUs at USD 3."
+    - "The slowest episodes set the step time. If 1 percent of the episodes take 4 times longer, about 20 of 2,048 hold up the whole batch."
+  answer: About 24 GPUs and 1,024 sandboxes, with similar cost for both. Go deep on the tail of episode time, with timeouts, spare episodes and a rule for late ones, because it decides if the trainer waits.
+exercise:
+  prompt: |
+    Prepare the first 12 minutes for this prompt: design a service that answers questions over 50 million internal documents for 200,000 employees. Write the goal, one metric, two limits, five numbers and the deep topic with its reason.
+  hint: Estimate how many vectors there are and how much memory they need. Then ask what is worse, a slow answer or an answer from a document that the person may not read.
+  solution: |
+    Goal: a correct answer with a source in under 5 s. Metric: the share of questions answered right with a valid citation on a labeled set of about 1,000 questions, and the same share for "no answer" when none exists. Limits: access rights are never broken, and a new document can be found within 15 minutes.
+
+    Numbers. 50 million documents at 8 chunks each are 400 million vectors. With 768 dimensions and one byte per dimension that is 307 GB, before index overhead and replicas. With 10 questions per person and day the load is 2 million per day, 23 per second on average and about 120 at a peak of five times the mean. Each question reads 8 chunks of 400 tokens, 3,200 tokens, so prefill peaks at 0.4 million tokens per second. With a 70B model at 2,800 tokens per second per GPU this is about 140 GPUs. With a small model for easy questions it is far less.
+
+    Deep topic: access rights. Load is moderate and the server is standard. A filter after the search can return zero results for a person with few rights, and a leak ends the project. So discuss the rights inside the index, the delay when a right is removed, and the test with accounts that must see nothing.
+questions:
+  - id: average-to-peak
+    kind: number
+    prompt: "A product has 5 million daily users with 20 requests each. The peak is 4 times the mean. What is the peak rate in requests per second?"
+    answer: 4630
+    unit: requests/s
+    tolerance: 0.03
+    check: 5e6 * 20 / 86400 * 4
+    difficulty: 2
+    why: 100 million requests per day are 1,157 per second on average. A fleet sized for the mean fails every day at the peak.
+  - id: prefill-gpus
+    kind: number
+    figure:
+      kind: blocks
+      max: 320
+      step: 1
+    prompt: "The peak is 3,000 requests per second with 4,000 prompt tokens each. A prefix cache serves 75 percent of the prompt tokens. One GPU prefills 30,000 tokens per second. How many GPUs does prefill need?"
+    answer: 100
+    tolerance: 0.01
+    check: 3000 * 4000 * (1 - 0.75) / 30000
+    difficulty: 2
+    why: Only 3 million of the 12 million tokens per second need compute, and $3 \cdot 10^6 / 30000 = 100$. Without the cache it would be 400, so the hit rate is the first number to defend.
+  - id: affinity-break-even
+    kind: number
+    figure:
+      kind: blocks
+      max: 1000
+      step: 5
+    prompt: "A router prefers the GPU that holds the cached prefix of 6,000 tokens. Any other GPU must recompute it at 24,000 tokens per second. Above which queue wait in milliseconds should the router choose another, idle GPU?"
+    answer: 250
+    unit: ms
+    tolerance: 0.01
+    check: 6000 / 24000 * 1000
+    difficulty: 2
+    why: The recompute costs 0.25 s. A longer wait than that is worse than the miss. The recompute also uses capacity, so under high load a real rule sets the limit a little higher.
+  - id: first-five-minutes
+    kind: choice
+    prompt: "The prompt is: design a system that summarizes support calls. Which first question changes the design most?"
+    choices:
+      - "Should the team reuse the existing language for the speech service"
+      - "Does a warehouse already store call summaries by customer"
+      - "Must the summary be ready during the call or is an hour later fine"
+      - "Should the summary include a report of the call duration"
+    answer: 2
+    difficulty: 1
+    why: Live summaries need streaming speech recognition and capacity for the peak. An hour of delay allows batch work at a lower price. A data warehouse matters for one arrow at the end.
+  - id: acceptance-metric
+    kind: choice
+    prompt: "A new completion model lifts the acceptance rate from 28 to 34 percent. It also shows 40 percent fewer suggestions. What do you conclude?"
+    choices:
+      - It is better, because users accept a larger share
+      - Accepted suggestions fell by about 27 percent, so check kept text
+      - It is worse, because fewer suggestions are always a regression
+      - Nothing can be said until the offline exact-match score of both models is known
+    answer: 1
+    difficulty: 3
+    why: "Accepted volume is $0.6 \\cdot 34 / 28 = 0.73$ of before. A rate can rise because the model shows only easy cases. Fewer suggestions can still be a gain if they disturb less, so the kept text and the time saved must decide."
+  - id: pick-depth
+    kind: choice
+    prompt: "A medical question service handles 5 requests per second. Load and failover tests pass. Unverified answers remain the main risk. Which design decision should you examine first?"
+    choices:
+      - "How to verify sources and decide when to decline"
+      - "Autoscaling of the model servers"
+      - "The choice between two vector stores"
+      - "Multi-region failover with a recovery time below one minute for all servers"
+    answer: 0
+    difficulty: 2
+    why: "Source checks and escalation criteria address the open risk. Additional capacity tests cannot show whether the answers are supported."
+  - id: changed-requirement
+    kind: choice
+    prompt: "At minute 25 the interviewer says that the traffic is now ten times higher. What is the strongest reply?"
+    choices:
+      - Multiply every box by ten and go on with the current topic
+      - Say that the design scales horizontally, so nothing changes
+      - Start a new diagram for the larger scale
+      - Say which numbers change and which part breaks first
+    answer: 3
+    difficulty: 2
+    why: It shows that the numbers drive the design. Some limits do not scale, such as one shared store or the network of one node, and "horizontal" hides them. A new diagram throws away the parts that survive.
+  - id: bigger-model
+    kind: choice
+    prompt: "A 30B model beats a 7B model by 2 points offline and costs USD 600,000 more per month. Both pass safety and latency checks. You can afford a 5 percent trial. The user benefit is unknown. What do you recommend?"
+    choices:
+      - Ship the 30B model, because quality wins in the long run
+      - Stay with the 7B model, because 2 points on an offline test are noise
+      - Test it on 5 percent of users, and set now the gain that pays for it
+      - Build a router between the two models before any test
+    answer: 2
+    difficulty: 3
+    why: "Measure the user benefit against a break-even target. At proportional cost the trial adds USD 30,000 per month. An offline gap alone cannot justify full deployment or show that the gain is noise."
+cards:
+  - id: design-clock
+    kind: cloze
+    front: "In a 45 minute design round, have numbers by minute {{12}}, the whole path by minute {{20}}, and failure and rollout from minute {{37}}."
+  - id: day-seconds
+    kind: cloze
+    front: "1 million requests per day are about {{11.6}} per second on average."
+  - id: decision-parts
+    kind: basic
+    front: "What are the three parts of a stated design decision?"
+    back: "What you take, the best option you reject with its cost, and the fact that would change your mind."
+  - id: prefill-rate
+    kind: basic
+    front: "How do you estimate prefill tokens per second for one GPU?"
+    back: "Peak FLOP/s times about 0.4, divided by 2 FLOP per parameter. A 7B model on an H100 gives about 28,000."
+  - id: affinity-rule
+    kind: basic
+    front: "When should a router give up cache affinity?"
+    back: "When the queue wait is longer than the time to recompute the prefix."
+  - id: depth-choice
+    kind: basic
+    front: "How do you choose the deep topic?"
+    back: "The largest cost of being wrong times the chance that you are wrong."
+  - id: useful-question
+    kind: basic
+    front: "When is a clarifying question worth its time?"
+    back: "When different answers lead to different designs. Otherwise state an assumption."
+interview:
+  - id: design-completion
+    level: staff
+    prompt: Design inline code completion for one million developers. You have 45 minutes. Lead.
+    strong:
+      - Sets a latency target and one product metric that is hard to game, and writes the assumptions down.
+      - Sizes prefill and decode apart, and finds that reuse of the prompt decides the cost.
+      - Picks the riskiest part for depth and says why, such as tenant isolation in the cache.
+      - Prices at least one trade-off in GPUs or USD per month.
+      - Closes with rollout stages, a rollback rule and things that they will not build.
+    weak:
+      - Draws a generic server diagram with no number before minute 20.
+      - Lists tools and leaves each choice open.
+    followUps:
+      - Your cache hit rate is 45 percent in production and not 80. What do you look at?
+      - Legal asks that code of European users stays in Europe. What changes?
+related:
+  concepts: [capacity, model-routing, prefix-cache]

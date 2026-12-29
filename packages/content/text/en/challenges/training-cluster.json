@@ -1,0 +1,129 @@
+{
+  "title": "GPU training cluster",
+  "brief": "Train a 30B model on 5 servers of 8 H100. Each stage asks more of the cluster: fit the model, spread it over the rails, save it without stalls and keep a long run alive.",
+  "focus": "GPU fabric and failures",
+  "burnIn": "Rail switch 3 fails for 1 h in the long run. Your final board runs again.",
+  "attribution": "Product names belong to their owners. Cogore is not affiliated with them.",
+  "stages": {
+    "s1": {
+      "title": "Fit the model in one server",
+      "brief": "A 30B model needs 18 bytes per parameter for weights, fp32 gradients and Adam state: 540 GB. One server has 8 H100 of 80 GB on NVLink. Pick a layout that fits and keeps a step under 20 s.",
+      "pager": null,
+      "hints": [
+        "Divide the 540 GB by the GPUs that share each copy of the model.",
+        "Tensor parallel 8 puts 67.5 GB on each GPU. Its all-reduce must stay on NVLink.",
+        "Use tensor parallel 8 inside server A. A tensor group across servers waits on the rails."
+      ],
+      "explanation": "Data parallel keeps a full copy on each GPU: 540 GB does not fit. Tensor 4 still needs 90 GB. Tensor 8 splits the model to 67.5 GB per GPU, and its all-reduce runs on NVLink at 450 GB/s. The same group across two servers sends that traffic over 50 GB/s rails.",
+      "concept_card": "Tensor parallel 8 cuts 540 GB of model state to 67.5 GB per GPU inside one NVLink server.",
+      "options": {
+        "layout": "Parallel layout",
+        "checkpoint": "Checkpoint plan",
+        "tp8-a": "Tensor 8 in server A",
+        "tp4-a": "Tensor 4 and data 2 in server A",
+        "tp8-split": "Tensor 8 across servers A and B",
+        "tp8-dp4": "Tensor 8 in each server, data 4",
+        "tp8-dp4-zero2": "Tensor 8, data 4, gradients sharded",
+        "tp8-dp4-spare": "Tensor 8, data 4, server E as hot spare",
+        "tp8-swap-b": "Tensor 8, data 4, server E in place of B",
+        "sync-every-100": "Every 100 steps, wait for the store",
+        "sync-every-1000": "Every 1,000 steps, wait for the store",
+        "async-every-100": "Every 100 steps, upload in the background",
+        "async-every-25": "Every 25 steps, upload in the background",
+        "async-every-5": "Every 5 steps, upload in the background"
+      },
+      "steps": null,
+      "worked": {}
+    },
+    "s2": {
+      "title": "Data parallel on the rails",
+      "brief": "One server takes 17 s per step. Use 4 servers: tensor 8 inside each, data parallel 4 across them. Rail switch k joins GPU k of every server at 400 Gbit/s. Get a step under 5.3 s.",
+      "pager": null,
+      "hints": [
+        "After each step, GPU k of every server sums 15 GB of gradients with the others.",
+        "Each of the 8 rings has its own rail: 2 x 3/4 x 15 GB / 50 GB/s = 0.45 s.",
+        "Use 4 servers and keep all 8 rail switches. One rail for all rings is 8 times slower."
+      ],
+      "explanation": "Data parallel copies the model 4 times and sums the gradients after each step. GPU k of each server forms one ring on rail k, so 8 rings run at once at 400 Gbit/s each. With one rail switch all 8 rings share it, and the all-reduce takes 3.6 s instead of 0.45 s.",
+      "concept_card": "Eight rings on eight rails sum 15 GB each in 0.45 s; on one shared rail they need 3.6 s.",
+      "options": {
+        "layout": "Parallel layout",
+        "checkpoint": "Checkpoint plan",
+        "tp8-a": "Tensor 8 in server A",
+        "tp4-a": "Tensor 4 and data 2 in server A",
+        "tp8-split": "Tensor 8 across servers A and B",
+        "tp8-dp4": "Tensor 8 in each server, data 4",
+        "tp8-dp4-zero2": "Tensor 8, data 4, gradients sharded",
+        "tp8-dp4-spare": "Tensor 8, data 4, server E as hot spare",
+        "tp8-swap-b": "Tensor 8, data 4, server E in place of B",
+        "sync-every-100": "Every 100 steps, wait for the store",
+        "sync-every-1000": "Every 1,000 steps, wait for the store",
+        "async-every-100": "Every 100 steps, upload in the background",
+        "async-every-25": "Every 25 steps, upload in the background",
+        "async-every-5": "Every 5 steps, upload in the background"
+      },
+      "steps": null,
+      "worked": {}
+    },
+    "s3": {
+      "title": "Checkpoints without stalls",
+      "brief": "Run 2,000 steps. A checkpoint is 420 GB and the store takes 10 GB/s. A GPU will fail once. Keep the GPUs productive 90 percent of the run and lose at most 10 min of work.",
+      "pager": null,
+      "hints": [
+        "A synchronous save stops all 32 GPUs until the store has 420 GB.",
+        "Each save to the store takes 42 s. A copy to host memory takes about 0.5 s per GPU.",
+        "Save every 25 steps and upload in the background."
+      ],
+      "explanation": "A synchronous checkpoint stops the job for 42 s while 420 GB go to the store, and every 100 steps that is 9 percent of the time. An asynchronous one copies to host memory in 0.5 s and uploads while training goes on. Rare saves stall less but lose more work in a failure.",
+      "concept_card": "An async checkpoint stops the GPUs for 0.5 s instead of 42 s; the upload runs behind.",
+      "options": {
+        "layout": "Parallel layout",
+        "checkpoint": "Checkpoint plan",
+        "tp8-a": "Tensor 8 in server A",
+        "tp4-a": "Tensor 4 and data 2 in server A",
+        "tp8-split": "Tensor 8 across servers A and B",
+        "tp8-dp4": "Tensor 8 in each server, data 4",
+        "tp8-dp4-zero2": "Tensor 8, data 4, gradients sharded",
+        "tp8-dp4-spare": "Tensor 8, data 4, server E as hot spare",
+        "tp8-swap-b": "Tensor 8, data 4, server E in place of B",
+        "sync-every-100": "Every 100 steps, wait for the store",
+        "sync-every-1000": "Every 1,000 steps, wait for the store",
+        "async-every-100": "Every 100 steps, upload in the background",
+        "async-every-25": "Every 25 steps, upload in the background",
+        "async-every-5": "Every 5 steps, upload in the background"
+      },
+      "steps": null,
+      "worked": {}
+    },
+    "s4": {
+      "title": "A straggler and a failed server",
+      "brief": "A 1-day run. GPU 5 of server B runs 1.5 times slower, and server C will fail for 2 h. Server E is idle. Keep the step under 5.3 s and the GPUs productive 88 percent of the run.",
+      "pager": null,
+      "hints": [
+        "Every step waits for the slowest GPU. Find which server holds it.",
+        "A hot spare covers the failure, but the slow GPU still slows every step.",
+        "Put server E in place of server B. The 2 h repair costs less than a slow day."
+      ],
+      "explanation": "Tensor and data parallel steps wait for every GPU, so one slow GPU makes the whole step 1.5 times longer. A hot spare only helps when a server fails. Replace server B with server E: the steps are fast again, and the 2 h wait for server C costs 8 percent of the day.",
+      "concept_card": "One GPU at 1.5 times the step time slows all 32 GPUs; swapping its server out removes it.",
+      "options": {
+        "layout": "Parallel layout",
+        "checkpoint": "Checkpoint plan",
+        "tp8-a": "Tensor 8 in server A",
+        "tp4-a": "Tensor 4 and data 2 in server A",
+        "tp8-split": "Tensor 8 across servers A and B",
+        "tp8-dp4": "Tensor 8 in each server, data 4",
+        "tp8-dp4-zero2": "Tensor 8, data 4, gradients sharded",
+        "tp8-dp4-spare": "Tensor 8, data 4, server E as hot spare",
+        "tp8-swap-b": "Tensor 8, data 4, server E in place of B",
+        "sync-every-100": "Every 100 steps, wait for the store",
+        "sync-every-1000": "Every 1,000 steps, wait for the store",
+        "async-every-100": "Every 100 steps, upload in the background",
+        "async-every-25": "Every 25 steps, upload in the background",
+        "async-every-5": "Every 5 steps, upload in the background"
+      },
+      "steps": null,
+      "worked": {}
+    }
+  }
+}

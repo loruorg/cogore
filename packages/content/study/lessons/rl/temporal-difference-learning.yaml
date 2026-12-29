@@ -1,0 +1,234 @@
+id: temporal-difference-learning
+track: rl
+title: Temporal-difference learning
+minutes: 18
+depth: core
+summary: Learn values from single steps with TD, SARSA and Q-learning, and recognize the mix of choices that makes them diverge.
+requires: [bellman-and-dynamic-programming]
+outcomes:
+  - Do a TD, SARSA and Q-learning update by hand and say which policy each one evaluates.
+  - Explain bootstrapping, the maximization bias and the three conditions for divergence.
+  - Choose replay size, target network period and step count for a value-based agent.
+sections:
+  - title: Learn from one step
+    text: |
+      A Monte Carlo estimate waits for the end of the episode. Temporal-difference (TD) learning uses the Bellman equation as a target after one step:
+
+      $$V(s_t) \leftarrow V(s_t) + \alpha\, \delta_t, \qquad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$$
+
+      $\delta_t$ is the TD error: the new estimate minus the old one. Say $V(s_t) = 5$, the reward is 1, $V(s_{t+1}) = 6$, $\gamma = 0.9$ and $\alpha = 0.1$. Then $\delta = 1 + 5.4 - 5 = 1.4$ and the new value is 5.14.
+
+      The target contains your own estimate of the next state. This is called bootstrapping. It can reduce variance because it samples only one step. Errors in the expected next value can bias the target. You can learn during an episode, and also in tasks that never end.
+  - title: How many real steps before the estimate
+    text: |
+      One-step TD and Monte Carlo are two ends of a line. The n-step target uses $n$ real rewards and then the estimate:
+
+      $$G_t^{(n)} = r_t + \gamma r_{t+1} + \dots + \gamma^{n-1} r_{t+n-1} + \gamma^n V(s_{t+n})$$
+
+      An error $e$ in the value enters the target as $\gamma^n e$. At $\gamma = 0.99$ and $n = 5$ it keeps 95 percent, so five steps do little against bias. What they do change is speed: a reward reaches states $n$ steps back in one update. With one-step targets a reward at the end of a 200-step path can need 200 synchronous sweeps to reach the start.
+
+      Common values are 3 to 5 steps for value-based agents with replay, and a weighted mix over all $n$ for actor-critic methods.
+  - title: SARSA and Q-learning
+    text: |
+      You can select actions without a model if you have action values. SARSA uses the action $a_{t+1}$ that the policy really takes. Q-learning uses the best action, whatever the policy does:
+
+      $$\text{SARSA target: } r + \gamma Q(s', a') \qquad \text{Q-learning target: } r + \gamma \max_{b} Q(s', b)$$
+
+      SARSA is on-policy. It learns the value of the policy with its exploration. Q-learning is off-policy. Its target uses a greedy next action even when another policy collects the data. Under the tabular convergence conditions it learns optimal action values. Near a cliff the two disagree. With 10 percent random actions SARSA learns a longer path away from the edge. Q-learning learns the short path at the edge and falls now and then during training.
+
+      SARSA accounts for exploration costs but cannot guarantee safety. Enforce action limits separately. Use Q-learning when you want to reuse old data and will act greedily later.
+    code:
+      lang: python
+      text: |
+        import random
+
+        rng = random.Random(0)
+        q = {("H", "run"): 0.0, ("D", "run"): 0.0, ("D", "repair"): 0.0}
+        count = dict.fromkeys(q, 0)
+        state = "H"
+        for _ in range(400_000):
+            action = "run" if state == "H" else rng.choice(["run", "repair"])
+            if state == "H":
+                reward, new = 10, "D" if rng.random() < 0.1 else "H"
+            else:
+                reward, new = (4, "D") if action == "run" else (-6, "H")
+            key = (state, action)
+            count[key] += 1
+            best = max(value for (s, _), value in q.items() if s == new)
+            q[key] += (reward + 0.9 * best - q[key]) / count[key] ** 0.7
+            state = new
+        print({" ".join(key): round(value) for key, value in q.items()})
+      output: |
+        {'H run': 87, 'D run': 69, 'D repair': 72}
+  - title: The max is too optimistic
+    text: |
+      The expected maximum is at least the maximum of the means. Take 10 actions that are all worth 0, with independent standard normal errors. The expected max is 1.54. Q-learning puts this into the target of the state before, so the error moves back through the table.
+
+      Double Q-learning uses two estimates. One picks the action and the other gives its value. Independent evaluation noise removes the upward bias from selection. The chosen action can still be suboptimal. If the estimates share errors, some upward bias can remain. With a deep network the online network picks and the target network evaluates, which costs one more forward pass on $s'$.
+
+      Compare the predicted $Q$ at the start of an episode with the real discounted return. For the same first action and continuation policy, compare a prediction of 40 with a mean return of 12 over many trials. Check the standard error before you infer bias. This is the first plot to make for a value-based agent. Use start states from held-out episodes, and compare at equal discount.
+  - title: When value estimates can diverge
+    text: |
+      Tabular Q-learning converges for a finite discounted problem with bounded rewards if each state-action pair gets infinitely many visits. Per pair, step sizes must sum to infinity while their squares have a finite sum. Trouble starts when three things come together:
+
+      1. Function approximation: an update of one state also moves others.
+      2. Bootstrapping: the target uses the values you updated.
+      3. Off-policy data: the states in the data are not the ones that your policy visits.
+
+      Together these can make the values grow without a limit. The smallest case has one weight $w$, with values $w$ and $2w$ in two states. If you update only the first state with reward 0 and $\gamma = 0.99$, the target is $1.98w$. The error is $0.98w$, so $w$ grows at each step.
+
+      Deep Q-learning accepts all three and adds two brakes. A replay buffer of about 1 million transitions breaks the correlation of neighboring samples and lets you use each one several times. A target network, a copy that is renewed every 1,000 to 10,000 updates or by a slow average, keeps the target still for a while. Neither is a proof. If the predicted Q values pass the largest possible return, $r_{max}/(1-\gamma)$, stop the run.
+  - title: Why language models rarely use it
+    text: |
+      A Q function for text needs a value for each of 128,000 tokens at each position, and a max over them. The estimate for tokens that were never tried is a guess, and the max picks exactly the wild guesses. Rewards come once per answer, so one-step targets need many passes to carry the signal across thousands of tokens.
+
+      Policy gradients avoid the max because they need only the log probabilities of sampled tokens. Since this makes old data hard to reuse, consider how much each sample costs. A robot step or a customer visit is expensive, so reuse it with off-policy values. A sampled token at, say, USD 1 per million is cheap, so throw it away and sample again.
+
+      The TD error stays useful in both worlds. It is the building block of the advantage estimate in actor-critic methods.
+worked:
+  problem: |
+    In state s the agent takes action x, gets reward 2 and arrives in t. The table holds Q(s, x) = 4, Q(t, x) = 3 and Q(t, y) = 7. The agent then explores and takes x in t. With $\gamma = 0.9$ and $\alpha = 0.5$, do the SARSA and the Q-learning update for Q(s, x).
+  steps:
+    - "SARSA uses the action that was taken: target $2 + 0.9 \\cdot 3 = 4.7$."
+    - "The SARSA error is $4.7 - 4 = 0.7$, so the new value is $4 + 0.5 \\cdot 0.7 = 4.35$."
+    - "Q-learning uses the best action: target $2 + 0.9 \\cdot 7 = 8.3$."
+    - "The Q-learning error is $8.3 - 4 = 4.3$, so the new value is $4 + 0.5 \\cdot 4.3 = 6.15$."
+  answer: SARSA gives 4.35 and Q-learning gives 6.15. The gap comes from this sampled exploratory action. The average cost of exploration also depends on how often the agent takes it.
+exercise:
+  prompt: |
+    A deep Q agent has rewards between 0 and 1 and $\gamma = 0.99$. After 200,000 updates its mean predicted Q is 160 and rises. The episode return is flat at 9. Say what is certain, what you suspect, and which two changes you test first.
+  hint: What is the largest return that this problem allows?
+  solution: |
+    The largest possible discounted return is $1/(1-0.99) = 100$. A mean of 160 is impossible, so the values are wrong for certain. No measurement of the policy is needed for this conclusion.
+
+    The suspect is a feedback loop: the max picks overestimates, the target copies them, and shared weights spread them. A target network that is renewed too often makes it faster. A bug can do the same, for example a missing stop at terminal states.
+
+    First check the terminal mask, because it is free: the target at a terminal state must be the reward alone. Then test double Q-learning and a slower target network, one at a time, with 3 seeds each. Log targets outside 0 to 100 before any clipping. Log predicted Q against the real discounted return from the same start states.
+questions:
+  - id: td-update
+    kind: number
+    prompt: V(s) is 10, the reward is -1, V of the next state is 12, the discount is 0.95 and the step size is 0.2. What is the new V(s)?
+    answer: 10.08
+    tolerance: 0.001
+    check: 10 + 0.2 * (-1 + 0.95 * 12 - 10)
+    difficulty: 2
+    why: The target is 10.4 and the TD error is 0.4, so the value moves by 0.08. If you forget the discount, the error is 1 and you get 10.2.
+  - id: q-limit
+    kind: number
+    prompt: Rewards lie between 0 and 5 and the discount is 0.98. Above which value is a predicted Q certainly wrong?
+    answer: 250
+    tolerance: 0.01
+    check: 5 / (1 - 0.98)
+    difficulty: 2
+    why: The best case is a reward of 5 at every step for ever, which is 5 times the effective horizon of 50. A lower value can still be wrong, so this is only an alarm.
+  - id: on-or-off
+    kind: choice
+    prompt: A warehouse robot explores with 5 percent random moves in a simulator, next to a ramp where it can fall. It will keep this exploration in production. Which method fits?
+    choices:
+      - Q-learning, because it finds the optimal path
+      - SARSA, because its values include the cost of its own random moves
+      - Q-learning with a higher discount to increase the cost of a later fall
+      - Monte Carlo with a greedy policy, because it has no bias
+    answer: 1
+    difficulty: 2
+    why: The robot behaves with exploration, so the value of that behavior matters. Q-learning prices greedy moves later and can favor a path close to the edge. A greedy policy does not explore, so it does not describe this robot.
+  - id: max-bias
+    kind: choice
+    prompt: An agent has 50 actions per state, few visits each, and its predicted values are far above the returns. Which change directly reduces bias from selection by a noisy maximum?
+    choices:
+      - Let one network choose the action and another one give its value
+      - Raise the learning rate so that the errors correct faster
+      - Add more random actions to the behavior policy
+      - Use a larger replay buffer so that the samples are less correlated
+    answer: 0
+    difficulty: 2
+    why: The max over 50 noisy estimates is biased up. Independent evaluation removes that source of upward bias. Shared errors can leave some bias. More exploration gives more visits and helps slowly, but the max stays biased.
+  - id: triad
+    kind: multi
+    prompt: Which three together can make value learning diverge?
+    choices:
+      - Function approximation
+      - A stochastic environment
+      - Bootstrapped targets
+      - Off-policy data
+      - A discount below 1
+      - Sparse rewards
+    answers: [0, 2, 3]
+    difficulty: 1
+    why: Shared weights, targets from the own estimate and a state distribution from another policy form the feedback loop. Noise and sparse rewards make learning slow but do not cause divergence. A discount below 1 helps.
+  - id: n-step-tradeoff
+    kind: choice
+    prompt: You change Q-learning from 1-step to uncorrected 20-step targets. The initial gain disappears as the buffer fills with old data. With the same target network and fresh greedy paths, the gain returns. What is the best explanation?
+    choices:
+      - The discount to the power of 20 removes the value estimate, so no learning is left
+      - The replay buffer is too small for 20-step sequences
+      - The later actions in the 20 steps come from old policies
+      - The target network is copied too rarely for 20 steps
+    answer: 2
+    difficulty: 3
+    why: A 1-step Q-learning target uses a maximum at the next state. It does not use later sampled actions. A 20-step target can contain 19 later actions from a different policy, and this bias stays. Fast propagation explains the good start.
+  - id: replay-or-fresh
+    kind: choice
+    prompt: "Two projects: A tunes prices with 2,000 customer decisions per day in a stable market with good action coverage. B trains a language model on math with 50 million sampled tokens per hour. Which data strategy fits?"
+    choices:
+      - Replay for both, because reuse always lowers cost
+      - Fresh samples for both, because old data adds bias
+      - Fresh samples for A and replay for B, because B has far more data to store
+      - Replay for A, and fresh samples with a policy gradient for B
+    answer: 3
+    difficulty: 3
+    why: If the market is stable and logs cover the actions of interest, replay lets A reuse scarce observations. B can renew its data in minutes, and a max over 128,000 token values is a poor target. The volume of storage is not the limit in either case.
+  - id: target-network
+    kind: choice
+    prompt: What does a target network do?
+    choices:
+      - It removes the bias of the max over actions
+      - It keeps the regression target fixed for a while
+      - It gives independent samples from the replay buffer at each step
+      - It lowers the variance of the reward
+    answer: 1
+    difficulty: 1
+    why: Without it each step moves both sides of the error. The bias of the max stays unless you also separate selection from evaluation.
+cards:
+  - id: td-error
+    kind: basic
+    front: "Write the one-step TD error."
+    back: "$\\delta_t = r_t + \\gamma V(s_{t+1}) - V(s_t)$. At a terminal state drop the $\\gamma V$ term."
+  - id: sarsa-q
+    kind: basic
+    front: "Difference between the SARSA and the Q-learning target?"
+    back: "SARSA uses the next action that was really taken. Q-learning uses the max over next actions."
+  - id: triad
+    kind: cloze
+    front: "Value learning can diverge when {{function approximation}}, {{bootstrapping}} and {{off-policy data}} meet."
+  - id: max-of-noise
+    kind: basic
+    front: "Ten actions are worth 0, and their errors are independent standard normal draws. What is the expected max?"
+    back: "About 1.5. This is the maximization bias. Double Q-learning separates choice from evaluation."
+  - id: impossible-q
+    kind: basic
+    front: "Which bound proves that a Q estimate is wrong?"
+    back: "$r_{max}/(1-\\gamma)$. No return can be larger."
+  - id: bootstrap-trade
+    kind: basic
+    front: "What does bootstrapping trade?"
+    back: "It can lower variance by sampling fewer steps. An error in the expected next value can add bias."
+  - id: brakes
+    kind: basic
+    front: "Which two brakes does deep Q-learning add?"
+    back: "A replay buffer against correlated samples, and a target network against a target that moves with each update."
+interview:
+  - id: why-not-q
+    level: staff
+    prompt: Why do language model teams use policy gradients and not Q-learning? When would you reopen that question?
+    strong:
+      - Names the max over a huge action set with no data for most actions.
+      - Compares the cost of a fresh sample with the value of reuse, with numbers.
+      - Points to the long horizon with one reward and the slow spread of one-step targets.
+      - Would reopen it for turn-level actions, a small action set, or very expensive environment steps.
+    weak:
+      - Says that Q-learning does not work with transformers.
+      - Gives no condition that would change the choice.
+    followUps:
+      - How would you learn a value per turn for an agent with 30 turns?
+      - Your logs hold 10 million old trajectories. What can you use them for?

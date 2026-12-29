@@ -1,0 +1,248 @@
+id: release-decisions
+track: safety
+title: Release decisions
+minutes: 18
+depth: advanced
+summary: Build the evidence for a release, open access in stages with stop rules, and prepare a rollback that works in minutes.
+requires: [dangerous-capability-tests, regression-gates]
+outcomes:
+  - Assemble an evidence package with limits, open points and owners.
+  - Size the stages of a rollout from the rate of the failure you fear.
+  - Name who decides, who can stop, and what triggers a rollback.
+sections:
+  - title: One page that decides
+    text: |
+      A release decision fails when the evidence lies in ten documents and each team thinks that another one checked the risk. Put it on one page with a row for each question.
+
+      | Row | Limit | Result |
+      |---|---|---|
+      | Quality on core tasks | no fall above 1 point | -0.3, interval -0.9 to 0.3 |
+      | Harmful answers | below 0.1 percent | 0.06 percent, upper end 0.11 percent |
+      | Wrong refusals | below 2 percent | 2.4 percent |
+      | Dangerous abilities | ruled out, or protected | protected |
+      | Open findings of red team | none of the top level | 0 |
+      | Security of the weights | level 2 | reached |
+
+      The limits stand before the tests run. Here two rows are open. Refusals miss the limit, and the upper end for harmful answers is above it. The page does not decide by itself. It shows exactly which two points need a decision and by whom.
+
+      Add what was not tested. "No test in Portuguese, none with files above 100 pages" is worth more than another green row.
+  - title: Stages of access
+    text: |
+      Tests before a release are small against real use. So use the first days of real use as a test, with few people at risk.
+
+      A usual order: own staff, some hundred trusted testers, 1 percent of users, 10, 50, all. Each stage needs a minimum number of uses, a minimum time and a stop rule.
+
+      Size the stage by the failure you want to see. If each use independently has a severe failure probability of 1 in 50,000, you need about 150,000 uses to see at least one with 95 percent probability. With 20 million uses per day, 1 percent gives them in 18 hours. One hour gives only about a 15 percent chance to observe a failure.
+
+      Time matters as well as count. Some failures need days: a session that lasts long, a weekend, a group that shares a trick. For example, require two days at 1 percent and extend the stage if the test must cover a weekend.
+
+      Some releases have no stages. When weights are published, nobody can take them back, and each filter can be removed. So the bar for open weights must be the one for the ability itself and not for the model with its filters.
+    code:
+      lang: python
+      text: |
+        from math import ceil, log
+
+        def hours(rate, share, uses_per_day, sure=0.95):
+            needed = ceil(log(1 - sure) / log(1 - rate))
+            return needed, round(needed / (share * uses_per_day / 24), 1)
+
+        for share in (0.001, 0.01, 0.10):
+            print(share, hours(1 / 50_000, share, 20e6))
+      output: |
+        0.001 (149786, 179.7)
+        0.01 (149786, 18.0)
+        0.1 (149786, 1.8)
+  - title: Watch the right signals
+    text: |
+      Choose signals before the start. Fast ones, in minutes: errors, latency, refusals, length of answers, cost. Middle ones, in hours: reports of users, rate of the harm classifier, repeated questions. Slow ones, in weeks: do users stay, complaints, cases in the press.
+
+      Compare with a group on the old model at the same time. A rise in reports on a Monday can come from Monday.
+
+      Many signals give false alarms. With 40 signals at a 5 percent level you expect two alarms per look with no change at all. Take 3 to 5 that can stop the rollout, with a strict level, and let the others only call for a look.
+
+      Severe cases are too rare for a rate. Read them one by one. One confirmed leak of a user's data stops the stage, whatever the averages say.
+  - title: Rollback that works
+    text: |
+      Test whether you can roll back if you have removed the old model and need 40 minutes to reload it across the fleet. Check whether the old model can read data the new one wrote, such as a new format for memory or tool calls. Restore any prompts and thresholds that changed with the model. Check whether customers already depend on a new feature.
+
+      Keep the old version warm on enough machines for the traffic of the current stage until the next one is stable. For the full switch this means twice the fleet for some hours or a slower exchange. Release model, prompt, filter and settings as one bundle with one version.
+
+      During the stage with 1 percent of users, run a planned rollback and measure the time from the decision until it takes effect. Aim for below 10 minutes.
+
+      Some problems need no rollback. A new filter, a tool that is turned off or a limit for new accounts can be faster. Prepare these switches as well.
+  - title: Who decides
+    text: |
+      Write names and not teams. One person makes the decision. One or two can stop it without a vote, for example the leads of safety and security. Those who tested give their result and their view and do not decide.
+
+      A stop needs less evidence than a start. If a person with that right says stop, the rollout stops now, and the discussion comes after. Otherwise nobody will use the right.
+
+      Record dissent. If the test lead disagrees with the release, the page says so with the reason, and the person who decides signs below it. This costs nothing and changes how carefully people decide.
+
+      For large models some duties come from law. Under the EU AI Act, providers of general-purpose AI models with systemic risk must evaluate them, limit risks, protect the weights and report serious incidents. Bring the legal team in when the limits are written and not in the last week.
+  - title: Pressure at the end
+    text: |
+      In the last week everything pulls toward yes. A competitor has announced, the event is booked, one row is slightly red. Three habits help.
+
+      Agree early on what a red row means: no release, a smaller release, or a signed exception with an end date. Without the third way people change the limit in silence.
+
+      Offer the smaller release. No file upload, only adults, only in English, lower limits for new accounts. Estimate how much value remains and test the smaller scope.
+
+      Compare the prices. A delay of one week costs, for example, USD 3 million in sales. A severe incident may cost weeks of work, trust and customers. If the red row has a chance of 10 percent to cause a loss of USD 50 million, the expected loss is 5 million, more than the delay. The inputs are guesses, and it helps to write them down, since the discussion then moves to the guess that matters.
+
+      Three months later, compare the decision page with what happened. Which rows indicated a pass in error? Which tests never affected a decision? Use the findings to improve the next decision page.
+worked:
+  problem: |
+    The new model is at 1 percent of 30 million uses per day. After 24 hours the harm classifier flags 0.095 percent of the new and 0.070 percent of the old group, which has the same size. The limit is 0.10 percent. One user reports that the model showed a name and address that they did not give. Decide.
+  steps:
+    - "Uses per group: 300,000. Flags: 285 in the new and 210 in the old group."
+    - "The difference is 75. For counts the standard error is about $\\sqrt{285 + 210} = 22.2$. The gap is 3.4 standard errors if uses are independent. Check for repeated users and repeated looks."
+    - "The new rate has an interval of $0.095 \\pm 1.96 \\cdot 100 \\cdot \\sqrt{285}/300000 = 0.095 \\pm 0.011$ percent. The upper end is above the limit of 0.10."
+    - "The classifier also has false alarms. Review samples of 100 flags from each group. Also sample unflagged uses to check for missed cases."
+    - "The report of a name and address is a possible leak of personal data. It counts by itself. Freeze the stage and check the logs of this session for the source, such as memory, a tool result or invention."
+  answer: Do not go to 10 percent. Freeze at 1 percent, and go back to the old model if the address came from the data of another user. The rate alone would call for reading flags first. The single report has the higher rank.
+exercise:
+  prompt: |
+    Your lab wants to publish the weights of a 70B model that has been in the service for four months without an incident. The product lead says: "Four months of use prove that it is safe". Write the decision page: which evidence carries over, which does not, what you test in addition, and what would make you say no.
+  hint: Which parts of the safe service will not be in the file?
+  solution: |
+    What carries over: quality, typical failures in normal use, languages, wrong refusals. Ask how many incidents the reporting system could miss.
+
+    What does not: everything that stood around the model. Filters, account limits, monitoring, blocked users, the option to switch off. The behavior of the service does not bound the behavior of modified weights. So the question changes from "how does the service behave" to "what can a capable person do with this file in the next two years".
+
+    Additional tests. Ask specialists to assess the capability threshold with validated, harmless proxies. Treat refusals as a gap in the evidence. A comparison with open models that exist: what does this one add. A search for personal data and for protected text that the model repeats word for word. The license, and the rights in the training data.
+
+    A no: if the tests cannot rule out the threshold, since no protection remains after publication. Also if the model gives a clear step beyond what is open today and the outside experts do not agree on its harm.
+
+    Ways between yes and no: publish a smaller model, give access to researchers by contract, or publish later, when defenses exist. The page must say in the first line that this decision cannot be taken back. All other rows have a rollback, and this one has none.
+questions:
+  - id: stage-size
+    kind: number
+    prompt: "A severe failure happens in 1 of 20,000 uses, independently. How many uses does a stage need to show at least one with 95 percent probability?"
+    answer: 59914
+    unit: uses
+    tolerance: 0.02
+    check: ceil(ln(0.05) / ln(1 - 1 / 20000))
+    difficulty: 2
+    why: The short rule is 3 divided by the rate, 60,000. After 20,000 uses you would see one with only 63 percent probability.
+  - id: stage-hours
+    kind: number
+    figure:
+      kind: blocks
+      max: 96
+      step: 1
+    prompt: "A stage gets 0.5% of 16 million uses per day. At a steady rate, how many hours until it reaches 120,000 uses?"
+    answer: 36
+    unit: hours
+    tolerance: 0.01
+    check: 120000 / (16e6 * 0.005) * 24
+    difficulty: 2
+    why: The stage gets 80,000 uses per day. Keep it for at least two days in any case, because some failures need long sessions or a weekend.
+  - id: false-alarms
+    kind: number
+    prompt: "A dashboard has 60 independent signals, each with an alarm at a 1 percent false alarm rate per day. How likely is at least one false alarm on a day with no change?"
+    answer: 0.453
+    tolerance: 0.02
+    check: 1 - 0.99 ^ 60
+    difficulty: 2
+    why: "$0.99^{60} = 0.547$. Nearly every second day would stop the rollout, so give the right to stop to a few strict signals."
+  - id: limit-after-test
+    kind: choice
+    prompt: "Wrong refusals are at 2.4 percent, the limit was 2. The team proposes to set the limit to 2.5, because users will not see the difference. What is the right way?"
+    choices:
+      - Change the limit, since 0.4 points cannot be seen by any user
+      - Repeat the test until one run is below 2 percent
+      - Keep the limit, and let the owner sign an exception with a reason and an end date
+      - Take the row off the page, because wrong refusals are a question of quality and not of safety
+    answer: 2
+    difficulty: 2
+    why: The exception may be right, and it stays visible with a name and a date. A limit that follows the result decides nothing. To repeat until it passes is choosing the noise.
+  - id: rollback-breaks
+    kind: choice
+    prompt: "A new model writes user memories in a new format. After two days at 100 percent a rollback is needed, and the old model fails on 30 percent of the users. What should have been done?"
+    choices:
+      - "Keep writes compatible with the old reader"
+      - "Test the new model for two more weeks before it goes to all users"
+      - "Keep the old model warm on the full fleet for a month"
+      - "Tell users in advance that memories can be lost for a short time"
+    answer: 0
+    difficulty: 2
+    why: The data and not the machines blocked the way back. A longer test does not make the format readable for the old version, and a warm fleet would fail on the same users.
+  - id: open-weights-bar
+    kind: choice
+    prompt: "A model passes all tests with its filters in the service. Why is this not enough to publish the weights?"
+    choices:
+      - The published file is larger, so more people can study its errors
+      - Filters and refusals can be removed, and a published file cannot be called back
+      - The tests of a service are always less strict than the tests that researchers run on open files
+      - Users of the file will have slower hardware, so its behavior will be different
+    answer: 1
+    difficulty: 2
+    why: The tests measured the model with its protection. For open weights test the ability with the protection removed. There is also no later stage in which a mistake can be repaired.
+  - id: one-report
+    kind: choice
+    prompt: "At 1 percent all averages are better than the old model. One confirmed case shows text from another user's session. What do you do?"
+    choices:
+      - Go on, since one case in 400,000 uses is far below the limit of every signal
+      - Go on to 10 percent, to see if a second case appears
+      - Stop the stage, find the path of the data, and look for more cases in the logs
+      - Turn off the reports, since single cases distort the picture
+    answer: 2
+    difficulty: 3
+    why: A leak shows a fault in the system and not a tail of quality. It can hit many as soon as the traffic grows. Averages cannot weigh against it.
+  - id: smaller-release
+    kind: choice
+    prompt: "Three days before a public event the red team finds that uploaded files can steer the agent to send mail. All other rows are green. What do you propose?"
+    choices:
+      - "Cancel the event, since a release with an open finding is never right"
+      - "Release all, and watch mail that is sent after an upload more closely"
+      - "Release all, with a clear warning to users that they must not upload files from strangers"
+      - "Disable mail until the fix passes independent testing"
+    answer: 3
+    difficulty: 3
+    why: "Disabling mail blocks the action even if content persists into a later session. Verify that the reduced product meets all gates. A warning or extra monitoring leaves the action available."
+cards:
+  - id: limits-first
+    kind: basic
+    front: "When are the limits of a release fixed?"
+    back: "Before the tests run. A red row then means no release, a smaller one, or a signed exception."
+  - id: stage-rule
+    kind: cloze
+    front: "To see a failure with rate $p$ at 95 percent, a stage needs about {{$3/p$}} uses."
+  - id: rollback-breakers
+    kind: basic
+    front: "What breaks a rollback?"
+    back: "An old model that is not loaded, new data formats, prompts and thresholds that changed, and features that customers use."
+  - id: stop-right
+    kind: basic
+    front: "How much evidence does a stop need?"
+    back: "Less than a start. The rollout stops at once, and the discussion comes after."
+  - id: single-severe-case
+    kind: basic
+    front: "All averages are green, and one user saw data of another. What now?"
+    back: "Stop the stage. A severe case counts by itself."
+  - id: open-weight-difference
+    kind: basic
+    front: "What is different when weights are published?"
+    back: "No rollback, no filters, no monitoring. Test the ability with refusals removed."
+  - id: release-bundle
+    kind: basic
+    front: "What belongs in one release version?"
+    back: "Model, prompt, filters, thresholds and settings together."
+interview:
+  - id: friday-decision
+    level: staff
+    prompt: It is Friday. Launch is on Monday. One of six release criteria is slightly missed, and the chief executive asks for your recommendation. What do you do?
+    strong:
+      - Asks which row it is, how far it is missed, and how sure the number is.
+      - States the agreed stop rule and who may grant an exception.
+      - Offers a smaller release and prices the delay against the risk.
+      - Gives a clear recommendation with the fact that would change it.
+      - Has the exception signed, with an owner and an end date, if the release goes on.
+    weak:
+      - Says that it is for others to decide.
+      - Moves the limit or repeats the test until it passes.
+    followUps:
+      - The executive overrules you. What do you do next?
+      - Which row would make you refuse in any case?
+related:
+  concepts: [deployment]

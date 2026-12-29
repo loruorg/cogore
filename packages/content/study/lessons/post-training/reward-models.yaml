@@ -1,0 +1,226 @@
+id: reward-models
+track: post-training
+title: Reward models
+minutes: 17
+depth: advanced
+summary: Fit a score to comparisons, check its calibration, and find the point where more optimization makes the real quality fall.
+requires: [preference-data, linear-and-logistic-models]
+outcomes:
+  - Compute the pairwise loss and its gradient, and say what the score does and does not mean.
+  - Read an over-optimization curve and choose where to stop.
+  - Design an evaluation of a reward model that predicts its use in training.
+sections:
+  - title: A score from comparisons
+    text: |
+      A reward model reads a prompt and an answer and returns one number $r(x, y)$. The usual build is a language model with the output layer replaced by a linear layer to one value, read at the last token. It is trained on pairs. The probability that $y_w$ beats $y_l$ is a logistic function of the difference:
+
+      $$P(y_w \succ y_l) = \sigma(r_w - r_l), \qquad \mathcal{L} = -\ln \sigma(r_w - r_l)$$
+
+      The gradient for $r_w$ is $-(1 - \sigma(\Delta))$ with $\Delta = r_w - r_l$. A pair that is already right with a margin of 3 gives -0.05, and a wrong one with a margin of -3 gives -0.95. The loss at $\Delta = 0$ is $\ln 2 = 0.693$, so a model that starts far above that has a bug or a wild head.
+
+      Only differences for the same prompt matter. You can add any constant per prompt and the loss is the same. So a score of 2.1 on one prompt and 1.4 on another says nothing. Do not compare them, do not set one limit for all prompts, and subtract a baseline per prompt when you train a policy.
+  - title: Calibration
+    text: |
+      A model is calibrated when pairs with a predicted win rate of 0.8 are won 80 percent of the time. Sort held-out pairs into ten bins and compare. A separable training set can reward excessive confidence. Fit a temperature on held-out pairs and check the calibration on fresh data with $\sigma(\Delta / \tau)$.
+
+      Calibration sets the scale of the reward relative to a KL penalty and helps you choose which pairs to label next. You can also use calibrated probabilities to combine two models.
+
+      Accuracy alone is a weak number. For example, 90 percent accuracy on chat and 55 percent on math can give a high average if most pairs are chat. Check each task before using the reward.
+  - title: Over-optimization
+    text: |
+      The reward model is a proxy. It equals the true quality plus an error. When you optimize against it, you select for high quality and for high error. At first quality wins. Later the errors win, because the policy finds answers that the reward model never saw.
+
+      Best-of-n shows it without training. Take $n$ samples and keep the one with the highest proxy. For independent samples and a continuous reward distribution, the KL from the selected distribution to the sampling policy is $\ln n - (n-1)/n$. This gives 0.64 nats at $n=4$, 1.84 at 16 and 3.17 at 64. For discrete scores with ties this is an upper bound. Plot both scores against the selection strength. True quality can fall while proxy reward rises.
+
+      In this example, one percent of the answers are bad but score 5 on the proxy. At $n = 16$ the selected answer is still good. At 256 it almost always fools the proxy.
+
+      New labels on selected answers may delay this drop. Repeat the selection test after each change.
+    code:
+      lang: python
+      text: |
+        import random
+
+        def best_of(n, trials=4000):
+            rng, proxy_sum, true_sum = random.Random(0), 0.0, 0.0
+            for _ in range(trials):
+                best = (-9.0, 0.0)
+                for _ in range(n):
+                    true = rng.gauss(0, 1)
+                    proxy = true + rng.gauss(0, 0.7)
+                    if rng.random() < 0.01:  # an answer that tricks the proxy
+                        proxy, true = 5.0, -2.0
+                    best = max(best, (proxy, true))
+                proxy_sum += best[0]
+                true_sum += best[1]
+            return round(proxy_sum / trials, 1), round(true_sum / trials, 1)
+
+        for n in (4, 16, 64, 256):
+            print(n, *best_of(n))
+      output: |
+        4 1.4 0.7
+        16 2.6 0.9
+        64 3.9 0.0
+        256 4.9 -1.7
+  - title: Ensembles and other brakes
+    text: |
+      Train 3 to 5 reward models with different seeds, or better, from different base models and data splits. Differences can flag uncertain answers. Center scores on the same reference answer per prompt and calibrate their scales before comparing them. Try a mean with a penalty for spread, then evaluate selected answers.
+
+      The limit is that members share their faults. If all of them saw pairs in which the long answer won, all like length, and the spread is small where you need the warning. Seeds alone give little variety.
+
+      Other brakes: a KL penalty to the start policy, new labels on the current policy's answers every few thousand steps, and a mix with rewards that cannot be tricked in the same way, such as unit tests or a length limit. For example, 10,000 new pairs at USD 1.50 cost USD 15,000 per round.
+
+      Generative reward models write a short analysis and then a score. If each judgment adds 200 output tokens, 1,000 calls add 200,000 tokens. Check whether the extra cost buys better decisions.
+  - title: Evaluate it for its job
+    text: |
+      Held-out accuracy tells how well it ranks pairs like those in the data. The job is another one: to rank answers of a policy that is trained against it. Test that job.
+
+      For each of 200 prompts, sample 64 answers from the current policy. Let the reward model choose the best of 1, 4, 16 and 64. Send the picks to people or a strong checker, without a hint which is which. Use the result to choose the range for a training trial. A plateau at 16 samples does not establish a KL limit for a trained policy.
+
+      The test needs 12,800 samples and 600 comparisons against a single sample. Compare models on the same prompts and report paired uncertainty.
+
+      Then fix the stop rule before the run: a limit on KL, a true evaluation every few hundred steps, and the name of the person who stops it. Without such a rule teams stop where the proxy looks best, and that is always too late.
+worked:
+  problem: |
+    A reward model gives two answers 1.7 and 0.5. Find the predicted win rate, the loss if the first one was chosen, and the loss if the second one was chosen. Held-out data shows that pairs with this margin are won only 69 percent of the time. Which temperature repairs it?
+  steps:
+    - "Margin $\\Delta = 1.2$, so $\\sigma(1.2) = 1/(1 + e^{-1.2}) = 0.769$."
+    - "Loss for the right order: $-\\ln 0.769 = 0.263$."
+    - "Loss for the wrong order: $-\\ln(1 - 0.769) = 1.463$."
+    - "The true rate 0.69 belongs to a margin of $\\ln(0.69/0.31) = 0.80$."
+    - "Temperature: $1.2/0.80 = 1.5$."
+  answer: The model says 77 percent, with losses of 0.263 and 1.463. A temperature of 1.5 turns the margin into 0.8 and the prediction into 69 percent. The order of the answers does not change.
+exercise:
+  prompt: |
+    During training the mean reward rises from 0.2 to 3.1 over 4,000 steps. With 400 independent pairs per checkpoint, human raters prefer the policy over the start model in 58 percent of pairs at step 1,000, 63 percent at 2,000 and 54 percent at 4,000. The KL to the start is 4, 9 and 22 nats per answer. Which checkpoint do you ship, and what do you change to get beyond it?
+  hint: The proxy and the people disagree from some point on.
+  solution: |
+    Choose step 2,000 for a release check. With 400 pairs per point, the standard error of a difference is about 3.5 points. The 5-point gain is uncertain. The 9-point fall warrants an independent confirmation. Review steps 1,500 and 2,500 on fresh prompts.
+
+    The reward rose all the time, so it could not show the turn. The people did. To go further, do not train longer against the same model. Sample answers from step 2,000 to 4,000, read the 50 with the highest reward, and find what they share. It is often length, praise or a fixed opening.
+
+    Label new pairs from these answers, retrain the reward model and continue from step 2,000. Add a KL limit of about 10 nats per answer, or a penalty that holds it there. Keep the human check every 500 steps, because the next top will be at another place.
+questions:
+  - id: win-probability
+    kind: number
+    prompt: A reward model scores two answers to one prompt with 2.4 and 1.9. What win rate does it predict for the first one?
+    answer: 0.622
+    tolerance: 0.01
+    check: 1 / (1 + exp(-(2.4 - 1.9)))
+    difficulty: 1
+    why: Only the difference of 0.5 counts, and $\sigma(0.5) = 0.622$. The ratio 2.4/1.9 has no meaning, because a constant can be added to both.
+  - id: best-of-kl
+    kind: number
+    prompt: "You select the highest reward from 32 independent samples. Assume a continuous score distribution. What is the KL of this selection policy to the sampling policy in nats?"
+    answer: 2.5
+    unit: nats
+    tolerance: 0.02
+    check: ln(32) - 31 / 32
+    difficulty: 2
+    why: "The continuous case gives ln 32 minus 31/32, about 2.50 nats. Using ln 32 alone ignores the correction for selection. Ties can reduce the KL."
+  - id: temperature-fit
+    kind: number
+    prompt: Pairs with a score margin of 2.0 are won 73.1 percent of the time. Which temperature makes the model calibrated at this margin?
+    answer: 2
+    tolerance: 0.01
+    check: 2.0 / ln(0.731 / 0.269)
+    difficulty: 2
+    why: 73.1 percent is the logistic function of 1.0, so the margin must be halved. Without the fix the model says 88 percent.
+  - id: cross-prompt
+    kind: choice
+    prompt: A team filters synthetic data with "keep each answer with a reward above 1.0" and finds that almost all math answers are gone and most chat answers stay. Which property of a pairwise reward makes this filter unreliable?
+    choices:
+      - The math answers are worse than the chat answers
+      - Each prompt has its own free offset in the scores
+      - The reward model needs a temperature before a limit is used
+      - The limit is too high for all tasks
+    answer: 1
+    difficulty: 2
+    why: Training on pairs fixes only differences within a prompt. The level per task is an accident. Compare several answers to the same prompt and keep the best ones. A temperature scales all scores and leaves the offsets.
+  - id: seeds-ensemble
+    kind: choice
+    prompt: Five reward models with different seeds, trained on the same pairs, all give high scores with a small spread to very long answers. People dislike these answers. Why did the ensemble not warn you?
+    choices:
+      - Five members are too few for a stable spread
+      - The members were not calibrated
+      - All members learned one bias from the same pairs
+      - The lowest score must be used in an ensemble, and not the mean
+    answer: 2
+    difficulty: 2
+    why: The spread shows uncertainty from training noise and not a shared fault of the data. The lowest score is high too when all agree. Different data and base models give more variety.
+  - id: choose-reward-model
+    kind: choice
+    prompt: "Two reward models: A has 76 percent accuracy on held-out pairs, B has 74. With best-of-64 on your policy, people prefer the pick of A over a random sample in 58 percent and the pick of B in 69 percent. The gap repeats on independent prompts. Which one do you test first in a training pilot?"
+    choices:
+      - B, because it stays right under strong selection
+      - A, because its accuracy is higher on a larger number of pairs
+      - The mean of both, because it is always safer
+      - Neither, because both are below 80 percent
+    answer: 0
+    difficulty: 3
+    why: Training selects strongly, and best-of-64 copies that. A ranks average pairs well and fails at the top of the range. The mean can still be tricked by A's faults, so it needs the same test. The accuracy is limited by label noise.
+  - id: stop-rule
+    kind: choice
+    prompt: "You agreed to pause after two checks without a gain of 5 points. The last three win rates are 61, 64 and 63 percent on 300 pairs each. Proxy reward rises and KL is 12 nats. What do you do?"
+    choices:
+      - Continue, because the proxy rises and the last change is within the error
+      - Restart with a higher learning rate to pass the flat part faster
+      - Stop using people, because their error is larger than the change
+      - Stop here, because more distance brings no visible gain
+    answer: 3
+    difficulty: 3
+    why: "Neither change meets the rule. Pause and inspect samples. With standard errors near 2.8 points each, these results do not establish a decline. Proxy gains alone do not justify further cost."
+  - id: first-loss
+    kind: choice
+    prompt: The mean pairwise logistic loss of a new model is 4.8 before training. What do you expect of a healthy start, and what is wrong here?
+    choices:
+      - A healthy start is ln of the vocabulary size, so the head is too small
+      - Expect 0.69 near a tie. Inspect large negative margins
+      - A healthy start is 0, so the model has not seen the data yet
+      - Nothing is wrong, because the loss of a reward model has no fixed scale
+    answer: 1
+    difficulty: 2
+    why: "At equal scores the loss is ln 2. A mean of 4.8 requires large negative margins on at least some pairs. Check the head scale and reduction. A common offset or swapping a tied pair cannot change the loss."
+cards:
+  - id: pair-loss
+    kind: basic
+    front: "Loss of a reward model on one pair?"
+    back: "$-\\ln \\sigma(r_w - r_l)$. Equal scores give $\\ln 2 = 0.693$."
+  - id: free-offset
+    kind: cloze
+    front: "Pairwise training fixes scores only up to {{a constant per prompt}}, so never compare scores across prompts."
+  - id: overopt
+    kind: basic
+    front: "What does an over-optimization curve look like?"
+    back: "Against $\\sqrt{KL}$ the proxy keeps rising. The true quality rises, reaches a top and falls."
+  - id: bon-kl
+    kind: basic
+    front: "KL of best-of-n for independent samples and continuous rewards?"
+    back: "About $\\ln n - (n-1)/n$: 1.8 nats at n = 16."
+  - id: ensemble-limit
+    kind: basic
+    front: "What can an ensemble of reward models not detect?"
+    back: "A bias that all members learned from the same data. They agree on the error."
+  - id: job-test
+    kind: basic
+    front: "Best cheap test of a reward model before training?"
+    back: "Best-of-n on answers of the current policy, with people or a strong checker judging the picks."
+  - id: calibrate
+    kind: basic
+    front: "How do you repair a reward model that is too sure?"
+    back: "Divide the margin by a temperature fitted on held-out pairs. The ranking stays the same."
+interview:
+  - id: proxy-gap
+    level: staff
+    prompt: The reward in your run rises, and users like the new model less. Take me through your diagnosis.
+    strong:
+      - Checks the true score over checkpoints and plots both against KL.
+      - Reads the answers with the highest reward and names the shared trick.
+      - Measures length, format and refusals against the start model.
+      - Chooses between an earlier checkpoint, new pairs from the current policy and a second kind of reward, with cost and time.
+      - Sets a stop rule before the next run.
+    weak:
+      - Trains a larger reward model first.
+      - Doubts the users because the reward is higher.
+    followUps:
+      - You have budget for 5,000 labels. Where do they go?
+      - How would you notice this before users do?

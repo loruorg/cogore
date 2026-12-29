@@ -1,0 +1,247 @@
+id: pairwise-ratings
+track: evaluation
+title: Ratings from pairwise votes
+minutes: 18
+depth: advanced
+summary: Turn votes into ratings with Bradley-Terry and Elo, put intervals on them and see how style and selection move a rank.
+requires: [sample-size-and-power, linear-and-logistic-models]
+outcomes:
+  - Convert a rating gap to a win rate and back, and update a rating by hand.
+  - Compute the votes needed to separate two models.
+  - Name what a leaderboard rank does not control, and correct for style.
+sections:
+  - title: From win rates to ratings
+    text: |
+      Show two answers to one prompt, and ask which is better. The Bradley-Terry model gives each system a strength $\theta$, and the chance that $i$ beats $j$ is
+
+      $$P(i \succ j) = \frac{1}{1 + e^{-(\theta_i - \theta_j)}}$$
+
+      This is a logistic regression with one column per system: +1 for the first, -1 for the second. The Elo scale is the same model in other units, $R = \theta \cdot 400/\ln 10 = 173.7\,\theta$ plus a constant:
+
+      | Rating gap | Win rate |
+      |---|---|
+      | 10 | 51.4% |
+      | 50 | 57.1% |
+      | 100 | 64.0% |
+      | 200 | 76.0% |
+      | 400 | 90.9% |
+
+      Only differences mean something. A list can shift by 100 points for everyone with no change in any prediction. Ratings from two leaderboards cannot be compared.
+
+      A gap of 10 points sounds like progress. The model predicts about 514 wins in 1,000 votes without ties.
+    lab: arena-ratings
+  - title: Fit all votes, or update one by one
+    text: |
+      The online Elo rule changes ratings after each vote. With expected score $E$ and result $S$ (1, 0.5 or 0), $R \leftarrow R + K(S - E)$. A model at 1200 that beats one at 1300 had $E = 0.36$, so with $K = 32$ it gains 20.5 points. The rule suits players whose skill changes. The result depends on the order of the votes, and with fixed $K$ the estimates keep moving as new votes arrive.
+
+      Model versions do not change, so use all votes at once. Fit Bradley-Terry by maximum likelihood. The order does not matter, and you get standard errors.
+
+      Two conditions must hold. The graph of comparisons must connect all systems. And no group may win every vote against the rest, or its rating goes to infinity. A small penalty on $\theta$ handles the second case.
+
+      A tie can count as half a win for each side, which is simple and common. If 30 percent of votes are ties, check a model with a tie parameter on held-out votes. A half-win score estimates expected points, not the chance of a strict win.
+    code:
+      lang: python
+      text: |
+        from math import log10
+
+        wins = [[0, 60, 75], [40, 0, 64], [25, 36, 0]]  # row beats column
+        strength = [1.0, 1.0, 1.0]
+        for _ in range(500):
+            new = []
+            for i in range(3):
+                games = sum((wins[i][j] + wins[j][i]) / (strength[i] + strength[j])
+                            for j in range(3) if j != i)
+                new.append(sum(wins[i]) / games)
+            strength = [s / sum(new) for s in new]
+        print([round(400 * log10(s / strength[2])) for s in strength])
+      output: |
+        [183, 106, 0]
+  - title: Intervals and the number of votes
+    text: |
+      For two systems near a 50 percent win rate, $n$ independent votes without ties give the gap a standard error of about
+
+      $$SE \approx \frac{173.7}{\sqrt{n/4}} = \frac{347}{\sqrt n}$$
+
+      With 2,000 votes it is 7.8 points, so the interval is plus or minus 15. To see a gap of 10 points with 80 percent power you need $(2.8 \cdot 347/10)^2 = 9{,}500$ votes. For 30 points about 1,050 are enough.
+
+      Votes against third systems help too, but less per vote. Votes between systems of very different strength carry little: at a win rate of 90 percent one vote has $0.09/0.25 = 36$ percent of the information of an even one. Good schedulers therefore pair systems that are close and have wide intervals.
+
+      The 200 votes from one user reflect the same preferences. Because these votes are dependent, bootstrap over users. The interval can widen if votes from one user have similar errors.
+
+      Ranks are noisier than ratings. If five models lie within 12 points, fit the ratings again in each bootstrap sample. Report how often each model enters the top three. Separate rating intervals do not give a rank interval.
+  - title: Style, prompts and people
+    text: |
+      A vote mixes content with presentation. Longer answers and more lists can win votes at equal content. Add them to the regression as covariates:
+
+      $$\text{logit}\,P = \theta_i - \theta_j + \beta_1 \Delta_{length} + \beta_2 \Delta_{lists} + \dots$$
+
+      The ratings then compare systems at equal style. Suppose that a verbose model leads by 25 points and the fit gives 22 points to length. The adjusted lead is 3 points. This does not isolate content quality.
+
+      If longer answers are better because they contain more information, the style correction removes part of that gain. Report both numbers.
+
+      The rating also depends on who votes and what they ask. Public arenas hold many short, casual prompts, on which strong models look equal. Fit separate ratings for code, long documents and each language. A model can lead by 40 points in code and trail by 20 in chat, and the overall number depends on the mix.
+
+      One number per system assumes a single order. If A reliably beats B, B beats C and C beats A, no rating can match all three win rates. Compare the predicted and observed win rate for each pair. Investigate large gaps on fresh votes. Allow for the number of pairs you checked.
+  - title: How ranks are gamed
+    text: |
+      Suppose you test 10 private variants of equal quality, with independent normal errors of standard deviation 10 points, and publish only the best. The expected excess is about 15 points. If the variants really differ, you also pick the one that fits the voters of this arena. The arena owner should publish the number of variants tested, and rate the final model on new votes only.
+
+      Other ways: train on public arena prompts, tune for length, emoji and praise, or recognize your own model by a phrase and vote for it. Defenses are fresh prompts, style control, hidden names, limits per user and tests for unusual vote patterns.
+
+      For a release gate, do not wait for a public arena. Take 1,000 to 2,000 prompts from your own product, compare the candidate with the live model in both orders, and let people judge a random part. A direct comparison of two systems spends every vote on the question that you have. A leaderboard spends votes on 100 systems.
+
+      A vote shows what a person liked after a minute of reading. It does not show that the code runs or that the medical claim is true. For facts, use a grader that checks facts, and keep the preference for what remains.
+worked:
+  problem: |
+    Your candidate wins 1,120 of 2,000 independent votes against the live model. There are no ties. Its answers are 30 percent longer. A regression with a length term gives the live model and the candidate a gap of 12 points at equal length, with a standard error of 9 points. Compute the raw rating gap and its interval, the votes for 80 percent power in a new direct test with lengths matched by design, and give a recommendation.
+  steps:
+    - "The win rate is 0.56. The gap is $400 \\log_{10}(0.56/0.44) = 41.9$ points."
+    - "The standard error is $173.7/\\sqrt{2000 \\cdot 0.56 \\cdot 0.44} = 7.8$ points, so the interval is 27 to 57 points."
+    - "At equal length 12 points remain. So about 30 of the 42 points go with length."
+    - "With the fitted error of 9 points, 12 is only 1.33 standard errors. The content gain is not proven."
+    - "For the new direct test plan about $(2.8 \\cdot 347/12)^2 = 6{,}556$ votes."
+    - "The longer answers cost about 30 percent more output tokens for each reply."
+  answer: People prefer the candidate by 42 points (27 to 57), and most of this goes with length. Ship only if users of your product want longer answers and the extra cost is accepted. A better next step is a variant that is trained or prompted to the old length, with a new test.
+exercise:
+  prompt: |
+    A public arena shows your model at 1,312 (plus or minus 6) and a rival at 1,304 (plus or minus 5), both 95 percent intervals. Marketing wants to write "number one". You also know that your team tested 8 private variants there. Write the statement you can defend, with the calculation.
+  hint: Turn the intervals into standard errors. Then estimate how much the best of 8 gains from luck.
+  solution: |
+    The standard errors are 3.1 and 2.6 points. If the two estimates are nearly independent, the gap of 8 points has an error of $\sqrt{3.1^2 + 2.6^2} = 4.0$. That is 2.0 standard errors, right at the edge.
+
+    Now selection. The expected maximum of 8 independent normal draws of equal mean is 1.42 standard errors above the mean. If each private test had an error of about 8 points (fewer votes), the best variant had an expected excess of about 11 points. If the public rating of 1,312 includes the votes of the private test, part of the lead is luck. If it counts only votes after the release, there is no such bias. Find out which one is true.
+
+    A gap of 8 points is a win rate of 51.2 percent. The vote alone does not show the effect on use.
+
+    A statement I can defend: "In a public comparison by votes, our model led this rival by 8 rating points. The estimate may include votes used for selection." I would not write "number one", because the next 5,000 votes can reverse it, and the correction costs more trust than the claim gains.
+questions:
+  - id: gap-to-rate
+    kind: number
+    prompt: A model is rated 70 points above another on the Elo scale. How often does it win, in percent?
+    answer: 59.9
+    unit: "%"
+    tolerance: 0.01
+    check: 100 / (1 + 10^(-70 / 400))
+    difficulty: 1
+    why: $1/(1+10^{-0.175}) = 0.599$. A gap that looks large on a leaderboard is a 60 to 40 preference.
+  - id: rate-to-gap
+    kind: number
+    prompt: A model wins 65 percent of the votes against a rival, with no ties. What is the rating gap on the Elo scale?
+    answer: 107.5
+    unit: points
+    tolerance: 0.01
+    check: 400 * log10(0.65 / 0.35)
+    difficulty: 2
+    why: The gap is 400 times the base 10 log of the odds. The odds are 1.857, whose log is 0.269.
+  - id: votes-needed
+    kind: number
+    prompt: You want to show a gap of 20 rating points between two close models with 80 percent power. Use $SE = 347/\sqrt n$ and 2.8 standard errors. About how many independent votes without ties do you need?
+    answer: 2360
+    unit: votes
+    tolerance: 0.02
+    check: (2.8 * 347 / 20)^2
+    difficulty: 2
+    why: The standard error must be 20/2.8 = 7.1 points, so n = (347/7.14)^2. For 10 points you need four times as many.
+  - id: elo-update
+    kind: number
+    prompt: A model at 1500 loses to a model at 1400. With K = 16, how many points does it lose?
+    answer: 10.2
+    unit: points
+    tolerance: 0.01
+    check: 16 / (1 + 10^(-100 / 400))
+    difficulty: 2
+    why: The expected score was 0.64 and the result 0, so the change is 16 x 0.64. A loss against an equal model would cost 8. The size of the step depends on K and not on how much data you already have, which is why the online rule never settles.
+  - id: order-dependence
+    kind: choice
+    prompt: You compute online Elo ratings from 50,000 stored votes on fixed models with a stable voter population. After a shuffle of the votes the top model drops to third. What do you change?
+    choices:
+      - Use a larger K so that the ratings settle faster
+      - Fit Bradley-Terry on all votes at once
+      - Keep the time order, because it is the true one
+      - Remove the ties, since they cause the difference
+    answer: 1
+    difficulty: 2
+    why: Fixed models have no time order, so a result that depends on it is an artifact. A joint fit gives one answer for any order, and standard errors. A larger K makes the final values noisier.
+  - id: best-variant
+    kind: choice
+    prompt: |
+      A lab tests 20 private variants with a standard error of 9 points each and releases the best one with its private rating. Assume independent normal errors. The expected maximum of 20 standard normal draws is 1.87. How should you read the published number if the variants were about equal?
+    choices:
+      - It is right, because each variant had an unbiased rating
+      - It is too low, because the votes were split over 20 variants
+      - The expected bias is about 17 points upward
+      - It is about 180 points too high, 9 points for each variant
+    answer: 2
+    difficulty: 2
+    why: Even with unbiased individual ratings, selecting the maximum creates bias. The bias is 1.87 x 9 = 17 points when all are equal. If the variants differ, the bias is smaller and part of the gain is real.
+  - id: user-votes
+    kind: choice
+    prompt: |
+      You want equal weight per employee. Your internal arena has 6,000 votes from 45 employees. Three of them gave 3,500 votes. The interval from a bootstrap over votes is plus or minus 9 points. What do you do before you use the result for a release?
+    choices:
+      - Accept it, because 6,000 votes are more than the formula needs
+      - Remove the three employees, because their votes are invalid
+      - Weight each vote by the time the employee spent on it
+      - Weight employees equally and resample employees
+    answer: 3
+    difficulty: 3
+    why: The real sample is 45 people, and three tastes decide the result. A bootstrap over people keeps each cluster together. Equal total weight per person prevents three people from controlling the estimate. Their votes are valid opinions, so there is no reason to delete them.
+  - id: gate-design
+    kind: choice
+    prompt: |
+      You must decide by Friday if a candidate replaces the live model in a legal assistant. You can buy 1,500 comparisons. Which design do you choose?
+    choices:
+      - Enter the candidate in a public arena and wait for its rank
+      - Compare it with 10 public models, 150 votes each, to get a full rating
+      - 1,500 blind votes by lawyers against the live model
+      - 1,500 votes from a general crowd, because they are cheaper and faster
+    answer: 2
+    difficulty: 3
+    why: The decision is between two systems, so all votes go there. Prompts and voters must match the use. A preference vote can miss a false citation, so check the cited law apart from the votes. Spreading votes over 10 rivals answers another question with an error of 28 points for each pair.
+cards:
+  - id: elo-to-win
+    kind: basic
+    front: What win rates belong to rating gaps of 10, 100 and 400 points?
+    back: 51.4, 64 and 91 percent.
+  - id: gap-formula
+    kind: basic
+    front: How do you turn a win rate p into a rating gap?
+    back: "$400 \\log_{10}(p/(1-p))$."
+  - id: rating-error
+    kind: cloze
+    front: "Near an even win rate, n direct votes give a rating gap a standard error of about {{347}} divided by {{the square root of n}}."
+  - id: elo-or-fit
+    kind: basic
+    front: When do you fit Bradley-Terry and not run online Elo?
+    back: When the systems are fixed. The joint fit does not depend on the order of the votes and gives standard errors.
+  - id: rating-infinite
+    kind: basic
+    front: When does a Bradley-Terry rating go to infinity?
+    back: When a system or group wins every vote against the rest. Add a small penalty or more comparisons.
+  - id: style-control
+    kind: basic
+    front: How do you control for style in a rating?
+    back: Add the differences in length and format as covariates to the logistic fit. Report the rating with and without them.
+  - id: best-of-ten
+    kind: basic
+    front: You publish the best of 10 equal variants with independent normal errors of equal variance. How large is the bias?
+    back: About 1.5 standard errors of one rating.
+  - id: bootstrap-users
+    kind: basic
+    front: Votes come from few heavy users. What do you resample for the interval?
+    back: The users, not the votes.
+interview:
+  - id: leaderboard-goal
+    level: staff
+    prompt: A vice president sets the goal "top 3 on the public arena by the end of the quarter". You lead the evaluation team. How do you respond?
+    strong:
+      - Explains what the rating measures and how a top 3 rank depends on noise and on the entry of rivals.
+      - Predicts the side effects - longer answers, flattery, tuning for casual prompts - and their cost for the product.
+      - Offers a goal in terms of your own users, with the arena as a check with style control.
+      - Says which part of the wish is valid, such as public visibility, and gives a plan for it.
+    weak:
+      - Accepts and starts to test many variants.
+      - Rejects the arena as worthless.
+    followUps:
+      - A variant gains 30 points in the arena and loses 2 percent in retention. What do you ship?
+      - How would you detect that a rival games the votes?

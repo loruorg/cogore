@@ -1,0 +1,270 @@
+id: world-models-and-simulators
+track: environments
+title: Simulators and world models
+minutes: 21
+depth: frontier
+summary: Choose between the real system, a coded simulator and a learned one, and measure how far a simulated success is from a real one.
+requires: [determinism-and-replay]
+outcomes:
+  - Place a world on the line from the real system to a fully learned simulator.
+  - Compute how small errors per step add up over an episode.
+  - Measure the gap to the real system with replays and with the ranking of policies.
+  - Decide how much training stays on the real system.
+sections:
+  - title: Four ways to answer an action
+    text: |
+      Something must answer when the agent acts. Compare cost, accuracy and safety. The times below are examples.
+
+      | World | Time per call | Strong at | Weak at |
+      |---|---|---|---|
+      | The real system | 0.1 to 5 s | Truth | Side effects, limits, no reset |
+      | A coded simulator | 1 to 50 ms | Speed, replay, exact state | Work to build, missing quirks |
+      | A model that writes the tool results | 2 to 15 s | Fast prototypes | Consistency, cost |
+      | A learned dynamics network | 1 to 50 ms on a GPU | Physics, pixels, games | Drift, states far from the data |
+
+      Use the real system for reads that are cheap and safe. Build a simulator when an action cannot be undone, when each call costs money, when the system is slow or when it allows 10 requests per second and you need 73 for 512 live episodes with turns of 7 s. The help desk example uses a coded simulator so that training cannot send payments.
+
+      A symbolic simulator holds the rules as code. It is exact where the rules are known. A neural one learns the rules from records. It covers what nobody can write down, such as cloth, crowds or the style of customers, and it is only right near its data.
+  - title: A model as the tool server
+    text: |
+      A language model can play a tool. Give it the schema, some examples and the history, and it writes a plausible result. Check transfer on a coded or real test system. A plausible reply may hide a wrong state change.
+
+      The price is generation. A result of 400 tokens at 40 tokens/s takes 10 s, against 0.75 s for a coded tool. In the profile of this track the simulator writes 3,600 tokens per episode next to the 2,500 of the agent, so total generation grows 2.4 times.
+
+      The weak point is memory. The model says in turn 2 that the order costs USD 48 and in turn 7 that it costs USD 52. Let each step be consistent with a chance of 97 percent. Over 10 steps the episode is consistent with $0.97^{10} = 74$ percent, and over 40 steps with 30 percent. The grader then judges a world that contradicts itself.
+
+      The hybrid form removes most of this. Code holds the state and decides what each action changes. The model only writes the text around the facts, such as the reply of a supplier. Render amounts and dates from typed fields. Matching numbers alone misses a price assigned to the wrong order. The grader reads the state and never the text.
+  - title: Learned dynamics and short rollouts
+    text: |
+      In control and games a network learns to predict the next state, or a compressed form of it. MuZero plans with such a model in board games, and Dreamer trains a policy inside imagined rollouts.
+
+      Errors feed on themselves. The prediction of step 2 starts from the slightly wrong state of step 1. Let each step add an error of size $\epsilon$, with no cancellation. After $k$ steps the state is off by about $k\,\epsilon$. Assume undiscounted rewards with error equal to the state error. The sum is $\epsilon k(k+1)/2$. For large $k$ this is about $\epsilon k^2 / 2$. If each step also multiplies the present error by a factor above 1, the growth is exponential.
+
+      The standard repair is to branch. Start from a real recorded state and imagine only a few steps. With $\epsilon = 0.01$ and $k = 5$ the exact sum is 0.15. With $k = 50$ it is 12.75, 85 times as much. The quadratic approximation gives 0.125 and 12.5. You get many short rollouts from true states and few long ones from imagined states.
+
+      Watch the disagreement of several models trained on different samples. It is small near the data and grows away from it. Stop a rollout when it passes a limit that you set on held-out real sequences.
+  - title: The policy finds the errors
+    text: |
+      A policy looks for high reward, and the simulator is most generous where it is wrong. If a simulated refund service forgets to reject a second refund, the policy will learn to refund twice. This is a reward hack with the fault in the transition and not in the grader.
+
+      The numbers show it in a typical way. The gap between simulated and real pass rate grows with training. Weak policies stay near the data and behave the same in both. The strongest policy in the simulator has often moved into the region where the simulator is wrong.
+
+      Three habits contain this:
+
+      - Keep some real episodes in the mix, for example 5 percent, and compare the pass rates each day.
+      - Vary what you do not know: delays from 0.1 to 5 s, error rates from 0 to 3 percent, prices, orders of rows. A policy that works for the whole range depends less on one wrong value.
+      - Collect new real records with the present policy and refit. The first records came from another policy and do not cover the states that this one visits.
+  - title: Measure the gap
+    text: |
+      Two tests answer two questions.
+
+      Replay asks if single answers are right. Take 1,000 real sessions, send the recorded actions to the simulator and compare each result, field by field. Report the match per tool and per field: price 99.8 percent, status 97, estimated delivery 61. Then you know what to repair and what the grader must ignore. Replay checks only actions that somebody once took.
+
+      Ranking asks if the simulator leads to the right decisions. Take 6 to 10 policies of different strength and measure each in both worlds. The absolute pass rates may differ. If the order agrees, you can choose policies in the simulator.
+
+      The eight policies have a rank correlation of 0.76. Seven rank in the same relative order. The eighth trained the longest and ranks first in the simulator with 81 percent but fifth on the real system with 35. A single number would hide this, so plot the points and look for the ones far from the line.
+    code:
+      lang: python
+      text: |
+        def ranks(values):
+            order = sorted(range(len(values)), key=lambda i: values[i])
+            out = [0] * len(values)
+            for place, i in enumerate(order):
+                out[i] = place
+            return out
+
+        def rank_correlation(a, b):
+            """Spearman, for lists with no ties."""
+            n = len(a)
+            gap = sum((x - y) ** 2 for x, y in zip(ranks(a), ranks(b)))
+            return 1 - 6 * gap / (n * (n * n - 1))
+
+        # Pass rates of eight policies, in the simulator and on the real help desk.
+        simulator = [0.22, 0.31, 0.38, 0.45, 0.52, 0.58, 0.66, 0.81]
+        real = [0.18, 0.27, 0.30, 0.41, 0.43, 0.49, 0.51, 0.35]
+
+        print("all eight:", round(rank_correlation(simulator, real), 2))
+        print("without the last:", round(rank_correlation(simulator[:7], real[:7]), 2))
+        gaps = [round(s - r, 2) for s, r in zip(simulator, real)]
+        print("gaps:", gaps)
+      output: |
+        all eight: 0.76
+        without the last: 1.0
+        gaps: [0.04, 0.04, 0.08, 0.04, 0.09, 0.09, 0.15, 0.46]
+      caption: Pass rates of eight policies. The last one was trained for the longest time in the simulator.
+  - title: Decide the mix
+    text: |
+      Compare the price of a useful episode. Say that a real episode costs USD 0.60 and has a rate limit of 2,000 per day. A simulated one costs USD 0.02 without a limit. A training run needs 256,000 episodes. The real system would need 128 days, so the question is only how to spend the 2,000 per day.
+
+      A sensible plan spends them in this order: 300 per day to measure the gap with the current policy, 500 on tasks where the simulator is known to be weak, and the rest as training episodes. The first group is the one that people cut, and it is the one that tells you when to stop.
+
+      Stop training in the simulator when the real pass rate has been flat for three measurements while the simulated one rises. From that point you train on the errors of the simulator. The next hour is best spent on the simulator.
+
+      Building it is a product decision as well. A coded simulator of a payment service with 12 tools may take two engineers a month, about USD 50,000. It pays when several teams use it, when the tools change slowly and when tests need it anyway.
+worked:
+  problem: |
+    A tool is simulated by a model. Each result agrees with all earlier facts with a chance of 98 percent. Episodes have 15 results. A contradiction makes the episode useless. The simulator writes 300 tokens per result at USD 2.00 per million tokens and reads 4,000 tokens per call at USD 0.20 per million. The hybrid form keeps the facts in code, is consistent with 99.9 percent per result and writes 120 tokens and reads 800. Find the useful share of episodes and the simulator cost per useful episode for both.
+  steps:
+    - "Pure model, useful share: $0.98^{15} = 0.739$."
+    - "Cost per call: $300 \\cdot 2.00 / 10^6 + 4{,}000 \\cdot 0.20 / 10^6 = 0.0006 + 0.0008 =$ USD 0.0014. Per episode: USD 0.021. Per useful episode: $0.021 / 0.739 =$ USD 0.0284."
+    - "Hybrid, useful share: $0.999^{15} = 0.985$."
+    - "Cost per call: $0.00024 + 0.00016 =$ USD 0.0004. Per episode: USD 0.006. Per useful episode: USD 0.0061."
+    - "The agent's own tokens are lost as well in a useless episode. With USD 0.03 per episode for the agent, the pure model wastes about $0.2465 \\cdot 0.03 =$ USD 0.0074 more per attempted episode."
+  answer: The pure model gives 74 percent useful episodes at USD 0.028, the hybrid 98.5 percent at USD 0.006. The hybrid is cheaper by a factor of 4.7 and its episodes can be graded from the state. Its price is the work to write the state changes in code.
+exercise:
+  prompt: |
+    A team trained an agent for a warehouse system in a simulator that a model plays. The pass rate in the simulator is 88 percent. On the real test system it is 52 percent. Replays of 500 real sessions show a match of 96 percent per field. The team says that the simulator is good and the real system is flaky. Settle the question.
+  hint: Which actions do the 500 sessions contain, and which actions does the agent take?
+  solution: |
+    First the claim about the real system. I run the reference solution 100 times there. If it passes 97 times, the observed failure rate is 3 percent. This does not bound failures on the agent's own paths.
+
+    Then the 96 percent. It is a rate per field. If errors are independent across 8 fields per result and 10 results per episode, only $0.96^{80} = 4$ percent of the episodes have no wrong field. If many of these fields do not matter, this is harmless, so I need the match for the fields that the grader and the agent use.
+
+    The sessions also came from people. The trained agent takes other actions: shorter ways, unusual orders, tools with arguments that nobody sent. I record 200 episodes of the agent on the real system and replay these. I expect the match to be lower, and the difference to sit in a few tools. That is the direct proof that the policy moved to where the simulator is wrong.
+
+    I also run four older checkpoints in both worlds. If the real pass rate was 50 percent at step 100 and 52 at step 400, while the simulator went from 60 to 88, the last 300 steps trained on errors.
+
+    The repair: move the state of the 3 worst tools into code, give 5 percent of the episodes to the real test system, and restart from step 100.
+questions:
+  - id: drift-share
+    kind: number
+    prompt: "A simulated tool agrees with all earlier facts with a chance of 99 percent conditional on no earlier contradiction. What percentage of the episodes with 30 results has no contradiction?"
+    answer: 74
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 0.99 ^ 30
+    difficulty: 2
+    why: $0.99^{30} = 0.740$. An error of 1 percent per step takes a quarter of the long episodes, so test at the length that you train on.
+  - id: days-on-real
+    kind: number
+    prompt: A real system allows 3,000 episodes per day. A run needs 512 episodes per step for 300 steps, and 5 percent of them must be real. How many days does the real part take?
+    answer: 2.56
+    unit: days
+    tolerance: 0.01
+    check: 512 * 300 * 0.05 / 3000
+    difficulty: 2
+    why: 7,680 real episodes at 3,000 per day. All 153,600 on the real system would take 51 days.
+  - id: branch-length
+    kind: number
+    prompt: A learned model adds an error of 0.02 per step, and errors do not cancel. The error of a return summed over k steps is about 0.02 times k squared, divided by 2. By what factor does it shrink when you cut the imagined rollouts from 40 to 8 steps?
+    answer: 25
+    unit: times
+    tolerance: 0.01
+    check: (0.02 * 40 ^ 2 / 2) / (0.02 * 8 ^ 2 / 2)
+    difficulty: 2
+    why: The error grows with the square of the length, $(40 / 8)^2 = 25$. The price is that the policy sees only 8 steps ahead and needs a value estimate for the rest.
+  - id: rank-or-replay
+    kind: choice
+    prompt: You use the simulator only to choose the best of 6 checkpoints for a test on the real system. Which measurement matters most?
+    choices:
+      - The speed of the simulator per call
+      - The match per field in replays of real sessions
+      - The agreement of the ranking in both worlds
+      - The mean pass rate in the simulator
+    answer: 2
+    difficulty: 2
+    why: For a choice only the order counts, even when all pass rates are too high. A replay with a high match can still fail for the one policy that acts in an unusual way.
+  - id: gap-grows
+    kind: choice
+    prompt: At step 100 the pass rate is 45 percent in the simulator and 43 on the real system. At step 400 it is 79 and 47. What is the best reading?
+    choices:
+      - "The policy needs more steps before the gain shows on the real system"
+      - "The gain transfers poorly. Check for simulator errors"
+      - "The real system became less stable between the two measurements"
+      - "The simulator is too easy, so its difficulty must go up"
+    answer: 1
+    difficulty: 2
+    why: "A 34-point simulated gain produced only 4 points on the real system. Repeat reference runs to check stability and replay agent actions to locate mismatches. More steps alone may widen the gap."
+  - id: hybrid-split
+    kind: choice
+    prompt: "A supplier must use varied language in emails while all dates must match an order database. How do you split the work between code and a model?"
+    choices:
+      - Code writes all mails from ten fixed templates
+      - The model holds the dates in its context, writes the mails and keeps them consistent
+      - The model writes the mails and the grader reads the dates from them
+      - Code holds the dates and checks them in the mail that the model writes
+    answer: 3
+    difficulty: 2
+    why: The facts stay consistent and the text stays varied. A model that holds the dates changes them sooner or later. Ten templates are exact, but the agent learns to read ten templates.
+  - id: real-or-sim
+    kind: choice
+    prompt: An agent only reads from a public weather service. Calls are free, take 200 ms, and allow 500 requests per second. You need 80 per second. What do you do?
+    choices:
+      - Use the real service through a proxy that stores each answer
+      - Let a model write weather reports in the same format
+      - Train a network on ten years of weather records
+      - Write a coded simulator, since training must never touch a real system
+    answer: 0
+    difficulty: 3
+    why: The calls are safe, fast and far below the limit, so a simulator adds work and errors. The stored answers let you debug and grade again. Weather changes daily, so a key for grading must come from the same stored answers.
+  - id: use-of-real-budget
+    kind: choice
+    prompt: "You can afford 1,000 real episodes per day alongside 50,000 simulated ones. You need some real training data and a daily independent estimate of real success with standard error below 3 points. How do you allocate them?"
+    choices:
+      - Save them until the end and train on them last
+      - Agree, because each real episode teaches as much as 50 simulated ones
+      - Use all of them for measurement
+      - Keep a few hundred per day to measure the gap, and train on the rest
+    answer: 3
+    difficulty: 3
+    why: 1,000 episodes are 2 percent of the data and change the training little. A daily pass rate on 300 independent real episodes has a standard error below 3 points and shows when the simulator misleads you. Real episodes at the end come after the damage.
+cards:
+  - id: when-simulate
+    kind: basic
+    front: "When should you use a simulator in place of the real system?"
+    back: "When actions cannot be undone, calls cost much, the rate limit is too low, or the system is slow."
+  - id: hybrid-world
+    kind: basic
+    front: "How does a hybrid world split code and model?"
+    back: "Code holds the state and its changes. The model writes the text. Code checks the facts in the text."
+  - id: consistency-power
+    kind: cloze
+    front: "A simulated tool that is consistent with 97 percent per step gives {{74}} percent consistent episodes over 10 steps."
+  - id: rollout-error
+    kind: cloze
+    front: "With an error per step that does not cancel, the error of a summed return grows with {{the square}} of the rollout length."
+  - id: branching
+    kind: basic
+    front: "How do you use a learned model with little drift?"
+    back: "Start from real recorded states, imagine only a few steps, and stop when an ensemble disagrees."
+  - id: gap-signature
+    kind: basic
+    front: "What shows that a policy exploits its simulator?"
+    back: "The gap between simulated and real pass rate grows with training."
+  - id: two-gap-tests
+    kind: basic
+    front: "Which two tests measure the gap to the real system?"
+    back: "Replay of real sessions per field, and the ranking of several policies in both worlds."
+  - id: stop-in-sim
+    kind: basic
+    front: "When do you stop training in the simulator?"
+    back: "When the real pass rate is flat for three measurements while the simulated one rises. Then repair the simulator."
+interview:
+  - id: sim-strategy
+    level: staff
+    prompt: You must train an agent that operates cloud infrastructure. Mistakes on the real system cost money. Design the world.
+    strong:
+      - Sorts actions into safe reads, reversible writes and dangerous writes, and picks a world for each.
+      - Keeps the state in code and uses real services in small isolated accounts for a part of the episodes.
+      - Measures the gap with replays of the agent's own actions and with ranks of checkpoints.
+      - Plans how the simulator follows changes of the real service.
+      - Names the skills that a simulator cannot teach and how they are tested before release.
+    weak:
+      - Lets a model play all services and trusts it because the texts look right.
+      - Trains on the real system with a small budget only.
+    followUps:
+      - A provider changes the error format of one service. How long until your world knows?
+      - Which failure would worry you most in the first real week?
+  - id: explain-gap
+    level: senior
+    prompt: Simulated success is 85 percent, real success is 55. Where do you look in the first two hours?
+    strong:
+      - Runs the reference on both sides to rule out a flaky system.
+      - Splits the gap by tool and end reason, and replays the agent's real actions in the simulator.
+      - Compares early and late checkpoints in both worlds.
+    weak:
+      - Adds noise to the simulator before the cause is known.
+    followUps:
+      - The gap is the same for all checkpoints. What does that change?
+related:
+  concepts: [shadow-traffic]

@@ -1,0 +1,226 @@
+id: returns-and-values
+track: rl
+title: Returns, values and advantages
+minutes: 15
+depth: foundation
+summary: Compute returns backward, estimate values from samples with an error bar, and use the advantage to compare actions.
+requires: [markov-decision-processes, variance-and-intervals]
+outcomes:
+  - Compute the return of every step of an episode in one backward pass.
+  - Estimate a value from episodes and say how many episodes the precision needs.
+  - Convert between V, Q and the advantage, and use the zero-mean property as a check.
+sections:
+  - title: Return, the number that one episode gives
+    text: |
+      The return from step $t$ is the discounted sum of all rewards from there on:
+
+      $$G_t = r_t + \gamma r_{t+1} + \gamma^2 r_{t+2} + \dots = r_t + \gamma G_{t+1}$$
+
+      Use the right side to work backward from the last step, with one multiplication and one addition per step. An episode of 1,000 steps costs 1,000 such updates. Direct sums visit 500,500 reward terms.
+
+      For rewards $1, 0, 5$ and $\gamma = 0.9$ the returns are $G_2 = 5$, $G_1 = 0 + 0.9 \cdot 5 = 4.5$ and $G_0 = 1 + 0.9 \cdot 4.5 = 5.05$.
+
+      An action can change only what comes after it. So judge the action at step $t$ by $G_t$, which is the reward to go. The reward before $t$ is noise for that decision.
+    code:
+      lang: python
+      text: |
+        def returns(rewards, gamma, last_value=0.0):
+            out, future = [], last_value
+            for reward in reversed(rewards):
+                future = reward + gamma * future
+                out.append(round(future, 3))
+            return out[::-1]
+
+        print(returns([1, 0, 5], 0.9))
+        print(returns([1, 0, 5], 0.9, last_value=10))
+      output: |
+        [5.05, 4.5, 5.0]
+        [12.34, 12.6, 14.0]
+  - title: Value, the average over episodes
+    text: |
+      One return is a sample. The value is its expectation:
+
+      $$V^\pi(s) = \mathbb{E}_\pi[G_t \mid s_t = s] \qquad Q^\pi(s, a) = \mathbb{E}_\pi[G_t \mid s_t = s, a_t = a]$$
+
+      $V$ asks how good a state is when you follow the policy. $Q$ asks how good it is to take action $a$ first and follow the policy after that. They are linked by $V^\pi(s) = \sum_a \pi(a \mid s)\, Q^\pi(s, a)$.
+
+      Every value belongs to a policy. When the policy changes, the old values are out of date. A state with a value of 0.8 under a strong policy can have 0.1 under a weak one. For a language model with no discount, 1 for a correct answer and 0 otherwise, $V$ of the prompt is the pass rate of the current model on this prompt.
+
+      A value can also sit in the middle of an answer. Take the first 500 tokens of a solution, sample 16 ways to go on, and count the successes. If 10 of 16 continuations pass at token 400 and 2 of 16 pass at token 500, inspect the intervening tokens. Repeat the test to separate sampling noise from a real drop. Checking two points on each of 50 failures costs 1,600 continuations.
+  - title: Advantage, the number that compares actions
+    text: |
+      $$A^\pi(s, a) = Q^\pi(s, a) - V^\pi(s)$$
+
+      The advantage says how much better an action is than the average choice of the policy in that state. Its mean under the policy is zero: $\sum_a \pi(a \mid s) A^\pi(s, a) = 0$. Use this as a test. For an on-policy batch, compare the mean with its standard error before you blame the value estimate. Check for old samples and cut episodes too.
+
+      Take a state with two actions. The policy picks the first with probability 0.8. The Q values are 10 and 14. Then $V = 0.8 \cdot 10 + 0.2 \cdot 14 = 10.8$, and the advantages are $-0.8$ and $+3.2$. Both actions have a high Q, but only the second one is worth more of the probability.
+
+      A policy update can use Q or the advantage. In a rich state all actions look good, and in a poor state all look bad. The advantage removes that shared part.
+  - title: Monte Carlo estimates and their price
+    text: |
+      The simplest estimate of $V(s)$ is the mean of the returns from $s$. It is unbiased for the current policy and needs no model. Its weak side is variance. With standard deviation $\sigma$ and $n$ independent episodes the standard error is $\sigma/\sqrt{n}$.
+
+      A pass-or-fail task shows the scale. At a pass rate of 0.3 the standard deviation is $\sqrt{0.3 \cdot 0.7} = 0.458$. With 16 samples the standard error is 0.115, so samples this small give poor precision. For example, 5 passes out of 16 give 0.3125. Use a binomial interval for such a small count. To get a standard error of 0.01 you need 2,100 samples.
+
+      Variance also grows with length. When each step adds independent noise with standard deviation 1 and $\gamma = 1$, a return over 400 steps has a standard deviation of 20. A discount caps it: the variance tends to $1/(1-\gamma^2)$, which is 50 at 0.99, so the standard deviation is at most 7.1.
+
+      For rare rewards the estimated standard error can be zero. At a true pass rate of 1 percent, 64 samples show no success in 53 percent of the cases. The estimate is then 0 with a computed standard error of 0. Do not write "the model cannot do it". With zero successes in $n$ independent tries the one-sided upper limit at 95 percent is about $3/n$, here 4.7 percent. Report that limit, and take more samples before you drop such a task.
+  - title: What the discount does to the answer
+    text: |
+      When the discount is part of the goal, it makes a late reward worth less. If you use it to reduce noise from distant rewards, it introduces bias.
+
+      Say the true goal has no discount and the reward is 1 at step 200. With $\gamma = 0.99$ the return at the start is 0.134. If all paths pay only at the same final step, this factor preserves the order of policies. If one path takes 100 steps and gives 1 and another takes 300 and gives 2, the first scores 0.366 and the second 0.098. The discounted agent takes the smaller reward, although the true goal prefers the larger one.
+
+      Check whether a change in $\gamma$ reverses the order of two policies. Report the undiscounted task score next to the training return, always. If the training return rises while the task score falls, check the discount, reward design and sampling error. Give up some stability before you accept a different goal.
+worked:
+  problem: |
+    From a state $s$ the policy takes action a with probability 0.75 and action b with 0.25. You draw six independent episodes from the policy. Four episodes that start with a return 2, 4, 3 and 3. Two that start with b return 9 and 5. Estimate $Q$, $V$ and the advantages. Then compare $V$ with the plain mean of the six returns.
+  steps:
+    - $Q(s, a) = (2 + 4 + 3 + 3)/4 = 3$ and $Q(s, b) = (9 + 5)/2 = 7$.
+    - $V(s) = 0.75 \cdot 3 + 0.25 \cdot 7 = 4$.
+    - $A(s, a) = 3 - 4 = -1$ and $A(s, b) = 7 - 4 = 3$.
+    - "Check the mean: $0.75 \\cdot (-1) + 0.25 \\cdot 3 = 0$."
+    - The plain mean of six returns is $26/6 = 4.33$. It is higher because b makes up 2 of 6 samples here and only 1 of 4 under the policy.
+  answer: V is 4, and the advantages are -1 for a and +3 for b. The plain mean of 4.33 differs only by sampling luck. Both are valid estimates of V, and the one that uses the known action probabilities removes one source of noise.
+exercise:
+  prompt: |
+    A team trains on prompts with a reward of 0 or 1 and takes 4 samples per prompt. They call a prompt "solved" when all 4 pass and remove it from training. For a prompt with a true pass rate of 0.7, how often does it get this label? What would you change?
+  hint: The four samples are independent draws of the same probability.
+  solution: |
+    The chance of four passes is $0.7^4 = 0.24$. So almost one in four prompts at a pass rate of 0.7 leaves the training set, although the model still fails them 30 percent of the time.
+
+    Keep a running estimate per prompt over several visits, with a count. Remove a prompt only when the lower end of its interval is above the limit. For a single planned check with a fixed policy and 16 passes out of 16, the 95 percent lower limit is about 0.83 for a one-sided bound, because $0.83^{16} = 0.05$.
+
+    A running estimate mixes policies. Repeated tests also change the false removal rate. Use a fresh, fixed sample for the removal decision. Use a window of the last few visits, and sample removed prompts again at a low rate, for example 5 percent of the batch, to catch forgetting.
+questions:
+  - id: return-by-hand
+    kind: number
+    figure:
+      kind: blocks
+      max: 10
+      step: 0.1
+    prompt: "The rewards are 2, 0, 0 and 8 in order. With discount 0.5, what is the return at the first step?"
+    answer: 3
+    tolerance: 0.001
+    check: 2 + 0.5 ^ 3 * 8
+    difficulty: 2
+    why: The last reward is three steps away and keeps 1/8 of its weight, so the return is 2 + 1 = 3. If you discount it four times you get 2.5.
+  - id: value-from-q
+    kind: number
+    prompt: In a state the policy picks actions with probabilities 0.5, 0.3 and 0.2. Their Q values are 4, 6 and 1. What is the advantage of the second action?
+    answer: 2
+    tolerance: 0.001
+    check: 6 - (0.5 * 4 + 0.3 * 6 + 0.2 * 1)
+    difficulty: 2
+    why: V is 2 + 1.8 + 0.2 = 4, so the advantage is 2. The plain mean of the Q values is 3.67, but V weighs each action by its probability.
+  - id: samples-for-pass-rate
+    kind: number
+    figure:
+      kind: blocks
+      max: 200
+      step: 1
+    prompt: A prompt has a true pass rate of 0.2. How many independent samples give a standard error of 0.05 on the measured pass rate?
+    answer: 64
+    unit: samples
+    tolerance: 0
+    check: 0.2 * 0.8 / 0.05 ^ 2
+    difficulty: 2
+    why: The variance of one sample is 0.16, and 0.16 / n = 0.0025 gives 64. If you use the standard deviation 0.4 in place of the variance you get 160.
+  - id: mean-advantage
+    kind: choice
+    prompt: For complete on-policy episodes, you estimate advantage as return minus predicted value. The mean advantage is +0.4 with standard error 0.01. Mean return is 1.0. What does this suggest?
+    choices:
+      - The policy improved by 0.4 since the last step
+      - The value estimate is too low by about 0.4 on these states
+      - The discount is too large, so the returns are inflated
+      - Most of the actions in the batch are better than the average action
+    answer: 1
+    difficulty: 2
+    why: Mean predicted value is 1.0 - 0.4 = 0.6. The gap is 40 standard errors. This suggests underestimation on average. It gives no count of actions above the mean and no comparison with an earlier policy.
+  - id: backward-pass-bug
+    kind: choice
+    prompt: "A buffer holds two episodes one after the other. The code computes returns backward over the whole buffer and never resets. Which error follows?"
+    choices:
+      - The first episode gets returns that include rewards of the second one
+      - The second episode gets returns that include rewards of the first one
+      - Both episodes get returns that are too small by a factor gamma
+      - Only the last step of the buffer is wrong
+    answer: 0
+    difficulty: 2
+    why: The backward pass meets the second episode first and carries its return into the end of the first one. The second episode is computed before that and stays correct.
+  - id: old-value
+    kind: choice
+    prompt: You estimated the value of a state with binary returns as 0.6 from 10,000 episodes two weeks ago. The policy has trained since then. How should you treat the number?
+    choices:
+      - As precise, because 10,000 episodes give a standard error of about 0.005
+      - As a lower limit, because training only raises values
+      - As unusable even as a starting point for a new estimate
+      - As an estimate for another policy, with an unknown bias
+    answer: 3
+    difficulty: 2
+    why: The value estimate applies to the policy that generated the episodes. Its standard error covers sampling noise but cannot account for a change in policy. Values can also fall, because training trades some states against others.
+  - id: discount-changes-goal
+    kind: choice
+    prompt: The training return with a discount of 0.98 rises for 2,000 steps. The success rate on long tasks falls from 41 to 33 percent, and short tasks are stable. The goal is undiscounted success. Long tasks pay only at step 200. What do you do first?
+    choices:
+      - Continue, because the return is the objective and long tasks will follow
+      - Lower the discount to 0.95, because long tasks add noise
+      - Test a higher discount on the same mix of tasks
+      - Remove the long tasks from training, because they distract from the main goal
+    answer: 2
+    difficulty: 3
+    why: At 0.98 the horizon is 50 steps, so a success after 200 steps weighs 1.8 percent. This could favor short tasks. Test the effect on held-out success before changing the run. A lower discount makes that worse. The success rate is the goal, and the return is only a tool.
+  - id: which-estimator
+    kind: multi
+    prompt: Two actions have different mean returns. You estimate V(s) from independent on-policy episodes. Which changes reduce variance without bias?
+    choices:
+      - More episodes from the state
+      - A lower discount than the target
+      - Sample each action in exact policy proportions
+      - Include episodes from an old policy
+      - Cut each episode short and set later rewards to zero
+    answers: [0, 2]
+    difficulty: 3
+    why: More episodes reduce sampling noise. Fixed counts in policy proportions remove variation in the action mix and preserve the mean. A different policy, discount or horizon can change the expected return.
+cards:
+  - id: return-recursion
+    kind: cloze
+    front: "The return $G_t$ equals {{$r_t + \\gamma G_{t+1}$}}, so you compute it {{backward from the last step}}."
+  - id: v-from-q
+    kind: basic
+    front: "Write V in terms of Q."
+    back: "$V(s) = \\sum_a \\pi(a \\mid s) Q(s, a)$."
+  - id: advantage
+    kind: basic
+    front: "Define the advantage and give its mean under the policy."
+    back: "$A(s,a) = Q(s,a) - V(s)$. Its mean under the policy is zero in every state."
+  - id: reward-to-go
+    kind: basic
+    front: "Why judge an action by the reward to go and not by the full episode reward?"
+    back: "The action cannot change earlier rewards. They only add noise."
+  - id: monte-carlo
+    kind: basic
+    front: "Bias and variance of a Monte Carlo value estimate?"
+    back: "No bias for the policy that made the episodes. Variance falls as $1/n$ for independent episodes. It can grow with episode length."
+  - id: sixteen-samples
+    kind: cloze
+    front: "With 16 samples of a 0-or-1 reward near a pass rate of 0.3, the standard error is about {{0.11}}."
+  - id: value-owner
+    kind: basic
+    front: "What makes a value estimate stale?"
+    back: "A change of the policy. The value belongs to the policy that produced the returns."
+interview:
+  - id: explain-advantage
+    level: senior
+    prompt: Explain when an advantage gives a more precise policy update than the return alone.
+    strong:
+      - Says that a reward has a part that every action in the state shares, and that this part holds no information about the choice.
+      - Gives a small numeric case where all rewards are positive and one action must still lose probability.
+      - Links it to the variance of the update and to the number of samples needed.
+      - Names the zero mean under the policy as a check for the value estimate.
+    weak:
+      - Says only that it works better in practice.
+      - Confuses the advantage with a normalized reward.
+    followUps:
+      - Where does the value estimate come from in a language model run with 8 samples per prompt?
+      - What happens to training if the value estimate is wrong but does not depend on the action?

@@ -1,0 +1,217 @@
+id: compute-optimal-training
+track: pretraining
+title: Compute-optimal training
+minutes: 22
+depth: advanced
+summary: Divide a dense training budget between weights and tokens, then revise the choice for data limits and the cost of serving the model.
+requires: [scaling-laws, count-parameters-and-flops]
+outcomes:
+  - Turn a FLOP budget into candidate sizes and token counts.
+  - Find the allocation that minimizes a fitted validation loss.
+  - Calculate when a smaller model repays extra training through lower serving costs.
+sections:
+  - title: Convert a budget into possible runs
+    text: |
+      For a dense decoder, estimate the work of training $N$ parameters on $D$ tokens as $C\approx6ND$ FLOPs. A linear weight contributes about two operations in the forward pass and four in the backward pass. The estimate fits runs where dense weight products account for most work. Use the same parameter convention as the loss fit. A lookup into an embedding table does less work than multiplying by the full table.
+
+      Suppose the budget is $3 \times 10^{21}$ FLOPs. The product $ND$ must be about $5 \times 10^{20}$. A model with 5 billion parameters can see 100 billion tokens. A model with 10 billion can see 50 billion. A model with 2.5 billion can see 200 billion. The three runs have the same estimated training work.
+
+      Fewer tokens to a given loss can still cost more. A model with twice the parameters that reaches the target in 60 percent of the tokens spends $2(0.6)=1.2$ times the FLOPs. Measure the sustained rate of each candidate as well. A fixed allocation of GPU hours buys different amounts of work if the shapes run at different speeds.
+  - title: Use 20 tokens per parameter as a starting point
+    text: |
+      Some dense language model fits place the best allocation near 20 training tokens per parameter. When data are plentiful, center a sweep on this ratio. It comes from a training compute objective and sets no minimum token count for a working model.
+
+      Substitute $D=20N$ into the cost estimate to get
+
+      $$N\approx\sqrt{C/120},\qquad D\approx20\sqrt{C/120}$$
+
+      At $3\times10^{21}$ FLOPs this gives $N=5$ billion and $D=100$ billion. Four times the compute gives twice as many parameters and twice as many tokens under this rule. Halving the size at fixed compute doubles the tokens and raises the ratio from 20 to 80.
+
+      Tokenizer, data quality, architecture and the fitted range all affect the result. To check it, test ratios on both sides of 20 at several smaller budgets. Match the final learning rate phase and evaluation data. Plot the best allocation at each budget. If the ratio shifts with scale, estimate that shift before applying a constant ratio to the largest run.
+  - title: Solve for the minimum of a fitted loss
+    text: |
+      Take the fit $L=L_\infty+A N^{-\alpha}+B D^{-\beta}$ with positive coefficients and exponents. Write $P=C/6$ and substitute $D=P/N$. The data term becomes $B(N/P)^\beta$. Increasing $N$ now lowers one term and raises the other.
+
+      Differentiate with respect to $\ln N$. At the minimum the gain from adding parameters equals the penalty from removing tokens.
+
+      $$\alpha A N^{-\alpha}=\beta B D^{-\beta}$$
+
+      $$N_*=\left(\frac{\alpha A}{\beta B}P^\beta\right)^{1/(\alpha+\beta)}$$
+
+      Equal exponents give square-root growth in model size. They leave the token ratio dependent on the coefficients. When $\alpha=\beta$, the balance gives $D/N=(B/A)^{1/\alpha}$. For equal exponents of 0.5 and $B/A=3$, the ratio is 9.
+
+      With $\alpha=0.3$ and $\beta=0.2$, the parameter exponent in compute is $0.2/0.5=0.4$. Ten times the budget gives about 2.51 times the parameters and 3.98 times the tokens. A fixed ratio would miss the change.
+
+      In the lab the training budget is $6\times10^{21}$ FLOPs. Find a smaller model whose predicted loss is within 0.01 nats of the minimum. Compare the reduction in forward FLOPs.
+
+      For example, the lab fit puts its minimum near 4.10 billion parameters and 244 billion tokens. Set the slider to 3.03 billion parameters. This gives about 330 billion tokens. Predicted loss rises from 2.1752 to 2.1773 nats. The forward estimate drops from 8.19 to 6.06 billion FLOPs per token, a reduction of about 26 percent. This point meets the loss tolerance. If several shapes fall inside the uncertainty of the fit, measure their throughput and memory before choosing one.
+    lab: scaling-explorer
+  - title: Include the cost after training
+    text: |
+      A smaller model can train on more tokens per parameter than the training optimum. Engineers call this overtraining in the compute allocation sense. Validation loss can still fall. Overfitting would show a loss of generalization.
+
+      Let $Q$ be the number of tokens the service will process over its life. With dense forward work near $2N$ per token, a first estimate of total work is
+
+      $$C_{\rm life}\approx6ND+2NQ$$
+
+      Compare candidates that meet the same quality target. If a smaller model costs $4\times10^{20}$ extra training FLOPs and saves $4\times10^9$ FLOPs per served token, the break-even demand is $10^{11}$ tokens. Below that volume the extra training costs more than it saves under this model.
+
+      You can also start from a fixed lifetime budget. Subtract $2NQ$ for each candidate before solving for its training tokens. With $3 \times 10^{21}$ FLOPs and 100 billion served tokens, a 5 billion parameter model leaves $2 \times 10^{21}$ FLOPs for training. That buys about 66.7 billion tokens.
+
+      For fixed lifetime work, $D=C_{\rm life}/(6N)-Q/3$. A 1 percent increase in $N$ now costs about $1+Q/(3D)$ percent of the training tokens. In the example that is 1.5 percent. The balance at the minimum changes to
+
+      $$\alpha A N^{-\alpha}=\beta B D^{-\beta}(1+Q/(3D))$$
+
+      The extra factor favors a smaller model. Check the feasible sizes against the loss target and the expected demand.
+
+      For a deployment decision, replace forward FLOPs with measured cost at the required latency. Separate input processing from output generation. For example, a request with 2,000 input and 200 output tokens may reuse 1,500 cached input tokens. Counting all 2,200 tokens as new work overstates the number of forward computations. Reading cached attention state still costs time. Test the actual length and batch distribution on the intended devices.
+  - title: Apply data and hardware limits
+    text: |
+      Suppose the 5 billion parameter plan needs 100 billion tokens and only 60 billion distinct usable tokens remain. A single pass with the full budget allows about $5\times10^{20}/(6\times10^{10})=8.33$ billion parameters. Keeping the original model for one pass spends $6(5\times10^9)(6\times10^{10})=1.8\times10^{21}$ FLOPs. You can also repeat 40 billion tokens.
+
+      Repetition consumes full training compute. It can give less benefit than new data. Run a small comparison with the same amount of unique text and different repeat counts. Check the validation gap by source and watch for memorization. To compare repeats with fresh data, give one trial a second pass and the other the same number of new tokens from the same mix. Match the schedule. Include data costs in the decision. For example, at USD 2 per million new tokens, another 40 billion costs USD 80,000.
+
+      At long context, add the cost of attention and any activation recomputation to the time estimate. A plan that adds 25 percent to the original FLOPs per token fits only $1/1.25=0.8$ of its proposed tokens under the same work limit. Recompute the feasible set before ranking it. Spending the entire budget may make little sense if no feasible run meets the quality and serving limits.
+worked:
+  problem: |
+    Two dense models meet the same validation target. Model A has 4 billion parameters and trains on 80 billion tokens. Model B has 2 billion parameters and trains on 200 billion tokens. Use $6ND$ and $2N$ per served token. Find the break-even demand and the cheaper model for 180 billion served tokens.
+  steps:
+    - A uses $6(4\times10^9)(80\times10^9)=1.92\times10^{21}$ training FLOPs.
+    - B uses $6(2\times10^9)(200\times10^9)=2.4\times10^{21}$ training FLOPs.
+    - The extra work for B is $4.8\times10^{20}$ FLOPs. Each served token saves $2(4-2)\times10^9=4\times10^9$ FLOPs.
+    - Divide extra work by the saving to get $1.2\times10^{11}$ tokens.
+    - A spends another $8\times10^9(180\times10^9)=1.44\times10^{21}$ FLOPs on service. Its total is $3.36\times10^{21}$.
+    - B spends another $4\times10^9(180\times10^9)=0.72\times10^{21}$ FLOPs. Its total is $3.12\times10^{21}$.
+  answer: The plans tie at 120 billion served tokens. At 180 billion, B saves $2.4\times10^{20}$ FLOPs.
+exercise:
+  prompt: |
+    Use billions as the units of both $N$ and $D$. The budget gives $ND=256$. The fitted loss is $1.6+1/\sqrt N+4/\sqrt D$. Find the optimum. Then restrict the run to 32 billion tokens with no repeats and find the best feasible pair.
+  hint: With equal exponents, equate the two excess terms. Then check the boundary.
+  solution: |
+    Set $1/\sqrt N=4/\sqrt D$. Squaring gives $D=16N$. Thus $16N^2=256$, so $N=4$ and $D=64$. The predicted loss is $1.6+0.5+0.5=2.6$ nats.
+
+    At the full budget, $D\le32$ requires $N\ge8$. The loss increases with $N$ beyond the optimum along this budget. Choose $N=8$ and $D=32$. The loss is $1.6+0.35355+0.70711=2.66066$ nats. A smaller model at the same data cap would leave work unused and raise the parameter term.
+questions:
+  - id: starting-size
+    kind: number
+    prompt: For a dense run at 20 tokens per parameter, use $C=6ND$ with a budget of $1.2\times10^{22}$ FLOPs. How many billion parameters fit?
+    answer: 10
+    unit: billion parameters
+    tolerance: 0.001
+    check: sqrt(1.2e22/120)/1e9
+    difficulty: 2
+    why: Substitute 20 times the size for tokens before taking the square root. Dividing compute by 120 alone gives the square of the parameter count.
+  - id: ratio
+    kind: number
+    prompt: A dense run starts at 24 tokens per parameter. Reduce its parameter count by a factor of 3 at the same $6ND$ budget. What is the new ratio?
+    answer: 216
+    unit: tokens per parameter
+    tolerance: 0
+    check: 24*3^2
+    difficulty: 2
+    why: The token count triples while the model size falls to one third. Multiplying by 3 only accounts for the token change.
+  - id: exponent
+    kind: number
+    prompt: A loss fit adds a parameter term with exponent 0.4 and a data term with exponent 0.25 to a constant floor. Under $C=6ND$, what exponent gives optimal model size as a function of $C$?
+    answer: 0.384615
+    tolerance: 0.002
+    check: 0.25/(0.4+0.25)
+    difficulty: 2
+    why: Substitution puts the data exponent in the numerator. The other fraction gives the growth rate of the token count.
+  - id: payback
+    kind: number
+    prompt: A smaller model costs $9\times10^{20}$ extra training FLOPs and saves 3 billion FLOPs per served token at equal quality. How many billion served tokens give equal total work?
+    answer: 300
+    unit: billion tokens
+    tolerance: 0
+    check: 9e20/3e9/1e9
+    difficulty: 2
+    why: Divide the fixed expense by the per-token saving, then convert tokens to billions. Training tokens do not count toward service demand.
+  - id: interpret
+    kind: choice
+    prompt: A model has already seen 100 tokens per parameter. Training and held-out losses still fall. What can you conclude?
+    choices:
+      - The model has begun to overfit because it passed 20
+      - The next token is worth as much as the first training token
+      - The high ratio alone gives no evidence of overfitting
+      - The run minimizes lifetime cost at every demand level
+    answer: 2
+    difficulty: 2
+    why: A training allocation rule cannot diagnose generalization. A widening gap and rising validation loss would give stronger evidence.
+  - id: repeats
+    kind: choice
+    prompt: A fit from one-pass runs favors 160 billion tokens. You have 80 billion unique tokens. Which test most directly reduces the uncertainty about a second pass?
+    choices:
+      - Test repeats against fresh text at equal work in pilots
+      - Double the token count in the original fit without refitting
+      - Increase the batch so the repeated pass takes fewer updates
+      - Compare the training losses at the start of both passes
+    answer: 0
+    difficulty: 3
+    why: Compare loss on unseen data at equal token counts. Reusing the original law assumes that repeats help as much as fresh text.
+  - id: deployment
+    kind: choice
+    prompt: Two models meet the same quality target. The smaller one wins on lifetime FLOPs. Most calls generate long outputs at batch one under a strict latency limit. Which evidence matters before selection?
+    choices:
+      - The ratio of training tokens to parameter count alone
+      - The speed on the largest possible batch of short prompts
+      - The theoretical peak FLOP rate of the training cluster
+      - Cost and output latency under the expected request mix
+    answer: 3
+    difficulty: 3
+    why: Memory traffic and cache reads can set the cost at batch one. A high-throughput prompt test does not measure output latency.
+  - id: near-tie
+    kind: choice
+    prompt: Three equal-compute plans differ by 0.004 predicted nats. The error in predicted differences on held-out pairs is about 0.025 nats. The serving limit rules out the largest plan. What is a defensible next step?
+    choices:
+      - Choose the largest plan for its lower fitted loss
+      - Test the two feasible plans on the target workload
+      - Report a certain win for the smaller of the two feasible plans
+      - Average all three parameter counts and use the mean
+    answer: 1
+    difficulty: 3
+    why: The forecast cannot resolve the gap with confidence. The largest plan fails a known constraint even if its predicted loss is lowest.
+cards:
+  - id: dense
+    kind: basic
+    front: What is the dense training cost estimate for $N$ weights and $D$ tokens?
+    back: About $6ND$ FLOPs when dense weight products dominate.
+  - id: center
+    kind: basic
+    front: What starting model size follows from 20 tokens per parameter and compute $C$?
+    back: $\sqrt{C/120}$ parameters.
+  - id: fixed
+    kind: basic
+    front: How does halving model size affect tokens per parameter at fixed dense compute?
+    back: The ratio quadruples.
+  - id: marginal
+    kind: basic
+    front: What balances at the minimum of a two-term power law under fixed dense compute?
+    back: Each excess term times its own exponent has the same value.
+  - id: serving
+    kind: basic
+    front: What lifetime work estimate includes $Q$ dense forward tokens?
+    back: $6ND+2NQ$ FLOPs, before extra attention work.
+  - id: threshold
+    kind: basic
+    front: How do you calculate break-even service demand at equal quality?
+    back: Divide extra training cost by the saving per served unit.
+  - id: unique
+    kind: basic
+    front: What is uncertain when you reuse a scaling fit from one-pass runs for multiple passes?
+    back: The gain on unseen data from each repeated token.
+interview:
+  - id: budget-choice
+    level: staff
+    prompt: You can train one 8 billion parameter model or a smaller model for longer. Half the service traffic may never arrive. How do you choose?
+    strong:
+      - Builds feasible size and token pairs from the budget and tests the fit at different ratios.
+      - Verifies comparable quality and checks how much new data each plan needs.
+      - Estimates break-even demand with measured input and output costs at the required latency.
+      - Calculates total cost at 50 and 100 percent of forecast traffic. If the cheaper model changes, estimates the cost of each wrong choice.
+    weak:
+      - Uses 20 tokens per parameter as a stopping condition.
+      - Counts all lifetime tokens at peak training throughput.
+    followUps:
+      - What changes if the smaller plan needs three data passes?
+      - How would you price a move to a longer context?

@@ -1,0 +1,276 @@
+id: trace-a-preference-update
+track: post-training
+title: Trace a preference update
+minutes: 24
+depth: advanced
+summary: Recover the winner of each pair, test for length bias and check the sign of a direct preference update on one recorded batch.
+requires: [chat-templates-and-masks, preference-data, direct-preference-optimization]
+outcomes:
+  - Separate a bad join from a preference that changes with display order.
+  - Rebuild a pair margin from completion log probabilities.
+  - Check the signed update of a shared parameter and decide which pairs to keep.
+sections:
+  - title: Recover the winner before scoring
+    text: |
+      A training job uses direct preference optimization (DPO). This example batch has four prompts. Each has two fixed answer IDs, L and R. The letters name the original answers. A reviewer sees each pair twice. The first display shows L then R. The second shows R then L. Votes give the position on screen, starting at 1.
+
+      | Prompt | First vote | Second vote | Exported winner | Tokens L, R |
+      |---|---|---|---|---|
+      | A | 1 | 2 | L | 4, 2 |
+      | B | 2 | 1 | L | 2, 3 |
+      | C | 1 | 1 | L | 4, 2 |
+      | D | 1 | 2 | L | 2, 3 |
+
+      Map each vote to an answer ID. Mark the first bad field and check the remaining rows. For A, both votes name L. For B, both name R. The stored L is wrong. One possible cause is a join on screen position instead of answer ID. Repair B from the recorded display map. Keep the original votes with the correction.
+
+      For C the reviewer chose the first position twice. The votes disagree about the answer. Hold C for a new review. Flipping its label would give an answer that one of the votes rejects. D is consistent. The accepted pairs are (A, L), (B, R) and (D, L). Keep both the prompt ID and the answer ID in the join. L alone would match two winners.
+    code:
+      lang: python
+      text: |
+        rows = [("A",1,2,"L",4,2), ("B",2,1,"L",2,3),
+                ("C",1,1,"L",4,2), ("D",1,2,"L",2,3)]
+        longer = []
+        for key, first, second, stored, left, right in rows:
+            a, b = "LR"[first-1], "RL"[second-1]
+            if a != b:
+                print(key, a, b, "hold")
+                continue
+            print(key, a, b, "keep" if a == stored else "repair")
+            longer.append(left > right if a == "L" else right > left)
+        print(sum(longer), len(longer))
+      output: |
+        A L L keep
+        B R R repair
+        C L R hold
+        D L L keep
+        2 3
+  - title: Separate length from order
+    text: |
+      Count the longer wins before you read any model scores. In A, L has 4 tokens against 2. In B, R has 3 against 2. In D, L wins with 2 against 3. Two of the three accepted winners are longer. Count each prompt once. The second display uses the same text, so it gives no new length comparison.
+
+      A position swap can expose a preference for the first answer. It cannot tell you whether an extra sentence improved the answer. For a separate test, pair two correct answers to the same prompt. Add a redundant sentence to one. Randomize which answer gets the extra text and which appears first. Ask a reviewer to check the facts before you score the style.
+
+      Compare the longer win rate on these controls with a rate on pairs where the extra sentence contains required data. A high rate on the controls calls for a rubric check. Three training pairs alone do not show that the reviewer favors length. Keep the length counts separate from the update.
+  - title: Sum the tokens of each completion
+    text: |
+      Use natural log probabilities for the actual next tokens. Each list below starts at the first answer token and ends with its stop token. The policy and frozen reference use the same prompt, token IDs and mask. Mask prompt tokens as targets. Keep the score at the last prompt slot because it predicts the first answer token. For example, with 5 prompt tokens, slots 4 through 7 predict A's four L tokens, including the stop. Count from 0.
+
+      | Pair | ID | Policy | Reference |
+      |---|---|---|---|
+      | A | L | -1 -1 -1 -1 | -1.3 -1.3 -1.3 -1.3 |
+      | A | R | -1 -1 | -1.5 -1.5 |
+      | B | L | -1 -1 | -1 -1 |
+      | B | R | -1 -1 -1 | -1.5 -1.3 -1.2 |
+      | D | L | -1.2 -1.2 | -1 -1 |
+      | D | R | -1 -1 -1 | -1 -1 -1 |
+
+      For each answer compute $s=\sum_t (\log p_t-\log p_{ref,t})$. For A the policy sums are -4 and -2. The reference sums are -5.2 and -3. The relative scores are 1.2 and 1. The policy assigns lower absolute probability to L, yet L gained more against the reference.
+
+      A trace gives A the scores 0.3 and 0.5. Find the divisors. It used 4 and 2. That reverses the relative order. Per-token means can define a different objective. They do not reproduce the sequence probability ratio in this run.
+  - title: Predict the direction of a shared weight
+    text: |
+      Use $\beta=0.5$. Subtract the rejected score from the chosen score and multiply by $\beta$ to get the margin $m$. The pair loss is $\ln(1+e^{-m})$. For B the chosen R gains 1 and L gains zero. A negative margin here would be evidence of a reversed pair.
+
+      | Pair | Chosen minus rejected | Margin | Loss |
+      |---|---|---|---|
+      | A | 0.2 | 0.1 | 0.6444 |
+      | B | 1 | 0.5 | 0.4741 |
+      | D | -0.4 | -0.2 | 0.7981 |
+
+      Each pair starts with distinct answer tokens. Define a test parameter $u$ that adds to the first-token logit of L for each prompt. Keep all later conditional scores fixed. The log normalizer changes for both first tokens and cancels in their difference. Adding $u$ therefore increases the L minus R log probability by exactly $u$.
+
+      Write $d=1$ for a chosen L and $d=-1$ for a chosen R. Then the new margin is $m+\beta d u$. The derivative of the loss at zero is $-\beta d/(1+e^m)$. The derivatives for A, B and D are about -0.237510, +0.188770 and -0.274917. B pulls against A and D. Adding three unsigned gradient weights would miss that conflict.
+  - title: Check the update against the loss
+    text: |
+      Average the three signed derivatives. Use one SGD step from zero with rate 1. Predict the sign first. A and D both favor a higher L logit. D has the smallest margin and the largest derivative magnitude. Together they outweigh B. The new parameter is about 0.108.
+
+      Check the derivative independently. Move the parameter a small distance in each direction and divide the difference in mean loss by twice that distance. Use a distance of 0.00001. The two estimates must agree within 0.00000001 for these inputs. It cannot detect a bad winner map shared by both calculations.
+
+      Compare the loss before and after the step. The mean falls from 0.638871 to 0.627587 while B's loss rises. Its margin falls from 0.5 to about 0.446057. Keep the update for this test. If B must pass, check it separately. A smaller batch mean permits a worse result on one prompt.
+    code:
+      lang: python
+      text: |
+        from math import exp, log1p
+
+        pairs = [
+            ("A","L", ([-1]*4,[-1.3]*4), ([-1]*2,[-1.5]*2)),
+            ("B","R", ([-1]*2,[-1]*2), ([-1]*3,[-1.5,-1.3,-1.2])),
+            ("D","L", ([-1.2]*2,[-1]*2), ([-1]*3,[-1]*3))]
+        beta = 0.5
+        terms = []
+        for key, winner, left, right in pairs:
+            scores = []
+            for p, ref in (left,right):
+                assert len(p) == len(ref)
+                scores.append(sum(p)-sum(ref))
+            d = 1 if winner == "L" else -1
+            m = beta*d*(scores[0]-scores[1])
+            terms.append((m,beta*d))
+            print(key, [round(s,2) for s in scores], round(m,4), round(log1p(exp(-m)),4))
+
+        def losses(u):
+            return [log1p(exp(-m-slope*u)) for m,slope in terms]
+
+        def mean(xs):
+            return sum(xs)/len(xs)
+
+        grad = mean([-s/(1+exp(m)) for m,s in terms])
+        h = 1e-5
+        numeric = (mean(losses(h))-mean(losses(-h)))/(2*h)
+        assert abs(grad-numeric) < 1e-8
+        u = -grad
+        print(round(grad,6), round(u,6))
+        print(round(mean(losses(0)),6), round(mean(losses(u)),6))
+        print([a < b for a,b in zip(losses(u),losses(0))])
+      output: |
+        A [1.2, 1.0] 0.1 0.6444
+        B [0, 1.0] 0.5 0.4741
+        D [-0.4, 0] -0.2 0.7981
+        -0.107886 0.107886
+        0.638871 0.627587
+        [True, False, True]
+worked:
+  problem: |
+    A fresh pair prefers R. Policy sums for L and R are -3 and -5. Reference sums are -4 and -7. Use beta 0.5 and the same L logit parameter starting at zero. Find the margin and the SGD step at rate 0.4.
+  steps:
+    - Subtract the reference. L gains 1 and R gains 2.
+    - R wins. Subtract 1 from 2 and multiply by 0.5. The margin is 0.5.
+    - The margin slope is -0.5. The loss derivative is 0.5 divided by (1 + exp(0.5)), about 0.18877.
+    - Subtract 0.4 times that derivative from zero.
+  answer: The step is about -0.07551. Lowering the L logit helps the chosen R.
+exercise:
+  prompt: |
+    A loader swaps the winner of that fresh pair and keeps all scores fixed. Find the new margin and parameter step. Explain why the magnitude changes.
+  hint: Change both the sign of the margin and the sign of its slope.
+  solution: |
+    The margin becomes -0.5 and the slope becomes 0.5. The gradient is about -0.31123. The update is about +0.12449. The false winner starts behind, so the loss assigns a larger gradient magnitude to it.
+  code:
+    lang: python
+    text: |
+      from math import exp
+      for d in (-1,1):
+          m = 0.5*d*((-3+4)-(-5+7))
+          g = -0.5*d/(1+exp(m))
+          print(m, round(g,5), round(-0.4*g,5))
+    output: |
+      0.5 0.18877 -0.07551
+      -0.5 -0.31123 0.12449
+questions:
+  - id: vote
+    kind: choice
+    prompt: Two displays of one pair show [X,Y] and [Y,X]. A reviewer counts from 1 and chooses positions 2 and 1. Use one training pair per prompt. The stored winner is X. Both display maps are verified. What should enter the batch?
+    choices:
+      - X from the second display's original column
+      - Y once, after mapping both votes to IDs
+      - A tie because the positions differ
+      - Two pairs with separate winning IDs
+    answer: 1
+    difficulty: 2
+    why: Both positions name Y. The positions differ because the order changed. Counting both votes as training pairs would double the weight of this prompt.
+  - id: margin
+    kind: number
+    prompt: The chosen completion has policy token logs [-2, -1] and reference logs [-2, -2]. The rejected one has policy logs [-1, -1] and reference logs [-1, -1.5]. Include all tokens. What is the DPO margin at beta 0.2?
+    answer: 0.1
+    tolerance: 0.001
+    check: 0.2*((-2-1+2+2)-(-1-1+1+1.5))
+    difficulty: 2
+    why: The chosen gain is 1 and the rejected gain is 0.5. The policy sums alone put the chosen answer behind.
+  - id: signed
+    kind: number
+    prompt: A chosen R and rejected L start at margin zero. The derivative of the L minus R log probability with respect to u is 1. Use the DPO loss with a frozen reference, beta 0.4, rate 0.3 and one pair. What is the signed SGD change in u?
+    answer: -0.06
+    tolerance: 0.001
+    check: -0.3*0.4/(1+exp(0))
+    difficulty: 3
+    why: The margin slope is -0.4. The loss slope with respect to the margin is -0.5, so the parameter derivative is positive. Adding it would favor L.
+  - id: controls
+    kind: multi
+    prompt: A reviewer picks the longer answer on most pairs. Which tests help separate position and extra wording from required content?
+    choices:
+      - Swap display order while keeping IDs fixed.
+      - Add redundant text at random to one of two correct answers.
+      - Give longer answers the first position in every trial.
+      - Compare matched pairs with and without a required fact.
+      - Replace the reference model and reuse all votes.
+    answers: [0, 1, 3]
+    difficulty: 3
+    why: Controlled comparisons vary order, wording and content separately. Changing the reference affects model scores and leaves reviewer behavior untested.
+  - id: sums
+    kind: choice
+    prompt: A chosen answer has 6 tokens with log gains of 0.2 each. A rejected answer has 2 tokens with gains of 0.4 each. A sequence DPO trace reports a negative margin at positive beta. Which fault explains it?
+    choices:
+      - The code used a smaller positive beta for both answers
+      - The code added a common prompt score to both sums
+      - The code divided each sum by its answer length
+      - The code included an equal stop gain on both sides
+    answer: 2
+    difficulty: 3
+    why: The sums favor the chosen answer by 0.4. The means put it behind by 0.2. A common additive term cancels.
+  - id: calculation
+    kind: order
+    prompt: The scorer accepts only verified pairs. Order the steps to compute a DPO gradient.
+    items:
+      - Resolve the chosen answer ID from the display maps
+      - Gather policy and reference token logs for the verified completions
+      - Sum the masked token logs for each answer and model
+      - Subtract reference sums and form the scaled preference margin
+      - Differentiate the pair loss at that margin
+    difficulty: 2
+    why: A correct derivative still trains the wrong preference if the winner map is wrong. The margin needs both answers and both models.
+  - id: shared
+    kind: choice
+    prompt: A finite difference agrees with the signed gradient of a shared weight. One pair gets worse while the mean falls. All winner maps pass. What should you examine first?
+    choices:
+      - The signed derivative of each pair on that weight
+      - Whether each prompt was scored twice for length
+      - Whether every token has the same probability
+      - A requirement that each pair loss fall at every step
+    answer: 0
+    difficulty: 3
+    why: The update follows a mean gradient. Two pairs can pull the same weight in opposite directions. A decrease for every pair is no general requirement.
+  - id: weight
+    kind: number
+    prompt: A DPO margin is ln(3). Beta is 0.8. What is the magnitude of the derivative with respect to the chosen sequence log probability before batch averaging?
+    answer: 0.2
+    tolerance: 0.001
+    check: 0.8/(1+exp(ln(3)))
+    difficulty: 2
+    why: Divide beta by 1 plus the exponential of the margin. Multiplying beta by the preference probability instead of its complement would give 0.6.
+cards:
+  - id: identity
+    kind: basic
+    front: How do you compare votes after a display swap?
+    back: Map each position to its stable answer ID before comparing.
+  - id: control
+    kind: basic
+    front: What can a display swap test with the answer text fixed?
+    back: Dependence on position. It cannot isolate length.
+  - id: span
+    kind: basic
+    front: Which tokens enter a sequence DPO score with a trained stop?
+    back: The completion from its first token through the stop, excluding the prompt.
+  - id: relative
+    kind: basic
+    front: How do you find an answer's gain over the reference?
+    back: Subtract the reference log probability sum from the policy sum.
+  - id: margin
+    kind: basic
+    front: What happens to the DPO margin when the winner flips?
+    back: Its sign reverses.
+  - id: finite
+    kind: basic
+    front: Why can a finite difference miss a reversed winner?
+    back: Both derivative calculations can use the same wrong winner.
+interview:
+  - id: trace
+    level: staff
+    prompt: A preference run lowers its loss and produces longer answers. How do you audit one batch before changing the loss?
+    strong:
+      - Checks display maps and separates inconsistent votes from export faults.
+      - Checks the first answer token and the stop on both sides. Recomputes both sequence sums, the reference correction and a signed update.
+      - Uses matched content and randomized order to test a preference for length. Checks held-out correctness at a fixed output budget.
+    weak:
+      - Divides all sums by length and assumes the objective is unchanged.
+    followUps:
+      - Which errors survive a finite-difference test?
+      - How can a chosen answer lose probability as its margin grows?

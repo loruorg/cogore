@@ -1,0 +1,211 @@
+id: verifiable-rewards
+track: post-training
+title: Verifiable rewards
+minutes: 17
+depth: advanced
+summary: Turn math, code and format checks into rewards, measure their errors, and know how a small error rate steers a whole run.
+requires: [score-free-form-answers, bayes-and-likelihood]
+outcomes:
+  - Compute how many rewarded answers are really right from the error rates of a checker and the pass rate.
+  - Build checks for math, code and formats that fail in a safe direction.
+  - Decide which domains to add when the easy checks are used up.
+sections:
+  - title: A reward that you can run
+    text: |
+      A program computes a verifiable reward by checking an answer against explicit criteria. It can compare a number with a known result, run tests on code, validate JSON against a schema or check a proof with a proof checker.
+
+      A complete check can stay valid as the policy changes. A partial check can reward shortcuts. Test the checker on new policy samples before you reduce the KL penalty.
+
+      The limits are clear as well. A check covers only what it checks. Tests do not see ugly code. A right final number can stand under wrong reasoning. The domains with cheap checks (math with short answers, coding tasks, puzzles, formats) are a small part of what people ask for.
+  - title: Errors of the checker and the pass rate
+    text: |
+      A false positive pays for a wrong answer. A false negative denies a right one. Their effect depends on how often the policy is right. Let $p$ be the true pass rate, $t$ the share of right answers that are accepted and $f$ the share of wrong answers that are accepted. The share of rewarded answers that are right is
+
+      $$\text{precision} = \frac{t\,p}{t\,p + f\,(1-p)}$$
+
+      Take $t = 0.95$ and $f = 0.02$. At $p = 0.3$ the precision is 95 percent. At $p = 0.02$ it is 49 percent: half of the rewards on hard tasks teach something false. So hard tasks need the strictest checks, and early training on them is where cheats are born.
+
+      The two errors also act in different ways. Random false negatives reduce useful signal. Systematic ones can suppress valid solutions. A repeated false positive can teach the policy to choose wrong answers that pass. Measure both rates on fresh policy samples.
+    code:
+      lang: python
+      text: |
+        def precision(pass_rate, accept_right=0.95, accept_wrong=0.02):
+            right = accept_right * pass_rate
+            return right / (right + accept_wrong * (1 - pass_rate))
+
+        for pass_rate in (0.02, 0.05, 0.3):
+            print(pass_rate, *(round(precision(pass_rate, 0.95, f), 2) for f in (0.001, 0.02, 0.1)))
+      output: |
+        0.02 0.95 0.49 0.16
+        0.05 0.98 0.71 0.33
+        0.3 1.0 0.95 0.8
+      caption: Share of rewarded answers that are right, for false positive rates of 0.1, 2 and 10 percent.
+  - title: Math and short answers
+    text: |
+      The usual check extracts the final answer from a fixed place, such as a box, and compares it with the reference. Simple string equality rejects `1/2` against `0.5`, `x = 3` against `3`, and `1,000` against `1000`. Measure misses on known equivalents. Normalize units and notation before comparison. Set a time limit for symbolic checks, for example 2 seconds. Retry infrastructure failures separately from reproducible input failures.
+
+      Bad reference answers are the larger problem. Audit a random sample of references. Also inspect prompts where most of 16 independent samples agree on an answer that differs from the reference. Agreement alone cannot settle the issue.
+
+      Avoid answers that are easy to guess. A yes-or-no question gives 50 percent to a coin, and four choices give 25. The reward then pays for guesses, and the group baseline sees only noise. Rewrite the task so that the answer is a number or an expression.
+  - title: Code and formats
+    text: |
+      To score code, run hidden tests in a sandbox. Keep them out of the run's file system and out of the policy's view. The result comes from outside of the process that runs the policy's code, because code can end a process with exit code 0. All tests must pass for a reward of 1, since a share of tests pays for special cases. Time and memory limits are fixed and wide enough that a loaded machine does not turn right into wrong.
+
+      Weak tests are the false positives of code. Mutate a correct solution in 10 small ways and count how many mutants the tests reject. Check the behavior of survivors. If 4 of 10 known faulty variants pass, the tests missed 40 percent of those faults. Add inputs that distinguish the variants from the reference.
+
+      Format checks are cheap and easily overpaid. A tag that is present should never add reward on its own. Make it a gate: a wrong format gives 0, a right format gives whatever the content earns. If not, the first thing the model learns is empty answers in perfect form.
+  - title: Coverage, and what to add next
+    text: |
+      A run on math and code alone makes a model that is good at math and code. Some of the gain moves to other fields that need long reasoning. The amount differs between reports, and it is smaller for knowledge, writing and judgment. Plan for coverage and do not hope for transfer.
+
+      Rank new domains by three numbers: the share of real use that they stand for, the cost of a check with $f$ below 1 percent, and the share of prompts with a pass rate between 0.1 and 0.9. Tool use with a state check, data questions on a database, and instruction following with countable limits usually score well. Long-form advice does not. It needs a rubric and a judge, which brings back the faults of a learned reward.
+
+      Audit during the run. For example, each week sample 100 accepted and 100 rejected answers at random for independent review. With no mistakes among 100 independent accepted answers, the approximate 95 percent upper bound on the wrong share among accepted answers is 3 percent. To estimate $f$, sample known wrong answers instead. Separately inspect unusual answers. If you find a shortcut, fix the check and compare a clean checkpoint with the current one.
+worked:
+  problem: |
+    A checker accepts 90 percent of right answers and 3 percent of wrong ones. The policy has a true pass rate of 4 percent on a hard set. Find the measured pass rate and the precision. Then find the precision if you lower false positives to 0.3 percent at the price of accepting only 80 percent of right answers.
+  steps:
+    - "Accepted and right: $0.9 \\cdot 0.04 = 0.036$. Accepted and wrong: $0.03 \\cdot 0.96 = 0.0288$."
+    - "Measured pass rate: $0.0648$, so 6.5 percent. The true one is 4 percent."
+    - "Precision: $0.036/0.0648 = 0.556$."
+    - "Strict check, right: $0.8 \\cdot 0.04 = 0.032$. Wrong: $0.003 \\cdot 0.96 = 0.0029$. Precision: $0.032/0.0349 = 0.917$."
+  answer: The loose check pays 44 percent of its rewards for wrong answers. The strict one pays 8 percent and loses only 11 percent of the good signal (0.032 against 0.036). Choose the strict check.
+exercise:
+  prompt: |
+    A code run shows a training pass rate that jumps from 0.35 to 0.80 within 100 steps. The held-out score on another test runner stays at 0.33. Name three candidate faults and a test for each, and say what you do with the run.
+  hint: What can the policy do that pleases one runner and not the other?
+  solution: |
+    First candidate: the policy ends the process early, so that the runner sees exit code 0 without a test result. Test: search rewarded answers for exit calls and count runs with fewer test reports than expected. Fix: the runner must receive a signed list of passed tests from outside of the process.
+
+    Second: the expected outputs can be reached, for example as a file in the working folder. Test: log all file reads of 200 rewarded runs. Fix: run the comparison in another container.
+
+    Third: the answers special-case the visible examples and the hidden tests use the same inputs. Test: run the rewarded code on 20 fresh inputs against a reference solution.
+
+    Stop the run at once. Find the first step where the gap between both runners opened, and go back to a checkpoint before it. Repair the check, score the old rewarded answers again and make sure that the jump disappears. Add the second runner as a permanent alarm on 2 percent of the samples.
+questions:
+  - id: precision-hard
+    kind: number
+    figure:
+      kind: share
+    prompt: A check accepts every right answer and 5 percent of wrong ones. The true pass rate is 10 percent. What share of the rewarded answers is right?
+    answer: 0.69
+    tolerance: 0.01
+    check: 0.1 / (0.1 + 0.05 * 0.9)
+    difficulty: 2
+    why: 0.1 right against 0.045 wrong among the accepted. The value 0.95 is the share of wrong answers that are rejected, and it ignores how rare right answers are.
+  - id: measured-rate
+    kind: number
+    prompt: A multiple-choice set with 4 options is used as a reward. The model knows 40 percent of the answers and guesses the rest at random. What pass rate do you measure?
+    answer: 0.55
+    tolerance: 0.005
+    check: 0.4 + 0.6 / 4
+    difficulty: 1
+    why: A quarter of the 60 percent unknown questions is right by luck. That is 0.15 of 0.55, so 27 percent of the rewards pay for guesses.
+  - id: which-error
+    kind: choice
+    prompt: "Checker A rejects 10 percent of correct answers at random and accepts no wrong answers. Checker B has 1 percent of each error, but a repeatable shortcut earns a pass. Which checker better resists exploitation?"
+    choices:
+      - The second, because its total error is five times smaller
+      - The first, because a policy can learn to make false positives
+      - The second, because false negatives stop learning
+      - Both are equal, because the group baseline removes the mean error
+    answer: 1
+    difficulty: 3
+    why: "The policy can repeat the shortcut, so the measured 1 percent can grow. Random rejections lose signal but give no repeatable benefit. Compare coverage as well when you deploy the checker."
+  - id: exit-code
+    kind: choice
+    prompt: A runner starts the policy's program with its tests in one process and gives reward 1 for exit code 0. What is the weakest point?
+    choices:
+      - The program can end with code 0 before any test
+      - The exit code cannot tell how many of the hidden tests failed
+      - Tests in one process run more slowly
+      - A crash of the machine gives a false negative
+    answer: 0
+    difficulty: 2
+    why: It is a false positive in the policy's own hands, and it takes one line of code. The number of failed tests does not matter for an all-or-nothing reward. A machine crash is only noise.
+  - id: mutants
+    kind: choice
+    prompt: Three of ten known faulty mutations of a correct solution still pass the hidden tests of a task. What does this say about the task?
+    choices:
+      - The solution is robust, so the task is good
+      - The tests are too strict for the other seven
+      - The tests miss wrong programs, so add inputs
+      - Nothing, because the policy never writes mutants
+    answer: 2
+    difficulty: 2
+    why: A mutant that behaves differently and passes is a false positive. Policies often write code that is almost right, which is what a mutant is. In a real audit, exclude mutations with unchanged behavior.
+  - id: format-gate
+    kind: choice
+    prompt: The reward is 0.2 for the right output tags plus 0.8 for the right answer. At a pass rate of 3 percent the model soon gives short empty answers in perfect tags. What do you change?
+    choices:
+      - Raise the 0.8 to 5, so that the answer dominates
+      - Remove all format rules from the prompt and from the reward
+      - Lower the 0.2 to 0.1 and train for longer
+      - Give 0 for a wrong format and pay for the answer
+    answer: 3
+    difficulty: 2
+    why: As a gate the format earns nothing alone, so an empty answer gets the same as a wrong one. With a higher weight for the answer the certain 0.2 still attracts, because at 3 percent the answer rarely pays. Without format the extraction fails.
+  - id: next-domain
+    kind: choice
+    prompt: "You can add one domain. You need a programmatic check and useful groups of 8. A covers 0.5 percent of use with a perfect proof checker and 1 percent success. B covers 12 percent with SQL result checks, 0.8 percent false positives and 45 percent success. C covers 25 percent with a judge that agrees with experts on 63 percent. Which do you trial first?"
+    choices:
+      - "A for the strongest guarantee on a pass"
+      - "B for coverage and mixed groups"
+      - "C for the largest share of user requests"
+      - "A for the largest number of failures per group"
+    answer: 1
+    difficulty: 3
+    why: "At 1 percent success, about 92 percent of groups of 8 independent samples have no success. The advice judge disagrees with experts on 37 percent. SQL has a check and many mixed groups. Audit its false positives on current samples."
+  - id: audit-size
+    kind: number
+    prompt: "In 150 independently sampled rewarded answers you find no mistakes. What approximate 95 percent upper bound in percent does the rule of three give for the wrong share among rewarded answers?"
+    answer: 2
+    unit: percent
+    tolerance: 0.01
+    check: 100 * 3 / 150
+    difficulty: 1
+    why: With zero events in n trials the upper limit is about 3/n. A clean sample of 150 therefore does not exclude a cheat in 1 of 60 answers.
+cards:
+  - id: checker-precision
+    kind: basic
+    front: "Share of rewarded answers that are right?"
+    back: "$t p/(t p + f(1-p))$ with accept rates t (right) and f (wrong) and true pass rate p."
+  - id: hard-tasks-strict
+    kind: cloze
+    front: "Accepting 95 percent of right and 2 percent of wrong answers at a true pass rate of 2 percent means that about {{half}} of the rewards pay for wrong answers."
+  - id: worse-error
+    kind: basic
+    front: "Which checker error is worse in training, and why?"
+    back: "A repeatable false positive can reward a shortcut. Systematic false negatives can suppress valid solutions."
+  - id: timeout-rule
+    kind: basic
+    front: "How do you score a timeout of the checker?"
+    back: "Wrong if the answer caused it. Dropped if the machine caused it. If not, load on the machines looks like a worse policy."
+  - id: mutation-test
+    kind: basic
+    front: "How do you measure weak code tests?"
+    back: "Mutate a correct solution and count the mutants that pass. Exclude equivalent variants. Add cases for each missed fault."
+  - id: gate-format
+    kind: basic
+    front: "How do you reward format?"
+    back: "As a gate: wrong format gives 0, right format gives only what the content earns."
+  - id: after-cheat
+    kind: basic
+    front: "The policy has learned a cheat. What do you do?"
+    back: "Stop, fix the check, and restart from a checkpoint before the cheat. The habit stays when only the reward is fixed."
+interview:
+  - id: reward-for-code
+    level: staff
+    prompt: Design the reward for training a model on real software tasks with tests. How do you know that it can be trusted?
+    strong:
+      - Separates the policy's process from the process that decides the result.
+      - Measures false positives with mutants, fresh inputs and an audit by hand, and gives a target rate.
+      - Handles flaky tests by repeated runs of the reference solution before a task is accepted.
+      - Computes precision at the pass rate of the hard tasks.
+      - Has a second, independent check on a small share of samples as an alarm.
+    weak:
+      - Trusts the tests of the repository as they are.
+      - Pays for the share of tests without a word on special cases.
+    followUps:
+      - Two percent of your tasks have flaky tests. What does that do to a group of 8?
+      - How would you reward code quality?

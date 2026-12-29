@@ -1,0 +1,225 @@
+id: choose-a-store
+track: systems
+title: Choose a store by its reads and writes
+minutes: 21
+depth: core
+summary: Place inspection results, defect photos and search data in storage that can sustain the write rate and answer each query.
+requires: [api-and-data-model, one-machine-first]
+outcomes:
+  - Choose a data model from the operations that must finish together.
+  - Trace a write through a B-tree and a log-structured merge tree.
+  - Calculate the cost of another index and test for compaction debt.
+sections:
+  - title: Separate the record from the photograph
+    text: |
+      Across its lines a factory checks 6,000 parts/s. Each inspection produces a 400 byte result. One percent also have a 500 kB defect photo. A supervisor needs the latest 40 results for one line within 100 ms. An engineer opens a photo only after selecting a defect. Use decimal units and assume the lines run all day.
+
+      The first version saves the photo with the verdict so they commit together. The list query returns every column. A private link to the database has 200 Mbit/s of usable bandwidth, or 25 MB/s. Results alone need 2.4 MB/s. Photos add $6000 \times 0.01 \times 0.5 = 30$ MB/s. The upload queue grows by at least 7.4 MB/s even if nobody opens a list. A page with four defects sends 2 MB of photos. On a 10 MB/s client link that takes at least 200 ms.
+
+      Selecting only the summary columns fixes the page size. The uploads still exceed the private link. Consider a separate path from each camera to object storage. Check that it can carry 30 MB/s plus bursts. Upload under an immutable inspection key. Keep the expected size and checksum with the result. Mark the photo pending until the service verifies the stored object. On retry, check an existing object before accepting it. Track the oldest pending photo and remove abandoned uploads after a grace period.
+  - title: Choose the model for each query
+    text: |
+      An inspector can change a verdict and must record the prior verdict, reviewer and reason. Use a relational transaction for the change and its audit row. Update only if the revision still matches. Insert the audit row only if that update succeeds. Keep a unique key on inspection ID and revision.
+
+      For each read, check which fields the caller already knows.
+
+      | Model | Operation it fits | Extra work |
+      |---|---|---|
+      | Key-value | Fetch one result by its full ID | A list by line needs another access path |
+      | Wide column | Read a time range within a line and hour | A query across hours visits several partitions |
+      | Document | Fetch one result with a variable set of measurements | Repeating the line settings in every document makes corrections expensive |
+      | Object | Fetch one photo by key | A list by verdict needs separate metadata |
+      | Search | Find notes that contain two defect terms | The index can lag after an edit |
+
+      For example, a wide-column table can group inspections by line and hour. Sort by time and ID within it. At 100 results/s, one line adds 360,000 rows or 144 MB per hour. At 1,000/s an hour takes 1.44 GB. A one-minute partition cuts that to 24 MB. A query for the past hour may then need 61 partitions if it starts partway through a minute.
+
+      Start with a relational store and object storage. Add a search index only if the query needs text analysis or ranking that the current database cannot deliver at the target rate. Check the current verdict in the transaction that acts on it.
+  - title: Account for every index entry
+    text: |
+      Use an index on line, time and ID for the last 40 results. A B-tree keeps keys in order. A lookup follows separator keys from the root to a leaf. A range scan can continue along adjacent leaves. With 200 children per internal page, three branch decisions can address 8 million leaves. Cached upper pages can make the leaf the only index read from disk. The row itself can require another read.
+
+      On insert, find the leaf and change its page. A full leaf can split and add a separator to its parent. A recovery log protects changes until the database writes the pages. Several inserts can share one page write. Counting one full disk write per entry gives a poor estimate.
+
+      Suppose the primary index and two secondary indexes each add 64 bytes per insert. Each result now adds $400 + 3 \times 64 = 592$ logical bytes. At 6,000/s the store takes 3.552 MB/s. A fourth index for exact matches on defect code adds 384 kB/s, or 33.18 GB/day before page overhead. Changing a code can require both a new entry and removal of the old one.
+
+      Try the board exercise "B-tree or LSM". With one vCPU per store, place 6,000 appends/s and 4,000 indexed reads/s. Check the monthly bill and p99 for both.
+  - title: Watch what happens after a write returns
+    text: |
+      A log-structured merge tree, or LSM tree, records the write in a recovery log and updates a sorted memory table. When that table fills, the engine writes an immutable sorted file. Later, compaction merges files and discards versions that no reader or recovery rule still needs. A delete leaves a marker until it is safe to drop the older values.
+
+      A point read may need to check recent memory and several files for the newest visible version. A Bloom filter can rule out a file for an absent key. A positive result still needs a lookup. A range read must merge the overlapping runs. Measure both the last 40 rows and a missing ID during a merge.
+
+      Define write amplification here as total bytes written to the device divided by incoming logical bytes including indexes. Count the log, flushes and compaction in the numerator. Suppose a long test gives a factor of 6. The three-index plan needs 21.312 MB/s of device writes. With a fourth index it needs 23.616 MB/s if the factor holds. The data model and the storage engine are separate choices. A relational service can use either kind of tree.
+
+      Test both engines with the same data and durability rules. For example, use 16 vCPUs, 64 GiB of RAM and a 4 TB SSD volume. Seven days of the three-index plan take about 2.15 TB before overhead. A test on one hour of data uses only 12.8 GB and can fit in memory. If scattered leaf updates limit the B-tree, compare sequential writes in the LSM tree. Check the list during compaction. A 75 ms scan plus 35 ms to send and display the rows exceeds 100 ms.
+  - title: Decide when a second store pays
+    text: |
+      Suppose the shared volume leaves 22 MB/s for writes under the required read load. At a factor of 6 the three-index plan leaves 0.688 MB/s free. The fourth index creates a deficit of 1.616 MB/s. In an hour that is about 5.82 GB of deferred writes if the engine accepts all input. When buffers fill, it must slow or stop writers.
+
+      Fill the store to its normal size. Run the mix through several compactions or checkpoints. Record p99, bytes written, free space and pending work. Stop the test if the backlog grows from one full cycle to the next. Test a restore while new parts arrive.
+
+      At 30 MB/s, seven days of photos take 18,144 GB. At an example USD 0.02 per GB per month for objects, steady storage costs USD 362.88 per month. At USD 0.12 for database space, one copy costs USD 2,177.28. Include the 155.52 million uploads per 30 days. Even USD 0.004 per thousand adds USD 622.08.
+
+      To keep photos with results in the database, price a faster link and enough space for more than 18 TB of photos. If every defect needs a verified photo at commit, try uploading and verifying the object first. The service must then remove unused objects after failed commits.
+
+      For occasional queries by defect code, try a slower scan on a copy. For frequent queries, price more write capacity against a separate search service. Test how long a new verdict takes to appear there. A current result from a local index can justify the extra write cost.
+worked:
+  problem: |
+    A new line sends 8,000 results/s. Each result has 300 bytes and each index entry adds 50 bytes. Assume a write factor of 5 including the log. A device sustains 24 MB/s under the read load. Reserve 20% of that rate. How many indexes fit, including the primary index?
+  steps:
+    - The allowed device rate is 24 times 0.80 = 19.2 MB/s.
+    - Divide by 5 to get 3.84 MB/s of logical input.
+    - Divide 3,840,000 bytes/s by 8,000 results/s to get 480 bytes per result.
+    - Subtract 300 bytes for the row. The remaining 180 bytes fit three whole 50 byte entries.
+    - Four entries would need 8,000 times 500 times 5 = 20 MB/s of device writes.
+  answer: Three indexes fit the reserve. They need 18 MB/s. Recheck the write factor after building them because the access order can change it.
+exercise:
+  prompt: |
+    A search view starts with no backlog and can apply 7,000 changes/s. Input stays at 6,000/s. The view stops for 90 s. A supervisor must never approve a part using a verdict that has since changed. Estimate recovery time and design the approval call.
+  hint: A view can help find candidates even when it cannot authorize the change.
+  solution: |
+    The pause adds 540,000 events. Spare capacity is 1,000/s, so catch-up needs 540 s after restart. Report the age of the oldest pending change. Revision numbers from different inspections need not be comparable.
+
+    Send the revision that the supervisor actually saw. Update the primary row only if that revision still matches and its state permits approval. Commit the audit row with the update. On a mismatch, show the new verdict and ask for a fresh decision. Fetching the current revision and submitting it automatically would approve a verdict the supervisor never saw. If a missing defect is unacceptable, use the primary list until the view catches up.
+questions:
+  - id: growth
+    kind: number
+    prompt: Each of 5,000 results/s adds a 600 byte row and four 50 byte index entries. How many decimal GB of logical data arrive in 24 hours?
+    answer: 345.6
+    unit: GB
+    tolerance: 0.001
+    check: 5000 * (600 + 4 * 50) * 86400 / 1e9
+    difficulty: 2
+    why: The logical size is 800 bytes per result. Counting the row alone omits 86.4 GB of index entries.
+  - id: amplification
+    kind: number
+    prompt: A device writes 96 MB/s including 16 MB/s of recovery log. Logical input including indexes is 12 MB/s. What is total device write amplification?
+    answer: 8
+    unit: times
+    tolerance: 0.001
+    check: 96 / 12
+    difficulty: 2
+    why: The 96 MB/s already includes the log. Adding it again would count those bytes twice.
+  - id: lagged-search
+    kind: choice
+    prompt: A defect note is visible in search. A second inspector has changed its verdict since indexing. Which check prevents approval of the old verdict even if another edit races with approval?
+    choices:
+      - Read the most recent document from the search index
+      - Read the primary row and submit a separate blind write
+      - Wait for the typical search delay before writing
+      - Make approval conditional on the revision the inspector saw
+    answer: 3
+    difficulty: 3
+    why: The write must test the revision the inspector saw. Even a fresh primary read leaves time for an edit before a separate blind write.
+  - id: range
+    kind: choice
+    prompt: A service can make one ordered scan within one wide-column partition. Which key serves a request for the latest 40 results from a known line and hour?
+    choices:
+      - Partition by inspection ID and sort by line and hour
+      - Partition by line and hour, sort by time and ID
+      - Partition by minute and sort by verdict and line
+      - Partition by verdict and sort by inspection ID
+    answer: 1
+    difficulty: 2
+    why: The query supplies both partition fields. Time and ID give a stable order. An inspection ID spreads this range across many partitions.
+  - id: after-flush
+    kind: order
+    prompt: In an LSM engine that appends to its log before updating memory, order the life of a new entry through its first compaction.
+    items:
+      - Append the change to the recovery log
+      - Add the entry to the active memory table
+      - Freeze the full table that now contains the entry
+      - Flush that table to a sorted file
+      - Merge that file with overlapping older files
+    difficulty: 2
+    why: Compaction needs the sorted file as input. The log allows recovery before a table reaches disk.
+  - id: short-test
+    kind: multi
+    prompt: An empty LSM store passes a two-minute load test. Which observations during a longer run indicate that the engine cannot sustain the offered writes?
+    choices:
+      - A memory table fills and flushes once
+      - Pending compaction work grows across successive full cycles
+      - The full disk write demand exceeds sustained bandwidth
+      - Each fresh file contains keys in sorted order
+      - Input queues grow while the engine stalls writers for merges
+    answers: [1, 2, 4]
+    difficulty: 3
+    why: A growing deficit must consume space or slow writers. A flush is normal even when the device has ample capacity.
+  - id: photo-bill
+    kind: number
+    prompt: A factory produces 40 photos/s for 30 days. The store charges USD 0.003 per 1,000 uploads, with no rounding. What is the upload bill in USD?
+    answer: 311.04
+    unit: USD
+    tolerance: 0.001
+    check: 40 * 86400 * 30 / 1000 * 0.003
+    difficulty: 2
+    why: There are 103.68 million operations. Photo size sets byte charges and has no effect on this request fee.
+  - id: absent
+    kind: choice
+    prompt: The Bloom filter for one immutable file reports a possible match. What can the reader conclude about this file?
+    choices:
+      - It still needs a key lookup
+      - It holds the newest visible version
+      - It contains a live row for this key
+      - Its older versions can be deleted
+    answer: 0
+    difficulty: 2
+    why: A positive can be false. Even a matching entry could be a deletion marker or an older version.
+  - id: budget
+    kind: choice
+    figure:
+      kind: trace
+    prompt: "The device writes 6 bytes per logical byte and sustains 30 MB/s. Keep 10% of that capacity free. Which plan has the highest safe logical rate?"
+    choices:
+      - "A · 5 MB/s"
+      - "B · 4 MB/s"
+      - "C · 6 MB/s"
+      - "D · 4.5 MB/s"
+    answer: 3
+    difficulty: 3
+    why: "The reserve leaves 27 MB/s. Divide by 6 to get 4.5 MB/s. At 5 MB/s the device has no reserve."
+cards:
+  - id: transaction
+    kind: basic
+    front: Which factory changes belong in the same transaction?
+    back: The verdict change and the audit record that proves who made it.
+  - id: ordered
+    kind: basic
+    front: What makes a B-tree useful for a range query?
+    back: A seek locates the first key. The reader can then scan leaves in key order.
+  - id: compact
+    kind: basic
+    front: What is LSM compaction?
+    back: A merge of sorted files that can remove obsolete versions when safe.
+  - id: physical
+    kind: cloze
+    front: Device write demand equals logical input bytes/s times {{write amplification}}.
+  - id: pending
+    kind: basic
+    front: Which trend can predict a write stall before p99 rises?
+    back: Pending compaction work grows from one complete cycle to the next.
+  - id: upload
+    kind: basic
+    front: When can an inspection mark a separately stored photo ready?
+    back: After it verifies the stored object against the expected size and checksum.
+  - id: negative
+    kind: basic
+    front: What can a negative Bloom filter result exclude?
+    back: The key in the file covered by that complete filter.
+interview:
+  - id: fast-first-hour
+    level: staff
+    prompt: A factory database accepts all writes for an hour and then stalls every few minutes. The team wants a different store. How do you decide?
+    strong:
+      - Separates raw data, index traffic, log traffic and physical device writes.
+      - Runs the real read mix through several maintenance cycles on a full data set.
+      - Compares a wider link with direct photo uploads. Includes request fees and a rule for incomplete uploads.
+      - Tests whether removing one index stops the stalls. Gives a query deadline or freshness rule that would justify its cost.
+    weak:
+      - Chooses an engine from its peak insert rate on an empty disk.
+      - Treats every secondary index as free because readers get faster.
+    followUps:
+      - What changes if most photo uploads are only 1 kB?
+      - How do you recover search if the change history expires during a rebuild?
+related:
+  levels: [store-04, store-02, store-01]

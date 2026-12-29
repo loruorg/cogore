@@ -1,0 +1,214 @@
+id: search-feed-and-chat
+track: systems
+title: Design search, a feed and chat for one market
+minutes: 24
+depth: advanced
+summary: Follow a listing from a keyword search to a follower feed and a private message, then decide which work belongs on each read or write.
+requires: [cache-with-a-plan, partition-and-hot-keys, consistency-across-services]
+outcomes:
+  - Estimate the size of an inverted index and the work for a two-term query.
+  - Choose when to copy a listing into feeds and when to merge it at read time.
+  - Recover a conversation after a lost acknowledgment or a stale presence record.
+sections:
+  - title: Three ways to reach a bicycle seller
+    text: |
+      In this example a market has 20 million live listings. A seller posts a blue touring bicycle. A shopper searches for "touring bicycle". A follower opens the home feed. A buyer sends the seller a private offer. In an ordinary peak second the market takes 200 new listings, 2,000 searches, 5,000 feed opens and 800 messages.
+
+      The first design stores everything under seller ID. A seller page is cheap. A keyword search across 64 seller shards needs 128,000 shard requests/s before retries. If each shard scans its share of 20 million 1 kB listings, one query reads 20 GB. At peak that is 40 TB/s. A feed for 240 followed sellers can also trigger 240 lookups per open, or 1.2 million/s.
+
+      Give the listing one authoritative ID and version. Save each change with a durable event. Build separate views for the questions people ask.
+
+      | Request | Lookup key | Result | Allowed delay in this example |
+      |---|---|---|---|
+      | Search | Term | Matching listing IDs | 30 s to appear |
+      | Feed | Follower or seller | Recent listing IDs | 5 s to appear |
+      | Chat | Conversation and sequence | Private messages | 300 ms to accept |
+
+      A listing can appear late. A removed item must fail a current visibility check. A private offer must never enter either public view.
+  - title: Intersect terms before fetching the listings
+    text: |
+      An inverted index maps a term to a sorted list of document IDs called a posting list. Use the same rules for case, word breaks and spelling at indexing and query time. Give a listing with 18 distinct terms one posting per term. At 8 bytes per posting, 20 million listings need 360 million postings or 2.88 GB. The term dictionary, positions and replicas cost extra. At peak the index adds 3,600 postings/s before edits.
+
+      Suppose "touring" has 12,000 postings and "bicycle" has 900,000. A full merge reads up to 912,000 entries, about 7.30 MB. For example, if the two lists start with [7, 11, 18] and [3, 7, 18, 21], the shared IDs in those ranges are 7 and 18. Advance the smaller ID until they match, then advance both. For very different list sizes, start with the short list. Use block ranges in the long list to skip blocks that cannot contain the next candidate. If both terms must occur next to each other, check positions or verify the phrase in the listing. Two terms in different fields can pass a plain intersection.
+
+      Rank matches and fetch details for a batch of candidates. Check the latest version, visibility and availability before display. Fetch more if removals leave fewer than 20 results. Send an edit or deletion with a higher version so a delayed insert cannot restore the old listing. For an edit from blue to red, remove the blue posting and add the red one. Publish the new document version with both changes. Keep the delete version through the replay window. Track the oldest unindexed commit. Search latency can stay at 70 ms while the newest 10 minutes of stock are absent.
+  - title: Copy an ID or merge at read time
+    text: |
+      Fan-out on write puts a small reference into each follower's inbox. With 200 listings/s and a mean of 150 followers per new listing in the ordinary seller group, this path needs 30,000 inserts/s. At 24 bytes each it writes 720 kB/s. A feed read can fetch 20 IDs in one range and load details in a batch. Key the insert by follower and listing so a repeated event cannot add a second card.
+
+      One shop has 3 million followers. At 60,000 inserts/s of spare capacity its next listing needs 50 s to reach all inboxes, ten times the 5 s goal. More partitions help only if the workers and storage have capacity. A single queue can leave every small shop behind this one.
+
+      Fan-out on read keeps a recent list per seller. For large shops, cache that list and merge it with the reader's inbox by publication time and ID. A reader following four large shops needs five sorted sources. Start with the newest head. After taking an item, advance that source. Remove duplicate IDs and check visibility again. Keep the first page's upper bound and the last examined publication time and ID in the cursor. Resume strictly below that pair. If you fetch 40 candidates and fill the page at candidate 23, resume after 23. A cursor at 40 would skip 17. Keep the sort key fixed on edits. A late insert above the cursor waits for refresh.
+
+      Use the 5 s target to set a first cutoff of 300,000 inserts at the spare rate. Lower it for simultaneous posts. A shop with many followers who rarely open the app can cost less on the read path even below that cutoff.
+  - title: A green dot cannot confirm delivery
+    text: |
+      At 0 ms the seller's phone sends a heartbeat. At 10 ms its connection drops. At 30 ms a buyer sends offer M8. The first design sees the seller online and sends only to the old socket. At 50 ms it tells the buyer "delivered". At 30 s the presence record expires. The seller reconnects at 45 s. No copy of M8 exists.
+
+      Store membership and message order by conversation. Use the same conversation lock for membership changes and sends. Check the sender under that lock. Claim the client message ID for this sender and conversation. Reject a retry with changed text. Increment a counter in the same transaction as the message, key and delivery event. If an abort consumed sequence 91, a receiver could wait forever for a missing message. Reply "accepted" after that commit. Repeating M8 after a lost reply must return the same sequence. At 800 messages/s of 600 bytes each, a day at peak adds 41.472 GB before replicas and indexes.
+
+      A presence record is a short lease that points to a possible connection. If 120,000 connected devices renew every 10 s, expect 12,000 renewals/s. Keep those writes off the message log. Try the live socket. On reconnect the device requests messages after its highest contiguous saved sequence. If 92 arrives before 91, buffer 92 and fetch the gap. Return a marker for a deleted message. When history has expired, send a new authorized snapshot with its resume position. Let each device acknowledge durable receipt. Define delivered as receipt by at least one recipient device. Read requires a separate user action. Check current membership and the permitted history range on each read and live delivery. Do not put offer text in a public notification.
+  - title: Choose which delay to buy down
+    text: |
+      Suppose an inbox insert costs USD 0.60 per million and a cached seller lookup costs USD 1.50 per million. One listing to 3 million followers costs USD 1.80 to copy. If those followers make 400,000 relevant opens before it ages out, fetching that seller once per open costs USD 0.60. At 1.2 million opens the prices meet. Several listings can share one lookup. Charge cache misses and extra merge time separately.
+
+      Give a feed 200 ms. Suppose the inbox takes 35 ms and four seller lists take 20, 25, 40 and 110 ms in parallel. A 15 ms merge and 60 ms detail read bring the path to 185 ms. One cold list at 180 ms pushes it to 255 ms. Limit the number of remote reads. Use a local copy only if its age fits the freshness rule. With four independent lookups that each miss 1 percent of the time, the chance of at least one miss is $1 - 0.99^4$, about 3.94 percent. Measure whole pages because a cache failure can affect several lists at once.
+
+      I would let a feed miss a new listing during a burst and report that miss. Keep chat storage and workers separate so a large shop cannot delay an accepted offer. If every follower must see a recall notice, put that notice on a durable delivery path with receipts. A ranked feed cannot prove receipt.
+worked:
+  problem: |
+    A shop posts 6 times in an hour to 500,000 followers. They open the feed 900,000 times that hour. One seller lookup returns all six IDs when available. Inserts cost USD 0.80 per million and lookups USD 2 per million. There are 80,000 spare inserts/s. Choose a path for a 4 s freshness limit. Ignore other costs.
+  steps:
+    - Six posts need 6 times 500,000 = 3 million inserts. They cost 3 times 0.80 = USD 2.40.
+    - One lookup per open costs 0.9 times 2 = USD 1.80. The lookup already covers all visible posts.
+    - Even one post takes 500,000 / 80,000 = 6.25 s to copy. Four seconds allow 320,000 inserts.
+    - The cost tie is 2.40 / 2 = 1.2 million lookups. At 900,000 the read path saves USD 0.60.
+  answer: Merge this shop on read if its cached list refreshes within 4 s and the feed meets its latency target. Copying cannot reach every follower in time at the stated rate.
+exercise:
+  prompt: |
+    A buyer sees a listing in search, opens a feed and sends a message. The seller removed the listing at 10:00:00. The search index and inbox are 25 s behind. At 10:00:03 the buyer sends an offer. Existing conversations may continue, but no new offer may start after removal. Where do you check that rule?
+  hint: Separate discovery, authority to start a new offer and access to existing messages.
+  solution: |
+    Fetch current listing state before displaying either set of candidates. A buyer can still have an old page. Serialize the new offer check with removal at the listing owner. Record the accepted offer ID and the intent to create its private conversation in that transaction. At 10:00:03 the owner rejects this offer. If an earlier valid offer lost its reply, return the original result for its key.
+
+    Remove old references by version in both views. Continue to check conversation membership separately. Deleting the public listing must not give a new viewer access to a previous buyer's messages.
+questions:
+  - id: posting-count
+    kind: number
+    prompt: There are 12 million documents with 25 distinct terms each. Each posting takes 10 bytes. How many decimal GB do two copies of the postings need?
+    answer: 6
+    unit: GB
+    tolerance: 0
+    check: 12e6 * 25 * 10 * 2 / 1e9
+    difficulty: 2
+    why: One copy contains 300 million postings or 3 GB. Distinct terms determine the count when a document has one posting per term.
+  - id: burst-delay
+    kind: number
+    figure:
+      kind: blocks
+      max: 120
+      step: 1
+    prompt: "A feed store handles 140,000 inserts/s. Normal traffic uses 100,000/s. How many seconds to add 1.6 million inserts at the spare rate?"
+    answer: 40
+    unit: s
+    tolerance: 0
+    check: 1.6e6 / (140000 - 100000)
+    difficulty: 2
+    why: The shop gets 40,000 inserts/s. Dividing by the whole store rate would interrupt normal posts.
+  - id: cost-tie
+    kind: number
+    prompt: Three posts each reach 800,000 followers. Copies cost USD 0.50 per million inserts. One lookup per open covers all posts at USD 2 per million lookups. At how many opens do the two costs match?
+    answer: 600000
+    unit: opens
+    tolerance: 0.001
+    check: 3 * 800000 * 0.50 / 2
+    difficulty: 2
+    why: Copying costs USD 1.20. That buys 600,000 lookups. Multiplying opens by three would count the same seller lookup three times.
+  - id: two-terms
+    kind: choice
+    prompt: Both query terms occur in a document. The user asked for an exact phrase. What extra information proves the match?
+    choices:
+      - Adjacent positions in order in the same field
+      - A high combined frequency for the two terms
+      - Membership in both sorted document lists
+      - A matching title length and a recent update time
+    answer: 0
+    difficulty: 2
+    why: The terms must occur in the requested order with no gap. An intersection cannot distinguish a phrase from words in unrelated fields.
+  - id: delivered
+    kind: choice
+    prompt: A recipient's phone stored messages through 40, then saved 42. The socket closed before 41 arrived. The server returns messages strictly after a cursor. Which cursor resumes from the last complete prefix?
+    choices:
+      - 42 because that is the latest durable message on the phone
+      - 41 because the phone knows exactly which message is absent
+      - 40 because the next read starts after the cursor
+      - The server's highest accepted sequence across all devices
+    answer: 2
+    difficulty: 3
+    why: A cursor of 40 requests 41 and can repeat 42 safely. Sending 41 or 42 skips the missing message.
+  - id: stale-view
+    kind: multi
+    prompt: Which controls protect the listing view against replay or stop a new offer from an old page after removal?
+    choices:
+      - Retain a versioned deletion marker in the listing view
+      - Serialize the new offer check with removal at the owner
+      - Accept a cached reference if the inbox refresh ran within 5 s
+      - Prefer the last event received even if its version is lower
+    answers: [0, 1]
+    difficulty: 3
+    why: The marker protects the view against replay. The owner protects the actual offer. A recent cache can still predate removal.
+  - id: live-path
+    kind: order
+    prompt: Order the successful path of a private message. The receiver gets it from an event that becomes visible after commit.
+    items:
+      - Check sender membership and claim the client message ID
+      - Allocate the sequence and commit the message with its event
+      - Route that committed event to a recipient device
+      - Store the message on the device and return its receipt
+      - Mark delivery to at least one device
+    difficulty: 2
+    why: Delivery needs evidence from the recipient. A live socket or the initial durable sender acknowledgment alone cannot supply it.
+  - id: choose-pull
+    kind: choice
+    prompt: A seller has 2 million followers. Spare copy capacity is 50,000 IDs/s. The feed must show a new item within 5 s. A cached seller list refreshes in 1 s and fits the read budget. Which path meets the target?
+    choices:
+      - Increase retention on the follower inbox so the next post stays longer
+      - Merge the cached seller list into each requested feed page
+      - Copy to all followers in one queue ordered by the seller ID
+      - Add more copy workers behind the same saturated storage limit
+    answer: 1
+    difficulty: 3
+    why: Copying needs 40 s at the stated limit. More workers cannot create storage capacity. The current list can supply the post at read time.
+  - id: gap-after-abort
+    kind: choice
+    prompt: A chat service assigns 91 from a counter outside the message transaction. That transaction aborts. Message 92 commits. The receiver needs a gap-free cursor. Which change prevents this stall on future aborts?
+    choices:
+      - Advance to the highest ID received after a timeout
+      - Replicate the independent counter before each send
+      - Ask the sender to renew its presence lease more often
+      - Commit the counter advance with the message
+    answer: 3
+    difficulty: 3
+    why: A rollback must also undo the number allocation. A timeout cannot distinguish a missing message from a delayed one. Skipping 91 on that basis can lose a valid message.
+cards:
+  - id: inverted
+    kind: basic
+    front: What is a posting list?
+    back: The document IDs for one term, often with occurrence details.
+  - id: fanout
+    kind: basic
+    front: What determines ordinary feed inserts per second?
+    back: Posts per second times the mean recipient count per post.
+  - id: cutoff
+    kind: basic
+    front: What bounds the followers one post can reach before a deadline?
+    back: Spare inserts per second times the available seconds.
+  - id: presence
+    kind: basic
+    front: What does a recent heartbeat tell a chat server?
+    back: A connection may still work. The heartbeat cannot prove message delivery.
+  - id: resume
+    kind: basic
+    front: Which message sequence makes a safe resume cursor?
+    back: The highest contiguous sequence saved by that device.
+  - id: accepted
+    kind: basic
+    front: How does accepted differ from delivered in chat?
+    back: The service committed the message. Delivery also requires a recipient device receipt.
+interview:
+  - id: urgent-post
+    level: staff
+    prompt: A seller needs proof that 1.2 million buyers received a recall notice in 5 minutes. Chat has 3,000 spare sends/s. Would you use the feed, chat or a new path?
+    strong:
+      - Defines the recipient set from purchase records and states what counts as receipt.
+      - Finds a floor of 4,000 first sends/s. Chat alone falls short by 300,000 sends before retries. Reserves normal chat capacity.
+      - Keeps durable per-recipient progress, handles multiple devices and names a fallback for offline buyers.
+      - Separates proof of device storage from proof a person read the notice.
+    weak:
+      - Treats a successful inbox insert as proof of reading.
+      - Sends only to buyers with a current presence lease.
+    followUps:
+      - How would a corrected notice supersede the first one?
+      - What would you do with buyers who have no active device?
+related:
+  levels: [store-16, scale-14, wire-22, pixel-07, pixel-14]

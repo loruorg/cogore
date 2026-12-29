@@ -1,0 +1,221 @@
+id: matrix-optimizers
+track: pretraining
+title: Matrix optimizers
+minutes: 24
+depth: frontier
+summary: Compare Shampoo, SOAP and Muon on one matrix, estimate the cost of splitting it across devices and test attention stability.
+requires: [adamw, low-rank-and-svd, attention-math]
+outcomes:
+  - Distinguish an axis preconditioner from an approximate polar factor.
+  - Calculate one Newton-Schulz iteration and the memory for matrix state.
+  - Select parameter groups and a distributed layout for a trial.
+sections:
+  - title: What an entrywise average misses
+    text: |
+      Consider two gradient matrices of shape $2\times2$. In the first, each row is $(1,1)$. In the second, the rows are $(1,1)$ and $(1,-1)$. Both matrices give four ones when you square the entries. From those squares, Adam's second moment cannot distinguish the parallel rows in the first matrix from the perpendicular rows in the second.
+
+      Call the gradient $G$. The product $GG^\top$ records all row dot products. Its diagonal entries are 2 for both examples. The off-diagonal entries are 2 in the first and 0 in the second. The product $G^\top G$ does the same for columns.
+
+      For an $m\times n$ weight, a full second moment of the flattened gradient would take $(mn)^2$ entries. At $m=n=1024$ that exceeds a trillion entries. The two axis matrices take $m^2+n^2$, about 2.1 million. This factorization loses information about some pairs of entries. It makes a change of coordinates practical for moderate layer sizes.
+  - title: Shampoo and SOAP
+    text: |
+      Shampoo accumulates row and column products over steps. Call the two accumulators $L$ and $R$. One form adds a small positive diagonal to each, then uses the direction
+
+      $$L^{-1/4}G R^{-1/4}$$
+
+      Each symmetric factor has an orthonormal eigenbasis. Raise its eigenvalues to the indicated power in that basis. A row direction with eigenvalue 16 gets a multiplier of 0.5 on the left. A matching column direction with eigenvalue 81 gets a multiplier of one third on the right. Together they divide that component by 6.
+
+      For a gradient with 128 rows and 512 columns, a single column product has rank at most 128. At least 384 eigenvalues start at zero before damping. A zero eigenvalue has no inverse fourth root. An offset $\delta I$ moves every eigenvalue up by $\delta$. At $\delta=10^{-4}$, the multiplier on one axis cannot exceed 10. Check the chosen variant because the powers and averaging rules vary.
+
+      SOAP uses the eigenvectors of the axis statistics as coordinates for Adam. With bases $Q_L,Q_R$, project the gradient to $Q_L^\top GQ_R$, form the adaptive direction there and transform it back. It can refresh the bases every 10 steps, for example, while updating the second moment each step. A stale basis can miss a change in the main direction. Check a refresh with a swap of two basis vectors. Any moment arrays stored in those coordinates must follow the swap. Compare loss and the cost of refresh steps at two intervals.
+  - title: Muon and the polar factor
+    text: |
+      Muon forms a momentum matrix and approximately equalizes its nonzero singular values. For a compact singular value decomposition $M=U\Sigma V^\top$ over positive singular values, the target direction is $UV^\top$. A diagonal matrix with entries 9 and -1 gives 1 and -1. A zero singular value stays zero. Rectangular matrices can have orthonormal rows or columns, depending on shape and rank.
+
+      A simple Newton-Schulz iteration starts from $X=M/\|M\|_F$ for nonzero $M$. Use zero for an all-zero input. One cubic step gives
+
+      $$X_{\rm next}=1.5X-0.5(XX^\top)X$$
+
+      Each singular value $s$ becomes $1.5s-0.5s^3$. At 0.2 this gives 0.296. At 1 it stays 1. The initial division keeps singular values at most 1. Small values can remain well below 1 after a few iterations. A higher degree polynomial can move them faster at the cost of accuracy near 1. For example, the quintic $3.4445s-4.775s^3+2.0315s^5$ maps 1 to 0.701 in one step.
+
+      For instance, a diagonal of 12 and 5 has norm 13. After five cubic steps its smaller value is still 0.99977. An exact orthogonality test would reject this result. Set the error tolerance for the polynomial and precision in use.
+
+      In the lab, the two coordinates form a diagonal matrix. The Muon path uses five cubic iterations on a momentum direction. Move the start point near one axis and compare the first turns. The diagonal example isolates the effect of unequal scales. A general matrix also changes the coordinate basis.
+    lab: optimizer-race
+    code:
+      lang: python
+      text: |
+        from math import hypot
+
+        x, y = 12.0, 5.0
+        size = hypot(x, y)
+        x, y = x / size, y / size
+        for step in range(1, 6):
+            x, y = (1.5 * z - 0.5 * z**3 for z in (x, y))
+            if step in (1, 5):
+                print(step, round(x, 5), round(y, 5))
+      output: |
+        1 0.99135 0.54848
+        5 1.0 0.99977
+  - title: Price the matrix operations
+    text: |
+      For a $4096\times2048$ matrix, two FP32 Adam moments take 64 MiB. Two full FP32 axis matrices take $4(4096^2+2048^2)/2^{20}=80$ MiB before roots, bases or momentum. Splitting into square blocks of side 1,024 gives 8 blocks. All 16 factors together take 64 MiB. This discards correlations across block boundaries. Full axis factors cannot save space over two moments at equal precision. The extra entry count is $m^2+n^2-2mn=(m-n)^2$.
+
+      Muon needs a momentum buffer and space for matrix products. For a tall matrix compute $X(X^\top X)$ to form the smaller square intermediate. Here the square has 2,048 rows. Two dense products per cubic iteration cost about $4mn\min(m,n)$ FLOPs. Five iterations take about 344 billion FLOPs for this matrix. Compare their time per optimizer update with the time for all accumulated batches.
+
+      When 4 ranks each hold one quarter of the rows, sum their squared Frobenius norms before normalization. For a nonzero input, each rank divides by the same global norm and forms its local contribution to $X^\top X$. Sum those contributions across ranks at each iteration to get the full product. The FP32 square alone is 16 MiB. In a ring all-reduce each rank sends and receives $2(3/4)(16)=24$ MiB per iteration, or 120 MiB each way for five iterations. Another option gathers the matrix once and computes the update on an owner. Include both the gather and the return of each rank's update. Applying Muon separately to each shard changes the mathematical operation.
+  - title: Select layers and protect attention
+    text: |
+      Start a Muon trial on hidden projection matrices. Keep biases, normalization gains, token embeddings and the output head on AdamW. Record how the code splits a fused query, key and value matrix. One polar factor for the combined matrix couples the three projections. Three separate factors do not. Compare the root mean square change per entry after any shape multiplier before you reuse an AdamW rate.
+
+      Watch the largest unmasked attention score per head and the entropy of each attention row. For scores 12 and 0 the larger one gets a probability above 0.99999. A few heads can saturate while the global gradient norm looks ordinary.
+
+      Query and key normalization can limit growth before the dot product. Another approach, QK clipping, rescales projection weights after an update when a head exceeds a score limit. For linear projections without biases, reducing a dot product score from 100 to 64 on fixed inputs takes a factor of 0.8 on each side since $0.8^2=0.64$. The next batch can still exceed the limit. Shared keys or normalization after projection change which weights you can rescale. Replay the affected heads and check the actual scores.
+worked:
+  problem: |
+    A diagonal momentum matrix has entries 3 and -4 on its diagonal. Use Frobenius normalization and one cubic Newton-Schulz step. Then use rate 0.02 with no shape multiplier or decay. Find the two signed weight changes and compare with the exact polar update.
+  steps:
+    - The Frobenius norm is $\sqrt{3^2+(-4)^2}=5$.
+    - Divide by 5. The normalized diagonal entries are 0.6 and -0.8.
+    - The first entry becomes $1.5(0.6)-0.5(0.6)^3=0.792$.
+    - The second becomes $1.5(-0.8)-0.5(-0.8)^3=-0.944$.
+    - Multiply by -0.02. The signed changes are -0.01584 and 0.01888.
+    - The exact polar diagonal is 1 and -1. Its updates are -0.02 and 0.02.
+  answer: One iteration gives changes of -0.01584 and 0.01888. The smaller singular value still has the larger error.
+exercise:
+  prompt: |
+    A column matrix has two entries, 3 and 4. Each rank holds one row. Compare its exact polar factor with the result of taking separate polar factors on each rank. Give a distributed calculation that preserves the full result.
+  hint: A nonzero column has one singular value equal to its Euclidean norm.
+  solution: |
+    The full column has length 5. Its polar factor has entries 0.6 and 0.8 and length 1. Each local scalar has a polar factor of 1. Stacking the local results gives length $\sqrt{2}$ and a different direction.
+
+    Sum the local squares 9 and 16 across ranks. Each rank divides its own entry by the shared root 5. For several columns the scalar sum becomes a sum of local column Gram matrices. The scalar division alone would then be insufficient.
+questions:
+  - id: state
+    kind: number
+    figure:
+      kind: blocks
+      max: 64
+      step: 1
+    prompt: "A 2,048 by 1,024 weight matrix has one square FP32 factor per axis. How many MiB do the factors need together?"
+    answer: 20
+    unit: MiB
+    tolerance: 0
+    check: 4*(2048^2+1024^2)/1048576
+    difficulty: 2
+    why: The row factor needs 16 MiB and the column factor needs 4 MiB. Two arrays shaped like the weights would take 16 MiB together.
+  - id: iterate
+    kind: number
+    prompt: A normalized singular value is 0.4. What value follows one cubic step with coefficients 1.5 and -0.5?
+    answer: 0.568
+    tolerance: 0.001
+    check: 1.5*0.4-0.5*0.4^3
+    difficulty: 2
+    why: The cubic term removes 0.032 from 0.6. One step does not set every positive singular value to 1.
+  - id: head
+    kind: number
+    prompt: Two plain linear projections have no bias or normalization. On fixed inputs, the scaled dot product gives a score of 80. What equal positive multiplier on both projections gives a score of 45?
+    answer: 0.75
+    tolerance: 0.001
+    check: sqrt(45/80)
+    difficulty: 2
+    why: The dot product receives both multipliers. Applying 45/80 to both sides would reduce the score too far.
+  - id: basis
+    kind: choice
+    prompt: A SOAP implementation refreshes its axis bases every 8 steps. Which quantity still uses the new gradient on each intervening step?
+    choices:
+      - The exact inverse fourth roots of both factors
+      - The second moment in the current basis
+      - The singular values of a polar update
+      - The eigenvectors of the new row accumulator
+    answer: 1
+    difficulty: 1
+    why: SOAP can accumulate Adam statistics between basis changes. Computing new eigenvectors each step would defeat the refresh interval.
+  - id: layout
+    kind: choice
+    prompt: A tall matrix is split by rows. Each rank has its rows of a globally normalized X. Which operation gives the exact column Gram matrix for a cubic iteration?
+    choices:
+      - Average the polar factors of the row shards
+      - Concatenate the local row Gram matrices
+      - Average the local inverse roots before the update
+      - Sum the column Gram matrices from all ranks
+    answer: 3
+    difficulty: 3
+    why: Each row contributes an outer product to the column Gram matrix. Averaging local inverse roots loses the relative size of the contributions. Compute the shared Gram matrix first.
+  - id: cost
+    kind: choice
+    prompt: A trial reaches the target loss in 20 percent fewer updates. The mean step time rises from 400 to 550 ms on the same hardware. Ignore fixed costs. How does time to the target change?
+    choices:
+      - It rises by 10 percent
+      - It falls by 20 percent
+      - It rises by 37.5 percent
+      - It falls by about 9 percent
+    answer: 0
+    difficulty: 3
+    why: The ratio is $0.8(550/400)=1.10$. The 37.5 percent increase applies to each step alone.
+  - id: saturated-head
+    kind: choice
+    prompt: The median gradient norm is stable after switching optimizers. Loss spikes coincide with a jump in the maximum score of one head. Which test most directly checks for attention saturation?
+    choices:
+      - Compare the trace of all row factors before and after the switch
+      - Lower the global gradient cap and count how often it acts
+      - Replay that head and inspect its score gaps and row entropy
+      - Compare the mean activation norm across all attention heads
+    answer: 2
+    difficulty: 3
+    why: Large score gaps and near-zero entropy identify concentrated attention. A common offset can raise the maximum without changing softmax. A mean across heads can hide one saturated head.
+  - id: rank
+    kind: choice
+    prompt: A $2\times2$ momentum matrix has rank one. What happens to its zero singular value in exact cubic Newton-Schulz iterations?
+    choices:
+      - It approaches one from below
+      - It stays zero at every iteration
+      - It takes the reciprocal of the other value
+      - It rises toward the mean of both values
+    answer: 1
+    difficulty: 2
+    why: Every polynomial term has a factor of the original singular value. The iteration cannot create the missing direction.
+cards:
+  - id: axes
+    kind: basic
+    front: Which Gram matrices contain the row and column dot products of a gradient?
+    back: $GG^\top$ for rows and $G^\top G$ for columns.
+  - id: damping
+    kind: basic
+    front: Why add a positive diagonal before an inverse matrix root?
+    back: It keeps zero or tiny eigenvalues from causing undefined or excessive gain.
+  - id: soap
+    kind: basic
+    front: Where does SOAP apply Adam's coordinate scaling?
+    back: In the eigenbases of the axis statistics.
+  - id: polar
+    kind: basic
+    front: What is the polar direction for a compact SVD over nonzero singular values?
+    back: $UV^\top$.
+  - id: cubic
+    kind: basic
+    front: What does one cubic Newton-Schulz step do to a normalized singular value $s$?
+    back: It gives $1.5s-0.5s^3$.
+  - id: tall
+    kind: basic
+    front: Which square product is smaller for a tall matrix $X$?
+    back: $X^\top X$. Its size depends on the column count.
+  - id: attention
+    kind: basic
+    front: Which measurement distinguishes high common attention scores from a saturated row?
+    back: The entropy of the softmax row. It falls toward zero as one entry takes all the mass.
+interview:
+  - id: matrix-trial
+    level: staff
+    prompt: A Muon trial takes less time than AdamW on one device and more time on 64. How do you separate a change in optimization from a cost of communication?
+    strong:
+      - Replays a fixed matrix and compares the full direction with the assembled distributed result.
+      - Checks fused projection splits, normalization, rate multipliers and the global token count.
+      - Counts updates to the same validation loss. Times products and transfers that extend each step, excluding work hidden by overlap.
+      - Checks head score distributions and compares a whole-matrix owner with reductions of Gram matrices.
+    weak:
+      - Assumes a polar factor on each shard equals a split of the full factor.
+      - Uses tokens per second as the only criterion.
+    followUps:
+      - Which state would you keep on AdamW?
+      - What changes if several query heads share one key projection?

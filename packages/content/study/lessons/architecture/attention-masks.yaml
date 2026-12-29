@@ -1,0 +1,214 @@
+id: attention-masks
+track: architecture
+title: Attention masks and information leaks
+minutes: 18
+depth: core
+summary: Specify the keys each query can read, combine causal and document rules and test the result with changes to forbidden inputs.
+requires: [attention-math]
+outcomes:
+  - Write the visibility rule for a causal decoder, a known prefix and a packed row.
+  - Build a rectangular mask for new queries after a cached prompt.
+  - Separate a target error from a leak in attention or padding.
+sections:
+  - title: Define an allowed pair
+    text: |
+      Put queries on rows and keys on columns. Start with a Boolean rule in which true means the query may read the key. For a causal decoder with zero-based indices, row $i$ may read columns $j \le i$. Row 2 can use inputs 0, 1 and 2 to predict input 3. The diagonal is legal because the target is one position ahead.
+
+      Check which Boolean value the attention operation accepts for a visible key. Convert the rule at the call site. An additive mask contributes 0 to an allowed score and $-\infty$ to a forbidden score. Apply it before softmax. If two allowed scores equal 0, each gets weight 0.5. Replacing a third, forbidden score with 0 instead gives each key one third. Multiplying the third weight by zero after softmax leaves the other two with a total of only two thirds.
+
+      Turn dropout off. Give two keys equal scores and values 7 and 90. Allow only the first key. The head must return 7. An inverted mask gives 90. An ignored mask gives 48.5. Unequal scores could hide the error if the forbidden weight rounds to zero.
+  - title: Padding has two axes
+    text: |
+      Check queries and keys separately. A real query must ignore padded keys, and a padded query has no useful output. For example, with two left pads and three real tokens, the first real query at index 2 has one legal key, itself. A plain causal triangle would give it three. Right padding can hide this fault because all pads then lie in the future.
+
+      Keep the validity mask from the batch builder. Suppose ID 8 marks both the end of a sequence and padding. For a row ending in three copies of 8, the first can be a real target and the other two pads. A test on the ID alone would discard the end target.
+
+      For scores shaped $[B,H,Q,K]$, reshape a key validity array from $[B,K]$ to $[B,1,1,K]$ before combining it with a $[Q,K]$ causal mask. Broadcasting matches trailing axes. If $B=Q=3$, the original array can silently apply sequence 2's padding rule to query 2 in every sequence. Test with a batch of 2 and a query length of 5. Give the two sequences different lengths.
+
+      For an unused query with no legal key, ordinary softmax has a zero denominator. Subtracting its maximum also gives $-\infty-(-\infty)$. Skip such rows or use an operation with a defined zero result and test it. Check both outputs and gradients for finite values. Multiplication by a zero loss weight cannot remove a NaN. Treat an empty row for a real causal query as a fault.
+  - title: Keep packed documents separate
+    text: |
+      Suppose one row contains document A with two tokens, document B with three tokens and a pad. For independent documents, require valid tokens on both sides, equal document IDs and $j \le i$. The legal key counts are 1, 2, 1, 2, 3 and 0. A causal triangle over the five real tokens allows 15 pairs. Only 9 are legal. Each of the three B queries would gain two A keys.
+
+      In the lab both documents have two tokens. Inspect B1 in the causal mask. Of its three visible keys, two come from A. Remove those two links and then check B2. Editing B1 alone still leaves a path from A to B2.
+
+      Resetting position numbers at the boundary cannot block a dot product. A separator token can signal a change of topic, but it cannot enforce isolation either. Use segment IDs unique within the row or pass document lengths to an operation that runs each segment separately.
+
+      Check the targets as a separate step. If A ends at index 1 and B starts at 2, exclude the prediction from 1 to 2. You can keep a prediction of an explicit end token inside A. Exclude pads from the target count as well.
+    lab: mask-builder
+  - title: A known prefix can read in both directions
+    text: |
+      In a prefix language model, the entire source is available before generation. The first $P$ positions can read all $P$ source keys. They cannot read the continuation. Each later query can read the source and the continuation through its own position. Within one valid sequence the rule is
+
+      $$\operatorname{allow}(i,j)=(j<P)\ \lor\ (j\le i).$$
+
+      With $P=3$ and two continuation tokens, the row counts are 3, 3, 3, 4 and 5. Exclude predictions of tokens inside the bidirectional prefix from next-token loss. Row 0 can already see token 1. Keep the prediction from row 2 to the first continuation token at index 3.
+
+      An ordinary causal model can also train on answers alone. Giving prompt targets zero loss weight leaves its attention triangle unchanged. In both designs, keep prompt keys visible. Divide the loss sum by the number of answer targets. With 32 prompt tokens and 8 answer targets, division by 40 cuts the gradient to one fifth.
+
+      A single wrong source row can leak through several blocks. If prefix row 0 reads answer token 3 in block one, prefix row 2 can read that information from row 0 in block two.
+  - title: Offset the diagonal for cached queries
+    text: |
+      When a cache holds $p$ real tokens, local query $i$ has logical position $p+i$. If the keys contain the complete prefix followed by the new chunk, allow $j \le p+i$. For $p=5$ and two new tokens the score array is 2 by 7. Its rows must see 6 and 7 keys. A triangle anchored at the upper left gives 1 and 2. Check the alignment of the causal flag for unequal lengths. Pass the explicit rule if the flag uses the wrong corner.
+
+      Use the logical token positions for each sequence. A slot in a cache of capacity 8,192 can hold a token at position 73. Capacity gives no information about which slots contain valid keys.
+
+      For a reference test, run a sequence in one pass with dropout off. Run it again in chunks of 5 and 2. Compare the last two logit rows before sampling. Keep positions fixed and change only token 6. Row 5 must still agree with its earlier result. Change token 0 separately. To prove that the path is open, use a small head with equal scores and a nonzero change to its first value. An arbitrary trained model might ignore a legal key.
+    code:
+      lang: python
+      text: |
+        def visible_counts(cached, new):
+            keys = range(cached + new)
+            return [sum(k <= cached + q for k in keys) for q in range(new)]
+
+        full = visible_counts(0, 7)
+        for split in (1, 3, 5, 6):
+            assert visible_counts(split, 7 - split) == full[split:]
+        print(visible_counts(5, 2))
+      output: |
+        [6, 7]
+worked:
+  problem: |
+    A packed row holds two independent documents of lengths 4 and 5, then 3 pads. The first document is causal. The second has a bidirectional prefix of length 3 and a causal answer. Find the allowed pair count and the number of next-token targets. Only within-document causal predictions and answer targets count.
+  steps:
+    - The first four queries see 1, 2, 3 and 4 keys. They give 10 pairs.
+    - Each of the three prefix queries sees all three prefix tokens. This adds 9 pairs.
+    - The two answer queries see 4 and 5 keys in their own document. They add 9 pairs.
+    - Padding adds no pairs. The total is $10+9+9=28$.
+    - The first document gives three next-token targets. Its last row has no target in that document.
+    - The last prefix row predicts answer token one. The first answer row predicts token two. The remaining rows add no targets.
+  answer: The mask has 28 legal pairs. The loss has 5 targets.
+exercise:
+  prompt: |
+    The loss of a short document changes when you pack it after a different document of the same length. Design a test to tell whether the new loss comes from cross-document attention or the labels.
+  hint: Keep the second document and its positions fixed. Check the logits before reducing the loss.
+  solution: |
+    Run the packed batch twice in evaluation mode. Change only the first document's IDs. Keep all lengths, segment IDs, masks and position IDs fixed. Turn off dropout. Compare every logit of the second document within a tolerance set from a repeat run.
+
+    If logits differ, inspect the first block with a difference. Test that block with equal scores and one nonzero value in the first document. Every query in the second document must return zero from that head. If it passes, check other paths such as a norm over time.
+
+    If logits agree, compare the target indices, per-token losses and divisor. A target for the first token of the second document can use a logit from the first document. Remove that boundary target and compare the second document with its standalone result.
+questions:
+  - id: pack-count
+    kind: number
+    prompt: A row contains independent causal documents of lengths 3, 6 and 2. Count the allowed pairs for one head, including the diagonal.
+    answer: 30
+    unit: pairs
+    tolerance: 0
+    check: 3 * 4 / 2 + 6 * 7 / 2 + 2 * 3 / 2
+    difficulty: 2
+    why: Sum the three triangles. A single triangle of side 11 gives 66 pairs and permits later documents to read earlier ones.
+  - id: value
+    kind: choice
+    prompt: Two legal keys have score 0 and value 6. A third key with value 0 is forbidden. The head returns 4 with dropout off. Which operation gives this result regardless of the original third score?
+    choices:
+      - Set the third score to negative infinity
+      - Replace the third score with zero
+      - Remove the third key before softmax
+      - Divide all three scores by the head width
+    answer: 1
+    difficulty: 2
+    why: Three equal scores give $(6+6+0)/3=4$. Negative infinity would remove the third key from the denominator and give 6.
+  - id: prefix-pairs
+    kind: number
+    prompt: A bidirectional prefix of length 4 precedes 3 causal answer tokens. The prefix cannot read the answer. Each answer query sees the prefix and all answer tokens through its own position. How many pairs are legal?
+    answer: 34
+    unit: pairs
+    tolerance: 0
+    check: 4^2 + 5 + 6 + 7
+    difficulty: 2
+    why: The prefix supplies a square of 16 pairs. A triangle over all seven tokens would omit six legal prefix links.
+  - id: key-axis
+    kind: choice
+    prompt: Scores have shape [B,H,Q,K]. Which shape applies one key validity mask per sequence across all heads and queries?
+    choices: ["[B,K,1,1]", "[1,B,1,K]", "[B,1,Q,1]", "[B,1,1,K]"]
+    answer: 3
+    difficulty: 1
+    why: The first and last axes index the sequence and key. A mask with a query axis and a singleton key axis can only hide whole rows.
+  - id: chunk
+    kind: number
+    prompt: There are 19 cached real tokens and 7 new ones. How many keys should local query 3 see under full causal attention with zero-based indexing?
+    answer: 23
+    unit: keys
+    tolerance: 0
+    check: 19 + 3 + 1
+    difficulty: 2
+    why: It can read all 19 cached keys and four new ones. A count of four ignores the prefix.
+  - id: prompt
+    kind: choice
+    prompt: Training should score only the answer in an unpadded prompt and answer pair. Generation must still use the prompt. What change to a causal model meets this goal?
+    choices:
+      - Exclude the prompt targets from the loss
+      - Hide prompt keys from answer queries
+      - Exclude all logits at prompt positions
+      - Permit each prompt row to see the answer
+    answer: 0
+    difficulty: 3
+    why: Exclude targets by the token they predict. Dropping all prompt rows also loses the first answer prediction from the final prompt row.
+  - id: empty
+    kind: choice
+    prompt: Left padding gives NaNs only in the first two unused queries. Their loss weights are zero. All legal scores are finite. What should you test first?
+    choices:
+      - Increase the precision of the loss sum
+      - Reduce the learning rate for the first layers
+      - Check softmax on rows with no allowed keys
+      - Replace each forbidden score by a finite zero
+    answer: 2
+    difficulty: 3
+    why: Ordinary softmax cannot normalize an empty row. A more precise sum still has a zero denominator. Skip these rows or specify a safe output.
+  - id: prove-visibility
+    kind: choice
+    prompt: A trained model ignores a change to a permitted early token. Which test directly checks that a later query can read that key?
+    choices:
+      - Sample many continuations at higher temperature
+      - Set equal scores and vary only that key's value
+      - Check that the loss counts the changed token
+      - Compare the full row sum of attention weights
+    answer: 1
+    difficulty: 3
+    why: A visible key then has known positive weight. A row sum of 1 can also come from a normalized subset that omits the key.
+cards:
+  - id: causal
+    kind: basic
+    front: Why can causal row i read input i?
+    back: It predicts token $i+1$.
+  - id: mask-value
+    kind: basic
+    front: What additive mask removes a key before softmax?
+    back: Negative infinity. Adding zero leaves the score unchanged.
+  - id: segment
+    kind: basic
+    front: What extra test isolates packed documents in a causal row?
+    back: Require the query and key to have the same document ID.
+  - id: prefix
+    kind: basic
+    front: Which prefix row predicts the first answer token?
+    back: The final prefix row.
+  - id: cached
+    kind: basic
+    front: Which is the last visible key for local query i after p cached tokens?
+    back: Zero-based key $p+i$ when the prefix comes first.
+  - id: nan
+    kind: basic
+    front: How should attention handle an unused query with no legal keys?
+    back: Skip it or return a defined zero output with finite gradients.
+  - id: loss
+    kind: basic
+    front: Does zero loss weight on a prompt target hide it from later queries?
+    back: No. The attention mask controls which inputs each query can read.
+interview:
+  - id: test-masks
+    level: staff
+    prompt: A new packed attention path runs faster and lowers training loss. How do you check it before a long run?
+    strong:
+      - Builds a small reference with explicit allowed pairs and compares individual rows.
+      - Changes future tokens, pad IDs and other documents separately with positions fixed.
+      - Uses a controlled value change to detect missing legal links.
+      - Compares shifted targets, loss sums and gradients with separate runs on each document. Tests empty rows for finite results.
+      - Profiles the selected kernel and compares time per valid target on the same length mix.
+    weak:
+      - Accepts lower loss as proof of correct attention.
+      - Resets positions and assumes that this isolates documents.
+    followUps:
+      - Which inputs expose a silent broadcasting error?
+      - How would you check a bidirectional prefix across two blocks?

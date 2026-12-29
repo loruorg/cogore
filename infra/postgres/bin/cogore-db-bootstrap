@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Makes the Cogore roles, the database and the grants. Safe to run again: it
+# makes what is missing and sets the role passwords from the environment.
+#   cogore_owner   owns the database and the schema; `cogore-api migrate` uses it
+#   cogore_app     the API and worker: read and write rows, no schema change
+#   cogore_backup  dumps: pg_read_all_data (REPLICATION only with COGORE_BACKUP_REPLICATION=on)
+# It connects as a database administrator with the libpq settings PGHOST, PGPORT, PGUSER and
+# PGPASSWORD. The service db-bootstrap (infra/compose/docker-compose.dokploy.yml) runs it
+# before each deploy. initdb/10-cogore-roles.sh runs it when a data volume is new.
+set -euo pipefail
+: "${POSTGRES_OWNER_PASSWORD:?POSTGRES_OWNER_PASSWORD is required}"
+: "${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}"
+: "${POSTGRES_BACKUP_PASSWORD:?POSTGRES_BACKUP_PASSWORD is required}"
+database="${COGORE_DATABASE:-cogore}"
+replication="${COGORE_BACKUP_REPLICATION:-off}"
+case "$database" in
+  "" | *[!a-z0-9_]*) echo "COGORE_DATABASE must be a lowercase name" >&2; exit 2 ;;
+esac
+case "$replication" in
+  on) replication=REPLICATION ;;
+  off) replication=NOREPLICATION ;;
+  *) echo "COGORE_BACKUP_REPLICATION must be on or off" >&2; exit 2 ;;
+esac
+
+# A new database service can start after this one. Wait up to 2 minutes.
+attempt=0
+until pg_isready --dbname=postgres --quiet; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 60 ]; then
+    echo "Postgres is not ready at ${PGHOST:-the local socket}" >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+psql -v ON_ERROR_STOP=1 --no-psqlrc --quiet --dbname postgres \
+  --set owner_password="$POSTGRES_OWNER_PASSWORD" \
+  --set app_password="$POSTGRES_APP_PASSWORD" \
+  --set backup_password="$POSTGRES_BACKUP_PASSWORD" \
+  --set replication="$replication" \
+  --set database="$database" <<'SQL'
+SET client_min_messages = warning;
+SELECT format('CREATE ROLE %I LOGIN', wanted.name)
+  FROM unnest(ARRAY['cogore_owner', 'cogore_app', 'cogore_backup']) AS wanted(name)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = wanted.name) \gexec
+SELECT format('ALTER ROLE cogore_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'owner_password') \gexec
+SELECT format('ALTER ROLE cogore_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'app_password') \gexec
+SELECT format('ALTER ROLE cogore_backup LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE %s PASSWORD %L', :'replication', :'backup_password') \gexec
+GRANT pg_read_all_data TO cogore_backup;
+-- The app caps temp files per transaction (SET LOCAL temp_file_limit). Only a superuser
+-- or this grant may set that parameter.
+GRANT SET ON PARAMETER temp_file_limit TO cogore_app;
+SELECT format('CREATE DATABASE %I OWNER cogore_owner', :'database')
+  WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'database') \gexec
+ALTER DATABASE :"database" OWNER TO cogore_owner;
+REVOKE ALL ON DATABASE :"database" FROM PUBLIC;
+GRANT CONNECT ON DATABASE :"database" TO cogore_app, cogore_backup;
+SQL
+
+psql -v ON_ERROR_STOP=1 --no-psqlrc --quiet --dbname "$database" <<'SQL'
+SET client_min_messages = warning;
+-- citext is a trusted extension, but create it here so the owner needs no extra right.
+CREATE EXTENSION IF NOT EXISTS citext;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO cogore_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE cogore_owner IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cogore_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE cogore_owner IN SCHEMA public
+  GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO cogore_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE cogore_owner IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO cogore_app;
+-- Tables that exist already (a database from before the role split).
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cogore_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO cogore_app;
+SQL
+echo '{"level":"INFO","target":"cogore_db_bootstrap","event":"db.bootstrap","detail":"roles and grants are current"}'

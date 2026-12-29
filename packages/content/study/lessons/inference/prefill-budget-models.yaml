@@ -1,0 +1,265 @@
+id: prefill-budget-models
+track: inference
+title: Prefill budget models
+minutes: 19
+depth: frontier
+summary: Predict the time of a prefill step from new and cached tokens, fit the model on your server and solve each chunk from a time budget.
+requires: [chunked-prefill, paged-and-prefix-caches]
+outcomes:
+  - Write the cost of a prefill step as a function of new and cached tokens, and fit its three constants.
+  - Solve the largest chunk that fits in a time budget at any depth of context.
+  - Split prefill capacity between short and long contexts by seconds of work.
+sections:
+  - title: Time per token grows with context
+    text: |
+      In full causal attention, a limit of 2,048 new tokens per step does not give a fixed time limit. Each new token attends to all cached tokens before it, so a token at depth 500,000 costs far more than a token at depth 0.
+
+      For example, assume a 70B model with 80 layers and a query width of 8,192 on eight GPUs. Operations outside the attention products cost 22 µs per token. Attention costs about $4 \times 80 \times 8{,}192 = 2.6$ MFLOP for each pair of a query and a key. At 6.3 PFLOP/s that is 0.42 ns per pair. Use 0.5 ns in the example, plus 4 ms of fixed cost per step.
+
+      | New tokens | Cached tokens | Step time |
+      |---|---|---|
+      | 2,048 | 0 | 50 ms |
+      | 2,048 | 100,000 | 153 ms |
+      | 2,048 | 500,000 | 562 ms |
+
+      The last step takes about 11 times as long as the first. Decode streams on the same server can wait more than half a second for their next token.
+  - title: The cost model
+    text: |
+      Let a request have $c$ cached tokens, and let the step add $q$ new ones. Each new token attends to the $c$ cached tokens and, on average, to half of the new ones. With the current token included, the exact count is $qc + q(q+1)/2$. Include the linear term $dq/2$ in $a$. This gives
+
+      $$\text{cost}(q, c) = a\,q + d\left(qc + \tfrac{q^2}{2}\right), \qquad t = t_0 + \sum_{i} \text{cost}(q_i, c_i)$$
+
+      $t_0$ is the fixed cost of a step: launches, synchronization and scheduling. $a$ is the cost per token of everything that does not depend on depth. $d$ is the cost per pair. A step can hold pieces of several requests. The model adds their costs and counts $t_0$ once. Test this assumption on mixed batches.
+
+      The model has a useful property. Cut a piece of $q_1 + q_2$ tokens in two. The pairs of the parts add up to exactly the pairs of the whole. Chunking therefore adds no attention arithmetic. It adds one $t_0$ per extra step, and it reads the earlier keys again, so check whether $d$ stays constant across chunk sizes.
+
+      For a window of $W$ positions, count at most $W$ pairs per query in that layer. Only a full window adds a constant cost per token. If 1 in 3 equal layers uses full attention, try a third of the old $d$ at large depths and fit again. Sparse attention can still scan all cached tokens to select keys.
+  - title: Fit it on a grid
+    text: |
+      Do not fit the model on production logs alone. The scheduler gives most steps the same number of tokens, so $q$ hardly varies. Then the data cannot tell $t_0$ from $a$: after you subtract the pair cost, a step of 2,048 tokens costs $t_0 + 2{,}048a$, and many pairs of values explain it.
+
+      Run a grid. Double $q$ from 256 up to 8,192, and use $c$ of 0, 8,000, 64,000 and 256,000. Repeat each point 20 times after a warm-up and take the median. That gives 24 points and 480 timed runs.
+
+      Plain least squares gives the same penalty to an error of 4 ms at 10 ms and at 600 ms. On the ten example points below, the worst error is 23 percent. To fit relative error, divide both sides of each row by its time before the fit. The worst error on these same points falls to 3 percent. For a release, test on separate runs and mixed batches. For example, require a 95th percentile absolute relative error below 5 percent.
+
+      Look at the residuals by $q$. Kernels often pad to a multiple such as 64 or 128, and small pieces do not fill the compute units. If the points at 256 tokens take much longer than the model says, price small chunks separately. A minimum of 512 can exceed the budget at large depths.
+    code:
+      lang: python
+      needs: [numpy]
+      text: |
+        import numpy as np
+
+        # new tokens, cached tokens, example times in milliseconds
+        runs = np.array([
+            (256, 0, 9.8), (1024, 0, 26.6), (4096, 0, 98.9), (8192, 0, 198.0),
+            (256, 64_000, 17.6), (1024, 64_000, 60.4), (4096, 64_000, 226.0),
+            (256, 256_000, 42.9), (1024, 256_000, 163.0), (4096, 256_000, 601.0),
+        ])
+        q, c, ms = runs.T
+        columns = np.stack([np.ones_like(q), q, q * c + q * q / 2], axis=1)
+
+        def fit(weight):
+            left = columns * weight[:, None]
+            return np.linalg.lstsq(left, ms * weight, rcond=None)[0]
+
+        for name, weight in (("plain", np.ones_like(ms)), ("relative", 1 / ms)):
+            t0, a, d = fit(weight)
+            worst = np.abs(columns @ (t0, a, d) / ms - 1).max()
+            print(name, f"{t0:.1f} ms  {a * 1e3:.1f} us  {d * 1e6:.2f} ns  worst {worst:.0%}")
+      output: |
+        plain 6.5 ms  21.4 us  0.48 ns  worst 23%
+        relative 4.2 ms  21.8 us  0.50 ns  worst 3%
+      caption: Example times for ten grid points. The relative fit misses the last two by about 3 percent in opposite directions.
+  - title: Solve the chunk from the time
+    text: |
+      Give each step a time budget $T$ and ask for the largest $q$ that fits. With $R = T - t_0$ and $B = a + dc$, the equation is $\tfrac{d}{2}q^2 + Bq - R = 0$, and its positive root is
+
+      $$q = \frac{2R}{B + \sqrt{B^2 + 2dR}}$$
+
+      This form has no subtraction of two nearly equal numbers, so it also works when $d$ is tiny. Return zero if $R$ is zero or negative. Use the initial example values of 4 ms, 22 µs and 0.5 ns with $T = 50$ ms.
+
+      | Cached tokens | Largest chunk |
+      |---|---|
+      | 0 | 2,043 |
+      | 100,000 | 637 |
+      | 500,000 | 169 |
+
+      Round down to a multiple of 64 in this example. Allow a shorter last chunk. If no multiple fits, use a smaller supported size or send the request to a pool with a larger budget. Then apply the other limits: the tokens left in the prompt, the free cache blocks, and a cap on $q$ for the memory of the activations. If time remains, give it to the next request in the queue and solve again without a second fixed cost.
+
+      With 64-token alignment, a prompt of 100,000 uncached tokens takes 106 steps. The model gives 4.7 s of variable work and $106 \times 4$ ms of fixed cost, or 5.124 s in total. With no alignment the same budget gives 103 steps. A single pass takes 4.704 s. The difference is the fixed cost of the extra steps. These are model times. Leave a margin for prediction error.
+
+      In a mixture model, the ranks wait for each other at each exchange. Agree on a common time limit. If a rank has 30 ms of other work before a 50 ms deadline, it can add only 20 ms. Another rank with no other work can use all 50 ms.
+  - title: Tiers by context length
+    text: |
+      One long context can block many short prompts. Count the damage in seconds. Ignore fixed costs for this first estimate. Each second an example service gets 90 requests with 1,500 new and 1,000 cached tokens, 9 with 4,000 new and 40,000 cached, and 1 with 20,000 new and 300,000 cached.
+
+      | Class | New tokens | Seconds of work per second |
+      |---|---|---|
+      | Up to 16,000 of context | 71 percent | 3.1 |
+      | 16,001 to 128,000 | 19 percent | 1.5 |
+      | Above 128,000 | 10 percent | 3.5 |
+
+      One request in a hundred needs 43 percent of the machines. A plan that counts tokens gives it 10 percent, and its queue then grows without end.
+
+      Give each class its own engines, in proportion to its seconds of work in the last few minutes. At 70 percent use, the unrounded loads need 4.4, 2.2 and 5.1 engines. Separate pools need at least 5 + 3 + 6 = 14. Include fixed costs before you buy capacity. Each class also gets its own step budget. The long class can use 300 ms, because no short prompt waits there, and then the fixed cost falls from 8 to 1.3 percent of a step.
+
+      If you split a pool of three engines into three tiers, each class has only one engine. It cannot draw on the others during a burst or a failure. In a small fleet keep one pool and reserve, for example, 40 percent of each step budget for requests below 16,000 tokens. Split when each class needs at least two or three engines of its own.
+  - title: Watch the model in production
+    text: |
+      Log the predicted and the measured time of each step. For example, set limits of 0.95 and 1.05 for the median measured time divided by predicted time. Alert on a shift that lasts for minutes.
+
+      A shift on one server points to hardware: a throttled GPU or a slow link. A shift on all servers after a release points to a kernel or to the model. A shift only at large $c$ points to the attention kernel or to cached blocks that arrive late from a slower tier. A shift only for some hours in a mixture model points to hot experts, which the model cannot see.
+
+      Correct a small drift with one factor, the median ratio of the last minutes, limited to the range from 0.8 to 1.25. Fit again when the factor stays near a limit. Do not let the factor hide a broken GPU: compare it with the other servers first.
+
+      Do not extrapolate from 256,000 cached tokens to 500,000 without a test. A change of kernel at that depth can change the cost per pair.
+worked:
+  problem: |
+    A server has $t_0 = 3$ ms, $a = 15$ µs per token and $d = 0.2$ ns per pair. A request has 150,000 cached tokens and 5,000 new ones. The step budget is 40 ms and chunks are multiples of 64 except at the end. Find the first chunk, the number of steps and the total time. Then find the step time if a fixed limit of 2,427 tokens is used, the largest whole number at depth 0 without the alignment rule.
+  steps:
+    - "Cost per new token at this depth: $B = 15 + 0.0002 \\times 150{,}000 = 45$ µs. Two thirds of it is attention."
+    - "Room for work: $R = 40 - 3 = 37$ ms."
+    - "$2dR = 2 \\times 0.2 \\times 10^{-9} \\times 0.037 = 1.48 \\times 10^{-11}$ and $B^2 = 2.025 \\times 10^{-9}$. The square root of their sum is about 45.16 µs."
+    - "With times in µs, $q = 74{,}000 / (45.00 + 45.16) \\approx 820.7$. Round down to 768. The step takes $3 + 34.56 + 0.059 \\approx 37.62$ ms."
+    - "The request needs $\\lceil 5{,}000 / 768 \\rceil = 7$ steps. The sixth full chunk starts at 153,840 cached tokens and takes 38.21 ms. The last 392 tokens take 21.02 ms."
+    - "Total: $7 \\times 3 + 0.015 \\times 5{,}000 + 0.2 \\times 10^{-6} \\times (5{,}000 \\times 150{,}000 + 12.5 \\times 10^6) = 21 + 75 + 152.5 = 248.5$ ms."
+    - "With 2,427 tokens at this depth the step takes $3 + 109.2 + 0.6 \\approx 113$ ms."
+  answer: The first chunk is 768 tokens. The request takes 7 steps and 0.25 s of server time. The fixed token limit would make a step of 113 ms, almost three times the budget.
+exercise:
+  prompt: |
+    A prefill pool uses $a = 22$ µs per token and $d = 0.5$ ns per pair with a budget of 50 ms. After a release, the median ratio of measured to predicted step time is 1.00 for contexts below 10,000 tokens, 1.25 at 100,000 and 1.40 at 500,000. TTFT for long contexts misses its target. Estimate which cost changed and by how much. What do you do in the first hour and in the first week? Use a chunk with few new tokens compared with the cached ones, and ignore $t_0$.
+  hint: Write the ratio as (a + d'c) / (a + dc) at both depths and solve for d'.
+  solution: |
+    Below 10,000 tokens the constant $a$ dominates, and the ratio is 1. Assume that $a$ stayed close to 22 µs.
+
+    At $c = 100{,}000$ the old cost per token is $22 + 50 = 72$ µs. The new one is $1.25 \times 72 = 90$ µs. So $d'c = 68$ µs and $d' = 0.68$ ns. At $c = 500{,}000$ the old cost is $22 + 250 = 272$ µs and the new one $1.40 \times 272 = 381$ µs. That gives $d'c = 359$ µs and $d' = 0.72$ ns. The estimates differ. A rise of about 40 percent is plausible. A single new value does not fit both points exactly.
+
+    In the first hour, test 0.72 ns with a margin and check actual step times. At 500,000 tokens, 0.7 ns would predict only 372 µs per token. A smaller chunk cannot remove the extra work. At the same load, plan for about 40 percent more capacity at that depth or roll back the release.
+
+    In the first week, test the attention kernel over cached tokens. Compare the kernel, the layout and the precision of the cache in both releases on one grid point, for example 512 new and 256,000 cached tokens. Add this point to the release test, with a limit of 5 percent.
+questions:
+  - id: step-cost
+    kind: number
+    prompt: A server has a fixed cost of 5 ms per step, 20 µs per new token and 0.4 ns per attention pair. A step runs 1,000 new tokens of a request with 200,000 cached tokens. How long does the step take in ms?
+    answer: 105.2
+    unit: ms
+    tolerance: 0.0005
+    check: 5 + 1000 * 0.02 + 0.4e-6 * (1000 * 200000 + 1000 ^ 2 / 2)
+    difficulty: 2
+    why: "The pairs are $1{,}000 \\times 200{,}000 + 500{,}000 = 200.5$ million, which cost 80.2 ms. Add 20 ms for the tokens and 5 ms of fixed cost. A count of tokens alone predicts 25 ms."
+  - id: solve-chunk
+    kind: number
+    prompt: The fixed cost is 2 ms, each new token costs 10 µs and each attention pair costs 1 ns. A request has 40,000 cached tokens and 5,000 new tokens. What is the largest whole number of new tokens that fits in 52 ms? Count the pairs among the new tokens too.
+    answer: 990
+    unit: tokens
+    tolerance: 0
+    check: floor(2 * 0.05 / (50e-6 + sqrt((50e-6) ^ 2 + 2 * 1e-9 * 0.05)))
+    difficulty: 2
+    why: "The room is 50 ms and $B = 10 + 40 = 50$ µs. The root is about 990.2. Round down to 990 tokens. If you leave out the pairs among the new tokens you get 1,000, which is slightly too much."
+  - id: fit-from-logs
+    kind: choice
+    prompt: A team fits the cost model on a week of production logs. The scheduler almost always filled steps with 2,048 new tokens. The fit has a small error on the logs, but it predicts 256-token steps at half of their real time. Which limitation of the data makes this error possible?
+    choices:
+      - The logs hold too few steps, so the noise of single measurements decides the fit
+      - The pair term must be cubic for small chunks
+      - The new tokens hardly vary, so fixed cost and cost per token cannot be separated
+      - Production steps include decode work, which makes each token look cheaper than it is
+    answer: 2
+    difficulty: 2
+    why: "At one value of $q$ only the sum $t_0 + aq$ is known. The fit can put too much of it into $a$, and a small step then looks too cheap. More samples at the same size cannot separate the two terms. Vary $q$."
+  - id: chunk-pairs
+    kind: choice
+    prompt: You halve the time budget per step. A prompt of 64,000 tokens now needs twice as many steps. Assume a fixed cost per step and constant costs per token and per pair. How does the total prefill time of this prompt change?
+    choices:
+      - It rises by the fixed cost of the extra steps
+      - It doubles, because each step reads the cache again
+      - It stays equal, because the pairs and the tokens are the same
+      - It falls, because smaller steps have fewer pairs among the new tokens
+    answer: 0
+    difficulty: 2
+    why: "The sum of pairs over all pieces and the token count stay fixed. Only $t_0$ is paid once per step. The repeated read of the cache is inside the measured $d$, so it does not double the total."
+  - id: long-share
+    kind: number
+    prompt: Each second a service gets 50 short requests of 30 ms prefill work and 2 long requests of 1.5 s. Which share of the prefill capacity, in percent, should the long tier get?
+    answer: 66.7
+    unit: percent
+    tolerance: 0.01
+    check: 2 * 1.5 / (50 * 0.03 + 2 * 1.5) * 100
+    difficulty: 2
+    why: The long class needs 3.0 s of work per second and the short class 1.5 s. A split by request count would give them only 3.8 percent.
+  - id: relative-fit
+    kind: choice
+    prompt: A plain least-squares fit has a mean absolute error of 4 ms over a grid with steps from 8 ms to 2.4 s. The scheduler then packs short prompts badly, and their steps take 14 ms where the model says 9 ms. You must keep the formula. Which fit minimizes the sum of squared relative errors?
+    choices:
+      - Add more grid points above 1 s to pin down the pair term
+      - Divide each row and its target by the measured time
+      - Subtract 5 ms from the budget of every step
+      - Replace the model with a table of the measured grid points
+    answer: 1
+    difficulty: 2
+    why: Plain least squares treats 4 ms at 2.4 s and 4 ms at 9 ms as equal. Dividing each residual by its measured time gives the required objective. More long runs do not change the error definition.
+  - id: tight-group
+    kind: choice
+    prompt: Four ranks of a mixture model run prefill as one group. Rank 0 has only a request at depth 400,000 and fills 20 ms with it, because the prompt ends there. The other ranks pack 50 ms each. The queue has work that fits the free 30 ms on rank 0. It adds no delay on other ranks. Each step has a fixed cost. Maximize useful work per second. What do you do?
+    choices:
+      - Cut all ranks to 20 ms, because equal steps have no waiting time
+      - Give rank 0 more tokens than its budget allows in the next step to catch up
+      - Move the deep request to the rank with the shortest queue
+      - Give rank 0 another request, so that all ranks fill the same 50 ms
+    answer: 3
+    difficulty: 3
+    why: "Rank 0 has work for 20 ms and waits for 30 ms at the all-to-all. More work from the queue uses that time. A cut to 20 ms also removes the wait, but each step then pays the fixed cost for less work. If nothing fits, compare the cost of waiting with the cost of an extra step."
+  - id: tiers-small-fleet
+    kind: choice
+    prompt: A service has 3 prefill engines. Contexts above 100,000 tokens are 2 percent of the requests and 35 percent of the work. Short prompts see a p95 TTFT of 3 s because of them. Short requests must keep access to all three engines during bursts. What do you try first?
+    choices:
+      - One engine per tier for short, medium and long contexts
+      - Reserve time for short prompts in each shared step
+      - A larger step budget, so that long prompts leave the queue sooner
+      - Use one limit of 512 new tokens on all engines
+    answer: 1
+    difficulty: 3
+    why: With three engines, one tier per engine has no spare capacity for a burst or a failure. A reserve inside each step protects short prompts at once. A fixed token limit gives a different step time at each depth.
+cards:
+  - id: cost-form
+    kind: cloze
+    front: "Prefill cost of $q$ new tokens after $c$ cached ones: {{$t_0 + a q + d\\,(q c + q^2/2)$}}."
+  - id: chunk-root
+    kind: basic
+    front: "Which chunk fills a time budget $T$ at depth $c$?"
+    back: "$q = 2R / (B + \\sqrt{B^2 + 2dR})$ with $R = T - t_0$ and $B = a + dc$. Round down."
+  - id: pairs-constant
+    kind: basic
+    front: "What does chunking add to the total prefill time?"
+    back: "With fixed coefficients, one fixed cost per extra step. The number of attention pairs does not depend on the cuts."
+  - id: grid-not-logs
+    kind: basic
+    front: "Why fit a step-time model on a grid and not on production logs?"
+    back: "The scheduler keeps the tokens per step nearly constant, so the logs cannot separate fixed cost from cost per token."
+  - id: relative-error
+    kind: cloze
+    front: "Scale each residual by {{one over the measured time}} to minimize squared {{relative}} error."
+  - id: tier-share
+    kind: basic
+    front: "How do you divide prefill engines between short and long contexts?"
+    back: "By seconds of predicted work per class. Requests and tokens both hide the attention cost of long contexts."
+  - id: drift-reading
+    kind: basic
+    front: "Measured over predicted step time rises only at large cached lengths. What changed?"
+    back: "Check the cost per attention pair, the cache format and late blocks. Test short contexts before you rule out a change in fixed cost."
+interview:
+  - id: design-prefill-scheduler
+    level: staff
+    prompt: Our prefill servers take prompts from 100 to 1,000,000 tokens, most with a long cached prefix. Design the scheduler.
+    strong:
+      - Budgets time per step and explains why a token limit fails at depth.
+      - Includes the fixed cost, a term per token and a term per attention pair. Explains how to estimate all three.
+      - Solves the chunk for each request and names the other limits, such as cache blocks and activation memory.
+      - Separates classes by seconds of work, and says when the fleet is too small for tiers.
+      - Tests on mixed batches. Sets a margin from measured errors and handles a chunk that cannot fit.
+    weak:
+      - Tunes one token limit by trial.
+      - Treats a request with a 99 percent hit ratio as free.
+    followUps:
+      - Half of the layers now use a window of 4,096 tokens. What changes in your model?
+      - The group has 8 ranks that must finish together. Who decides the budget?

@@ -1,0 +1,223 @@
+id: block-design
+track: architecture
+title: Design a decoder block
+minutes: 20
+depth: advanced
+summary: Place norms and residual additions, compare sequential and parallel branches and distinguish a score cap from a limit on gradients.
+requires: [attention-math, normalization, backpropagation]
+outcomes:
+  - Trace the direct path through pre-norm, post-norm and sandwich blocks.
+  - Identify a change in information flow when two branches run in parallel.
+  - Select a clipping point from measurements of scores, activations and gradients.
+sections:
+  - title: Locate the norm relative to the addition
+    text: |
+      Let $x$ be the stream, $N$ a normalization and $F$ an attention or feed-forward branch. A pre-norm branch returns $x+F(N(x))$. A post-norm branch returns $N(x+F(x))$. Neither placement tells you whether the norm subtracts a mean.
+
+      Set the branch output to zero and take $x=(2,6)$. Pre-norm returns $(2,6)$. Post-norm with unit-gain RMSNorm and negligible epsilon divides by $\sqrt{20}$ and returns about $(0.447,1.342)$. LayerNorm with unit gain and zero bias would subtract 4 and divide by 2 to return $(-1,1)$. Read the block output before the final model norm. That norm can hide the difference between the two placements.
+
+      For pre-norm the local Jacobian is $I+J_F J_N$. It includes a direct path for the gradient. Post-norm gives $J_N(I+J_F)$, so the gradient on both paths passes through the norm. Post-norm limits the scale after each addition. Pre-norm allows the stream to grow and often uses a final norm before the vocabulary projection. Compare gradient norms in the first and last blocks during warmup. A stable final output can hide large internal differences.
+  - title: Limit the size of a branch output
+    text: |
+      One sandwich design puts a norm on each side of the branch and keeps the addition outside both. Write it as
+
+      $$y=x+N_{\text{out}}(F(N_{\text{in}}(x))).$$
+
+      Suppose two branches return vectors of RMS 0.2 and 8 before the outer RMSNorm. With unit gain, zero bias and small epsilon, both writes now have RMS near 1. Output normalization increases the first write by a factor near 5 and shrinks the second by a factor near 8. A hard upper limit of 1 on the RMS would leave the small one intact.
+
+      The learned gain of the outer norm sets a separate scale. With a uniform gain of 0.1, a unit RMS write becomes 0.1. Near zero, epsilon matters. For $x/\sqrt{\operatorname{mean}(x^2)+\epsilon}$ at the zero vector, the derivative is $I/\sqrt{\epsilon}$. With $\epsilon=10^{-6}$ the factor is 1,000. Inspect gradients as well as the size of the write.
+
+      Normalize across features within each token. In a batch of shape $[2,128,1024]$, a norm over time would let position 0 depend on 127 later inputs. With dropout off, change the suffix and compare the first output. Then change only the other sequence. If the first output changes in this second test, check the batch axis.
+  - title: Choose what the second branch can read
+    text: |
+      In a sequential pre-norm block, attention writes first. Let $u=x+A(N_1(x))$. After the feed-forward branch, the block returns $y=u+F(N_2(u))$. A parallel block computes $y=x+A(N_1(x))+F(N_2(x))$. It can use separate norms even though the inputs match.
+
+      For a scalar example, omit both norms. Take $x=3$, an attention write of 2 and a feed-forward function that squares its input. Sequential execution gives $5+25=30$. Parallel execution gives $3+2+9=14$. Only a later block can use this attention result in a parallel feed-forward branch.
+
+      To identify the design, record the input to the feed-forward branch with and without an attention update. Use an update that changes the normalized vector. For example, adding $(2,2)$ to $(2,6)$ has no effect after LayerNorm. Adding $(5,0)$ reverses the order of the coordinates and exposes a sequential path.
+
+      Parallel branches can share an input read or combine partial outputs before a sum across devices. If attention takes 4 ms and the other branch takes 6 ms in isolation, perfect overlap would take 6 ms instead of 10. This estimate assumes independent resources and ignores the final sum. Two matrix products that both fill the device can still take about 10 ms. Measure a complete block with the target shapes. Do not change a trained sequential checkpoint to parallel execution and expect matching logits.
+  - title: Decide which biases matter
+    text: |
+      A dense map with 2,048 inputs and 8,192 outputs has 16,777,216 weights. A bias adds 8,192 parameters, about 0.049 percent. To test a fused projection, supply a zero input. The output before activation must equal the 8,192 bias entries. A bias before a nonlinear gate can move a unit from one side of zero to the other.
+
+      Add the same bias $b_K$ to every key immediately before a plain dot product. For a fixed query this adds $q\cdot b_K/\sqrt d$ to every score. In exact arithmetic softmax cancels this offset. For example, scores $(2,3)$ and $(9,10)$ have identical weights. A query bias generally contributes different terms because the keys differ.
+
+      Check the operations between bias and softmax. If you add the key bias before rotary positions, each position rotates it by a different angle. Normalizing each key after adding the bias can also change its direction. A nonlinear cap on scores breaks the common-offset argument too. Compare the actual score gaps before removing parameters from a checkpoint.
+  - title: Cap finite logits before softmax
+    text: |
+      A hard clamp at $[-c,c]$ gives zero derivative outside that range. A smooth cap uses $f(z)=c\tanh(z/c)$. Its slope is $1-\tanh^2(z/c)$. With $c=8$, a logit of 16 becomes about 7.71 and the slope falls to 0.071. At 24 the result is 7.96 and the slope is about 0.00987. The cap compresses the gap between these two scores from 8 to about 0.25.
+
+      A cap on attention scores changes the mix of values. A cap on vocabulary logits changes the distribution of the next token. For each layer and head, count valid scores with $|z|>c$ before the cap. Also measure attention entropy. If many valid rows saturate, check the projection scale and query and key norms first.
+
+      Apply a smooth cap to finite scores before you impose the exclusion mask. Otherwise $c\tanh(-\infty/c)$ becomes $-c$. A forbidden key can then receive weight. A cap also cannot repair a NaN that already arose in the product.
+    code:
+      lang: python
+      text: |
+        from math import tanh
+
+        def cap(z, c):
+            t = tanh(z / c)
+            return c * t, 1 - t*t
+
+        for z in (0, 16, 24):
+            score, slope = cap(z, 8)
+            print(f"{score:.3f} {slope:.3f}")
+      output: |
+        0.000 1.000
+        7.712 0.071
+        7.960 0.010
+  - title: Clip a gradient at a named point
+    text: |
+      Suppose the gradient entering the backward pass of one branch is $(6,8)$. Its norm is 10. A local norm limit of 5 multiplies that vector by 0.5 and gives $(3,4)$. Apply the limit on the branch side of the residual addition if you want the direct path to keep the original gradient. A limit before the split would change both paths.
+
+      Local clipping changes the backward signal and leaves the forward values fixed. Clipping the combined parameter gradient after backpropagation comes too late to prevent overflow inside a branch.
+
+      Specify the units of the limit. If you multiply the loss by 128, the incoming gradient also grows by 128. A local limit of 5 in the original units now requires a limit of 640 on the scaled vector. For global clipping, remove the loss scale from accumulated parameter gradients first.
+
+      Compare finite values on both sides of the first suspect operation. Record the fraction of steps that hit the limit and the ratio of clipped to original norm. If the factor falls below 0.1 on 95 of 100 steps, the branch loses over 90 percent of its incoming gradient norm on those steps. Check the loss scale and the norm settings before you keep this limit.
+worked:
+  problem: |
+    A branch receives a backward vector $(9,12)$ from a residual addition. Its local Jacobian is $2I$. Compare the input gradients with no clipping, a branch-only norm limit of 5 before the Jacobian, and the same limit on the incoming vector before it splits.
+  steps:
+    - The incoming norm is $\sqrt{9^2+12^2}=15$. The scale for a limit of 5 is $5/15=1/3$.
+    - Without clipping, the skip contributes $(9,12)$ and the branch contributes $(18,24)$. The sum is $(27,36)$.
+    - On the branch alone the limited input is $(3,4)$. Multiplication by $2I$ gives $(6,8)$.
+    - The skip still gives $(9,12)$. The sum becomes $(15,20)$.
+    - If the limit acts before the split, both paths receive $(3,4)$. Their contributions sum to $(3,4)+(6,8)=(9,12)$.
+  answer: The three input gradients are $(27,36)$, $(15,20)$ and $(9,12)$. Their norms are 45, 25 and 15.
+exercise:
+  prompt: |
+    A decoder uses a score cap of 4. A query has one legal raw score of 0 and 99 forbidden scores set to negative infinity. The kernel applies the cap after masking. Calculate the total weight on forbidden keys and design a test for the fix.
+  hint: The smooth cap maps negative infinity to minus 4. Compare the sum of its exponentials with the one legal term.
+  solution: |
+    The legal key contributes 1 to the denominator. The other 99 contribute $99e^{-4}=1.813$. They receive $1.813/2.813$, about 0.645 of the weight.
+
+    Cap the finite scores first and then exclude the forbidden keys. Give the legal key value 0 and every forbidden key value 1. The output must be 0. Repeat with a different number of forbidden keys to detect small leaks that accumulate at long length.
+questions:
+  - id: norm-order
+    kind: choice
+    prompt: With the branch output fixed to zero, an input of (3, 3) becomes approximately (1, 1). Norms have unit gain, zero bias and negligible positive epsilon. Which rule gives this result?
+    choices:
+      - Pre-norm with RMSNorm
+      - Post-norm with LayerNorm
+      - Post-norm with RMSNorm
+      - Sandwich RMSNorm with the addition last
+    answer: 2
+    difficulty: 2
+    why: RMSNorm divides the sum by 3. LayerNorm would subtract 3 first and give zero. Pre-norm leaves the skip unchanged.
+  - id: bias-count
+    kind: number
+    prompt: One combined linear projection produces 12 query heads, 3 key heads and 3 value heads, each of width 80. How many bias entries does it need if every output coordinate has one?
+    answer: 1440
+    unit: entries
+    tolerance: 0
+    check: (12 + 3 + 3) * 80
+    difficulty: 1
+    why: Count output coordinates once. Using 12 heads for all three projections would overcount the keys and values.
+  - id: parallel
+    kind: number
+    prompt: A parallel block starts with scalar 4. Attention writes 3. The feed-forward function doubles its input. Omit the norms. What scalar leaves the block?
+    answer: 15
+    tolerance: 0
+    check: 4 + 3 + 2 * 4
+    difficulty: 2
+    why: Both branches read 4. The sequential result would be 21 because the second branch would read 7.
+  - id: bias
+    kind: choice
+    prompt: Each key receives the same bias vector. In exact arithmetic, when must the attention distribution stay unchanged for a fixed query?
+    choices:
+      - Add it directly before plain dot products and softmax
+      - Add it before position-dependent rotations on each key
+      - Add it before a separate RMS normalization of each key
+      - Add it before dot products with a nonlinear score cap
+    answer: 0
+    difficulty: 2
+    why: A plain dot product gives one common offset per row. Position-dependent rotation can turn the bias in different directions for each key.
+  - id: clip
+    kind: number
+    prompt: Before loss scaling, a gradient has coordinates 8 and 15. The loss scale is 128. The local norm limit is 8.5 in unscaled units. What is the second coordinate after clipping and removal of the loss scale?
+    answer: 7.5
+    tolerance: 0.001
+    check: 15 * 128 * (8.5 * 128) / sqrt((8 * 128)^2 + (15 * 128)^2) / 128
+    difficulty: 2
+    why: The scaled norm is $17\times128=2176$. At that scale use a limit of $8.5\times128=1088$. Both coordinates halve. Applying 8.5 to the scaled gradient would make the result 128 times too small.
+  - id: leak
+    kind: choice
+    prompt: After a smooth cap is added, padded keys receive small positive attention weights. What should you check first?
+    choices:
+      - Whether the kernel scales queries before scoring
+      - Whether each head uses a separate output gain
+      - Whether softmax subtracts the largest legal score
+      - Whether the kernel caps masked scores
+    answer: 3
+    difficulty: 3
+    why: A smooth cap can convert negative infinity into a finite score. Subtracting a finite maximum still leaves a masked score at negative infinity.
+  - id: backward
+    kind: choice
+    prompt: The forward pass is finite. Backward values overflow inside one branch before parameter gradients are collected. Which test limits only the signal entering that branch?
+    choices:
+      - Limit the norm of all parameters after the update
+      - Clip the branch gradient after the split
+      - Clip the gradient of the sum before it splits
+      - Limit the global parameter gradient after backpropagation
+    answer: 1
+    difficulty: 3
+    why: The branch receives a smaller signal and the direct path stays intact. Global clipping happens too late to prevent this internal overflow.
+  - id: local-slope
+    kind: number
+    prompt: A unit-gain RMSNorm uses epsilon 0.0001 inside the square root. At an all-zero input, what is its derivative along one coordinate with respect to that coordinate?
+    answer: 100
+    tolerance: 0.001
+    check: 1 / sqrt(0.0001)
+    difficulty: 3
+    why: The numerator has derivative 1 and is zero at this point. The remaining factor is the reciprocal square root of epsilon. Using the reciprocal of epsilon would give 10,000.
+cards:
+  - id: pre
+    kind: basic
+    front: What is the pre-norm branch equation?
+    back: $y=x+F(N(x))$.
+  - id: post
+    kind: basic
+    front: Where does the gradient pass through the norm in a post-norm branch?
+    back: Before it splits between the skip and the branch.
+  - id: sandwich
+    kind: basic
+    front: How can you normalize both sides of a branch and keep a direct skip?
+    back: $x+N_2(F(N_1(x)))$.
+  - id: parallel
+    kind: basic
+    front: What information does a parallel feed-forward branch lack within its block?
+    back: The attention result from that same block.
+  - id: bias
+    kind: basic
+    front: Why does a common key bias cancel immediately before plain dot products and softmax?
+    back: It adds the same scalar to every score for a given query.
+  - id: soft
+    kind: basic
+    front: What smooth function caps a logit at magnitude c?
+    back: $c\tanh(z/c)$.
+  - id: mask-order
+    kind: basic
+    front: When should a hard exclusion mask act relative to a smooth score cap?
+    back: Apply the exclusion after the cap.
+  - id: backward
+    kind: basic
+    front: Where do you clip a branch gradient to preserve the direct skip gradient?
+    back: On the branch path after the backward signal splits.
+interview:
+  - id: block-instability
+    level: staff
+    prompt: A deeper decoder has finite loss but frequent backward overflow. A teammate proposes a score cap, sandwich norms and a lower global clip limit in one run. How do you decide?
+    strong:
+      - Locates the first nonfinite value in backward order and checks loss scaling.
+      - Measures score gaps, entropy, branch RMS before and after normalization and gradients by depth.
+      - Separates forward changes from local backward clipping and a later global gradient limit.
+      - Replays the same batch at higher precision and a lower loss scale in separate trials. Checks mask behavior after any cap change.
+      - Rejects updates with nonfinite gradients. Verifies loss and the frequency of clipping in a short run before scaling up.
+    weak:
+      - Treats every type of clipping as equivalent.
+      - Accepts a run solely because the loss stays finite.
+    followUps:
+      - Which change can increase the size of a small branch output?
+      - How would a parallel branch change the comparison?

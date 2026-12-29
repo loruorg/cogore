@@ -1,0 +1,222 @@
+id: attention-math
+track: architecture
+title: The math of attention
+minutes: 19
+depth: core
+summary: Compute one attention row, follow the values through the output projection and separate the cost per token from the cost per pair.
+requires: [tokens-to-logits, einsum-and-shapes, probability-and-expectation]
+outcomes:
+  - Compute scores, weights and a head output from queries, keys and values.
+  - Derive the score scale and find a missing or duplicate scale.
+  - Estimate attention work for a full sequence and for a new chunk.
+sections:
+  - title: One query returns one row
+    text: |
+      In standard multi-head attention, each head learns three projections. For an input array $X$ with one token per row, self-attention computes $Q=XW_Q$, $K=XW_K$ and $V=XW_V$. The query at row $i$ sets the weights on the allowed rows through their keys. The values hold the coordinates that the head will combine. A key and its value must refer to the same source position.
+
+      Consider a decoder that saved four earlier keys and values. It now processes two more tokens. For one head with query and key width $d=64$ and value width $d_v=48$, the arrays have these shapes.
+
+      | Array | Rows | Columns |
+      |---|---|---|
+      | New queries | 2 | 64 |
+      | All keys | 6 | 64 |
+      | All values | 6 | 48 |
+      | Scores $QK^\top$ | 2 | 6 |
+      | Head output | 2 | 48 |
+
+      Each query gets one output. With a single visible key and dropout off, every query that sees it returns the same value. This test cannot detect a scale error. In cross-attention the source of keys and values can be a separate sequence, such as a set of image patches. The number of output rows still comes from the query side. Use unequal lengths in a test. A transpose error can pass a shape check when both sides have six rows.
+  - title: Set the scale of the scores
+    text: |
+      For each allowed pair, form $s_{ij}=q_i\cdot k_j/\sqrt{d}$. To see why, start with independent query and key coordinates of mean zero and variance one. Each product has mean zero and second moment $1 \times 1=1$. Add $d$ independent products. Their variances add, so the dot product has variance $d$ and standard deviation $\sqrt{d}$. The division brings the standard deviation back to one.
+
+      For $d=64$, a raw gap of 16 becomes a gap of 2. The ratio of the two softmax weights is then $e^2$, about 7.39. Without scaling it is $e^{16}$, about 8.9 million. With only two keys, the larger weight would be almost 1. Its derivative with respect to its score is $p(1-p)$, close to zero. This makes it hard to change the choice through the scores.
+
+      The divisor sets a reference scale, but the variance can still change during training as coordinates grow or become correlated. Measure the spread of finite scores within each row. Softmax cancels a common offset. A large gap between the two best scores can still saturate it.
+
+      If a kernel uses $2^x$ in place of $e^x$, convert the entire score to base 2. For additive bias $b$, use $(q\cdot k/\sqrt d+b)/\ln 2$. With equal dots and a bias gap of $\ln 4$, expect odds of 4 to 1. Converting only the dot term gives about 2.61 to 1.
+  - title: Normalize over the keys
+    text: |
+      For a query with at least one allowed key, let $m$ be its largest allowed score. Subtract it before taking exponentials. Over the allowed set $A_i$ compute
+
+      $$p_{ij}=\frac{\exp(s_{ij}-m)}{\sum_{r\in A_i}\exp(s_{ir}-m)},\qquad o_i=\sum_{j\in A_i}p_{ij}v_j.$$
+
+      Subtraction divides every exponential by the same number. The largest term is now 1. For scores 900 and 899 the new terms are 1 and 0.368. The normalized weights are 0.731 and 0.269. A direct exponential of 900 would overflow even in double precision.
+
+      Without dropout, each nonempty row of weights sums to 1. Each output coordinate must lie between the smallest and largest allowed values in that coordinate. Use unequal row and column counts. If every score in a square array is zero, either softmax axis gives the same weights.
+
+      Center the query in the lab. All three dot products become zero, so the output is $(10+40-20)/3=10$ at every divisor. Move to $(1,2)$. The raw scores become 0, 5 and 0. At divisor 2, key B gets $e^{2.5}/(2+e^{2.5})$, about 86 percent.
+    lab: attention-microscope
+    code:
+      lang: python
+      text: |
+        from math import exp, sqrt
+
+        def mix(query, keys, values):
+            scores = [sum(a * b for a, b in zip(query, k)) / sqrt(len(k))
+                      for k in keys]
+            peak = max(scores)
+            mass = [exp(s - peak) for s in scores]
+            return sum(m * v for m, v in zip(mass, values)) / sum(mass)
+
+        keys = [(1, 0, 1, 0), (0, 2, 0, 0), (1, 0, 0, 1)]
+        for q in [(0, 0, 0, 0), (0, 1, 0, 0)]:
+            print(round(mix(q, keys, [4, 1, 7]), 3))
+      output: |
+        4.0
+        2.907
+  - title: Combine the head outputs
+    text: |
+      Concatenate the head outputs along the feature axis at each query. For 12 heads of value width 48, this gives 576 coordinates. A learned output matrix $W_O$ of shape $[576,768]$ maps them to the 768 coordinates of the residual stream. It can subtract one head from another. The bounds on the weighted mean no longer apply after this product.
+
+      For example, two heads return scalars 4 and 3. A column of $W_O$ with entries 2 and $-3$ gives $8-9=-1$. If you average the heads first, you lose the information about which one returned 4.
+
+      A weight of 0.95 need not imply a large change in the final prediction. Its value could be zero, or the output matrix could remove that direction. To test a direct contribution, set only that value to zero while holding the weights fixed. Measure the change in the target logit. Removing the key as well changes the denominator and redistributes its weight to the other tokens.
+  - title: Count products and pairs separately
+    text: |
+      Let $T$ count tokens and $H$ count heads. Count a multiply and an add as two FLOPs. Use ordinary multi-head attention with model width $D=Hd$ and $d_v=d$. The four square projections cost about $8TD^2$ FLOPs per layer in one forward pass. Each visible pair costs about $2d$ for its score and $2d$ for its contribution to the weighted sum per head. This estimate excludes softmax and masking.
+
+      At $T=4096$ and $D=1024$, the projections cost about 34.36 billion FLOPs. Full attention has $T^2$ pairs per head. Its two pair products cost $4DT^2$, about 68.72 billion FLOPs. A causal kernel that skips future pairs uses $T(T+1)/2$ pairs, about 34.37 billion FLOPs for the two products. A kernel that masks after a full product can still pay for forbidden pairs.
+
+      Tiling can avoid storing the whole score array. It leaves the dense pair count intact. For a chunk of $c$ new tokens after $p$ cached tokens, count $cp+c(c+1)/2$ causal pairs per head. The first 128 tokens cost 8,256 pairs. Another 128 after 4,096 cost 532,544. Use both lengths when scheduling work.
+
+      Check a tiled implementation with two keys in separate tiles. Put a score of 0 in the first tile and $\ln 9$ in the second. Their values are 10 and 0. The second tile raises the running maximum. Multiply both the earlier mass and the earlier weighted sum by $e^{0-\ln 9}=1/9$. They become $1/9$ and $10/9$. Divide the combined weighted sum by the combined mass, $10/9$. The correct result is 1. Keeping both masses at 1 gives 5.
+worked:
+  problem: |
+    One query is $(2,0,1,0)$. Two allowed keys are $(1,0,2,0)$ and $(0,1,2,0)$. Their values are $(3,1)$ and $(-1,5)$. Find the head output and its contribution to an output column with entries $(1,-2)$.
+  steps:
+    - The dot products are $2+2=4$ and $0+2=2$.
+    - The query has width 4. Divide by 2 to get scores 2 and 1.
+    - Subtract 2 from both. The two masses are 1 and $e^{-1}$.
+    - Divide by $1+e^{-1}$. The weights are about 0.73106 and 0.26894.
+    - Keep the full weights. The two coordinates are $(3e-1)/(e+1)\approx1.92423$ and $(e+5)/(e+1)\approx2.07577$.
+    - Multiply by the output column to get $(e-11)/(e+1)\approx-2.22730$.
+  answer: The head returns about $(1.924,2.076)$. Its contribution after projection is about $-2.227$.
+exercise:
+  prompt: |
+    A reference and a fused implementation use two keys, scalar values 1 and 0, and query width 16. Both disable bias and dropout. The first dot product exceeds the second by 4. The reference returns 0.731. The other returns 0.562. Diagnose the scale and give a test that distinguishes this error from a value swap.
+  hint: With these values the output equals the first weight. Convert it to log odds.
+  solution: |
+    The correct gap is $4/\sqrt{16}=1$. The log odds of 0.562 are about 0.25. A second division by 4 gives that gap. Check whether the caller scales the query before a kernel that already scales the dot product.
+
+    Reverse the sign of the query. The correct output is now about 0.269. Double scaling gives 0.438. Swapped values with the correct scale would give 0.731 on the reversed query. Also check a zero query, where all three paths should give 0.5.
+questions:
+  - id: divisor
+    kind: number
+    prompt: A head has query and key width 100 and value width 64. The raw dot product is 35. What is the scaled score before bias?
+    answer: 3.5
+    tolerance: 0
+    check: 35 / sqrt(100)
+    difficulty: 1
+    why: The dot product sums 100 terms. The 64 value coordinates enter after softmax.
+  - id: cross-shape
+    kind: choice
+    prompt: Seven queries of width 32 read 11 keys of width 32 and 11 values of width 20. What shape comes out of the head before projection?
+    choices: ["11 by 20", "7 by 32", "7 by 20", "7 by 11"]
+    answer: 2
+    difficulty: 2
+    why: The 7 by 11 array holds weights. Multiplying it by the 11 by 20 values leaves one 20-vector per query.
+  - id: weighted
+    kind: number
+    prompt: Two scaled scores are 0 and ln(4). The corresponding values are 15 and 5. What is the scalar output before projection with dropout off?
+    answer: 7
+    tolerance: 0.001
+    check: (15 + 4 * 5) / 5
+    difficulty: 2
+    why: The weights are 0.2 and 0.8. An unweighted mean of 10 would require equal scores.
+  - id: scale-failure
+    kind: choice
+    prompt: The head width is 36. For two keys with a raw dot gap of 6, a kernel gives odds near 403 to 1 with no bias. Which error explains the result?
+    choices:
+      - It passed raw dot products to softmax
+      - It scaled both the queries and keys by 1/6
+      - It divided by the fourth root of 36
+      - It subtracted the largest score
+    answer: 0
+    difficulty: 3
+    why: The odds are $e^6$. Scaling both inputs by $1/6$ gives a gap of $1/6$. The fourth root gives a gap of $\sqrt{6}$. Subtracting a common maximum preserves the odds.
+  - id: chunk
+    kind: number
+    prompt: A causal chunk has 32 new queries after 1,000 cached tokens. How many allowed query and key pairs does one head process, including the diagonal?
+    answer: 32528
+    unit: pairs
+    tolerance: 0
+    check: 32 * 1000 + 32 * 33 / 2
+    difficulty: 2
+    why: Each query sees all 1,000 earlier keys. Only the new square is triangular. Halving the whole rectangle discards legal pairs.
+  - id: attribution
+    kind: choice
+    prompt: One key gets weight 0.99. You want the effect of its value on the head output with all weights fixed. What should you change?
+    choices:
+      - Delete the key and its value before softmax
+      - Replace the input ID with a padding token
+      - Set that key vector to zero and rescore
+      - Zero its value after computing the weights
+    answer: 3
+    difficulty: 3
+    why: This removes only the selected value contribution. Deleting the key also changes every other weight through the denominator.
+  - id: scale-length
+    kind: choice
+    prompt: With fixed model width and full unmasked attention, length doubles. How do the projection FLOPs and the pair product FLOPs change?
+    choices:
+      - Both costs increase by a factor of four
+      - Projections double and pair products quadruple
+      - Both costs double if the kernel tiles the scores
+      - Projections stay fixed and pair products double
+    answer: 1
+    difficulty: 2
+    why: Each token passes through the projections once. It now compares with twice as many keys. Tiling reduces storage without removing those comparisons.
+  - id: legal-range
+    kind: choice
+    prompt: One head has three queries. Each can read all three scalar values 2, 4 and 8. With dropout off, which result alone proves an error?
+    choices:
+      - A head result of 8.4 before projection
+      - A projected coordinate with a value of 12
+      - A sum of 1.4 down one column of weights
+      - An unscaled dot product larger than 8
+    answer: 0
+    difficulty: 2
+    why: Nonnegative weights that sum to 1 cannot give more than 8. A column spans several queries and need not sum to 1.
+cards:
+  - id: score
+    kind: basic
+    front: What sets the divisor for a scaled query and key dot product?
+    back: The square root of the query and key width per head.
+  - id: variance
+    kind: basic
+    front: What is the variance of a sum of d independent unit-variance products?
+    back: $d$. The standard deviation is $\sqrt{d}$.
+  - id: axis
+    kind: basic
+    front: Which attention weights sum to 1 before dropout?
+    back: The weights over allowed keys for one query with a nonempty allowed set.
+  - id: odds
+    kind: basic
+    front: How do you get the weight ratio of two allowed keys from their scores?
+    back: $p_i/p_j=\exp(s_i-s_j)$.
+  - id: output
+    kind: basic
+    front: What is the input width of the output projection for H equal heads of value width v?
+    back: $Hv$ after concatenation.
+  - id: pair-cost
+    kind: basic
+    front: How many FLOPs do the two pair products cost per pair per head at equal width d?
+    back: About $4d$ with two FLOPs per multiply-add.
+  - id: cached
+    kind: basic
+    front: How many visible pairs does a causal chunk of c tokens add after p cached tokens per head?
+    back: $cp+c(c+1)/2$.
+interview:
+  - id: audit-head
+    level: staff
+    prompt: A new attention kernel halves peak memory. It agrees on one-token prompts and fails on long inputs. How do you separate a math error from rounding?
+    strong:
+      - Builds a high-precision reference with unequal query and key counts and dropout off.
+      - Tests equal scores and known gaps with distinct values that expose the weights.
+      - Places a new maximum in the last tile and checks that the kernel rescales earlier terms.
+      - Compares heads before projection. Repeats with higher precision and different tile sizes. Checks whether errors shrink with precision or recur at tile boundaries.
+    weak:
+      - Tests only the final sampled text.
+      - Assumes lower peak memory proves that the kernel skipped pairs.
+    followUps:
+      - How would you isolate a scale error on an additive score bias?
+      - How much work remains if no score matrix reaches device memory?

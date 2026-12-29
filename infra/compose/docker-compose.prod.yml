@@ -1,0 +1,256 @@
+name: cogore-prod
+# Production stack for Dokploy (docs/deploy.md). Staging uses the same file with
+# COGORE_STAGE=staging and its own hosts, keys, database and backup prefix.
+# Every image is pinned by digest. The release image holds the programs, the built site,
+# the content packs and the content source, so they cannot drift apart (docs/release.md).
+# The site itself runs on Cloudflare Workers (infra/cloudflare); the API fills the
+# share, embed, daily and profile pages from the same site files in the image.
+x-service: &service
+  restart: unless-stopped
+  # journald on the host deletes logs after 14 days.
+  logging:
+    driver: journald
+    options:
+      tag: '{{.Name}}'
+x-app: &app
+  <<: *service
+  image: ${COGORE_IMAGE_REPOSITORY:?required}@sha256:${COGORE_IMAGE_SHA256:?required}
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  # The API drains requests and the worker ends its job in 25 seconds after SIGTERM.
+  stop_grace_period: 30s
+  environment: &environment
+    APP_ENV: prod
+    API_BIND: 0.0.0.0:8080
+    # Prometheus text on the internal network only. Traefik routes only port 8080.
+    METRICS_BIND: 0.0.0.0:9090
+    PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:?required}
+    PUBLIC_API_URL: ${PUBLIC_API_URL:?required}
+    PUBLIC_CDN_URL: ${PUBLIC_CDN_URL:?required}
+    WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:?required}
+    WEBAUTHN_RP_ORIGIN: ${PUBLIC_SITE_URL:?required}
+    # The runtime role cogore_app: rows only, no schema change (infra/postgres/initdb).
+    DATABASE_URL: ${DATABASE_URL:?required}
+    REDIS_URL: redis://:${REDIS_PASSWORD:?required}@redis:6379
+    REDIS_NAMESPACE: cogore-${COGORE_STAGE:-prod}
+    # The Traefik subnet of dokploy-network. Only Cloudflare reaches Traefik (docs/runbooks/origin-protection.md).
+    TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:?required}
+    # App email goes to the Cloudflare email Worker (infra/cloudflare/email, docs/deploy.md).
+    # Local development uses SMTP with Mailpit (docker-compose.dev.yml).
+    EMAIL_PROVIDER: cloudflare
+    EMAIL_FROM: ${EMAIL_FROM:?required}
+    EMAIL_WORKER_URL: ${EMAIL_WORKER_URL:?required}
+    EMAIL_WORKER_SECRET: ${EMAIL_WORKER_SECRET:?required}
+    SESSION_PEPPER: ${SESSION_PEPPER:?required}
+    EMAIL_CODE_PEPPER: ${EMAIL_CODE_PEPPER:?required}
+    DOC_TOKEN_KEY: ${DOC_TOKEN_KEY:?required}
+    TOTP_ENC_KEY: ${TOTP_ENC_KEY:?required}
+    UNSUBSCRIBE_CURRENT_KEY_ID: ${UNSUBSCRIBE_CURRENT_KEY_ID:?required}
+    UNSUBSCRIBE_KEYRING: ${UNSUBSCRIBE_KEYRING:?required}
+    SESSION_PEPPER_KEY_ID: ${SESSION_PEPPER_KEY_ID:-1}
+    SESSION_PEPPER_PREVIOUS: ${SESSION_PEPPER_PREVIOUS:-}
+    SESSION_PEPPER_PREVIOUS_KEY_ID: ${SESSION_PEPPER_PREVIOUS_KEY_ID:-}
+    EMAIL_CODE_PEPPER_KEY_ID: ${EMAIL_CODE_PEPPER_KEY_ID:-1}
+    EMAIL_CODE_PEPPER_PREVIOUS: ${EMAIL_CODE_PEPPER_PREVIOUS:-}
+    EMAIL_CODE_PEPPER_PREVIOUS_KEY_ID: ${EMAIL_CODE_PEPPER_PREVIOUS_KEY_ID:-}
+    TOTP_ENC_KEY_KEY_ID: ${TOTP_ENC_KEY_KEY_ID:-1}
+    TOTP_ENC_KEY_PREVIOUS: ${TOTP_ENC_KEY_PREVIOUS:-}
+    TOTP_ENC_KEY_PREVIOUS_KEY_ID: ${TOTP_ENC_KEY_PREVIOUS_KEY_ID:-}
+    DOC_TOKEN_KEY_KEY_ID: ${DOC_TOKEN_KEY_KEY_ID:-1}
+    DOC_TOKEN_KEY_PREVIOUS: ${DOC_TOKEN_KEY_PREVIOUS:-}
+    DOC_TOKEN_KEY_PREVIOUS_KEY_ID: ${DOC_TOKEN_KEY_PREVIOUS_KEY_ID:-}
+    TURNSTILE_SECRET: ${TURNSTILE_SECRET:?required}
+    # GitHub sign-in is off until both are set (docs/deploy.md, "Dokploy").
+    GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+    GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+    R2_ENDPOINT: ${R2_ENDPOINT:?required}
+    R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?required}
+    R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?required}
+    R2_PUBLIC_BUCKET: ${R2_PUBLIC_BUCKET:?required}
+    R2_PRIVATE_BUCKET: ${R2_PRIVATE_BUCKET:?required}
+    # Baked into the release image (infra/compose/Dockerfile, target release).
+    WEB_DIST_PATH: /app/web
+    CONTENT_PACK_PATH: /app/web/packs/manifest.json
+    DAILY_SOURCE_PATH: /app/content-source
+    GLOSSARY_PATH: /app/glossary.json
+    OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+    JEV_API_KEY: ${JEV_API_KEY:-}
+    JEV_BASE_URL: ${JEV_BASE_URL:-https://openrouter.ai/api/alpha/decisions}
+    JEV_MODEL: ${JEV_MODEL:-typesafe/jev-1.13}
+    LLM_MODEL_GENERATE: ${LLM_MODEL_GENERATE:-}
+    LLM_MODEL_TRANSLATE: ${LLM_MODEL_TRANSLATE:-}
+    LLM_MODEL_HINT: ${LLM_MODEL_HINT:-}
+    LLM_FALLBACK_MODELS_GENERATE: ${LLM_FALLBACK_MODELS_GENERATE:-}
+    LLM_FALLBACK_MODELS_TRANSLATE: ${LLM_FALLBACK_MODELS_TRANSLATE:-}
+    LLM_FALLBACK_MODELS_HINT: ${LLM_FALLBACK_MODELS_HINT:-}
+    LLM_DAILY_BUDGET_USD: ${LLM_DAILY_BUDGET_USD:-0}
+    LLM_BUDGET_SLICES: ${LLM_BUDGET_SLICES:-daily=0,jev=0}
+    RUST_LOG: ${RUST_LOG:-info}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+x-postgres-image: &postgres-image ${COGORE_IMAGE_REPOSITORY:?required}-postgres@sha256:${COGORE_POSTGRES_IMAGE_SHA256:?required}
+x-backup-environment: &backup-environment
+  PGHOST: postgres
+  PGDATABASE: cogore
+  PGUSER: cogore_backup
+  PGPASSWORD: ${POSTGRES_BACKUP_PASSWORD:?required}
+  BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:?required}
+  BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:?required}
+  BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:?required}
+  BACKUP_BUCKET: ${BACKUP_BUCKET:-cogore-backups}
+  BACKUP_PREFIX: ${COGORE_STAGE:-prod}
+  # Fixed: the privacy notice promises 30 days (docs/privacy/retention.md).
+  BACKUP_RETENTION_DAYS: '30'
+  # Only public age keys are on the server. The private key stays offline.
+  BACKUP_AGE_RECIPIENTS: ${BACKUP_AGE_RECIPIENTS:?required}
+  BACKUP_ALERT_EMAIL: ${BACKUP_ALERT_EMAIL:?required}
+  BACKUP_HEARTBEAT_URL: ${BACKUP_HEARTBEAT_URL:-}
+  EMAIL_FROM: ${EMAIL_FROM:?required}
+  # No SMTP account in production: failure alerts go through the email Worker
+  # (cogore-backup-lib, alert).
+  EMAIL_WORKER_URL: ${EMAIL_WORKER_URL:?required}
+  EMAIL_WORKER_SECRET: ${EMAIL_WORKER_SECRET:?required}
+services:
+  # A dump before each release, so a failed migration can go back (docs/runbooks/rollback.md).
+  # The image digest in the environment makes Compose run it again for every release.
+  predeploy-backup:
+    <<: *service
+    image: *postgres-image
+    restart: 'no'
+    user: postgres
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: [cogore-dump, predeploy]
+    environment:
+      <<: *backup-environment
+      COGORE_RELEASE_IMAGE: ${COGORE_IMAGE_SHA256:?required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+  migrate:
+    <<: *app
+    restart: 'no'
+    command: [cogore-api, migrate]
+    environment:
+      <<: *environment
+      # The owner role cogore_owner. Only this one-shot service can change the schema.
+      DATABASE_URL: ${DATABASE_MIGRATE_URL:?required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      predeploy-backup:
+        condition: service_completed_successfully
+  api:
+    <<: *app
+    environment:
+      <<: *environment
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+    # No host port. Dokploy's Traefik reaches the API on dokploy-network (docs/deploy.md).
+    expose: ['8080']
+    networks: [default, dokploy-network]
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://localhost:8080/readyz]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+  worker:
+    <<: *app
+    environment:
+      <<: *environment
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    command: [cogore-worker]
+    healthcheck:
+      test: [CMD, cogore-worker, health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+  postgres:
+    <<: *service
+    image: *postgres-image
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: cogore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_OWNER_PASSWORD: ${POSTGRES_OWNER_PASSWORD:?required}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?required}
+      POSTGRES_BACKUP_PASSWORD: ${POSTGRES_BACKUP_PASSWORD:?required}
+    # WAL goes to the spool volume at least every 4 minutes; the backup service uploads
+    # it every minute, so at most 5 minutes of writes can be lost (RPO).
+    command:
+      - postgres
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=/usr/local/bin/cogore-wal-spool %p %f
+      - -c
+      - archive_timeout=240
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - wal-spool:/var/lib/cogore/wal-spool
+    stop_grace_period: 60s
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres -d cogore]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  backup:
+    <<: *service
+    image: *postgres-image
+    user: postgres
+    init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    command: [cogore-backup-run]
+    environment: *backup-environment
+    volumes:
+      - wal-spool:/var/lib/cogore/wal-spool
+      - backup-state:/var/lib/cogore/backup-state
+    stop_grace_period: 120s
+    healthcheck:
+      test: [CMD, cogore-backup-check]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+  redis:
+    <<: *service
+    image: redis@sha256:6f81e8915c60b065a524e6967e0ad1c639ba6efa84d669f823683ea04d9150ee
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?required}
+    command:
+      - /bin/sh
+      - -ec
+      - exec redis-server --appendonly yes --maxmemory 1gb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+    volumes: [redis-data:/data]
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+networks:
+  # Created by Dokploy. Traefik reaches the API through it.
+  dokploy-network:
+    external: true
+volumes:
+  postgres-data:
+  redis-data:
+  wal-spool:
+  backup-state:
