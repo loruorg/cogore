@@ -32,7 +32,12 @@ export const crumbs = (...items: readonly (readonly [name: string, path: string]
     item: site + path,
   })),
 });
-export const provider = { "@type": "Organization", name: "Cogore", url: `${site}/` };
+export const provider = {
+  "@type": "Organization",
+  "@id": `${site}/#organization`,
+  name: "Cogore",
+  url: `${site}/`,
+};
 /** `PT1H20M`, the ISO 8601 form of a length. */
 export const isoTime = (minutes: number) =>
   `PT${minutes >= 60 ? `${Math.floor(minutes / 60)}H` : ""}${minutes % 60 || minutes < 60 ? `${Math.round(minutes % 60)}M` : ""}`;

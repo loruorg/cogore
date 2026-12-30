@@ -23,6 +23,7 @@ address is `contact@cogore.com`.
 | Part | Host | Source |
 |---|---|---|
 | Site `cogore.com` | Cloudflare Workers static assets | `infra/cloudflare/wrangler.jsonc`, `infra/cloudflare/worker.mjs` |
+| `www.cogore.com` | a proxied DNS record and a Cloudflare redirect rule ("www to root", 301) | the zone, not in this repository |
 | API `api.cogore.com`, worker, backup | Dokploy Compose service `cogore` | `infra/compose/docker-compose.dokploy.yml` |
 | Postgres 18, Redis 8 | Dokploy database services in the Dokploy project `Cogore` | official images |
 | Objects `cdn.cogore.com` | Cloudflare R2 (`cogore-public`, `cogore-private`) | API settings `R2_*` |
@@ -44,7 +45,8 @@ GitHub-hosted runners, and the images are public. The server does not build.
 1. `images` calls `release-image.yml`. Two jobs run in parallel: `site` makes the release build
    of the site and runs the release check; `programs` builds the API and the worker and runs
    the share card font proof. The job `image` puts both into `ghcr.io/loruorg/cogore`, with
-   SBOM and provenance. A newer push stops the build of an older commit.
+   SBOM and provenance. A running build always finishes. Of the pushes that wait, only the
+   newest one is built.
 2. `postgres` calls `postgres-image.yml`. It builds and tests
    `ghcr.io/loruorg/cogore-postgres` only when `infra/postgres` changed. The tag names the
    content of the folder.
@@ -133,12 +135,13 @@ last link of the two programs (thin LTO, one codegen unit) needs about 7 GB of m
 - `assets.directory`: the release build. The deploy gives `--assets <dir>`.
 - `html_handling: drop-trailing-slash`. Astro uses `build.format: "file"` and
   `trailingSlash: "never"`, so `/map` serves `map.html`, and `/map/` and `/map.html`
-  redirect to `/map`.
+  redirect to `/map`. The Worker makes the 307 of the asset layer a 308.
 - `not_found_handling: 404-page`. A missing path gets `404.html` with status 404.
-- `run_worker_first`: only the pages that the API fills. These are `/u/*`, `/daily`,
-  `/daily/*`, `/s/*`, `/embed/*`, `/d/*` and the same paths after each locale prefix.
-  `worker.mjs` sends these to `API_ORIGIN`. All other paths are static files and never
-  run the Worker. `worker.test.mjs` keeps the list equal to the API routes.
+- `run_worker_first`: every address, except the files that pages load (`/_astro/*`, `/packs/*`,
+  `/icons/*`, `/og/*` and a few more). `worker.test.mjs` keeps the list equal to `worker.mjs`.
+  The Worker sends the pages that the API fills to `API_ORIGIN`: `/u/*`, `/daily`, `/daily/*`,
+  `/s/*`, `/embed/*`, `/d/*` and the same paths after each locale prefix. It reads the rest from
+  the static files, so `_headers` still applies. A page view is one Worker request.
 - Environments: `staging` (`staging.cogore.com`, API `https://staging-api.cogore.com`,
   preview URLs on) and `production` (`cogore.com`, API `https://api.cogore.com`).
 - An empty `API_ORIGIN` makes a static-only site (`PUBLIC_ACCOUNTS=off`).
@@ -152,6 +155,24 @@ For a subrequest in the same zone, Cloudflare keeps the visitor address in
 Cloudflare Web Analytics is off for the zone `cogore.com`. Keep it off: the CSP blocks its
 script, and the site counts visits with our own service (`docs/privacy/analytics.md`). Do not use `Cache-Control: no-transform` to stop it: the CDN
 then also stops compressing the pages and scripts.
+
+### Markdown copies and wrong addresses
+
+`apps/web/markdown-pages.mjs` runs after the build. It writes a Markdown copy of each page that
+search engines may list (`/lessons/adamw` has `/lessons/adamw.md`, the home page `/index.md`) and
+`page-index.json`, the words of all pages. The build fails when a page has no H1 or a copy above
+50 KB. `data-no-copy` on an element leaves a live part of a page out of its copy.
+
+The Worker (`infra/cloudflare/pages.mjs`) sends the copy to a client with `Accept: text/markdown`.
+For an address with no page it does one of these:
+
+- a redirect (301, kept for one day) when the words of the address name one page, for example
+  `/lesson/adamw`, or when the address is in `ALIASES`;
+- status 404 with up to 10 pages that share words with the address. A client that does not ask
+  for HTML gets this list as Markdown.
+
+Each month, take the most frequent 404 paths of agents from Micaforge (site 58) and add those with
+a clear page to `ALIASES`.
 
 ### Response headers on Workers static assets
 

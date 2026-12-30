@@ -302,7 +302,7 @@ async fn real_signin_cancels_due_deletion_after_retention_releases_the_owner() {
     .await;
     held.commit().await.unwrap();
     retention.await.unwrap().unwrap();
-    let SignIn::Session { token, session } = cancellation.await.unwrap().unwrap() else {
+    let SignIn::Session { token, session, .. } = cancellation.await.unwrap().unwrap() else {
         panic!("The fixture has no second factor")
     };
     assert_eq!(session.user_id, owner);

@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Seal a packed sequence",
   goal: "Close all leaks and keep each token's own history.",
   track: "architecture",
-  height: [581, 603],
+  height: [601, 607],
 };

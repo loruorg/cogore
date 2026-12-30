@@ -26,8 +26,8 @@ scroll depth. The request itself has the IP address and the user agent.
 
 Stored: the fields above, browser, system and device type (from the user agent), country,
 region, city and network (from the IP address), and a visitor code. The IP address and the user
-agent text are not stored. Cogore never calls `identify()`, sends no account id and no event of
-its own.
+agent text are not stored. Cogore never calls `identify()` and sends no account id. The pages send
+no event of their own.
 
 The visitor code is a hash of a daily random key, the site id, the IP address and the user
 agent. The key expires after 48 hours (a Redis expiry in Micaforge). After that nobody can make
@@ -37,15 +37,36 @@ then stay with no time limit.
 The script reads the `localStorage` key `mf-opt-out` and writes it only when a page calls
 `micaforge.optOut()`. Cogore has no such call.
 
+## In the API
+
+`crates/api/src/http/visits.rs` sends one signed request to Micaforge after these changes are
+stored:
+
+| Event | When |
+|---|---|
+| `sign_up` | a sign-in made a new account |
+| `level_passed` | the first verified pass of a level by an account |
+| `lesson_saved` | an account stored a lesson that it did not have |
+
+An event has its name, the time, the host `cogore.com` and the path `/`. It has no account id, email
+address, level or lesson. The API also sends the IP address, the user agent and four request headers
+(`accept`, `accept-language`, `sec-fetch-mode`, `sec-ch-ua`). Micaforge uses them to tell a person from
+a program and to make the visitor code of the day, and stores none of them.
+
+The API sends nothing when the browser sends Global Privacy Control or Do Not Track, and nothing
+without the setting `MICAFORGE_INGEST_KEY`. It does not try again after a failure.
+
 ## In the site Worker
 
 Crawlers and AI agents do not run scripts. `infra/cloudflare/worker.mjs` reports their requests
 when the user agent names a program. It never reports a person's request. It sends the time, user
 agent, method, path (ids removed), status, duration and IP address of the crawler. The Worker
-sees only the pages that the API fills (`/daily`, `/u/*`, `/s/*`, `/d/*`, `/embed/*`, `/room/*`),
-so the count has no static pages.
+sees every address: the pages, the blog, the Markdown copies, `robots.txt`, `llms.txt` and the
+addresses with no page (status 404). It does not see the files that a page loads (scripts, fonts,
+images, packs), and it does not report `/embed/labs/*`.
 
-The report is signed with the Worker secret `MICAFORGE_INGEST_KEY`. Set it without showing it:
+The report is signed with the Worker secret `MICAFORGE_INGEST_KEY`. The API has the same key in the
+Environment tab of Dokploy. Set the Worker secret without showing it:
 
 ```sh
 <ingest_key.fetch of get_tracking_setup> | npx wrangler@4.42.0 secret put MICAFORGE_INGEST_KEY --name cogore-site

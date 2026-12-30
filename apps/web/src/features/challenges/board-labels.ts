@@ -29,7 +29,7 @@ export const accountMessageKeys = [
 ] as const satisfies readonly MessageKey[];
 
 export function createChallengeBoardLabels(
-  messages: Messages,
+  messages: Partial<Messages>,
   locale: Locale,
   level?: LevelSpec | null,
 ): {

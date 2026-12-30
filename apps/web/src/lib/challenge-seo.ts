@@ -1,5 +1,6 @@
 import type { BuiltChallenge, ChallengeText } from "@cogore/schema";
 import {
+  fitTitle,
   type Locale,
   languages,
   type PageImage,
@@ -79,8 +80,14 @@ function base(
   const path = id ? `/c/${id}` : "/challenges";
   const pageId = id ? `challenge:${id}` : "challenge-index";
   const { indexPolicy } = challengePageScope(scope, data, locale, pageId);
+  const words = copy(locale, id, scope.mode === "development");
   return {
-    ...copy(locale, id, scope.mode === "development"),
+    ...words,
+    title: fitTitle(
+      words.title,
+      words.title.replace(/: system design challenge$/, ": system design"),
+      words.title.replace(/: system design challenge$/, ""),
+    ),
     locale,
     canonicalPath: route(path, locale),
     indexPolicy,

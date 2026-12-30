@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readGuides } from "../features/guides/sources";
+import { tools } from "../features/tools/tools";
+import { keyFacts } from "./facts";
 import {
   llmsDocument,
   type PublishedRoute,
@@ -75,16 +77,21 @@ describe("published crawl routes", () => {
           "/code",
           "/courses",
           "/estimate",
+          "/glossary",
           "/labs",
           "/lessons",
           "/map",
           "/open-source",
           "/paths",
           "/press",
+          "/pricing",
           "/privacy",
           "/run",
           "/terms",
+          "/tools",
+          ...tools.map(({ id }) => `/tools/${id}`).sort(),
           "/train",
+          "/vs",
         ],
       },
       // The skip tests (/paths/{id}/test) and /review are noindex and stay out.
@@ -105,6 +112,8 @@ describe("published crawl routes", () => {
     ]);
     expect(sitemapIndex()).toContain("https://cogore.com/sitemap-en-site.xml");
     expect(robotsDocument).toContain("Allow: /\n");
+    expect(robotsDocument).not.toContain("Disallow");
+    expect(robotsDocument).toMatch(/User-agent: ClaudeBot\n(?:User-agent: .+\n)*Allow: \/\n/u);
     expect(robotsDocument).toContain("Sitemap: https://cogore.com/sitemap.xml");
   });
   it("excludes private pages and keeps actual locale and type groups separate", () => {
@@ -132,10 +141,15 @@ describe("published crawl routes", () => {
   it("keeps unknown source links out and rejects credentials or injected query data", () => {
     expect(llmsDocument(counts)).not.toContain("Repository");
     expect(llmsDocument(counts)).toContain("License: MIT.");
-    expect(llmsDocument(counts)).toContain("[Training data](https://cogore.com/courses/data)");
-    expect(llmsDocument(counts)).toContain("[AdamW](https://cogore.com/lessons/adamw): One step.");
+    expect(llmsDocument(counts)).toContain("[Training data](https://cogore.com/courses/data.md)");
+    // The lessons are in /lessons.md. An assistant reads this file in one go.
+    expect(llmsDocument(counts)).not.toContain("AdamW");
+    expect(llmsDocument(counts)).toContain("(https://cogore.com/lessons.md)");
+    expect(llmsDocument(counts).length).toBeLessThan(16_000);
+    for (const { question } of keyFacts(counts))
+      expect(llmsDocument(counts)).toContain(`- ${question} `);
     for (const guide of readGuides())
-      expect(llmsDocument(counts)).toContain(`(https://cogore.com/guides/${guide.slug})`);
+      expect(llmsDocument(counts)).toContain(`(https://cogore.com/guides/${guide.slug}.md)`);
     expect(llmsDocument(counts, "https://example.test/project")).toContain(
       "Source: [Repository](https://example.test/project)",
     );

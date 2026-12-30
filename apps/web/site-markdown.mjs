@@ -10,6 +10,21 @@
  * - No em dash outside code: it becomes a spaced hyphen.
  * Code is not colored (astro.config.mjs: syntaxHighlight off): the design is monochrome.
  */
+import { readFileSync } from "node:fs";
+import { webpSize } from "./webp-size.mjs";
+
+/** The size of a WebP file in `public/`, so that the browser reserves its space. */
+function localImageSize(src) {
+  if (typeof src !== "string") return undefined;
+  const path = /^(?:https:\/\/cogore\.com)?(\/(?:blog|guides)\/[\w/-]+\.webp)$/.exec(src)?.[1];
+  if (!path) return undefined;
+  try {
+    return webpSize(readFileSync(new URL(`./public${path}`, import.meta.url)));
+  } catch {
+    // The file comes with a later commit. The image then has no size.
+    return undefined;
+  }
+}
 const LOCAL_HOST = /^(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?![\w.-])/i;
 const REMOVED = new Set([
   "script",
@@ -59,6 +74,11 @@ export function visitElement(node, ctx) {
   if (node.tagName === "img") {
     ctx.setProperty(node, "loading", "lazy");
     ctx.setProperty(node, "decoding", "async");
+    const size = localImageSize(properties.src);
+    if (size) {
+      ctx.setProperty(node, "width", size.width);
+      ctx.setProperty(node, "height", size.height);
+    }
   }
   if (node.tagName === "table") {
     const parent = ctx.parent(node);

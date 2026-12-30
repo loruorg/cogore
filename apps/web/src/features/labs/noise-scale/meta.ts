@@ -5,5 +5,5 @@ export const meta: LabMeta = {
   title: "Find the critical batch",
   goal: "Keep steps and tokens within twice their minimums.",
   track: "pretraining",
-  height: [399, 377],
+  height: [407, 381],
 };

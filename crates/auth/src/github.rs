@@ -291,9 +291,9 @@ impl AuthService {
                 return_to: flow.return_to,
             });
         }
-        let user_id = if let Some(id) = existing {
+        let (user_id, made) = if let Some(id) = existing {
             connect(&mut tx, id, &account, now).await?;
-            id
+            (id, false)
         } else {
             // Step-up and recovery need an address, so an account cannot start without one.
             let email = account.email.as_deref().ok_or(GithubError::EmailNeeded)?;
@@ -326,11 +326,13 @@ impl AuthService {
             crate::record_age(&mut tx, id, now).await?;
             connect(&mut tx, id, &account, now).await?;
             self.security_audit(&mut tx, id, "github.linked").await?;
-            id
+            (id, true)
         };
         tx.commit().await?;
         Ok(GithubComplete {
-            outcome: GithubOutcome::SignedIn(self.finish_primary(user_id, meta).await?),
+            outcome: GithubOutcome::SignedIn(
+                self.finish_primary(user_id, meta).await?.made_account(made),
+            ),
             return_to: flow.return_to,
         })
     }

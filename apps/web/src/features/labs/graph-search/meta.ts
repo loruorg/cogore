@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Escape a dead end in vector search",
   goal: "Find the nearest vector with recall above 90%.",
   track: "agents",
-  height: [650, 590],
+  height: [664, 651],
 };

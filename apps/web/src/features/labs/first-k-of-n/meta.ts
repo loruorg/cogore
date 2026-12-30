@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Race the prefix reads",
   goal: "Get four replies within 12 ms at the 99th percentile.",
   track: "inference",
-  height: [586, 542],
+  height: [593, 570],
 };

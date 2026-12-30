@@ -4,7 +4,7 @@ metaTitle: "How to practice system design for interviews"
 description: "A practice plan for system design interviews in Cogore: the core path, estimates, multi-stage challenges, timed sandbox drills and practice with a partner."
 order: 1
 published: 2026-10-30
-updated: 2026-10-30
+updated: 2026-12-30
 related: [back-of-the-envelope-estimation, load-test-a-system-design, find-the-bottleneck]
 cta:
   text: "Start with level 1 of the core path. It takes a few minutes and needs no account."
@@ -46,6 +46,8 @@ Keep the [latency, throughput and prices](/numbers) page open while you practice
 ## 3. Solve challenges as full prompts
 
 Open [Challenges](/challenges) and adapt one design as each stage adds traffic or limits. A final hidden test runs your last board again with a new traffic seed.
+
+![The URL shortener challenge with its four stages and the final test.](/guides/url-shortener-challenge.webp)
 
 Good first challenges for common interview prompts:
 

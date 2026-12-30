@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Keep two tracks apart",
   goal: "Keep both IDs through the crossing.",
   track: "vision",
-  height: [652, 622],
+  height: [672, 626],
 };

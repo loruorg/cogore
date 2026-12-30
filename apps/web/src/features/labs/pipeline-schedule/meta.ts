@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Close the pipeline gaps",
   goal: "Get idle time below 20% with at most six activation sets per GPU.",
   track: "distributed",
-  height: [558, 448],
+  height: [566, 456],
 };

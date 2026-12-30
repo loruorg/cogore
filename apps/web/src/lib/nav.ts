@@ -50,6 +50,7 @@ export const navIds = [
   "challenges",
   "ranks",
   "sandbox",
+  "blog",
   "account",
   "settings",
 ] as const;
@@ -130,6 +131,14 @@ export const navPads: readonly NavPad[] = [
     href: "/interview",
     when: { route: "/interview" },
     place: "bar",
+    column: "study",
+  },
+  {
+    id: "blog",
+    label: "footer.blog",
+    href: "/blog",
+    when: { route: "/blog" },
+    place: "menu",
     column: "study",
   },
   {
@@ -240,10 +249,14 @@ export interface FooterLink {
   label: MessageKey;
   href: string;
 }
-const communityLinks: readonly { label: MessageKey; href: string | null }[] = [
-  { label: "footer.telegram", href: "https://t.me/cogore" },
-  { label: "footer.discord", href: "https://discord.gg/K24QTg5nsn" },
-];
+export const communityLinks = [
+  { label: "footer.telegram", href: "https://t.me/cogore", about: "integrations.telegram" },
+  {
+    label: "footer.discord",
+    href: "https://discord.gg/K24QTg5nsn",
+    about: "integrations.discord",
+  },
+] as const satisfies readonly (FooterLink & { about: MessageKey })[];
 
 export interface FooterGroup {
   id: "study" | "play" | "project" | "legal";
@@ -270,6 +283,9 @@ export function footerGroups(): FooterGroup[] {
         ...when("/interview", { label: "nav.interview", href: "/interview" }),
         ...when("/workshops", { label: "nav.workshops", href: "/workshops" }),
         ...when("/code", { label: "footer.code", href: "/code" }),
+        ...when("/tools", { label: "footer.tools", href: "/tools" }),
+        ...when("/glossary", { label: "footer.glossary", href: "/glossary" }),
+        ...when("/decks", { label: "decks.title", href: "/decks" }),
       ],
     },
     {
@@ -283,6 +299,7 @@ export function footerGroups(): FooterGroup[] {
         ...when("/ranks", { label: "nav.ranks", href: "/ranks" }),
         { label: "nav.sandbox", href: "/sandbox" },
         ...when("/learn", { label: "footer.concepts", href: "/learn" }),
+        ...when("/vs", { label: "footer.comparisons", href: "/vs" }),
         ...when("/numbers", { label: "footer.numbers", href: "/numbers" }),
       ],
     },
@@ -291,12 +308,15 @@ export function footerGroups(): FooterGroup[] {
       label: "footer.rowProject",
       links: [
         ...when("/about", { label: "footer.about", href: "/about" }),
+        ...when("/pricing", { label: "footer.pricing", href: "/pricing" }),
         ...when("/blog", { label: "footer.blog", href: "/blog" }),
         ...when("/guides", { label: "footer.guides", href: "/guides" }),
+        ...when("/integrations", { label: "integrations.title", href: "/integrations" }),
         ...when("/open-source", { label: "footer.openSource", href: "/open-source" }),
         ...when("/press", { label: "footer.press", href: "/press" }),
-        ...communityLinks.flatMap(({ label, href }) => (href ? [{ label, href }] : [])),
+        ...communityLinks.map(({ label, href }) => ({ label, href })),
         { label: "nav.settings", href: "/settings" },
+        { label: "footer.assistants", href: "/llms.txt" },
       ],
     },
     {

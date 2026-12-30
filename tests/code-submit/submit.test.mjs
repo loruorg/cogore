@@ -135,11 +135,11 @@ function runSh(shell, cwd, args, options = {}) {
   });
 }
 
-function runPs(exe, cwd, args, stub, options = {}) {
+function runPs(exe, cwd, args, stub, { flags = "", ...options } = {}) {
   const quoted = args.map((arg) => `'${arg.replaceAll("'", "''")}'`).join(" ");
   // A real console passes typed text as Unicode. Piped input needs UTF-8 set for the same.
   const utf8 = "try { [Console]::InputEncoding = New-Object Text.UTF8Encoding($false) } catch { }";
-  const command = `${utf8}; & ([scriptblock]::Create((irm '${stub.base}/code/submit.ps1'))) ${quoted}; Write-Host "after: $LASTEXITCODE"; exit $LASTEXITCODE`;
+  const command = `${utf8}; & ([scriptblock]::Create((irm '${stub.base}/code/submit.ps1'))) ${quoted} ${flags}; Write-Host "after: $LASTEXITCODE"; exit $LASTEXITCODE`;
   return exec(exe, ["-NoProfile", "-Command", command], { cwd, ...options });
 }
 
@@ -326,7 +326,30 @@ for (const shell of shells) {
         const { code, out } = await runSh(shell, dir, [session, token, stub.base], { input });
         assert.equal(code, 1, out);
         assert.match(out, /Nothing was sent\./);
+        // A program with no terminal learns what to do next. A person who said no does not.
+        assert.equal(/run the command again with --yes/.test(out), input === "");
       }
+      assert.equal(stub.requests.length, 0);
+    });
+
+    test("--yes and --notes: sends with no question", async () => {
+      reset();
+      const dir = plainProject();
+      const send = (...args) => runSh(shell, dir, [session, token, stub.base, ...args]);
+      const first = await send("--yes");
+      assert.equal(first.code, 0, first.out);
+      assert.match(first.out, /Files to send:/);
+      assert.doesNotMatch(first.out, /\[y\/N\]/);
+      assert.equal("notes" in checkSent(stub, ["README.md", "src/deep/nested/A.kt"]), false);
+      reset();
+      const second = await send("--notes", 'Two words, "quoted"', "--yes");
+      assert.equal(second.code, 0, second.out);
+      const body = checkSent(stub, ["README.md", "src/deep/nested/A.kt"]);
+      assert.equal(body.notes, 'Two words, "quoted"');
+      reset();
+      const wrong = await send("--force");
+      assert.equal(wrong.code, 1);
+      assert.match(wrong.out, /Unknown option: --force\. Use --yes or --notes TEXT\./);
       assert.equal(stub.requests.length, 0);
     });
 
@@ -474,6 +497,22 @@ for (const exe of powershells) {
       assert.equal(code, 0, out);
       const body = checkSent(stub, ["README.md", "src/deep/nested/A.kt"]);
       assert.equal("notes" in body, false);
+    });
+
+    test("-Yes and -Notes: sends with no question", async () => {
+      reset();
+      const dir = plainProject();
+      const { code, out } = await runPs(exe, dir, [session, token, stub.base], stub, {
+        flags: "-Notes 'Two words' -Yes",
+      });
+      assert.equal(code, 0, out);
+      assert.doesNotMatch(out, /\[y\/N\]/);
+      assert.equal(checkSent(stub, ["README.md", "src/deep/nested/A.kt"]).notes, "Two words");
+      reset();
+      const none = await runPs(exe, dir, [session, token, stub.base], stub);
+      assert.equal(none.code, 1, none.out);
+      assert.match(none.out, /run the command again with -Yes/);
+      assert.equal(stub.requests.length, 0);
     });
 
     test("no: nothing is sent", async () => {

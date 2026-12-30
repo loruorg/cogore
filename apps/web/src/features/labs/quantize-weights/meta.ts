@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Fit the weights to a grid",
   goal: "Keep the outlier at 8 and reduce mean squared error below 0.05.",
   track: "inference",
-  height: [600, 528],
+  height: [611, 531],
 };

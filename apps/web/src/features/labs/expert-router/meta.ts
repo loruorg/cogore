@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Clear the expert queue",
   goal: "Route all 12 tokens into three slots per expert.",
   track: "architecture",
-  height: [668, 612],
+  height: [700, 640],
 };

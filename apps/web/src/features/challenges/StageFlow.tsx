@@ -94,7 +94,7 @@ export interface StageFlowProps {
   contentVersion: string;
   simVersion: string;
   locale: Locale;
-  messages: Messages;
+  messages: Partial<Messages>;
   artwork: { svg: string; parts: { type: string; count: number; name: string }[] };
   prerequisites: { id: string; title: string; href: string }[];
   /** The page above this one: the challenge list or the level map. */
@@ -1121,7 +1121,7 @@ function StageResult(props: {
   concept: string | null;
   review: { concept: string; title: string; href: string }[];
   partLabel: (id: string | null) => string;
-  messages: Messages;
+  messages: Partial<Messages>;
   /** "path" for a Path stage: some metrics use other units. */
   scope?: MetricScope | undefined;
   t: ChallengeMessage;

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Cogore code practice: send the source files of this folder for review.
-# Usage: curl -fsSL https://cogore.com/code/submit.sh | sh -s -- SESSION_ID UPLOAD_TOKEN [API_BASE]
+# Usage: curl -fsSL https://cogore.com/code/submit.sh | sh -s -- SESSION_ID UPLOAD_TOKEN [API_BASE] [--yes] [--notes TEXT]
+# --yes sends the files with no question, for a coding agent or a script with no terminal.
 # POSIX sh. Needs curl, awk and od. The last line starts the work, so a partial download does nothing.
 
 cogore_fail() {
@@ -107,12 +108,32 @@ AWK
 cogore_submit() {
   LC_ALL=C
   export LC_ALL
+  cogore_yes=0
+  cogore_note=
+  cogore_reply=
+  left=$#
+  while [ "$left" -gt 0 ]; do
+    arg=$1
+    shift
+    left=$((left - 1))
+    case $arg in
+      --yes) cogore_yes=1 ;;
+      --notes)
+        [ "$left" -gt 0 ] || cogore_fail "--notes needs a text."
+        cogore_note=$1
+        shift
+        left=$((left - 1))
+        ;;
+      --*) cogore_fail "Unknown option: $arg. Use --yes or --notes TEXT." ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+  done
   file_max=102400
   total_max=204800
   body_max=300000
 
   if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-    cogore_fail "Usage: sh submit.sh SESSION_ID UPLOAD_TOKEN [API_BASE]"
+    cogore_fail "Usage: sh submit.sh SESSION_ID UPLOAD_TOKEN [API_BASE] [--yes] [--notes TEXT]"
   fi
   session=$1
   token=$2
@@ -220,15 +241,23 @@ cogore_submit() {
   if [ "$count" = 1 ]; then noun=file; else noun=files; fi
   printf 'Total: %s %s, %s\n' "$count" "$noun" "$(cogore_kb "$total")"
 
-  cogore_ask "Send these files to Cogore for AI review? [y/N] "
-  case $cogore_reply in
-    y | Y | yes | Yes | YES) ;;
-    *)
-      echo "Nothing was sent."
-      exit 1
-      ;;
-  esac
-  cogore_ask "Notes for the reviewer (optional): "
+  if [ "$cogore_yes" = 0 ]; then
+    cogore_ask "Send these files to Cogore for AI review? [y/N] "
+    case $cogore_reply in
+      y | Y | yes | Yes | YES) ;;
+      *)
+        echo "Nothing was sent."
+        if [ "$cogore_tty" = 0 ] && [ -z "$cogore_reply" ]; then
+          echo "No terminal can answer. If the owner of the files agrees, run the command again with --yes at the end."
+        fi
+        exit 1
+        ;;
+    esac
+  fi
+  cogore_reply=$cogore_note
+  if [ "$cogore_yes" = 0 ] && [ -z "$cogore_reply" ]; then
+    cogore_ask "Notes for the reviewer (optional): "
+  fi
   if [ -n "$cogore_reply" ]; then
     printf '%s' "$cogore_reply" | cogore_encode 2000 > "$cogore_tmp/notes"
     case $? in

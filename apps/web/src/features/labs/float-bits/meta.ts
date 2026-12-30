@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Make one disappear",
   goal: "Flip bits to find the first positive integer where adding one has no effect.",
   track: "math",
-  height: [656, 456],
+  height: [651, 451],
 };

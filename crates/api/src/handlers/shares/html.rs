@@ -332,8 +332,13 @@ async fn render(
         " https://api.micaforge.com"
     };
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'{visits} https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' {cdn} data: blob:; connect-src 'self' {api} {socket} {cdn}{visits}; worker-src 'self' blob:; font-src 'self'; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors {}",
-        if embed { "*" } else { "'self'" }
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'{visits} https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' {cdn} data: blob:; connect-src 'self' {api} {socket} {cdn}{visits}; worker-src 'self' blob:; font-src 'self'; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'none'; form-action 'self'{}",
+        // `frame-ancestors *` would refuse desktop apps with their own scheme, such as app://.
+        if embed {
+            ""
+        } else {
+            "; frame-ancestors 'self'"
+        }
     );
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,

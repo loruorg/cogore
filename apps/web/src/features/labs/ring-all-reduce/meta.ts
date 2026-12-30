@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Trace a chunk around the ring",
   goal: "Increase the message size until the ring beats the tree.",
   track: "distributed",
-  height: [558, 448],
+  height: [555, 537],
 };

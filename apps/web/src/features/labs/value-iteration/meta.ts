@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Send value through a maze",
   goal: "Open a route and run updates until Start reaches 6.",
   track: "rl",
-  height: [506, 500],
+  height: [484, 494],
 };

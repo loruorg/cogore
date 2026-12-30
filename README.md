@@ -1,6 +1,8 @@
 # Cogore
 
-Learn to pretrain, tune, evaluate and serve language models and design the systems that run them. Use [cogore.com](https://cogore.com) for free in your browser without an account.
+Learn to pretrain, tune, evaluate and serve language models and design the systems that run them. Use [cogore.com](https://cogore.com) in your browser without an account.
+
+Cogore is free. It has no paid plan, no trial that ends and no ads, and it never asks for a card. You test what you read. Each lab calculates its result from your inputs, and a simulator runs traffic through the systems that you design.
 
 ![A small model trains in the browser. A bird speaks its text: noise at first, words after half a minute.](docs/images/train.gif)
 
@@ -17,11 +19,21 @@ Say it KOGOR, with the stress on the first O: KOG-or (`docs/name.md`).
 - A daily estimate, 34 number drills, spaced review, coding workshops with checks, and 22 interview cases with a clock and a rubric.
 - 306 board levels in 18 worlds, each checked by the simulator before it ships.
 
-An account is optional and syncs your progress. Lessons, cases and levels are in English, and the interface is in 11 languages.
+A free account syncs your progress. Lessons, cases and levels are in English, and the interface is in 11 languages.
 
 Found a mistake? [Report it](https://github.com/loruorg/cogore/issues/new/choose). Each lesson links to its source file.
 
 Accounts, daily boards, sharing, profiles and challenges are on at cogore.com and off in the default build (see "Release switches").
+
+## Integrations
+
+- [Python workshops in VS Code](https://cogore.com/guides/python-workshops-in-vs-code), with the checks in the Test Explorer ([loruorg/cogore-vscode](https://github.com/loruorg/cogore-vscode))
+- [Notebooks for Google Colab, Kaggle and Jupyter](notebooks/README.md)
+- [30 Anki decks](https://cogore.com/decks) and an add-on that updates them ([loruorg/cogore-anki](https://github.com/loruorg/cogore-anki))
+- [Live labs and lesson cards in Obsidian](https://cogore.com/guides/live-labs-in-obsidian) ([loruorg/cogore-obsidian](https://github.com/loruorg/cogore-obsidian))
+- [Labs and boards in WordPress and other sites](https://cogore.com/guides/embed-a-lab), with an iframe or oEmbed
+
+They read `/workshops.json`, `/decks.json`, `/labs.json` and the files under `/study/` and `/decks/`. Add fields to these files, and never rename one. After a change of a workshop, run `node tools/notebooks.mjs`.
 
 ## Study content
 

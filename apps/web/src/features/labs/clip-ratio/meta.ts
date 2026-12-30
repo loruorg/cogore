@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Find the flat side of a PPO update",
   goal: "Move the ratio to the peak of the mean objective.",
   track: "rl",
-  height: [576, 492],
+  height: [603, 570],
 };

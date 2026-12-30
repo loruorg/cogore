@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Cut a long prompt into steps",
   goal: "Set the chunk for a first token by 185 ms and gaps under 20 ms.",
   track: "inference",
-  height: [484, 480],
+  height: [448, 454],
 };

@@ -114,7 +114,7 @@ test("SEO check rejects wrong route policy, metadata conflicts and dead alternat
     /schema.org context/,
   );
   assert.match(
-    failures(page().replace('"@type":"VideoGame"', '"@type":"FAQPage"')),
+    failures(page().replace('"@type":"VideoGame"', '"@type":"Recipe"')),
     /unsupported page type/,
   );
   assert.deepEqual(

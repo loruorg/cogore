@@ -225,7 +225,7 @@ test("the built headers are strict and hash every inline script", async () => {
   // The static site serves lab embeds. The API checks the frame policy of shared boards.
   const embed = snapshot("/embed/labs/next-token-loss");
   expect(embed["cross-origin-resource-policy"]).toBe("cross-origin");
-  expect(directives(embed["content-security-policy"] ?? "")["frame-ancestors"]).toEqual(["*"]);
+  expect(embed["content-security-policy"]).not.toContain("frame-ancestors");
   expect(embed["content-security-policy"]).not.toContain("'unsafe-eval'");
   expect(embed["content-security-policy"]?.split("default-src")).toHaveLength(2);
   // The test server answers with these headers too.

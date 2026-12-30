@@ -5,5 +5,5 @@ export const meta: LabMeta = {
   title: "Pack the documents",
   goal: "Fill two rows with no attention across documents.",
   track: "data",
-  height: [485, 462],
+  height: [489, 466],
 };

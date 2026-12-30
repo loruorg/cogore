@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Change one of eight rewards",
   goal: "Tap answers to give one correct answer the largest advantage.",
   track: "post-training",
-  height: [570, 480],
+  height: [543, 470],
 };

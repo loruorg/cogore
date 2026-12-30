@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Fold a model onto 64 GPUs",
   goal: "Fit 70B parameters in 80 GB per GPU and finish a step in 4 s.",
   track: "distributed",
-  height: [558, 448],
+  height: [566, 456],
 };

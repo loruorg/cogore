@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Aim the query",
   goal: "Move Q until B gets at least 80% of the weight.",
   track: "architecture",
-  height: [612, 378],
+  height: [616, 382],
 };

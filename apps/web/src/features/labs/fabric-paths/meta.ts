@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Route traffic across two spines",
   goal: "Switch routes to send every flow at full speed.",
   track: "cluster",
-  height: [502, 444],
+  height: [502, 424],
 };
