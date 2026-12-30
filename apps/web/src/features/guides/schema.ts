@@ -23,6 +23,8 @@ export const guideSchema = z.object({
   updated: z.coerce.date(),
   /** Two to four other guides, by slug. */
   related: z.array(z.string().trim().min(1)).min(2).max(4),
+  /** The tool of an integration guide, such as "VS Code". It puts the guide on `/integrations`. */
+  service: z.string().trim().min(1).optional(),
   /** The closing call to action: one or two sentences and one link. */
   cta: z.object({
     text: z.string().trim().min(1),

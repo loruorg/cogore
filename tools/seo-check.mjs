@@ -106,6 +106,7 @@ function expectedPolicy(route) {
   if (/^\/blog\/[^/]+$/.test(route)) return "index";
   // The guide index and each guide (English only).
   if (/^\/guides(?:\/[^/]+)?$/.test(route)) return "index";
+  if (route === "/integrations" || route === "/decks") return "index";
   // The served public profile and share policy depends on the owner setting.
   if (/^\/(?:u|s)\//.test(route)) return undefined;
   return "unknown";

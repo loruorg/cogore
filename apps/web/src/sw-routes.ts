@@ -72,7 +72,7 @@ const APP_PAGE = new RegExp(
   "u",
 );
 const READ_PAGE = new RegExp(
-  `^/(?:|about|press|privacy|terms|open-source|numbers|learn|map|boards|sandbox|settings|blog|blog/page/[0-9]+|code|guides|lessons|labs|paths|courses|drills|interview|workshops|run|train|estimate|practice|(?:learn|l|vs|blog|code|guides|lessons|labs|paths|courses|interview|workshops)/${SLUG})$`,
+  `^/(?:|about|press|privacy|terms|open-source|numbers|learn|map|boards|sandbox|settings|blog|blog/page/[0-9]+|code|guides|integrations|decks|lessons|labs|paths|courses|drills|interview|workshops|run|train|estimate|practice|(?:learn|l|vs|blog|code|guides|lessons|labs|paths|courses|interview|workshops)/${SLUG})$`,
   "u",
 );
 

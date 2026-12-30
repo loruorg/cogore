@@ -240,10 +240,14 @@ export interface FooterLink {
   label: MessageKey;
   href: string;
 }
-const communityLinks: readonly { label: MessageKey; href: string | null }[] = [
-  { label: "footer.telegram", href: "https://t.me/cogore" },
-  { label: "footer.discord", href: "https://discord.gg/K24QTg5nsn" },
-];
+export const communityLinks = [
+  { label: "footer.telegram", href: "https://t.me/cogore", about: "integrations.telegram" },
+  {
+    label: "footer.discord",
+    href: "https://discord.gg/K24QTg5nsn",
+    about: "integrations.discord",
+  },
+] as const satisfies readonly (FooterLink & { about: MessageKey })[];
 
 export interface FooterGroup {
   id: "study" | "play" | "project" | "legal";
@@ -295,7 +299,7 @@ export function footerGroups(): FooterGroup[] {
         ...when("/guides", { label: "footer.guides", href: "/guides" }),
         ...when("/open-source", { label: "footer.openSource", href: "/open-source" }),
         ...when("/press", { label: "footer.press", href: "/press" }),
-        ...communityLinks.flatMap(({ label, href }) => (href ? [{ label, href }] : [])),
+        ...communityLinks.map(({ label, href }) => ({ label, href })),
         { label: "nav.settings", href: "/settings" },
       ],
     },
