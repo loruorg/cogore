@@ -10,7 +10,8 @@ export const copyPath = (page) => (page === "/" ? "/index.md" : `${page}.md`);
  * (similar.mjs finds it).
  */
 export const ALIASES = new Map([
-  ...["/docs", "/documentation", "/help", "/support", "/about-us"].map((from) => [from, "/about"]),
+  ...["/docs", "/documentation", "/help", "/support"].map((from) => [from, "/guides"]),
+  ["/about-us", "/about"],
   ...["/price", "/prices", "/plans", "/free", "/billing"].map((from) => [from, "/pricing"]),
   ...["/faq", "/faqs", "/questions"].map((from) => [from, "/#faq"]),
   ...["/levels", "/level", "/play", "/game", "/l"].map((from) => [from, "/map"]),
@@ -23,6 +24,8 @@ export const ALIASES = new Map([
     (from) => [from, "/llms.txt"],
   ),
   ...["/.well-known/llms.txt", "/docs/llms.txt"].map((from) => [from, "/llms.txt"]),
+  // llms.txt says which of these exist.
+  ...["/api", "/docs/api", "/openapi.json", "/cli", "/mcp", "/sdk"].map((from) => [from, "/llms.txt"]),
   ...["/sitemap-index.xml", "/sitemap_index.xml", "/sitemap-0.xml"].map((from) => [
     from,
     "/sitemap.xml",

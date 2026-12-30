@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { answerParts, answerText, facts, keyFacts } from "./facts";
+import { answerParts, answerText, facts, keyFacts, uploadFacts } from "./facts";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const counts = {
@@ -54,6 +54,17 @@ describe("the facts of the site", () => {
     const readme = readFileSync(`${root}README.md`, "utf8");
     for (const { id, answer } of keyFacts(counts))
       if (id === "cost" || id === "different") expect(readme).toContain(answer);
+  });
+  it("states the limits of the upload scripts", () => {
+    const [upload, agent] = uploadFacts.map(({ answer }) => answer);
+    const unix = readFileSync(`${root}apps/web/public/code/submit.sh`, "utf8");
+    expect(unix).toContain("file_max=102400");
+    expect(unix).toContain("total_max=204800");
+    expect(upload).toContain("100 KB for each file and 200 KB in all");
+    for (const option of ["--yes", "--notes"]) {
+      expect(unix).toContain(`${option})`);
+      expect(agent).toContain(option);
+    }
   });
   it("states the review limits of the API", () => {
     const pricing = readFileSync(`${root}apps/web/src/pages/pricing.astro`, "utf8");

@@ -74,6 +74,9 @@ test("an address with the words of one page names this page", () => {
   assert.equal(named("/batching-continuous"), "/lessons/continuous-batching");
   assert.equal(named("/play/signal-01"), "/l/signal-01");
   assert.equal(named("/overloaded-database"), "/l/signal-01");
+  // The page above, but never a list of pages.
+  assert.equal(named("/lessons/kv-cache-memory/quiz.md"), "/lessons/kv-cache-memory");
+  assert.equal(named("/lessons/unknown/quiz"), undefined);
   // Two pages end with this word, so neither is the one.
   assert.equal(named("/caching"), undefined);
   assert.equal(named("/lessons/unknown"), undefined);
@@ -186,7 +189,7 @@ test("an alias goes to a page of the site", () => {
   );
   const known = new Set([
     ...Object.values(list).map(({ path }) => path),
-    ...["/learn", "/ranks", "/settings", "/llms.txt", "/sitemap.xml"],
+    ...["/learn", "/guides", "/ranks", "/settings", "/llms.txt", "/sitemap.xml"],
   ]);
   for (const [from, to] of ALIASES) {
     assert.ok(known.has(to.split("#")[0]), `${from} to ${to}`);

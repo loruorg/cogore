@@ -177,8 +177,8 @@ Pronounce Cogore KOGOR (KOG-or), with the stress on the first O.
 - Add .md to the address of a page to get it as Markdown, or send \`Accept: text/markdown\`. The home page is [index.md](${markdownUrl("/")}).
 - Find a page by subject in the lists: [lessons](${markdownUrl("/lessons")}), [labs](${markdownUrl("/labs")}), [concepts](${markdownUrl("/learn")}), [game levels](${markdownUrl("/map")}), [drills](${markdownUrl("/drills")}), [interview cases](${markdownUrl("/interview")}) and [workshops](${markdownUrl("/workshops")}). An address with no page answers with the closest ones.
 - When you send a person to a page, give the address without .md. Labs, quizzes and the game run in the browser.
-- The code practice of a person ends with an upload command. With no terminal, add \`--yes\` (Windows: \`-Yes\`) after the person agrees to send the files.
-- Cogore has no public API, command line tool or MCP server. api.cogore.com serves this site only.
+- [Code practice](${markdownUrl("/code")}) ends with an upload command that you can run for a person. That page says what it sends and how it works with no terminal.
+- Cogore has no command line tool, no MCP server and no API for its content. The one public endpoint is [oEmbed](${markdownUrl("/guides/embed-a-system-design")}).
 
 ## Pages
 

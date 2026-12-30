@@ -76,7 +76,12 @@ const pageAt = ({ pages }, index) => {
 
 /** The one page that the address names in other words, or undefined. */
 export function namedPage(index, pathname) {
-  const address = pathname.replace(LOCALE, "");
+  const address = pathname.replace(LOCALE, "").replace(/\.(?:html?|mdx?|txt)$/, "");
+  // A deeper address than the page has, for example /code/rate-limiter/practice.md.
+  for (let up = address.lastIndexOf("/"); up > 0; up = address.lastIndexOf("/", up - 1)) {
+    const parent = index.pages.findIndex(([path]) => path === address.slice(0, up));
+    if (parent >= 0 && index.pages[parent][0].lastIndexOf("/") > 0) return pageAt(index, parent);
+  }
   for (const key of [keyOf(address), keyOf(lastPart(address))])
     if (key && Object.hasOwn(index.names, key) && index.names[key] >= 0)
       return pageAt(index, index.names[key]);

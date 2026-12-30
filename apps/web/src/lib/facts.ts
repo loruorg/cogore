@@ -84,6 +84,28 @@ export function facts(counts: SiteCounts): readonly Fact[] {
   ];
 }
 
+/** How the upload of code practice works (public/code/submit.sh and submit.ps1). */
+export const uploadFacts: readonly Fact[] = [
+  {
+    id: "upload",
+    question: "What does the upload send?",
+    answer:
+      "The source files of the folder where you run the command, with at most 100 KB for each file and 200 KB in all. It leaves out lockfiles, build output and files that may hold a secret, such as .env. You see the list of files before it asks you to send them.",
+  },
+  {
+    id: "upload-agent",
+    question: "Can my coding agent run the upload?",
+    answer:
+      "Yes. Copy the command from the practice page into your agent. With no terminal, the command lists the files and sends nothing. When you agree, the agent runs it again with --yes at the end (Windows: -Yes). It can add a note for the reviewer with --notes TEXT (Windows: -Notes TEXT).",
+  },
+  {
+    id: "upload-limit",
+    question: "How many reviews do I get?",
+    answer:
+      "An AI model reviews your code once a day without an account and 3 times a day with a free one. The day starts at 00:00 UTC.",
+  },
+];
+
 /** What it is, the price, how to start and the main difference. */
 export const keyFacts = (counts: SiteCounts): readonly Fact[] => facts(counts).slice(0, 4);
 

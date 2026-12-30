@@ -187,7 +187,9 @@ function address(href, context) {
   }
   if (url.origin !== SITE) return url.href;
   if (url.pathname === context.page && url.hash) return undefined;
-  return context.copies.has(url.pathname) ? SITE + copyPath(url.pathname) : url.href;
+  // A query opens one part of a live page. The copy has no such state.
+  if (url.search || !context.copies.has(url.pathname)) return url.href;
+  return SITE + copyPath(url.pathname) + url.hash;
 }
 
 function inline(node, context) {
@@ -195,7 +197,11 @@ function inline(node, context) {
   if (dropped(node)) return "";
   if (node.name === "br") return "\n";
   if (isGap(node)) return "___";
-  if (node.name === "math") return mathText(node);
+  if (node.name === "math") {
+    const text = mathText(node);
+    // Markdown reads two "_" or "*" as emphasis.
+    return /[_*^\\]/.test(text) ? `\`${text}\`` : text;
+  }
   if (node.name === "img") {
     const alt = attribute(node, "alt");
     return alt ? `![${alt}](${address(attribute(node, "src") ?? "", context)})` : "";

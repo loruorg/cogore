@@ -69,17 +69,17 @@ describe("the Markdown copy of a page", () => {
       ),
     ).toBe("B = λNa / (1 − b)");
     expect(math("<msup><mi>x</mi><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></msup>")).toBe(
-      "x^(n + 1)",
+      "`x^(n + 1)`",
     );
     expect(
       math("<msub><mi>d</mi><mtext>model</mtext></msub><mo>≤</mo><msqrt><mn>8</mn></msqrt>"),
-    ).toBe("d_model ≤ sqrt(8)");
+    ).toBe("`d_model ≤ sqrt(8)`");
     expect(math("<mi>log</mi><mo>\u2061</mo><mi>x</mi>")).toBe("log x");
     expect(
       math(
         "<msub><mi>p</mi><mi>i</mi></msub><msub><mi>v</mi><mi>i</mi></msub><mo>,</mo><mn>2</mn>",
       ),
-    ).toBe("p_i v_i, 2");
+    ).toBe("`p_i v_i, 2`");
   });
   it("names a lab, a quiz and the gap of a card", () => {
     expect(
