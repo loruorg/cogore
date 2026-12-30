@@ -2,6 +2,7 @@ mod client_ip;
 pub mod metrics;
 pub mod security;
 pub mod serve;
+pub mod visits;
 pub use client_ip::client_ip;
 use std::net::SocketAddr;
 

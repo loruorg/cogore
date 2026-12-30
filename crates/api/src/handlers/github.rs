@@ -169,6 +169,9 @@ pub async fn github_callback(
         }
         Err(error) => return stopped(&state, &id, reason(&error)),
     };
+    if let GithubOutcome::SignedIn(signin) = &complete.outcome {
+        state.count_sign_up(signin, &headers, peer);
+    }
     match complete.outcome {
         GithubOutcome::Linked => leave(&state, &id, &complete.return_to),
         GithubOutcome::Confirm { flow_token } => leave(

@@ -7,11 +7,11 @@ mod store;
 
 use crate::{
     AppState, RequestId,
-    http::{self, ApiJson, Failure},
+    http::{self, ApiJson, Failure, visits::Event},
 };
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode},
 };
 use cogore_common::error::{ApiError, Problem};
@@ -19,7 +19,7 @@ use cursor::Cursor;
 use item::{Id, Kind, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 use utoipa::ToSchema;
 
 const MAX_ITEMS: usize = 500;
@@ -135,6 +135,7 @@ pub async fn sync(
     State(state): State<AppState>,
     Extension(id): Extension<RequestId>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     ApiJson(body): ApiJson<StudySync>,
 ) -> Result<Json<StudyChanges>, Failure> {
     let actor = http::session(&state, &headers, &id).await?;
@@ -161,6 +162,9 @@ pub async fn sync(
     let page = store::sync(pool(&state, &id)?, actor.user_id, cursor, sent, now)
         .await
         .map_err(|error| Failure::new(error, &id))?;
+    if page.new_lesson {
+        state.count(Event::LessonSaved, &headers, peer);
+    }
     Ok(Json(StudyChanges {
         cursor: page.cursor.encode(),
         items: page.items.into_iter().map(StudyItem::from).collect(),

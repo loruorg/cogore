@@ -46,8 +46,25 @@ pub struct RequestMeta {
 }
 
 pub enum SignIn {
-    Session { token: String, session: AuthSession },
-    Mfa { pending_token: String },
+    Session {
+        token: String,
+        session: AuthSession,
+        /// True when this sign-in made the account.
+        new_account: bool,
+    },
+    Mfa {
+        pending_token: String,
+    },
+}
+
+impl SignIn {
+    /// Marks the sign-in that made the account.
+    pub(crate) fn made_account(mut self, made: bool) -> Self {
+        if let Self::Session { new_account, .. } = &mut self {
+            *new_account = made;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -453,7 +470,8 @@ impl AuthService {
         let row = sqlx::query("INSERT INTO users(id,handle,email,email_verified_at,created_at,locale,public_profile,show_on_leaderboards) VALUES($1,$2,$3,$4,$4,$5,false,false) ON CONFLICT(email) DO UPDATE SET email_verified_at=COALESCE(users.email_verified_at,EXCLUDED.email_verified_at) RETURNING id,(xmax=0) AS inserted")
             .bind(id).bind(handle).bind(email).bind(now).bind(locale).fetch_one(&mut *tx).await?;
         let user_id: Uuid = row.get("id");
-        if row.get::<bool, _>("inserted") {
+        let made: bool = row.get("inserted");
+        if made {
             if !age_confirmed {
                 return Err(AuthError::AgeRequired);
             }
@@ -462,7 +480,7 @@ impl AuthService {
         sqlx::query("INSERT INTO identities(id,user_id,provider,provider_user_id,email,email_verified,created_at) VALUES($1,$2,'email',$3,$4,true,$5) ON CONFLICT(provider,provider_user_id) DO NOTHING")
             .bind(Uuid::now_v7()).bind(user_id).bind(email.to_lowercase()).bind(email).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
-        self.finish_primary(user_id, meta).await
+        Ok(self.finish_primary(user_id, meta).await?.made_account(made))
     }
 
     pub(crate) async fn finish_primary(
@@ -553,6 +571,7 @@ impl AuthService {
                 mfa_ok,
                 token_hash: hash,
             },
+            new_account: false,
         })
     }
 
