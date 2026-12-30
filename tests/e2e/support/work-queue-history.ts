@@ -72,7 +72,7 @@ export interface HistoryReply {
 type Probe = {
   armHistory(): void;
   armFinal(seed: string): void;
-  release(): void;
+  release(): number;
   snapshot(): {
     held: number;
     calls: Array<{ type: string; input: Json }>;
@@ -548,7 +548,9 @@ export async function installProbe(context: BrowserContext) {
         release: () => {
           holdHistory = false;
           finalSeed = null;
-          for (const send of pending.splice(0)) send();
+          const heldReplies = pending.splice(0);
+          for (const send of heldReplies) send();
+          return heldReplies.length;
         },
         snapshot: () => ({ held, calls, replies, seeds }),
       } satisfies Probe,
@@ -613,7 +615,10 @@ export async function releaseReplies(page: Page) {
   // WebKit can suspend the replay tab while the account dialog is in front.
   await page.bringToFront();
   await expect(page.locator(".history-record")).toHaveCount(0);
-  await page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.release());
+  const delivered = await page.evaluate(() =>
+    (globalThis as unknown as { historyE2E: Probe }).historyE2E.release(),
+  );
+  expect(delivered).toBeGreaterThan(0);
 }
 
 export function recordMutations(context: BrowserContext) {

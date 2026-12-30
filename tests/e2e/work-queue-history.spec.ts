@@ -20,6 +20,7 @@ import {
   releaseReplies,
   replaceWorker,
   replay,
+  type Stores,
   savedProgress,
   signIn,
   signOut,
@@ -375,28 +376,34 @@ test("V1 guest history stops while real sign-in consent is held", async ({
     .click();
   await expect.poll(async () => (await probeSnapshot(page)).held).toBeGreaterThan(0);
   const peer = await context.newPage();
-  try {
-    const choice = await holdSignInConsent(peer, f);
-    const held = await stores(peer);
-    expect(
-      held["cogore-local/boardState"]?.some(
-        (row) => row.key === "signin-completion" && !!row.value,
-      ),
-    ).toBe(true);
-    await releaseReplies(page);
-    await expect(page.locator(".history-replay")).toHaveCount(0);
-    await expect(page.locator(".history-record")).toHaveCount(0);
-    await peer.bringToFront();
-    expect(savedProgress(await stores(peer), null, f.archive.identity)).toEqual(original);
-    await expect(choice).toBeVisible();
-    await choice.getByRole("button", { name: "Keep this device only", exact: true }).click();
-    await expect(choice).not.toBeVisible();
-    expect(savedProgress(await stores(peer), null, f.archive.identity)).toEqual(original);
-    expect((await stores(peer))["cogore-challenges/accountAttempts"] ?? []).toEqual([]);
-    expect((await stores(peer))["cogore-challenges/envelopes"] ?? []).toEqual([]);
-  } finally {
-    await peer.close();
-  }
+  const consentKey = (rows: Stores) =>
+    rows["cogore-local/boardState"]?.find((row) => row.key === "signin-completion")?.value;
+  const choice = await holdSignInConsent(peer, f);
+  const held = consentKey(await stores(peer));
+  expect(held).toBeTruthy();
+  await expect(choice).toBeVisible();
+  // WebKit can suspend the replay tab while a modal is open in another tab.
+  // Close the sign-in tab without answering. The pending choice belongs to the device.
+  await peer.close();
+  await releaseReplies(page);
+  await expect(page.locator(".history-replay")).toHaveCount(0);
+  await expect(page.locator(".history-record")).toHaveCount(0);
+  const pending = await stores(page);
+  expect(consentKey(pending)).toEqual(held);
+  expect(savedProgress(pending, null, f.archive.identity)).toEqual(original);
+
+  await page.goto(f.url("/settings"));
+  await page.getByRole("button", { name: "Finish sign-in", exact: true }).click();
+  const resumed = page.getByRole("dialog", { name: "Keep your progress", exact: true });
+  await expect(resumed).toBeVisible();
+  await resumed.getByRole("button", { name: "Keep this device only", exact: true }).click();
+  await expect(resumed).not.toBeVisible();
+  await page.waitForURL(f.url("/settings"));
+  const after = await stores(page);
+  expect(consentKey(after)).toBeUndefined();
+  expect(savedProgress(after, null, f.archive.identity)).toEqual(original);
+  expect(after["cogore-challenges/accountAttempts"] ?? []).toEqual([]);
+  expect(after["cogore-challenges/envelopes"] ?? []).toEqual([]);
 });
 
 async function coldHistory(info: TestInfo, account: boolean) {
