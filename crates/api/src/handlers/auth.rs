@@ -63,6 +63,7 @@ pub async fn email_verify(
         )
         .await
         .map_err(|error| Failure::auth(error, &id))?;
+    state.count_sign_up(&result, &headers, peer);
     sign_in_response(&state, &id, result).await
 }
 
@@ -87,7 +88,7 @@ pub async fn sign_in_response_with_codes(
             user: None,
         })
         .into_response()),
-        SignIn::Session { token, session } => {
+        SignIn::Session { token, session, .. } => {
             let user = super::account::load_user(state, session.user_id, id).await?;
             let mut response = Json(models::AuthResult {
                 recovery_codes,
@@ -178,6 +179,7 @@ pub async fn email_link_post(
         )
         .await
         .map_err(|e| Failure::auth(e, &id))?;
+    state.count_sign_up(&outcome, &headers, peer);
     sign_in_response(&state, &id, outcome).await
 }
 

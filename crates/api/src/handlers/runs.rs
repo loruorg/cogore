@@ -497,6 +497,7 @@ pub async fn run_submit(
             sqlx::query("INSERT INTO duel_meters(duel_id,user_id,received_at,through_seq,report) VALUES($1,$2,$3,$4,$5)").bind(duel.duel).bind(actor.as_ref().unwrap().user_id).bind(now).bind(duel.last_seq).bind(serde_json::to_value(report).unwrap()).execute(&mut *tx).await.map_err(|_|Failure::new(ApiError::NotReady,&id))?;
         }
     }
+    let mut first_pass = false;
     if verified
         && duel.is_none()
         && let Some(actor) = &actor
@@ -513,6 +514,7 @@ pub async fn run_submit(
         .await?;
         if report.pass && body.seed == built.spec.seed {
             let previous=sqlx::query("SELECT b.cost,b.p99,b.parts,b.stars,b.best_run_id,r.report AS best_report FROM verified_level_bests b JOIN runs r ON r.id=b.best_run_id WHERE b.user_id=$1 AND b.level_ref=$2").bind(actor.user_id).bind(&body.level_ref).fetch_optional(&mut *tx).await.map_err(|_|Failure::new(ApiError::NotReady,&id))?;
+            first_pass = previous.is_none();
             let old_stars = previous
                 .as_ref()
                 .map(|row| row.get::<i16, _>("stars") as u8)
@@ -648,6 +650,9 @@ pub async fn run_submit(
     tx.commit()
         .await
         .map_err(|_| Failure::new(ApiError::NotReady, &id))?;
+    if first_pass {
+        state.count(http::visits::Event::LevelPassed, &headers, peer);
+    }
     Ok(completed_response(status, response_body))
 }
 
