@@ -280,7 +280,17 @@ async function watch(page: Page) {
 test("pages load and the board runs with no CSP violation", async ({ page }) => {
   test.setTimeout(120_000);
   const problems = await watch(page);
-  for (const route of ["/", "/map", "/about", "/privacy", "/terms", "/press", "/open-source"]) {
+  for (const route of [
+    "/",
+    "/map",
+    "/about",
+    "/privacy",
+    "/terms",
+    "/press",
+    "/open-source",
+    "/pricing",
+    "/integrations",
+  ]) {
     // Closing a document during a lazy import can report its rejection on the next route.
     const current = await page.context().newPage();
     const routeProblems = await watch(current);

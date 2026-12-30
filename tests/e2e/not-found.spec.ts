@@ -28,6 +28,9 @@ for (const colorScheme of ["dark", "light"] as const) {
         await expect(page.locator('link[rel="canonical"]')).toHaveCount(0);
         const back = page.getByRole("link", { name: "Back to Cogore", exact: true });
         await expect(back).toBeVisible();
+        await expect(
+          page.getByRole("link", { name: "See all levels", exact: true }),
+        ).toHaveAttribute("href", "/map");
         const bounds = await back.boundingBox();
         expect(bounds).not.toBeNull();
         expect(bounds?.height).toBeGreaterThanOrEqual(44);
@@ -79,6 +82,7 @@ test("the missing page remains complete with JavaScript disabled", async ({ brow
     await expect(
       page.getByRole("heading", { name: "This trace goes nowhere.", exact: true }),
     ).toBeVisible();
+    await expect(page.locator(".broken-board [data-figure]")).toBeVisible();
     await page.getByRole("link", { name: "Back to Cogore", exact: true }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(

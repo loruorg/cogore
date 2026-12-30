@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
+import { tools } from "../../apps/web/src/features/tools/tools";
 
 test("robots and sitemap files list every currently built indexable page exactly once", async ({
   request,
@@ -140,17 +141,24 @@ test("robots and sitemap files list every currently built indexable page exactly
     "/code",
     "/courses",
     "/estimate",
+    "/glossary",
     "/labs",
     "/lessons",
     "/map",
     "/open-source",
     "/paths",
     "/press",
+    "/pricing",
     "/privacy",
     "/run",
     "/terms",
+    "/tools",
+    ...tools.map(({ id }) => `/tools/${id}`).sort(),
     "/train",
+    "/vs",
   ]);
+  expect(pages.has("/integrations")).toBe(true);
+  expect(pages.has("/decks")).toBe(true);
   expect(pages.has("/numbers")).toBe(true);
   expect(read.filter((path) => path.startsWith("/learn/")).length).toBeGreaterThan(0);
   expect(read.filter((path) => path.startsWith("/vs/")).length).toBeGreaterThan(0);

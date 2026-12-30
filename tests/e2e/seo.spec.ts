@@ -15,12 +15,14 @@ test("indexed pages expose complete metadata and decodable preview images withou
     // Level pages (/l/{id}) are indexable learning pages. The level list itself is in the
     // level sitemap (see crawl.spec.ts), so the map page carries only its breadcrumb.
     for (const [route, expectedSchemas] of [
-      ["/", ["WebSite", "ItemList", "VideoGame"]],
+      ["/", ["WebSite", "ItemList", "VideoGame", "WebApplication"]],
       ["/map", ["BreadcrumbList"]],
       ["/l/signal-01", ["LearningResource", "BreadcrumbList"]],
       ["/numbers", ["LearningResource", "BreadcrumbList"]],
       ["/about", ["BreadcrumbList"]],
       ["/open-source", ["BreadcrumbList"]],
+      ["/pricing", ["WebApplication", "BreadcrumbList"]],
+      ["/integrations", ["ItemList", "BreadcrumbList"]],
       ["/privacy", ["BreadcrumbList"]],
       ["/terms", ["BreadcrumbList"]],
       ["/press", ["BreadcrumbList"]],
@@ -108,6 +110,13 @@ test("indexed pages expose complete metadata and decodable preview images withou
         expect(items.map((item) => item.position)).toEqual(items.map((_, index) => index + 1));
         expect(items.at(-1)?.item).toBe(canonical);
         expect(items[0]?.item).toBe("https://cogore.com/");
+      }
+      if (route === "/" || route === "/pricing") {
+        expect(data.find((entry) => entry["@type"] === "WebApplication")).toMatchObject({
+          name: "Cogore",
+          isAccessibleForFree: true,
+          offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+        });
       }
       if (route === "/") {
         const list = data.find((entry) => entry["@type"] === "ItemList");
