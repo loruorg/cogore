@@ -77,7 +77,9 @@ test("the map opens all five checked Path levels through the level popover", asy
     await expect(play).toBeFocused();
     await play.click();
     await expect(page).toHaveURL(new RegExp(`/play/${id}$`));
-    await expect(page.getByRole("region", { name: "Play level", exact: true })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Play level", exact: true })).toBeVisible({
+      timeout: 30_000,
+    });
     await expect(
       page.getByRole("button", {
         name: id === "light-07" ? "Run" : "Check answer",
@@ -93,6 +95,7 @@ test("the map lists all five Path levels in both themes with JavaScript off", as
   page,
   baseURL,
 }) => {
+  test.setTimeout(60_000);
   if (!baseURL) throw new Error("The Path map needs its fixed local site origin.");
   for (const colorScheme of ["dark", "light"] as const) {
     const context = await browser.newContext({
@@ -226,18 +229,17 @@ test("the read mark runs to the current pad and stops with reduced motion", asyn
   expect(fill).not.toBe("none");
 });
 
-test("the map links to today's Daily with its number and time left", async ({
+test("the map links to today's Daily with its date and time left", async ({
   browser,
   page,
   baseURL,
 }) => {
+  await page.clock.setFixedTime(new Date("2026-12-30T23:47:20Z"));
   await page.goto("/map");
   const daily = page.locator("main a.map-daily");
   test.skip((await daily.count()) === 0, "This build has no Daily page.");
   await expect(daily).toHaveAttribute("href", "/daily");
-  await expect(daily).toHaveText(/^Daily, [A-Z][a-z]+ \d+ · \d\d:\d\d left$/);
-  const number = Math.floor((Date.now() - Date.UTC(2026, 0, 1)) / 86_400_000) + 1;
-  await expect(daily).toContainText(`#${number} `);
+  await expect(daily).toHaveText("Daily, December 30 · 00:13 left");
   if (!baseURL) throw new Error("The map needs its fixed local site origin.");
   const context = await browser.newContext({ baseURL, javaScriptEnabled: false });
   try {

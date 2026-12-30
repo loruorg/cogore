@@ -50,14 +50,15 @@ for (const load of ["main", "worker"] as const)
       });
       const draw = WebGL2RenderingContext.prototype.drawArraysInstanced;
       WebGL2RenderingContext.prototype.drawArraysInstanced = function (...args) {
-        if (stats.slow) {
-          const end = performance.now() + 25;
-          while (performance.now() < end) {
-            /* Controlled renderer work. */
-          }
-        }
         const program = this.getParameter(this.CURRENT_PROGRAM) as WebGLProgram | null;
         if (program && this.getUniformLocation(program, "clock")) {
+          // Charge one pulse pass per frame. Delaying every draw can look like an idle gap.
+          if (stats.slow) {
+            const end = performance.now() + 45;
+            while (performance.now() < end) {
+              /* Controlled renderer work. */
+            }
+          }
           stats.instances = args[3];
           stats.draws++;
         }

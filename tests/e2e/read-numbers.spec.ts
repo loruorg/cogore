@@ -13,9 +13,9 @@ test("the numbers page is complete with JavaScript off", async ({ browser, baseU
     await expect(page.locator("h1")).toHaveText("Latency, throughput and prices");
     const steps = page.locator("[data-ladder] tr[data-step]");
     expect(await steps.count()).toBeGreaterThanOrEqual(20);
-    await expect(steps.first().locator("th")).toHaveText("L1 cache read");
+    await expect(steps.first().locator("th .numbers-step")).toHaveText("L1 cache read");
     await expect(steps.first().locator("td").first()).toContainText("1 ns");
-    await expect(steps.last().locator("th")).toHaveText("Start a new server");
+    await expect(steps.last().locator("th .numbers-step")).toHaveText("Start a new server");
     // Every step from ns to s, fastest first.
     const times = await steps.evaluateAll((rows) =>
       rows.map((row) => Number((row as HTMLElement).dataset.ms)),

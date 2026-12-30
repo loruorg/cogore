@@ -82,7 +82,7 @@ test("a tray drag near the trace inserts the cache and wins with one undo step",
 test("a tray drop away from a trace places a free part and keeps existing connections", async ({
   page,
 }) => {
-  const mirror = await dragCache(page, 32);
+  const mirror = await dragCache(page, 108);
   await expect(mirror.getByRole("treeitem", { name: /^Redis cache,.*0 connections/ })).toHaveCount(
     1,
   );

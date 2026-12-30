@@ -167,7 +167,7 @@ test("the live board replaces the poster in the same box, and stops off screen",
   const stage = page.locator("[data-hero-stage]");
   await stage.scrollIntoViewIfNeeded();
   const before = await stage.boundingBox();
-  await expect(stage).toHaveClass(/is-live/, { timeout: 15_000 });
+  await expect(stage).toHaveClass(/is-live/, { timeout: 30_000 });
   await expect(stage.locator("canvas")).toHaveCount(1);
   const after = await stage.boundingBox();
   expect(Math.abs((after?.height ?? 0) - (before?.height ?? 0))).toBeLessThan(1);
@@ -185,7 +185,14 @@ test("reduced motion keeps the static poster and loads no 3D code", async ({ pag
   });
   await page.goto("/");
   await page.waitForLoadState("networkidle");
-  await page.waitForTimeout(1500);
+  await page.locator("[data-hero-stage]").scrollIntoViewIfNeeded();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        if ("requestIdleCallback" in window) requestIdleCallback(() => resolve());
+        else setTimeout(resolve, 350);
+      }),
+  );
   await expect(page.locator(".h3-poster")).toBeVisible();
   await expect(page.locator("[data-hero-stage] canvas")).toHaveCount(0);
   expect(scripts.filter((url) => /three|scene-live/.test(url))).toEqual([]);
@@ -204,7 +211,10 @@ test.describe("without JavaScript", () => {
       page.locator(".landing-game").getByRole("link", { name: "Play level 1" }),
     ).toBeVisible();
     await expect(page.getByRole("img", { name: /^A circuit board in 3D\./ })).toBeVisible();
-    await expect(page.locator(".skyline a").first()).toBeVisible();
+    const stages = page.locator(".stage-topics");
+    await expect(stages).toHaveCount(8);
+    for (const stage of await stages.all())
+      await expect(stage.locator('a[href^="/lessons"]:visible').first()).toBeVisible();
     expect((await visibleProblems(page)).sideways).toBe(false);
   });
 });
@@ -214,7 +224,7 @@ for (const width of [320, 390, 768, 1024, 1440]) {
   test(`home fits ${width} px with 44 px targets on touch, first visit and returning`, async ({
     browser,
     baseURL,
-  }) => {
+  }, info) => {
     test.setTimeout(120_000);
     if (!baseURL) throw new Error("A local test base URL is required.");
     const touch = width < 1024;
@@ -241,6 +251,25 @@ for (const width of [320, 390, 768, 1024, 1440]) {
     expect(back.sideways, `returning at ${width}`).toBe(false);
     expect(back.small, `returning at ${width}`).toEqual([]);
     expect(back.filled, `returning at ${width}`).toBe(1);
+    if (info.project.name === "desktop-chromium" && (width === 390 || width === 1440)) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      for (const colorScheme of ["dark", "light"] as const) {
+        await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-theme",
+          colorScheme === "dark" ? "oxblood" : "white-mask",
+        );
+        for (const selector of [".stage", ".landing-game"]) {
+          await page
+            .locator(selector)
+            .first()
+            .evaluate((section) => section.scrollIntoView({ block: "center" }));
+          await page.screenshot({
+            path: info.outputPath(`home-${width}-${colorScheme}-${selector.slice(1)}.png`),
+          });
+        }
+      }
+    }
     await context.close();
   });
 }

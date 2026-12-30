@@ -3,7 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import {
   closeSettings,
-  reportStars,
+  expectReportStars,
   scoredRun,
   selectOnBoard,
   setSetting,
@@ -36,7 +36,7 @@ test("Estimate grades the answer, shows the calculation, and saves the result on
   await closeReport(page);
   await fillNumber(estimate(page), "3");
   const report = await submit(page, true);
-  await expect(reportStars(report, 3)).toBeVisible();
+  await expectReportStars(report, 3);
   await report.getByText("Why it works", { exact: true }).click();
   // The worked terms are chips, so the text has no spaces between them.
   await expect(report.getByText(/^7,200\s*×\s*0\.5\s*=\s*3,600\s*ms\/s$/)).toBeVisible();
@@ -93,7 +93,7 @@ test("Order supports a keyboard swap and step moves and applies the hint cost", 
   }
   await expect(order.locator(".order-label")).toHaveText(desired);
   const report = await submit(page, true);
-  await expect(reportStars(report, 2)).toBeVisible();
+  await expectReportStars(report, 2);
   await page.reload();
   await expect(
     page.getByRole("region", { name: "Order answer" }).locator(".order-label"),
@@ -234,7 +234,7 @@ test("Estimate applies each tolerance band and rejects a missing number", async 
     await fillNumber(estimate(page), value);
     const report = await submit(page, stars > 0);
     // The verdict text can match the previous answer first (WebKit); wait for the new stars.
-    await expect(reportStars(report, stars)).toBeVisible({ timeout: 15_000 });
+    await expectReportStars(report, stars);
     await closeReport(page);
   }
 });

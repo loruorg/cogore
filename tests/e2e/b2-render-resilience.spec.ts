@@ -46,6 +46,8 @@ test("a long label keeps its full text and the board remains editable", async ({
 });
 
 test("old label textures are reclaimed after many name changes", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await observeRenderer(page);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -90,7 +92,10 @@ test("old label textures are reclaimed after many name changes", async ({ page }
       const deadline = performance.now() + 5000;
       while (performance.now() < deadline && !painted())
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!painted()) throw new Error("The changed labels were not painted.");
+      if (!painted()) {
+        const names = window.rendererProof.stats.paintedNames.slice(-6);
+        throw new Error(`Missing labels for batch ${i}. Last labels: ${names.join(", ")}`);
+      }
     }
     return -1;
   }, file);

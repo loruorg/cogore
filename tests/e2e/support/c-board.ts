@@ -288,6 +288,18 @@ export async function scoredRun(page: Page, pass: boolean) {
   return report;
 }
 
+/** Failures earn no stars. Only a pass shows a row of stars. */
+export async function expectReportStars(report: Locator, stars: number) {
+  await expect(report).toHaveAttribute("data-stars", String(stars));
+  if (stars === 0) {
+    await expect(report).toHaveAttribute("data-pass", "false");
+    await expect(report.locator(".report-pads")).toHaveCount(0);
+  } else {
+    await expect(reportStars(report, stars)).toBeVisible();
+    await expect(report.locator('.report-pads [data-on="true"]')).toHaveCount(stars);
+  }
+}
+
 /** The star count the report shows. */
 export const reportStars = (report: Locator, stars: number) =>
   report.getByRole("img", { name: `${stars} of 3 stars`, exact: true });

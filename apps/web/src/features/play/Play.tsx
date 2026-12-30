@@ -591,6 +591,9 @@ function PlaySession({
       prepared.current = false;
       const result = await sim.api.run(options());
       if (!active.current) return;
+      // The player can reload as soon as the verdict appears.
+      await save();
+      if (!active.current) return;
       const before = await localDB()
         .then((db) => db.get("progress", levelRef))
         .catch(() => undefined);
@@ -642,7 +645,6 @@ function PlaySession({
           })
           .catch(() => setError(t("play.queueFailed")));
       }
-      await save();
     });
   const runTakesOver = useRef(false);
   // The live preview: after every change the board runs by itself and the goal chips update.

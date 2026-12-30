@@ -54,14 +54,14 @@ test("a player can win with the keyboard and keep the solved board after reload"
   });
   await page.keyboard.press("Control+Enter");
   await expect(page.locator(".play-report")).toContainText("Passed", { timeout: 15_000 });
-  expect(await localAttempts(page)).toBe(1);
+  await expect.poll(() => localAttempts(page)).toBe(1);
   const cost = await goalValue(page, "Monthly cost").innerText();
   await page.reload();
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "pass", {
     timeout: 30_000,
   });
   await expect(goalValue(page, "Monthly cost")).toHaveText(cost, { useInnerText: true });
-  expect(await localAttempts(page)).toBe(1);
+  await expect.poll(() => localAttempts(page)).toBe(1);
   await playAction(page, "Start over");
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "fail", {
     timeout: 30_000,

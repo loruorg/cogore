@@ -73,7 +73,9 @@ test("board keys keep native button and field actions on /play/signal-01", async
   await page.locator(".play-run").click();
   const report = page.locator(".play-report");
   await expect(report).toContainText("Passed", { timeout: 15_000 });
+  await expect(page.locator(".play-run")).toBeEnabled();
   await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(report).toHaveCount(0);
   await playAction(page, "Board parts");
   await page
     .getByRole("complementary", { name: "Board parts" })

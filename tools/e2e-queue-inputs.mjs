@@ -288,11 +288,18 @@ export async function prepareQueueInputs(
     `export const historyRegistry = ${JSON.stringify(emptyRegistry)} as const;\n`,
   );
   // Vite passes resolve.alias to its separate service-worker build too.
+  const queueConfig = path.join(root, "apps/web/test/queue/astro.config.mjs");
   const emptyConfig = await save(
     path.join(output, "empty-astro.config.mjs"),
-    `import normal from ${JSON.stringify(pathToFileURL(path.join(root, "apps/web/astro.config.mjs")).href)};\nconst prior=normal.vite.resolve?.alias??[];\nexport default {...normal,vite:{...normal.vite,resolve:{...normal.vite.resolve,alias:[{find:"./registry.generated",replacement:${JSON.stringify(emptyModule)}},...(Array.isArray(prior)?prior:Object.entries(prior).map(([find,replacement])=>({find,replacement})))]}}};\n`,
+    `import normal from ${JSON.stringify(pathToFileURL(queueConfig).href)};\nconst prior=normal.vite.resolve?.alias??[];\nexport default {...normal,vite:{...normal.vite,resolve:{...normal.vite.resolve,alias:[{find:"./registry.generated",replacement:${JSON.stringify(emptyModule)}},...(Array.isArray(prior)?prior:Object.entries(prior).map(([find,replacement])=>({find,replacement})))]}}};\n`,
   );
-  async function web(label, selectedManifest, assets, wasm = env.COGORE_WASM_DIR, config) {
+  async function web(
+    label,
+    selectedManifest,
+    assets,
+    wasm = env.COGORE_WASM_DIR,
+    config = queueConfig,
+  ) {
     const copiedManifest = path.join(assets, "packs/manifest.json");
     assert.deepEqual(await readFile(copiedManifest), await readFile(selectedManifest));
     await copyQueuePathAssets({
@@ -313,11 +320,14 @@ export async function prepareQueueInputs(
         COGORE_WASM_DIR: wasm,
       };
     delete buildEnv.COGORE_PREREQUISITE_PACKS_DIR;
-    const images = await run(process.execPath, ["tools/seo-images.mjs"], {
-      cwd: root,
-      env: buildEnv,
-    });
-    if (images !== 0) throw Error(`The ${label} E2E image build failed.`);
+    // publicCopy already includes the checked images when the pack has not changed.
+    if (selectedManifest !== manifest) {
+      const images = await run(process.execPath, ["tools/seo-images.mjs"], {
+        cwd: root,
+        env: buildEnv,
+      });
+      if (images !== 0) throw Error(`The ${label} E2E image build failed.`);
+    }
     const code = await run(
       "pnpm",
       [
@@ -326,7 +336,8 @@ export async function prepareQueueInputs(
         "exec",
         "astro",
         "build",
-        ...(config ? ["--config", path.relative(path.join(root, "apps/web"), config)] : []),
+        "--config",
+        path.relative(path.join(root, "apps/web"), config),
       ],
       { cwd: root, env: buildEnv },
     );

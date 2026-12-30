@@ -190,78 +190,82 @@ test("a guest sees one line and a sign-in action", async ({ page, context }) => 
   await expect(page).toHaveURL(/#invite=/);
 });
 
-test("a member joins by invite, sees the board, a pointer, follows and chats", async ({
-  page,
-  context,
-}) => {
-  const calls = await mock(context, true);
-  const sync = await syncServer(context);
-  await page.goto(`/room/${roomId}#invite=${invite}`);
-  await expect(page.getByRole("heading", { level: 1, name: "Checkout rebuild" })).toBeVisible();
-  // The invite code leaves the address bar, and the join uses it once.
-  await expect(page).not.toHaveURL(/invite=/);
-  expect(calls.filter((call) => call.path.endsWith("/join"))).toEqual([
-    { method: "POST", path: `/v1/rooms/${roomId}/join`, body: { inviteCode: invite } },
-  ]);
-  // The synced board opens.
-  await expect(page.locator(".room-board .board-surface")).toBeVisible();
-  await expect.poll(() => sync.sockets.length).toBeGreaterThan(0);
-  // Another member's pointer shows with the handle from the room, not from presence.
-  sync.presence({
-    v: 1,
-    user: mira,
-    handle: "spoofed",
-    pointer: { x: 120, y: 140 },
-    view: { cx: 300, cy: 140, w: 700, h: 400 },
+for (const colorScheme of ["dark", "light"] as const) {
+  test.describe(colorScheme, () => {
+    test.use({ colorScheme });
+    test("a member joins by invite, sees the board, a pointer, follows and chats", async ({
+      page,
+      context,
+    }) => {
+      const calls = await mock(context, true);
+      const sync = await syncServer(context);
+      await page.goto(`/room/${roomId}#invite=${invite}`);
+      await expect(page.getByRole("heading", { level: 1, name: "Checkout rebuild" })).toBeVisible();
+      // The invite code leaves the address bar, and the join uses it once.
+      await expect(page).not.toHaveURL(/invite=/);
+      expect(calls.filter((call) => call.path.endsWith("/join"))).toEqual([
+        { method: "POST", path: `/v1/rooms/${roomId}/join`, body: { inviteCode: invite } },
+      ]);
+      // The synced board opens.
+      await expect(page.locator(".room-board .board-surface")).toBeVisible();
+      await expect.poll(() => sync.sockets.length).toBeGreaterThan(0);
+      // Another member's pointer shows with the handle from the room, not from presence.
+      sync.presence({
+        v: 1,
+        user: mira,
+        handle: "spoofed",
+        pointer: { x: 120, y: 140 },
+        view: { cx: 300, cy: 140, w: 700, h: 400 },
+      });
+      const cursor = page.locator(".room-cursor");
+      await expect(cursor).toHaveCount(1);
+      await expect(cursor).toHaveText("mira");
+      // Presence from a non-member never shows.
+      sync.presence({ v: 1, user: "stranger", pointer: { x: 1, y: 1 }, view: null });
+      await expect(cursor).toHaveCount(0);
+      sync.presence({
+        v: 1,
+        user: mira,
+        pointer: { x: 120, y: 140 },
+        view: { cx: 300, cy: 140, w: 700, h: 400 },
+      });
+      // Follow, then Esc stops it.
+      const follow = page.getByRole("button", { name: "Follow mira" });
+      // Reachable and 44 px on phones too.
+      const box = await follow.boundingBox();
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+      expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+      await follow.click();
+      await expect(follow).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("Escape");
+      await expect(follow).toHaveAttribute("aria-pressed", "false");
+      // Chat: history, a report action on others' messages, and a held message.
+      const wide = (page.viewportSize()?.width ?? 0) >= 900;
+      if (!wide) await page.getByRole("button", { name: /^Chat/ }).click();
+      const chat = page.getByRole("region", { name: "Chat" });
+      await expect(chat).toContainText("Add a cache first?");
+      await expect(chat.getByRole("button", { name: "Report message" })).toHaveCount(1);
+      await chat.getByRole("textbox", { name: "Message" }).fill("See http://example.test");
+      await chat.getByRole("button", { name: "Send" }).click();
+      await expect(chat).toContainText("Only you see this. It waits for a review.");
+      // A checked message from the room socket.
+      sync.event({ type: "chat", data: message("m3", mira, "Looks good.") });
+      await expect(chat).toContainText("Looks good.");
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(0);
+      if (!wide) await page.keyboard.press("Escape");
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        colorScheme === "dark" ? "oxblood" : "white-mask",
+      );
+      const analysis = await new AxeBuilder({ page }).analyze();
+      expect(
+        analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
+      ).toEqual([]);
+    });
   });
-  const cursor = page.locator(".room-cursor");
-  await expect(cursor).toHaveCount(1);
-  await expect(cursor).toHaveText("mira");
-  // Presence from a non-member never shows.
-  sync.presence({ v: 1, user: "stranger", pointer: { x: 1, y: 1 }, view: null });
-  await expect(cursor).toHaveCount(0);
-  sync.presence({
-    v: 1,
-    user: mira,
-    pointer: { x: 120, y: 140 },
-    view: { cx: 300, cy: 140, w: 700, h: 400 },
-  });
-  // Follow, then Esc stops it.
-  const follow = page.getByRole("button", { name: "Follow mira" });
-  // Reachable and 44 px on phones too.
-  const box = await follow.boundingBox();
-  expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
-  expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
-  await follow.click();
-  await expect(follow).toHaveAttribute("aria-pressed", "true");
-  await page.keyboard.press("Escape");
-  await expect(follow).toHaveAttribute("aria-pressed", "false");
-  // Chat: history, a report action on others' messages, and a held message.
-  const wide = (page.viewportSize()?.width ?? 0) >= 900;
-  if (!wide) await page.getByRole("button", { name: /^Chat/ }).click();
-  const chat = page.getByRole("region", { name: "Chat" });
-  await expect(chat).toContainText("Add a cache first?");
-  await expect(chat.getByRole("button", { name: "Report message" })).toHaveCount(1);
-  await chat.getByRole("textbox", { name: "Message" }).fill("See http://example.test");
-  await chat.getByRole("button", { name: "Send" }).click();
-  await expect(chat).toContainText("Only you see this. It waits for a review.");
-  // A checked message from the room socket.
-  sync.event({ type: "chat", data: message("m3", mira, "Looks good.") });
-  await expect(chat).toContainText("Looks good.");
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
-  ).toBeLessThanOrEqual(0);
-  if (!wide) await page.keyboard.press("Escape");
-  for (const scheme of ["dark", "light"] as const) {
-    await page.emulateMedia({ colorScheme: scheme });
-    // Let the theme color transitions end before the contrast check.
-    await page.waitForTimeout(500);
-    const analysis = await new AxeBuilder({ page }).analyze();
-    expect(
-      analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
-    ).toEqual([]);
-  }
-});
+}
 
 test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false });

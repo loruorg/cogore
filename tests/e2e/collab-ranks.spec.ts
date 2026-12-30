@@ -115,50 +115,60 @@ async function noSideScroll(page: Page) {
   ).toBeLessThanOrEqual(0);
 }
 
-test("ranks shows levels with histograms, a shared rank and the pinned row", async ({
-  page,
-  context,
-}) => {
-  await mock(context, { signedIn: true });
-  await page.goto("/ranks?tab=levels&metric=cost");
-  await expect(page.getByRole("heading", { level: 1, name: "Ranks" })).toBeVisible();
-  await expect(page.getByRole("tab", { name: "Levels" })).toHaveAttribute("aria-selected", "true");
-  const charts = page.getByRole("region", { name: "How players did on this level" });
-  await expect(charts.locator("figure")).toHaveCount(3);
-  // The player's best (40 USD/mo, from the pinned row) is in the 32 to 64 bin.
-  await expect(
-    charts.getByRole("img", { name: /Your best: 32 USD\/mo to 64 USD\/mo/ }),
-  ).toBeVisible();
-  const table = page.locator(".ranks-table");
-  const pinned = table.locator("tbody.ranks-pinned tr");
-  await expect(pinned).toContainText("ana");
-  await expect(pinned).toContainText("40 USD/mo");
-  // RET-08: two rows with rank 2 from the API show one shared rank.
-  const shared = table.locator("tbody:not(.ranks-pinned) tr").filter({ hasText: "lin" });
-  await expect(shared.locator(".ranks-rank")).toHaveText("=2, shared rank");
-  await expect(
-    table
-      .locator("tbody:not(.ranks-pinned) tr")
-      .filter({ hasText: "oskar" })
-      .locator(".ranks-rank"),
-  ).toHaveText("=2, shared rank");
-  await noSideScroll(page);
-  // Keyboard: arrows move between tabs, and the link keeps the view.
-  await page.getByRole("tab", { name: "Levels" }).focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "Duels" })).toHaveAttribute("aria-selected", "true");
-  await expect(page).toHaveURL(/tab=duels/);
-  await expect(table.getByRole("columnheader", { name: "Rating" })).toBeVisible();
-  for (const scheme of ["dark", "light"] as const) {
-    await page.emulateMedia({ colorScheme: scheme });
-    // Let the theme color transitions end before the contrast check.
-    await page.waitForTimeout(500);
-    const analysis = await new AxeBuilder({ page }).analyze();
-    expect(
-      analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
-    ).toEqual([]);
-  }
-});
+for (const colorScheme of ["dark", "light"] as const) {
+  test.describe(colorScheme, () => {
+    test.use({ colorScheme });
+    test("ranks shows levels with histograms, a shared rank and the pinned row", async ({
+      page,
+      context,
+    }) => {
+      await mock(context, { signedIn: true });
+      await page.goto("/ranks?tab=levels&metric=cost");
+      await expect(page.getByRole("heading", { level: 1, name: "Ranks" })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Levels" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      const charts = page.getByRole("region", { name: "How players did on this level" });
+      await expect(charts.locator("figure")).toHaveCount(3);
+      // The player's best (40 USD/mo, from the pinned row) is in the 32 to 64 bin.
+      await expect(
+        charts.getByRole("img", { name: /Your best: 32 USD\/mo to 64 USD\/mo/ }),
+      ).toBeVisible();
+      const table = page.locator(".ranks-table");
+      const pinned = table.locator("tbody.ranks-pinned tr");
+      await expect(pinned).toContainText("ana");
+      await expect(pinned).toContainText("40 USD/mo");
+      // RET-08: two rows with rank 2 from the API show one shared rank.
+      const shared = table.locator("tbody:not(.ranks-pinned) tr").filter({ hasText: "lin" });
+      await expect(shared.locator(".ranks-rank")).toHaveText("=2, shared rank");
+      await expect(
+        table
+          .locator("tbody:not(.ranks-pinned) tr")
+          .filter({ hasText: "oskar" })
+          .locator(".ranks-rank"),
+      ).toHaveText("=2, shared rank");
+      await noSideScroll(page);
+      // Keyboard: arrows move between tabs, and the link keeps the view.
+      await page.getByRole("tab", { name: "Levels" }).focus();
+      await page.keyboard.press("ArrowRight");
+      await expect(page.getByRole("tab", { name: "Duels" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await expect(page).toHaveURL(/tab=duels/);
+      await expect(table.getByRole("columnheader", { name: "Rating" })).toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        colorScheme === "dark" ? "oxblood" : "white-mask",
+      );
+      const analysis = await new AxeBuilder({ page }).analyze();
+      expect(
+        analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
+      ).toEqual([]);
+    });
+  });
+}
 
 test("ranks shows one plain line for errors, empty boards and guests", async ({
   page,
@@ -170,7 +180,16 @@ test("ranks shows one plain line for errors, empty boards and guests", async ({
     board: (scope) =>
       fail
         ? { status: 500 }
-        : { status: 200, body: { scope, period: "all", items: [], nextCursor: null, me: null } },
+        : {
+            status: 200,
+            body: {
+              scope,
+              period: "all",
+              items: scope.startsWith("daily:") ? [] : items,
+              nextCursor: null,
+              me: null,
+            },
+          },
   });
   await page.goto("/ranks");
   await expect(page.getByRole("tab", { name: "Daily" })).toHaveAttribute("aria-selected", "true");
@@ -179,6 +198,9 @@ test("ranks shows one plain line for errors, empty boards and guests", async ({
   fail = false;
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText("No one has ranked yet. Be the first.")).toBeVisible();
+  await expect(page.getByText("Sign in to see your rank.")).toHaveCount(0);
+  await page.getByRole("tab", { name: "Duels" }).click();
+  await expect(page.locator(".ranks-table")).toContainText("mira");
   await expect(page.getByText("Sign in to see your rank.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeVisible();
   await noSideScroll(page);

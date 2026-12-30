@@ -12,6 +12,7 @@ export async function workQueueStorageOrigin() {
     resolve("node_modules/.bin/vite"),
     [
       "build",
+      "--bypass-lock",
       "--config",
       "tests/e2e/fixtures/work-queue-storage/vite.config.mjs",
       "--outDir",

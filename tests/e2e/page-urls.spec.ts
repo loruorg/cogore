@@ -5,7 +5,7 @@ test("static page URLs load without redirects and final slashes keep the query",
   page,
   request,
 }) => {
-  for (const route of [
+  const routes = [
     "/",
     "/settings",
     "/map",
@@ -17,7 +17,8 @@ test("static page URLs load without redirects and final slashes keep the query",
     "/privacy",
     "/terms",
     "/press",
-  ]) {
+  ];
+  for (const route of routes) {
     const response = await page.goto(`${route}?source=url-test`, { waitUntil: "domcontentloaded" });
     expect(response?.status()).toBe(200);
     expect(response?.request().redirectedFrom()).toBeNull();
@@ -31,16 +32,19 @@ test("static page URLs load without redirects and final slashes keep the query",
       const path = new URL(href, "https://cogore.com").pathname;
       expect(path === "/" || !path.endsWith("/"), href).toBe(true);
     }
-    if (route === "/") continue;
-    for (const method of ["GET", "HEAD"]) {
-      const redirect = await request.fetch(`${route}/?next=%2Fmap&value=a%2Bb`, {
-        method,
-        maxRedirects: 0,
-      });
-      expect(redirect.status()).toBe(308);
-      expect(redirect.headers().location).toBe(`${route}?next=%2Fmap&value=a%2Bb`);
-    }
   }
+  await Promise.all(
+    routes.slice(1).flatMap((route) =>
+      ["GET", "HEAD"].map(async (method) => {
+        const redirect = await request.fetch(`${route}/?next=%2Fmap&value=a%2Bb`, {
+          method,
+          maxRedirects: 0,
+        });
+        expect(redirect.status()).toBe(308);
+        expect(redirect.headers().location).toBe(`${route}?next=%2Fmap&value=a%2Bb`);
+      }),
+    ),
+  );
 });
 
 test("offline page navigation resolves HTML files and excludes live Daily and profile shells", {
