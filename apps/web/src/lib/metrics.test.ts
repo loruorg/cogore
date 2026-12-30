@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { describe, expect, it, test } from "vitest";
 import { levelDescription, metricValue, targetText } from "./metrics";
 
 test("times below 0.1 ms read in µs or ns; larger times keep their text", () => {
