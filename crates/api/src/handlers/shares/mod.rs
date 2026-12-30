@@ -425,7 +425,7 @@ pub async fn oembed(
         provider_name: "Cogore".into(),
         provider_url: site.into(),
         html: format!(
-            "<iframe src=\"{}{}\" title=\"{}\" width=\"{}\" height=\"{}\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
+            "<iframe src=\"{}{}\" title=\"{}\" width=\"{}\" height=\"{}\" frameborder=\"0\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
             escape(site),
             escape(&path),
             escape(&title),

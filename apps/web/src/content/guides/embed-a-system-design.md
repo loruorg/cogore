@@ -89,7 +89,7 @@ The answer is JSON:
   "author_name": "Cogore",
   "provider_name": "Cogore",
   "provider_url": "https://cogore.com",
-  "html": "<iframe src=\"https://cogore.com/embed/Abc123456789\" title=\"URL shortener\" width=\"720\" height=\"405\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
+  "html": "<iframe src=\"https://cogore.com/embed/Abc123456789\" title=\"URL shortener\" width=\"720\" height=\"405\" frameborder=\"0\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
   "width": 720,
   "height": 405
 }
