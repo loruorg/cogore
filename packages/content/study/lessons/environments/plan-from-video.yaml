@@ -1,0 +1,169 @@
+id: plan-from-video
+track: environments
+title: Plan from video and recover from a slip
+minutes: 24
+depth: advanced
+summary: Predict the next frame after an action. Test whether a new observation can repair a plan when the object moves less than expected.
+requires: [world-models-and-simulators, partial-observability]
+outcomes:
+  - Distinguish the next action from a prediction of its effect.
+  - Compare a fixed plan with a plan updated after each observation.
+  - Measure forecast error separately from the chance of reaching the goal.
+sections:
+  - title: What the camera can tell you
+    text: |
+      A camera watches a marker on a rail with six positions. Count from 0 on the left to 5 on the right. A frame such as `.@....` puts the marker at position 1. A command moves it one position or holds it still. An end stop limits the motion.
+
+      Two identical frames can come from a command to wait or from a failed move. With video alone, a predictor can learn which frame tends to follow. To compare commands, collect the command sent between frames. Check its timing. A camera that lags one step can assign the effect to the wrong action.
+
+      Keep entire runs apart when you split the data. Adjacent frames from the same run can make a test too easy. Include runs with different starting positions and slips. For a real camera, also check the effect of blur and missed frames.
+  - title: Predict an action or predict a change
+    text: |
+      A vision-language-action policy can take an image and an instruction such as "move the marker to 4" and produce a command. A direct rule for this rail is to move right when the marker is left of the goal, move left when it is right of the goal and wait at the goal.
+
+      An action-conditioned world model takes the current state and a proposed command. It predicts the next state. On the rail, add the command to the position and limit the result to the range 0 to 5. This model assumes no slip. You can test several commands against the same start before you act.
+
+      A learned model can instead predict features of the next image. Test whether the features preserve the location that decides success. A small average error over a large background can hide a missing marker.
+  - title: Compare plans under the same limit
+    text: |
+      Start at 1. The goal is 4. You have four commands. A fixed plan is right, right, right, wait. If the second move slips, the camera sees positions 2, 2, 3, 3. The marker stops one position short.
+
+      With model predictive control, score candidate sequences, take the first action, read the camera and plan again. After the slip the controller sees position 2 and two commands left. It chooses right twice and reaches 4. The direct rule also recovers here. Compare it with the planner before paying for search.
+
+      Use the same start, goal, command limit and slip schedule for each policy. Keep future slips hidden from the controller. If you shorten the limit to three commands, one slip leaves too little time for either policy.
+    code:
+      lang: python
+      text: |
+        for update in (False, True):
+            x = 1
+            trace = []
+            for step, fixed in enumerate((1, 1, 1, 0), start=1):
+                chosen = int(x < 4) if update else fixed
+                if step != 2:
+                    x += chosen
+                trace.append(x)
+            print(trace, x == 4)
+      output: |
+        [2, 2, 3, 3] False
+        [2, 2, 3, 4] True
+      caption: Both policies start at 1. The goal is always to the right in this test.
+  - title: Score the next frame and the final result
+    text: |
+      For each command, forecast the next position from the actual current frame. Take the absolute difference between forecast and observation. Its mean over all commands is the one-step error. Separately, count a success only if the marker ends at the goal.
+
+      In the four-command example, the forecast misses by one position on the slip and by zero elsewhere. Both policies have a mean error of 0.25 positions. Only one reaches the goal. If you instead compare the fixed plan's original forecasts with all later frames, the difference persists after the slip. That measures accumulated error.
+
+      Include a rule that always waits. It can predict every frame correctly while failing any task that requires movement. Count how often a policy reaches the goal and how many decisions it can make before the deadline.
+worked:
+  problem: |
+    A marker starts at 5. The target is 2. The plan is left, left, left, wait. The first command slips. Compare the two resulting traces and the one-step errors for a fixed plan and a controller that plans again.
+  steps:
+    - The first forecast is 4, but the observed position is 5. Both controllers incur one error.
+    - The fixed plan gives positions 5, 4, 3, 3. The last command is a wait.
+    - The updated plan needs three more left commands. It gives positions 5, 4, 3, 2.
+    - Each later move matches the forecast made from its current frame. Both mean errors are $1/4$.
+  answer: Both means are 0.25. Only the updated plan succeeds. The missed position on the first step explains why the last commands differ.
+exercise:
+  prompt: |
+    With 3 actions at each step, a planner checks every sequence of length 4. It predicts each sequence from scratch. Each predicted transition takes 0.2 ms. A camera delivers one frame every 50 ms. Can the planner finish before the next frame? Recalculate if it shares predictions for the same initial sequence.
+  hint: Count each prefix once when the planner can reuse it. Ignore all other work for this estimate.
+  solution: |
+    There are $3^4=81$ sequences. Starting each from scratch costs $81(4)(0.2)=64.8$ ms. Sharing prefixes needs $3+9+27+81=120$ transitions, or 24 ms. That leaves 26 ms for reading the image, comparing plans and sending the command. Check the actual delay before increasing the horizon.
+questions:
+  - id: action-labels
+    kind: choice
+    prompt: Two frames show the same marker position. What distinguishes a wait from a failed move?
+    choices:
+      - A larger crop of the first image
+      - The command between the frames
+      - A count of all unchanged frames in the run
+    answer: 1
+    difficulty: 1
+    why: The same visible result can follow either action. A crop gives no record of the command.
+  - id: remaining-time
+    kind: number
+    prompt: A marker starts at 1 and must reach 5 in five commands. Each successful move covers one position. How many slips can it tolerate if it always moves toward the target until it arrives?
+    answer: 1
+    check: 5-(5-1)
+    tolerance: 0
+    difficulty: 2
+    why: The marker needs four successful moves. Only one extra command is available.
+  - id: prefix
+    kind: number
+    prompt: A planner has two possible actions at each of three steps. How many predicted transitions does it need to evaluate all sequences if it reuses every common prefix?
+    answer: 14
+    check: 2+4+8
+    tolerance: 0
+    difficulty: 2
+    why: Count two transitions at the first depth, four at the second and eight at the last. Counting only the final sequences omits the earlier transitions.
+  - id: one-step
+    kind: number
+    prompt: From the actual frame before each command, a controller predicts positions 2, 3, 3, 4. It observes 2, 2, 3, 4. What is its mean absolute one-step error?
+    answer: 0.25
+    check: 1/4
+    tolerance: 0
+    difficulty: 2
+    why: There is one error of size one. Later forecasts start from the actual position.
+  - id: controls
+    kind: multi
+    prompt: What must stay the same for a paired test of two controllers on this rail?
+    choices:
+      - The starting frame and target
+      - Every frame after a command
+      - The number of commands allowed
+      - The hidden schedule of slips
+    answers: [0, 2, 3]
+    difficulty: 3
+    why: Controllers can choose different actions and create different later frames. Holding those frames fixed would remove the effect of acting.
+  - id: new-observation
+    kind: order
+    prompt: Put one cycle of model predictive control in order. The first frame is already available.
+    items:
+      - Simulate the available command sequences from the current frame
+      - Select the sequence with the best predicted result
+      - Execute its first command
+      - Replace the current frame with the new observation
+    difficulty: 2
+    why: A sequence describes possible future actions. Commit only the first before using fresh evidence.
+  - id: wait
+    kind: choice
+    prompt: A policy has no forecast error and rarely reaches the target. What should you check first?
+    choices:
+      - Whether it spends most turns waiting
+      - Whether the camera can deliver more pixels per frame
+      - Whether every possible command sequence has the same length
+    answer: 0
+    difficulty: 3
+    why: A static scene is easy to predict. More pixels do not reveal a policy that avoids the required movement.
+cards:
+  - id: model
+    kind: basic
+    front: What does an action-conditioned world model predict?
+    back: The effect of a proposed action on the state or observation.
+  - id: first
+    kind: cloze
+    front: In model predictive control, execute {{the first action}} and then observe and plan again.
+  - id: split
+    kind: basic
+    front: Why keep a complete video run in one data split?
+    back: Nearby frames can be nearly identical and make performance on new runs look too high.
+  - id: forecast
+    kind: basic
+    front: Where does a one-step forecast start?
+    back: At the actual state or observation before that command.
+  - id: slip
+    kind: basic
+    front: When can a new observation fail to help after a slip?
+    back: The time or action budget may be too small to reach the goal even with the correct new state.
+interview:
+  - id: prediction-or-control
+    level: staff
+    prompt: The new video predictor halves frame error but the controller misses more targets. What experiment separates the causes?
+    strong:
+      - Measures marker position, completion and time per command under the same conditions.
+      - Tests a direct policy, a fixed plan and a plan updated from the camera.
+      - Checks camera timing and missed commands with a known slip.
+    weak:
+      - Selects a predictor from average pixel error alone.
+    followUps:
+      - What if the camera sometimes sends the previous frame twice?

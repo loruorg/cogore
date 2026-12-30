@@ -94,6 +94,7 @@ export default function PlacementApp({ path, children }: { path: TestPath; child
       seed: saved.seed,
       known: saved.known,
       seen: (await readAnswers()).map((answer) => `${answer.lesson}/${answer.question}`),
+      ...(target.opening ? { opening: target.opening } : {}),
       ...(saved.estimate ? { estimate: saved.estimate } : {}),
     });
     for (const answer of saved.answers) placement.answer(answer);
@@ -375,9 +376,11 @@ export default function PlacementApp({ path, children }: { path: TestPath; child
     <div className="placement" data-phase="start" data-solo={scope.kind === "lesson"}>
       <div className="placement-main">
         <h1 className="placement-title" ref={heading} tabIndex={-1}>
-          {t(scope.kind === "path" ? "placement.title" : "placement.titleOne", {
-            name: scope.title,
-          })}
+          {scope.kind === "entry"
+            ? t("paths.entry")
+            : t(scope.kind === "path" ? "placement.title" : "placement.titleOne", {
+                name: scope.title,
+              })}
         </h1>
         {left ? (
           <>
@@ -467,6 +470,7 @@ function Result({ path, scope, test, picture, heading, onAgain, t }: ResultProps
   const title = new Map(
     path.modules.flatMap((module) => module.steps.map((step) => [step.id, step.title] as const)),
   );
+  for (const lesson of lessons) title.set(lesson.id, lesson.title);
   const steps = new Map<string, TestPath["modules"][number]["steps"][number]>(
     path.modules.flatMap((module) =>
       module.steps.map((step) => [`${step.kind}:${step.id}`, step] as const),
@@ -488,7 +492,16 @@ function Result({ path, scope, test, picture, heading, onAgain, t }: ResultProps
   const near = path.modules
     .find((entry) => entry.id === module)
     ?.steps.find((step) => ["open", "reopened"].includes(stepStatus(stepOf(step))));
-  const next = near ?? first;
+  const missed = new Set(
+    test.answers.filter((answer) => answer.outcome !== "right").map((answer) => answer.lesson),
+  );
+  const review =
+    scope.kind === "entry"
+      ? lessons.filter(
+          ({ id }) => missed.has(id) && ["open", "reopened"].includes(lessonStatus(id)),
+        )
+      : [];
+  const next = scope.kind === "entry" ? (review[0] ?? first) : (near ?? first);
   // The learner can take a skip back here, so the list follows the live state.
   const skipped = (test.result?.skipped ?? []).filter(
     (entry) => lessonStatus(entry.id) === "skipped",
@@ -510,23 +523,27 @@ function Result({ path, scope, test, picture, heading, onAgain, t }: ResultProps
     <div className="placement" data-phase="result" data-solo={scope.kind === "lesson"}>
       <div className="placement-main">
         <h1 className="placement-title" ref={heading} tabIndex={-1}>
-          {scope.kind === "lesson" || tested === 1
-            ? t(skipped.length ? "placement.lessonSkipped" : "placement.lessonOpen")
-            : skipped.length
-              ? t("placement.result", { skipped: skipped.length, total: tested })
-              : t("placement.resultNone")}
+          {review.length
+            ? t("review.title")
+            : scope.kind === "lesson" || tested === 1
+              ? t(skipped.length ? "placement.lessonSkipped" : "placement.lessonOpen")
+              : skipped.length
+                ? t("placement.result", { skipped: skipped.length, total: tested })
+                : t("placement.resultNone")}
         </h1>
         <p className="placement-lead">
-          {next
-            ? t(
-                skipped.length || scope.kind !== "path"
-                  ? "placement.resultLead"
-                  : "placement.resultNoneLead",
-                {
-                  time: duration(progress.minutesLeft, t),
-                },
-              )
-            : t(path.course ? "courses.complete" : "placement.resultDone")}
+          {review.length
+            ? t("paths.entryReview")
+            : next
+              ? t(
+                  skipped.length || scope.kind !== "path"
+                    ? "placement.resultLead"
+                    : "placement.resultNoneLead",
+                  {
+                    time: duration(progress.minutesLeft, t),
+                  },
+                )
+              : t(path.course ? "courses.complete" : "placement.resultDone")}
         </p>
         <div className="placement-actions">
           <a
@@ -534,17 +551,38 @@ function Result({ path, scope, test, picture, heading, onAgain, t }: ResultProps
             href={next ? next.href : `/${path.course ? "courses" : "paths"}/${path.id}`}
           >
             <span className="placement-go">
-              {next
-                ? t("placement.go", { title: next.title })
-                : t(path.course ? "courses.open" : "placement.toPath")}
+              {review.length
+                ? review[0]?.title
+                : next
+                  ? t("placement.go", { title: next.title })
+                  : t(path.course ? "courses.open" : "placement.toPath")}
             </span>
           </a>
+          {review.length > 0 && (
+            <a className="btn btn-text" href={`/paths/${path.id}`}>
+              {t("placement.toPath")}
+            </a>
+          )}
           <button className="btn btn-text" type="button" onClick={onAgain}>
             {t("placement.again")}
           </button>
         </div>
       </div>
       {picture && <div className="placement-side">{picture}</div>}
+      {review.length > 1 && (
+        <section className="placement-list" aria-labelledby="placement-review">
+          <h2 id="placement-review">{t("paths.entry")}</h2>
+          <ul>
+            {review.slice(1).map(({ id, title, href }) => (
+              <li key={id}>
+                <a className="btn btn-text" href={href}>
+                  {title}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {skipped.length > 0 && (
         <section className="placement-list" aria-labelledby="placement-skipped">
           <h2 id="placement-skipped">

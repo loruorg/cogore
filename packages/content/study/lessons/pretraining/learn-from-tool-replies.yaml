@@ -1,0 +1,166 @@
+id: learn-from-tool-replies
+track: pretraining
+title: Which parts of a tool call should the model predict?
+minutes: 21
+depth: advanced
+summary: Keep tool replies visible while changing which tokens contribute to loss. Test whether an answer follows a changed reply.
+requires: [mid-training]
+outcomes:
+  - Map each next-token loss to the role of its target.
+  - Compare training runs at equal input length and account for the number of scored tokens.
+  - Test use of a tool reply with changed values, missing data and a second lookup.
+sections:
+  - title: Follow the value across the turn
+    text: |
+      A clerk asks which shelf has part P7. The assistant calls a stock tool. It returns a list of 60 parts and their shelves. The assistant must find P7 in the reply and give its shelf. Most of the text in this example came from the tool.
+
+      Under full next-token training, the model learns to predict the list as well as its own messages. If the list includes fresh inventory counts, many values are hard to predict from the question alone. Another objective scores the assistant's call and answer only. In both runs the final answer can use the entire list.
+
+      A loss mask sets the weight of a target to zero. The token still enters the network as input to later predictions. Its hidden state can still receive a gradient from a scored answer. An attention mask that prevents the answer from reading the list tests a different question.
+  - title: Shift the role with the target
+    text: |
+      Start with one context token. Follow it with two user tokens, two call tokens, three tool tokens and two answer tokens. Each input position predicts the token to its right. Score the prediction at position 2 because its target at position 3 starts the call.
+
+      An error of one position can preserve the total count and train the wrong behavior. With the mask on the input role, the last call token would predict the first tool token. The model would miss the first call target. Print the boundary pairs before training.
+
+      In a real trace, assign a role to every separator. If the assistant must stop after a complete call, score its stop token. If the runtime inserts a start marker, treat that marker as context. At a document boundary, drop the prediction into the next document and block attention across the boundary.
+    code:
+      lang: python
+      text: |
+        roles = ["start", "user", "user", "call", "call",
+                 "tool", "tool", "tool", "answer", "answer"]
+        scored = {"call", "answer"}
+        positions = [i for i in range(len(roles) - 1)
+                     if roles[i + 1] in scored]
+        print(positions)
+        for i in positions:
+            print(roles[i], "predicts", roles[i + 1])
+      output: |
+        [2, 3, 7, 8]
+        user predicts call
+        call predicts call
+        tool predicts answer
+        answer predicts answer
+  - title: Match the run and count its targets
+    text: |
+      Suppose each trace has 40 user tokens, 20 call tokens, 300 tool tokens and 40 answer tokens after one initial marker. Full prediction scores 400 targets. The assistant mask scores 60. A third run can exclude only the tool tokens. It scores 100 and isolates the change in tool loss from the change in user loss.
+
+      Feed all runs the same traces in the same order. Match the input length, optimizer schedule and update count. Sum the weighted losses over the whole batch and divide by its count of scored targets for a mean per target. Check for a zero count before division. Compare runs on the same assistant targets at evaluation. A fall in mean training loss can come from removing hard targets.
+
+      Matching the number of scored targets instead changes compute. The assistant run needs about 6.67 times as many traces to reach the full target count. Report repeat visits and time if you run that comparison. It answers a budget question about supervision.
+  - title: Change what the tool returns
+    text: |
+      First supply a recorded tool result so that every model sees the same reply. Change only the shelf of P7 from A4 to B6. Accept the pair only when both answers match. Change a different part in another pair and check that P7 stays on A4. Then remove P7 and require a request for more information.
+
+      Next let the model issue its own calls. Check the method and arguments before checking the shelf. Include a case in which a second lookup replaces the first. Keep both call IDs. An answer from an old result is wrong even if the shelf occurs in the transcript.
+
+      Compare the runs after identical instruction tuning. A large gain with recorded replies and no gain in full tasks is a reason to inspect calls. Count calls that used a wrong part ID, errors that the model failed to handle and wrong answers after valid replies.
+worked:
+  problem: |
+    A batch has 50 short traces with 40 assistant targets each and 10 long ones with 200 each. Their mean losses per assistant target are 1.6 and 2.4 nats. What loss should the trainer report? What if it averages trace means?
+  steps:
+    - The short group contributes 2,000 targets and 3,200 nats.
+    - The long group contributes 2,000 targets and 4,800 nats.
+    - Divide 8,000 by 4,000 for a mean of 2 nats per scored target.
+    - Counting traces equally gives (50 times 1.6 plus 10 times 2.4) divided by 60.
+  answer: The mean per target is 2 nats. The mean per trace is about 1.73. Declare the unit before using the loss to compare runs.
+exercise:
+  prompt: |
+    A masked model answers 178 of 200 recorded lookups correctly. It answers 139 of 200 full tasks correctly. Only 150 full tasks had a valid call. Every correct task required one. Estimate the failure counts and propose the next comparison.
+  hint: The 178 replies came from a separate run with the input fixed.
+  solution: |
+    There were 50 failures at the call and 11 after a valid call. Of tasks with valid calls, 139 of 150 passed. The result on recorded lookups is 89%. The valid subset can be easier. Do not attribute the difference between these rates to the tool.
+
+    Replay recorded results on the same 150 items and inspect the paired changes. Repair argument selection on a development set. Then compare all 200 tasks again on a fresh matched set, with the same tools and time limits.
+questions:
+  - id: right-shift
+    kind: number
+    prompt: The first token in an answer is at index 47. Which input index predicts it in a causal decoder with a one-token shift?
+    answer: 46
+    unit: index
+    tolerance: 0
+    check: 47 - 1
+    difficulty: 2
+    why: Position 46 predicts target 47. At index 47 the answer has already started.
+  - id: score-share
+    kind: number
+    prompt: A trace has 500 target positions, including a 30-token call and a 70-token answer. What percentage is scored under an assistant-only mask?
+    answer: 20
+    unit: percent
+    tolerance: 0
+    check: 100 * (30 + 70) / 500
+    difficulty: 2
+    why: The call and answer supply 100 targets. Counting the answer alone loses supervision for tool selection.
+  - id: gradient
+    kind: choice
+    prompt: The model can read a tool reply, but the reply has zero loss weight. How can training still change its representation?
+    choices:
+      - Through a private objective that predicts the missing reply
+      - Through the loss on an answer that reads it
+      - Through a rule that gives zero loss a unit weight
+    answer: 1
+    difficulty: 2
+    why: A later answer can depend on a tool token through attention. No separate prediction of the reply is necessary.
+  - id: isolate
+    kind: choice
+    prompt: All runs score the answer and call. Which comparison isolates the effect of scoring tool replies?
+    choices:
+      - Score all roles versus omit only the tool role
+      - Score all roles versus omit both user and tool roles
+      - Omit the tool role versus delete every tool token
+    answer: 0
+    difficulty: 3
+    why: Keep user targets fixed and preserve all inputs. Omitting two roles changes two parts of the objective.
+  - id: no-targets
+    kind: choice
+    prompt: Truncation leaves no scored targets in the entire update. What should the trainer do?
+    choices:
+      - Count the update as a new minimum of zero loss
+      - Score the final tool token to keep the schedule moving
+      - Skip the update and flag the batch
+    answer: 2
+    difficulty: 2
+    why: A mean over zero targets has no value. Inventing one target changes the training rule.
+  - id: causal-check
+    kind: multi
+    prompt: Which edits, taken together, distinguish dependence on P7 from a habit of changing the answer after any edit?
+    choices:
+      - Change the shelf of P7 and require the new shelf
+      - Remove all shelf labels and require the same shelf
+      - Change only the shelf of P8 and require the old P7 answer
+      - Shuffle the question and its answer independently
+    answers: [0, 2]
+    difficulty: 3
+    why: The required answer should change for the target part and stay fixed for its neighbor. Removing all labels removes the evidence.
+cards:
+  - id: targets
+    kind: basic
+    front: Which role determines the weight of a next-token prediction?
+    back: The role of the target token, one position to the right of the input.
+  - id: visible
+    kind: basic
+    front: How can a tool response stay visible without becoming a prediction target?
+    back: Keep its input and attention access. Set its target loss weights to zero.
+  - id: units
+    kind: cloze
+    front: For loss per scored token, divide the sum of included losses by the {{total number of scored targets}}.
+  - id: fixed
+    kind: basic
+    front: What does a task with a recorded tool reply leave untested?
+    back: Whether the model can choose the tool and issue a valid call itself.
+  - id: pair
+    kind: basic
+    front: When does a pair with a changed shelf pass?
+    back: Both answers must match their respective tool results.
+interview:
+  - id: changed-mask
+    level: senior
+    prompt: Training loss fell by half after the team removed tool replies from the objective. What do you need before recommending the change?
+    strong:
+      - Compares the two checkpoints on the same assistant targets.
+      - Checks the first and last scored position at each role boundary.
+      - Tests valid calls and use of changed tool replies separately.
+    weak:
+      - Accepts lower mean loss even though the target sets differ.
+    followUps:
+      - How would you compare a fixed input budget with a fixed target budget?

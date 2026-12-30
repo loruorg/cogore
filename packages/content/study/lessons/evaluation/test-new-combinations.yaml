@@ -1,0 +1,173 @@
+id: test-new-combinations
+track: evaluation
+title: Can the model combine two familiar rules?
+minutes: 24
+depth: advanced
+summary: Hold back one order of operations. Test new inputs, new names and longer programs separately. Check which change caused an error.
+requires: [evaluation-design]
+outcomes:
+  - Design separate tests for a new input and a new rule.
+  - Test whether the timing of a training task affects transfer.
+  - Compare the result of reading a hidden state with the effect of changing it.
+sections:
+  - title: Change one thing about the problem
+    text: |
+      A small decoder learns to copy a string after a separator. On a new string it can still apply the same rule. Suppose you saved the following example replies. The first two strings were absent from training.
+
+      | Input | Expected copy | Reply |
+      |---|---|---|
+      | abpd | abpd | abpd |
+      | hfkg | hfkg | hfkg |
+
+      Both copies pass. Now ask for the reverse of a string. The task has changed. Unless the decoder has a way to receive an instruction and has learned what reversal means, a failure tells you little about transfer.
+
+      Give the next model two named operations. Add 3 to the current value for A. Double it for B. Read operations from left to right. Train on A, B and AB. Save BA for the test. For input 5, AB gives 16 and BA gives 13. An answer of 16 on both trials suggests that the model ignores order.
+    code:
+      lang: python
+      text: |
+        def run(x, program):
+            operations = {"A": lambda n: n + 3, "B": lambda n: 2 * n}
+            for step in program:
+                x = operations[step](x)
+            return x
+
+        for program in ("A", "B", "AB", "BA"):
+            print(program, run(5, program))
+        print(all(run(x, "AB") != run(x, "BA") for x in range(20)))
+      output: |
+        A 8
+        B 10
+        AB 16
+        BA 13
+        True
+  - title: Build a test for each claim
+    text: |
+      For the first comparison, use new starting values with AB and BA. Keep the names and length fixed. Include the single operations on the same values. Check intermediate values too. A decoder can fail on an unseen number even when it follows the right order.
+
+      Next rename A and B. Put the mapping in every prompt, including the original version. Keep the order fixed. If the score falls on renamed single steps, inspect how the model reads the mapping before blaming composition.
+
+      To test length, train a separate control on both two-step orders. Try ABAB. Now every adjacent pair has appeared in training. Match the ranges of intermediate values and report any difference. Without the control, the longer program also introduces BA. A failure would have two possible causes.
+
+      Reserve whole programs before writing their verbal forms. Keep the number of supervised examples and reward trials fixed when comparing training methods. To test learning from feedback on new combinations, use extra operations for practice. Never reward a solution to the reserved order during training.
+  - title: Test early practice against the same examples later
+    text: |
+      Suppose an experiment has 100 million tokens. Use one million for a stack task. A stack removes the last item added. Put all stack tokens first in one run. In another, interleave the same records with the same 99 million ordinary tokens. Keep the order within each source fixed.
+
+      Add a queue control that removes the first item added. Match the number of operations and the input and output lengths. Train a fourth run on ordinary examples only to measure the cost of displacing a million tokens. Hold the learning rate schedule fixed across runs. Moving examples through a schedule also changes the rate at which the model sees them. Repeat with a flat rate to check that effect.
+
+      Test ordered chains and independent comparisons on fresh tasks. Suppose early stack practice gains 6 points over interleaving on chains and loses 2 on independent comparisons. Report both. Repeat over paired seeds before claiming that early practice transfers to another task.
+  - title: Check whether a hidden value affects the answer
+    text: |
+      Run BA on 5 and on 7. The first results are 10 and 14. The final results are 13 and 17. Save the hidden state after B at several layers. Fit a small predictor, called a probe, to read the first result. Use different starting values for fitting and testing. Compare with shuffled labels. A probe can read a value that the decoder never uses.
+
+      Pick the layer on development examples. On a fresh pair, replace the state for 5 with the state for 7 at the same position. Keep the rest of the input fixed and recompute later states. Does the output move toward 17? Check a swap from a second example with the same intermediate result and a swap at an unrelated position. Include a swap back into the original example.
+
+      If only the changed-value swap moves the answer, the state affects the computation under this intervention. It can carry other information too. Repeat with different programs that produce the same intermediate value before claiming that a particular number caused the change.
+worked:
+  problem: |
+    On 100 inputs, 90 pass both single operations. Of those 90, 81 pass AB, 54 pass BA and 50 pass both orders. How often does BA fail on an input that passes AB and both single steps?
+  steps:
+    - The eligible set contains 81 inputs. It already requires both single steps.
+    - Of these, 50 also pass BA. The remaining 31 fail BA.
+    - Divide 31 by 81. The 54 BA passes include 4 that failed AB.
+  answer: The failure rate is about 38.3% in this subset. Report the subset size and the full test separately. The other ten inputs could also pass a combined task.
+exercise:
+  prompt: |
+    A model scores 92 on AB, 60 on BA and 44 on a renamed four-step program. A probe reads the intermediate result with 98% accuracy. The team blames memory length. Design a test that could overturn this claim.
+  hint: List every change between the two-step and four-step inputs. Then test one change at a time.
+  solution: |
+    Compare original and renamed AB with the mapping in both prompts. Test BA under both names. Compare two and four steps with a control trained on all adjacent pairs and a matched value range. If the renamed short program already falls to 44 while the longer original stays near 92, the evidence points to the naming change.
+
+    Check the probe on unseen inputs. Swap intermediate states with a known alternate result. Use a same-value swap as a control. Good probe accuracy alone gives no evidence that the answer depends on this representation.
+questions:
+  - id: order
+    kind: number
+    prompt: A adds 3 and B doubles the current value. Start with 9 and apply B then A. What is the result?
+    answer: 21
+    unit: units
+    tolerance: 0
+    check: 2 * 9 + 3
+    difficulty: 2
+    why: Double 9 before adding 3. Adding first would give 24.
+  - id: new-rule
+    kind: choice
+    prompt: What does a correct copy of a new string of the training length establish on that trial?
+    choices:
+      - It learned to reverse unfamiliar sequences
+      - It can copy that unseen input
+      - It can copy a sequence twice as long
+    answer: 1
+    difficulty: 1
+    why: The input changed but the rule and length stayed fixed. Longer sequences need a separate test.
+  - id: pairs
+    kind: number
+    prompt: Of 80 inputs that pass AB, 52 also pass BA. What percentage of the AB passes fail BA?
+    answer: 35
+    unit: percent
+    tolerance: 0
+    check: 100 * (80 - 52) / 80
+    difficulty: 2
+    why: The 28 failures belong to the 80 AB passes. All other inputs are outside the question.
+  - id: agreement
+    kind: choice
+    prompt: One operation adds 2. Another adds 5. Why is a final numeric answer a poor test of their order?
+    choices:
+      - Both orders give the same sum
+      - Addition needs more than one example
+      - New input values remove the effect of adding 2
+    answer: 0
+    difficulty: 2
+    why: Addition commutes. More examples of these same operations cannot make their final answers differ.
+  - id: timing
+    kind: multi
+    prompt: Which controls help isolate when stack examples appear?
+    choices:
+      - Use the same stack examples in both runs
+      - Use a stack early and a queue in the mixed run
+      - Match the total number of training tokens
+      - Reward correct answers to the held-out test
+    answers: [0, 2]
+    difficulty: 3
+    why: Keep the task and budget fixed. The queue tests the type of task. Rewarding the test removes the holdout.
+  - id: probe
+    kind: choice
+    prompt: A probe reads the correct intermediate number. A swap at that layer has no measurable effect. What can you report?
+    choices:
+      - The decoder never uses any intermediate values
+      - The probe explains every step in the answer
+      - The value is readable, but this swap shows no effect
+    answer: 2
+    difficulty: 3
+    why: A separate route can carry the same information. One failed intervention does not rule out its use elsewhere.
+cards:
+  - id: rule
+    kind: basic
+    front: How can an order test rule out a model that ignores order?
+    back: Choose operations whose results differ when reversed. Score both orders on the same input.
+  - id: name
+    kind: basic
+    front: What must a test provide if it assigns arbitrary new names to familiar operations?
+    back: The mapping between names and operations. Use the same prompt format for the control.
+  - id: pairs
+    kind: cloze
+    front: ABAB contains a {{BA}} transition even though it repeats the program AB.
+  - id: schedule
+    kind: basic
+    front: Why repeat an early practice test with a flat learning rate?
+    back: The timing of examples can change their learning rate even when both runs use the same schedule.
+  - id: probe
+    kind: basic
+    front: What can a successful probe prove on unseen input?
+    back: The chosen predictor can recover information from the state. Test its influence with a controlled intervention.
+interview:
+  - id: transfer
+    level: staff
+    prompt: A team says its reward training taught the model a new reasoning skill. How would you check that claim?
+    strong:
+      - Reserves an order of known operations before making examples or rewards.
+      - Checks single operations and separates changes in names, length and order.
+      - Compares matched training budgets across seeds and reports failures as well as gains.
+    weak:
+      - Accepts new starting values as proof of a new rule.
+    followUps:
+      - How would you test a claim about a particular hidden layer?

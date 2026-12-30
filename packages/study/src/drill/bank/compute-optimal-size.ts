@@ -9,7 +9,8 @@ export const computeOptimalSize: Drill = {
   lessons: ["compute-optimal-training", "scaling-laws"],
   generate(seed) {
     const random = seeded(seed);
-    const compute = random.pick([1, 2, 3, 5, 8]) * 10 ** random.range(22, 25);
+    // Exponentiation can round differently across runtimes. The published draw must match exactly.
+    const compute = random.pick([1, 2, 3, 5, 8]) * random.pick([1e22, 1e23, 1e24, 1e25]);
     const ratio = random.pick([20, 40, 100, 200]);
     const square = compute / (6 * ratio);
     const answer = Math.sqrt(square);

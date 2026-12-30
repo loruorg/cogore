@@ -1,0 +1,189 @@
+id: decide-when-to-speak
+track: multimodal
+title: Decide when to speak
+minutes: 18
+depth: advanced
+summary: Replay a pause, an acknowledgment and an interruption. Choose when the assistant should wait, reply or stop its own audio.
+requires: [hear-an-event]
+outcomes:
+  - Choose the action from the current speaker and the evidence available so far.
+  - Measure false starts, unwanted stops and delay at the listener.
+  - Cancel queued audio without playing part of an old reply.
+sections:
+  - title: A pause inside a number
+    text: |
+      A caller says "The code is five", pauses for 420 ms, then says "nine two". An assistant that starts after 300 ms of silence can interrupt the number. A wait of 500 ms avoids that start but costs another 200 ms on a completed turn.
+
+      Mark the end of the caller's full instruction and the pauses inside it. For each pause, replay only the audio available by the decision time. A final transcript that includes "nine two" would let the rule see into the future.
+
+      While the caller speaks, listen. During a pause, estimate whether the instruction is complete. If the request needs three digits and only one is known, wait. Set a longer limit after which the system can ask for the missing digits. Track that question separately from an answer.
+  - title: The listener can speak too
+    text: |
+      While the assistant reads an address, the caller says "mm-hm". The caller may want the assistant to continue. If the caller says "Wait, wrong street", the assistant should stop. A rule that stops on every sound fails the first test. A rule that always finishes fails the second.
+
+      Full-duplex audio lets the device receive speech while it sends speech. Keep a copy of the outgoing audio for echo cancellation. Test a speaker playing its own reply into the microphone in an empty room. Then add a real caller at the same time. Removing every overlap can discard the interruption.
+
+      Save short records with the current speaker, the cue available to the system and the expected action. Use the full recording only to assign the reference. In a live test, the cue can arrive later than the start of the interruption. Include that time in the stop delay.
+    code:
+      lang: python
+      text: |
+        rows = [
+            ("caller", 420, "one digit", "wait"),
+            ("caller", 350, "complete", "reply"),
+            ("assistant", 0, "acknowledgment", "continue"),
+            ("assistant", 0, "correction", "stop"),
+        ]
+
+        def act(speaker, silence, cue):
+            if speaker == "assistant":
+                return "stop" if cue == "correction" else "continue"
+            return "reply" if silence >= 300 and cue == "complete" else "wait"
+
+        for speaker, silence, cue, expected in rows:
+            action = act(speaker, silence, cue)
+            print(action, action == expected)
+      output: |
+        wait True
+        reply True
+        continue True
+        stop True
+      caption: These saved cues test the action rule alone. Replay raw audio separately to test whether a model can detect the cues in time.
+  - title: Stop what the caller can hear
+    text: |
+      The caller starts a correction at 2,000 ms. Detection finishes at 2,100 ms. A stop message reaches the player at 2,130 ms. If 80 ms of old sound must still play, the caller hears the reply until 2,210 ms. Stop delay is 210 ms.
+
+      Give each reply an ID. On a stop, mark the ID cancelled, clear all audio for it that the player can still remove and stop generation. Reject a later packet with the cancelled ID. A new reply needs a new ID. Test with an old packet that arrives after the next reply begins.
+
+      Check the last audible sample at the device. A server that reports cancellation at 2,100 ms cannot establish when the caller heard silence. Use a common time base for microphone capture and playback.
+  - title: Compare rules on the same calls
+    text: |
+      Count false starts per internal pause, unwanted stops per acknowledgment and late or missed stops per true interruption. For completed caller turns, measure from the last speech sample to the first audible reply. Report missing replies separately. A policy that stays silent should fail the completion check.
+
+      Suppose a trial permits at most 2 false starts per 100 pauses and 1 late or missed stop per 50 interruptions. Of two policies that meet both limits, prefer the one with lower delay at the 95th percentile if their completion rates match. Check noisy rooms and slow speakers separately.
+
+      Recorded calls let you compare actions up to the first difference. After that, the caller might respond differently to a different assistant. Test the remaining conversation with people before claiming an improvement in completed requests.
+worked:
+  problem: A trial has 200 internal pauses, 80 acknowledgments and 60 true interruptions. The assistant starts during 3 pauses and stops for 8 acknowledgments. It stops late on 2 interruptions and misses 1 other interruption. Compute each error rate.
+  steps:
+    - False starts occur on 3 of 200 pauses, or 1.5%.
+    - Unwanted stops occur on 8 of 80 acknowledgments, or 10%.
+    - Late or missed stops occur on 3 of 60 interruptions, or 5%.
+  answer: The three denominators describe different decisions. A missed stop has no final delay to measure, but it must count as a failed stop.
+exercise:
+  prompt: |
+    On the same 100 internal pauses, policy A has 1 false start and B has 4. On 100 real interruptions, A has 5 late stops and B has 2. Every completed turn gets a reply. The 95th percentile of reply delay is 640 ms for A and 480 ms for B. The limits are 2% for false starts and 3% for late stops. Choose a policy or propose another test.
+  hint: Separate the rule for starting a reply from the rule for stopping it.
+  solution: |
+    A fails the stop limit. B fails the start limit. Try the start rule from A and the stop rule from B. Do not assign the old rates to the combined policy. Starting later can change which overlaps occur.
+
+    Replay both kinds of event. Include acknowledgments, speaker echo and missing replies. Measure the combined rule on fresh calls before release.
+questions:
+  - id: wait
+    kind: choice
+    prompt: A caller gives one digit of a known four-digit code and pauses for 350 ms. The assistant may ask for missing digits after 2 seconds. What should it do now?
+    choices:
+      - Repeat the first digit as a complete code
+      - Wait for the rest of the code
+      - Fill in the three most likely digits
+      - Ask for a new code immediately
+    answer: 1
+    difficulty: 1
+    why: The instruction is incomplete and the question limit has not arrived. Starting a reply now can interrupt the remaining digits.
+  - id: end-to-end-stop
+    kind: number
+    prompt: A correction starts at 1,100 ms. Detection finishes at 1,190 ms. The last audible sample of the old reply ends at 1,340 ms. What is the stop delay?
+    answer: 240
+    unit: ms
+    tolerance: 0
+    check: 1340 - 1100
+    difficulty: 2
+    why: The caller hears the assistant for 240 ms after starting the correction. The 90 ms detection time omits the rest of the delay.
+  - id: late-packets
+    kind: choice
+    prompt: A packet from a cancelled reply arrives after the next reply starts. Which action preserves the new reply?
+    choices:
+      - Clear the full playback queue again
+      - Play the packet at reduced volume
+      - Drop the packet by its cancelled reply ID
+      - Attach it to the new reply in arrival order
+    answer: 2
+    difficulty: 2
+    why: The packet belongs to an old reply. Clearing the whole queue would also remove valid audio from the current reply.
+  - id: missed-stop
+    kind: number
+    prompt: There are 80 interruptions. Three stops are late and another 5 never happen. What percentage fail the stop deadline?
+    answer: 10
+    unit: percent
+    tolerance: 0
+    check: 100 * (3 + 5) / 80
+    difficulty: 2
+    why: All 8 failures count. Measuring delay only for the 75 completed stops would omit the five misses.
+  - id: replay-prefix
+    kind: choice
+    prompt: Which replay input gives a fair test of the decision to speak at 2,400 ms?
+    choices:
+      - Audio and partial results available by 2,400 ms
+      - The complete recording with its final transcript
+      - A transcript corrected after the caller hung up
+      - The known start time of the next caller turn
+    answer: 0
+    difficulty: 3
+    why: A later correction or the next turn can reveal whether the pause was internal. Keep that information for scoring.
+  - id: start-rate
+    kind: number
+    prompt: Among 160 pauses inside instructions the assistant starts 4 times. It also starts correctly after 240 finished turns. What percentage of internal pauses trigger a false start?
+    answer: 2.5
+    unit: percent
+    tolerance: 0
+    check: 100 * 4 / 160
+    difficulty: 2
+    why: Each internal pause is an opportunity for a false start. Correct starts after finished turns belong to a different test.
+  - id: echo
+    kind: multi
+    prompt: Which two trials together check whether echo control suppresses the assistant's own voice while preserving real corrections?
+    choices:
+      - Play a reply into the microphone with no caller
+      - Run a transcript through the model with no audio
+      - Add a caller correction during the same playback
+      - Measure only the size of an outgoing audio packet
+    answers: [0, 2]
+    difficulty: 3
+    why: The first playback tests false stops and the second tests missed corrections. A transcript excludes acoustic overlap.
+cards:
+  - id: pause
+    kind: basic
+    front: What belongs in the denominator of false starts per internal pause?
+    back: All labeled pauses inside a caller's turn, including those where the assistant waited.
+  - id: acknowledgment
+    kind: basic
+    front: Why distinguish an acknowledgment from an interruption?
+    back: The caller can acknowledge a phrase while expecting the reply to continue.
+  - id: stop-delay
+    kind: basic
+    front: Which two events bound stop delay?
+    back: The caller starts an interruption and the last old audio sample ends at the device.
+  - id: stale
+    kind: basic
+    front: How can a player reject late audio from a cancelled reply?
+    back: Check the reply ID before playback and drop packets for cancelled IDs.
+  - id: cue
+    kind: basic
+    front: What can a replay use for a decision at time t?
+    back: Only inputs and intermediate results that were available by t.
+  - id: silence
+    kind: basic
+    front: What can low delay among completed replies hide?
+    back: The system can omit replies on slow or difficult turns. Count missing replies separately.
+interview:
+  - id: fast-voice
+    level: senior
+    prompt: A voice assistant now replies sooner but callers repeat themselves. How would you test the cause?
+    strong:
+      - Distinguishes internal pauses, completed turns and true interruptions.
+      - Measures delay through playback and counts missing replies.
+      - Replays early decisions without later words and tests changed conversations separately.
+    weak:
+      - Measures only time to the first generated token.
+    followUps:
+      - What if callers hear an old word after a stop?
+      - How would you test an assistant that stops when it hears its own voice?

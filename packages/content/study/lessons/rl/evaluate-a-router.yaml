@@ -1,0 +1,177 @@
+id: evaluate-a-router
+track: rl
+title: Evaluate a router from logged decisions
+minutes: 26
+depth: advanced
+summary: Compare two routing rules at the same cost. Calculate a doubly robust estimate and find the requests that need a new trial.
+requires: [probability-and-expectation]
+outcomes:
+  - Estimate a new policy's success rate from randomized choices and their outcomes.
+  - Check whether the log supports each action that the new policy takes.
+  - Set a common follow-up time and a limit on manual review.
+sections:
+  - title: Keep the request mix fixed
+    text: |
+      A support service uses a small model for short questions and a large model for harder ones. The small model solves 84% of its requests. The large one solves 63%. Should you send everything to the small model?
+
+      A hard request has a low chance of success even with the better model. The two rates compare different groups. Start with the same list of requests for both policies. A policy is a rule for choosing an action given the available information.
+
+      A contextual bandit can learn this rule from the results of earlier requests. Before routing a request, save its ID, its features at decision time and the probabilities for each available model. Then record the chosen action. Join the outcome later by request ID. Save the actual probabilities after any budget limits or overrides. A score before an override can give the wrong probability.
+
+      Train on one period. Freeze the rule before you test it on a later period. This measures the chosen rule on the later traffic. It does not tell you how a router that keeps learning would change.
+  - title: Correct for the old policy
+    text: |
+      Let $p$ be the probability that the old router would select the action it took. Let $q$ be the probability that the new router would take that same action. If the old router chose at random with the recorded probabilities, weight the outcome $r$ by $q/p$. The mean over all requests gives the inverse propensity score (IPS) estimate.
+
+      Suppose the old router chose the large model for 1 in 4 similar requests. Each observed large reply stands for four requests under an all-large policy. A small reply has weight zero. Keep these zero rows in the count. Dividing by the sum of the weights gives a different estimate.
+
+      Check support first. If a new policy would send a group to the large model and the old one never allowed that action, there is no observed large reply to use. Restrict the policy or collect a new sample. If the probability was positive but the sample has no such reply, report the empty sample separately. A bigger sample can help only in the second case.
+
+      This calculation assumes one decision per request, no effect on other requests and the same outcome definition under both policies. If one call uses capacity that another request needs, test a whole batch in a simulator or in a controlled trial.
+  - title: Use a prediction and correct its errors
+    text: |
+      Fit a reward model on separate data. It predicts the chance of success for each action. Compute the mean prediction under the new policy for each request. Then add the observed prediction error times the importance weight. For a policy that always takes action $b$ on this request, the contribution is
+
+      $$m(b) + \frac{q}{p}(r-m(a))$$
+
+      Here $a$ is the logged action and $m$ is the prediction for this request. When the action differs, $q=0$. Keep the prediction for $b$ even on that row. For a randomized target, replace $m(b)$ with the sum of all action predictions times their target probabilities.
+
+      This is a doubly robust estimate. With support, a valid assignment process and representative data, it can recover the policy mean if either the selection probabilities or the mean reward predictions are correct. If a required action had zero probability, a prediction there has no correction. Claims about that action depend on the model alone.
+
+      A single contribution can exceed 1. For a success with $p=0.25$, $q=1$ and a prediction of 0.6, it is $0.6+4(1-0.6)=2.2$. Keep the value when taking the mean. Clipping changes the estimate.
+    code:
+      lang: python
+      text: |
+        rows = [("small", .75, 1, .4), ("large", .25, 1, .6),
+                ("small", .75, 0, .5), ("small", .75, 1, .5)]
+        ips = corrected = 0
+        for action, probability, success, prediction in rows:
+            weight = (action == "large") / probability
+            ips += weight * success
+            corrected += prediction + weight * (success - prediction)
+        print(round(ips / len(rows), 2), round(corrected / len(rows), 2))
+      output: |
+        1.0 0.9
+  - title: Count outcomes that arrive late
+    text: |
+      Suppose success means a ticket stays closed for seven days. A reply sent yesterday cannot count as a success yet. Close both samples at the same age. Of 100 tickets old enough to score, 72 are confirmed successes, 20 failed and 8 have no status. The unweighted success rate lies between 72% and 80%. The 72 out of 92 with known status can mislead if slow failures account for most missing replies.
+
+      Now compare a fixed rule with a learned rule on the same 100 requests. Both send 30 to the large model at 4 credits each and 70 to the small model at 1 credit each. Both cost 190 credits. If the fixed rule sends 8 replies for review and the learned rule sends 14, a team with 20 minutes at 2 minutes per review can handle only the first rule.
+
+      Select a review threshold on development data. Test that threshold on fresh requests. If waiting changes the outcome, compare complete queues. A per-request estimate cannot measure how long the next person will wait.
+worked:
+  problem: |
+    A fixed router chooses the large model on four requests. A new rule also chooses four large replies but on a different set. On those four new requests the large-model predictions are 0.8, 0.5, 0.6 and 0.3. The log shows a large-model success on the first request and a large-model failure on the last. The old probability of large was 0.5 on all four. Compute IPS and the doubly robust estimate for this group.
+  steps:
+    - The observed large replies get weight 2. The other two replies get zero.
+    - IPS gives $(2+0+0+0)/4=0.5$.
+    - The four predictions sum to 2.2. The weighted errors are $2(1-0.8)=0.4$ and $2(0-0.3)=-0.6$.
+    - The corrected mean is $(2.2+0.4-0.6)/4=0.5$.
+  answer: Both give 50%. The estimates use the same two outcomes. Their agreement gives no independent confirmation. Include requests routed to the small model before you compare whole policies.
+exercise:
+  prompt: |
+    The service receives 80 standard and 20 complex requests. A fixed rule sends 20 standard requests to the large model. A learned rule sends all complex requests there. Both send the rest to the small model. The old system never used large for complex requests. Small costs 1 credit and large costs 4. Can the historical log settle the choice? Design a trial with at most 160 credits per batch.
+  hint: Count the large calls under each rule before you assign any requests.
+  solution: |
+    Each rule uses $20(4)+80=160$ credits. No historical observation tests the large model on the complex group. Even a perfect estimate on standard requests cannot close that gap.
+
+    Randomly assign whole batches with this mix to the fixed or learned rule. Reserve the same review time for both. Record assignment, spend and the unresolved count in each batch. Follow each ticket for seven days. Compare independent batches and count failed or missing outcomes under a rule set before the trial. If one queue serves both groups, drain it between trials or give each group separate capacity.
+questions:
+  - id: target-weight
+    kind: number
+    prompt: An action had probability 0.2 in the log and has probability 0.6 under the candidate. What is its importance weight?
+    answer: 3
+    check: 0.6/0.2
+    tolerance: 0.001
+    difficulty: 2
+    why: Divide the new probability by the old one. The inverse gives more weight to actions the candidate uses less.
+  - id: correction
+    kind: number
+    prompt: The chosen action matches a deterministic target. Its logged probability is 0.4, prediction 0.6 and reward zero. What is its doubly robust contribution?
+    answer: -0.9
+    check: 0.6+(0-0.6)/0.4
+    tolerance: 0.001
+    difficulty: 2
+    why: Add the weighted prediction error to 0.6. A negative contribution can correct an optimistic forecast.
+  - id: missing-action
+    kind: choice
+    prompt: A policy would use a large model for long questions. An old rule prohibited that choice. Which test can measure its effect?
+    choices:
+      - Fit a larger prediction model to the replies already in the log
+      - Collect random large and small replies for long questions
+      - Repeat the logged small replies with new weights
+    answer: 1
+    difficulty: 3
+    why: Both actions need a chance to occur. A larger reward model still has no outcomes for the missing action.
+  - id: late
+    kind: number
+    prompt: Of 200 mature tickets, 135 are confirmed successes and 15 are missing. All others failed. What is the highest possible success percentage?
+    answer: 75
+    unit: "%"
+    check: (135+15)/200*100
+    tolerance: 0
+    difficulty: 2
+    why: At most 150 tickets can be successes. Dropping missing tickets assumes the observed ones represent them.
+  - id: request-fields
+    kind: multi
+    prompt: Which fields may the router use as context before it chooses the model?
+    choices:
+      - Prompt length at arrival
+      - Length of the final reply
+      - Number of earlier turns in this session
+      - Final review decision
+    answers: [0, 2]
+    difficulty: 1
+    why: Only arrival facts are available. The chosen model can change the reply length and the review decision.
+  - id: capacity
+    kind: choice
+    prompt: Two policies have the same call cost. One fills a shared queue and changes later waiting times. What test captures that effect?
+    choices:
+      - Group completed replies by the selected model
+      - Compare review rates on ten selected requests during quiet periods
+      - Assign separate queues to each policy at equal capacity
+    answer: 2
+    difficulty: 3
+    why: Separate queues keep each policy's delays inside its own trial. A comparison of completed replies loses waiting requests.
+  - id: correction-other
+    kind: choice
+    prompt: A logged action differs from the action of the deterministic target. What enters the doubly robust mean for this request?
+    choices:
+      - The prediction for the target action
+      - The difference between the two action predictions
+      - The observed reward for the logged action
+    answer: 0
+    difficulty: 2
+    why: The correction weight is zero. The prediction under the target still contributes on this row.
+cards:
+  - id: propensity
+    kind: basic
+    front: What is a logged propensity?
+    back: The probability of selecting the observed action at that decision, including any overrides.
+  - id: no-support
+    kind: basic
+    front: What breaks when the old probability is zero for an action that the target takes?
+    back: The log provides no outcome for that action in this context. A model prediction there cannot be checked from these data.
+  - id: correction
+    kind: basic
+    front: What does a doubly robust estimate add to the target prediction?
+    back: The observed reward minus the logged-action prediction, times the ratio of target to logging probability.
+  - id: delay
+    kind: cloze
+    front: Compare delayed outcomes after {{the same follow-up time}} in both groups.
+  - id: queue
+    kind: basic
+    front: Why can a per-request evaluation fail for a shared review queue?
+    back: One decision changes the delay and possibly the outcome of later requests.
+interview:
+  - id: review-delay
+    level: senior
+    prompt: A learned router sends fewer calls to the large model. The service gets more complaints. What do you check before a new release?
+    strong:
+      - Matches requests by time and checks the probabilities after overrides.
+      - Measures mature outcomes, review time and unresolved cases alongside spend.
+      - Compares queues with independent capacity if one request affects another.
+    weak:
+      - Compares only the success rates of the two models on their own traffic.
+    followUps:
+      - What can you conclude if only complaints get a review?

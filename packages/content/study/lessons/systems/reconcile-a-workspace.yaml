@@ -1,0 +1,165 @@
+id: reconcile-a-workspace
+track: systems
+title: Recover a workspace after a lost reply
+minutes: 24
+depth: advanced
+summary: Keep a request safe across duplicate events and a controller crash. Stop an old approval from starting a cancelled job.
+requires: [trace-a-workspace-request]
+outcomes:
+  - Use a stable request key and reject a retry that changes the work.
+  - Choose the next operation from the current request and the resources that exist.
+  - Prove that a cancelled workspace can no longer consume quota or start a worker.
+sections:
+  - title: Save the request before acting
+    text: |
+      The platform accepts a request for four GPUs. The connection closes before the client receives a reply. If the client submits a fresh request, the team can pay for two runs.
+
+      The client chooses one key for this operation and saves it before sending. The service gets the team from the signed-in session and checks permission on every call. In one transaction, insert the team, key, normalized request and workspace ID. A unique constraint on the team and key decides between simultaneous submissions.
+
+      If the key already exists, compare the original inputs, including data revision and GPU count. Return the same workspace for a match. Reject a different request under that key. Keep a record of closed workspaces through the retry period. After that period, refuse stale requests or retain the key permanently. A deleted key can turn a late retry into new work.
+  - title: Compare the request with the resources
+    text: |
+      A controller reads the current request and observes the resources that belong to it. It chooses one change, then reads again. This loop is called reconciliation. A queue message tells the controller which workspace to check. An old message must never replace the current request.
+
+      | Current observation | Next action |
+      |---|---|
+      | Active request with no quota | Reserve quota under the workspace ID |
+      | Quota held, access pending | Show the pending check and wait |
+      | All checks passed, no worker | Request one worker for this revision |
+      | Worker exists, no heartbeat yet | Show starting and check again |
+      | Current worker reports progress | Show running and the last progress time |
+
+      Quota is an allowance. It can be committed before a machine is assigned. Admission gives the scheduler permission to start work. Only the worker can report how far training got.
+
+      Suppose the worker service created the worker, but the controller crashed before saving its ID. Find the worker by workspace and revision. If the lookup is stale, use the same unique key on the create call. A separate lookup followed by an unprotected create can still produce two workers.
+  - title: Cancel while creation is in progress
+    text: |
+      Revision 3 requests a worker. Revision 4 cancels the workspace. Save the cancellation before cleanup. A reply that approved revision 3 cannot authorize work for revision 4.
+
+      A call to create the old worker may already be in flight. Protect the final write as well. For example, the worker service serializes starts and closures for one workspace. A closure records the highest cancelled revision and blocks old starts. Wait for that record before declaring the worker absent. If a start won the race, stop that worker and confirm it has left.
+
+      Revoke temporary access, remove scratch storage and return quota. Check every result. Keep the cancellation record until all checks pass. If the storage service times out, show cleanup pending. A timeout does not establish that a disk is gone. A periodic scan can find requests that missed a queue message.
+  - title: Recover training progress
+    text: |
+      A replacement worker must resume from a complete checkpoint. Give each attempt a new number under the same job. Only the current attempt can publish a result. Check that the old attempt has stopped or lost the right to write.
+
+      Suppose the last complete checkpoint names update 6000 and the next batch ID 12001. A second checkpoint names update 6100 but lacks one optimizer shard. Use the first checkpoint. Check the model, optimizer state and data position against one manifest. Compare the first resumed batch ID and loss with a short reference replay before expanding the job. A worker heartbeat cannot prove a correct restart.
+worked:
+  problem: A team holds quota for 12 GPUs from minute 0 through minute 25. Access takes 8 minutes. Placement takes 2 more. The worker runs for 12 minutes. Cleanup takes 3 minutes. Count the quota held, the worker allocation and the difference in GPU-hours.
+  steps:
+    - Count all 25 minutes for quota. Multiply by 12 and divide by 60.
+    - Count only the 12 minutes on the worker for the allocation in this example.
+    - The remaining 13 minutes cover access, placement and cleanup.
+  answer: The quota covers 5 GPU-hours. The allocation covers 2.4 GPU-hours. The difference is 2.6 GPU-hours. Neither number measures time spent doing arithmetic.
+exercise:
+  prompt: |
+    A cancellation reaches storage before a delayed create call. The controller sees no disk and reports the workspace closed. A minute later the disk appears. Design a repair that survives another controller crash.
+  hint: Decide which service can order a close against a create that is already on the network.
+  solution: |
+    Save cancellation in the workspace record. Have the storage service record a closure for the workspace ID and refuse all later creates under that ID. Confirm the closure before listing and deleting any existing disk. A create that committed before closure must appear in the authoritative list. Repeat from the saved cancellation after a crash. Keep the request open for cleanup until both closure and absence are confirmed.
+questions:
+  - id: key
+    kind: choice
+    prompt: A retry uses the original team and request key but changes four GPUs to eight. Which response preserves the original operation?
+    choices:
+      - Replace the count before the worker starts
+      - Reserve only the additional four GPUs
+      - Reject the changed input under that key
+    answer: 2
+    difficulty: 2
+    why: The key identifies one set of inputs. Treating the retry as an update could change an approved request.
+  - id: quota
+    kind: number
+    prompt: A check blocks a job for 18 minutes after the scheduler reserves quota for 20 GPUs. How much quota time passes during the check?
+    answer: 6
+    unit: GPU-hours
+    tolerance: 0
+    check: "20*18/60"
+    difficulty: 2
+    why: A worker can be absent while quota is held. Zero worker minutes does not imply zero quota time.
+  - id: stale
+    kind: choice
+    prompt: The queue delivers an approval for revision 2 after the user cancelled at revision 3. What should the controller do?
+    choices:
+      - Read revision 3 and continue cleanup
+      - Restore revision 2 and start the requested worker
+      - Approve revision 3 because it has the same team
+    answer: 0
+    difficulty: 2
+    why: The saved request determines the next action. The approval covers only revision 2.
+  - id: race
+    kind: choice
+    prompt: Two controllers both see an empty worker list. Each requests a worker. What prevents a second worker even if the observations are stale?
+    choices:
+      - A shorter interval between the two observations
+      - A unique create key at the worker service
+      - A worker count that the portal refreshes every second
+    answer: 1
+    difficulty: 3
+    why: The service that commits the creation must reject or reuse a duplicate. A faster read still leaves a race.
+  - id: cleanup
+    kind: order
+    prompt: A service can receive old starts until it confirms closure. Its rules require quota to cover every live worker. Order the cancellation steps.
+    items:
+      - Save cancellation as the current revision
+      - Confirm that the worker service blocks earlier starts
+      - Stop any remaining worker and confirm its absence
+      - Return quota and mark cleanup complete
+    difficulty: 3
+    why: A late start can follow an early check for absence. Closing the start route first makes the check meaningful.
+  - id: resume
+    kind: choice
+    prompt: A newer checkpoint lacks one optimizer shard. Which restart can reproduce the training state?
+    choices:
+      - Use the new weights with the older optimizer
+      - Reset the missing shard and skip the next batch
+      - Restore the last complete manifest
+    answer: 2
+    difficulty: 3
+    why: The optimizer, data position and weights have to agree on the update. Mixing two saves changes the next update.
+  - id: lost-work
+    kind: number
+    prompt: Workers finished 370 updates. The last complete checkpoint contains 310. Each update took 3 seconds on 20 GPUs. How many GPU-hours of training must be repeated at that rate?
+    answer: 1
+    unit: GPU-hours
+    tolerance: 0
+    check: "(370-310)*3*20/3600"
+    difficulty: 2
+    why: Only the 60 updates after the checkpoint need replay. Each second requires 20 GPUs.
+cards:
+  - id: same-key
+    kind: basic
+    front: What should the service compare on a retry?
+    back: Check the authenticated team, operation key and original normalized inputs.
+  - id: observe
+    kind: basic
+    front: What does a queue event tell a controller after a long delay?
+    back: Which resource to check. Read its current request and actual state again.
+  - id: evidence
+    kind: basic
+    front: What does admission establish before placement?
+    back: The scheduler may start work. A running worker still needs separate evidence.
+  - id: late
+    kind: basic
+    front: Why can a check for zero workers fail during cancellation?
+    back: A pending create call can arrive later. Block earlier starts at the worker service first.
+  - id: restart
+    kind: basic
+    front: What should match at a training restart?
+    back: One complete manifest must identify the weights, optimizer state and data position for the same update.
+interview:
+  - id: leaked-disk
+    level: senior
+    prompt: A disk appears on the bill after a user cancelled a workspace. The queue is empty. Explain how to reproduce the leak and prevent it.
+    strong:
+      - Delays creation until after the first absence check.
+      - Orders closure and creation at the storage service.
+      - Repeats cleanup after a crash and verifies the final allocation.
+    weak:
+      - Treats an empty queue as proof of deletion.
+      - Deletes the only record of pending cleanup.
+    followUps:
+      - How would you find old leaks if an event never arrived?
+      - What if storage can report stale results?
+related:
+  concepts: [idempotency, reconciliation]

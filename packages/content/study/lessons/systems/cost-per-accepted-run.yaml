@@ -1,0 +1,176 @@
+id: cost-per-accepted-run
+track: systems
+title: Measure cost per accepted training result
+minutes: 18
+depth: advanced
+summary: Decide whether a faster platform default pays for its failed runs. Count retries and support work, then test whether a team can leave.
+requires: [enforce-a-platform-policy]
+outcomes:
+  - Compare two defaults using the same set of jobs and the same acceptance test.
+  - Find how many results a cheaper batch must produce to pay for a change.
+  - Assign the cost of a failed rollout and verify a way back.
+sections:
+  - title: Count useful results once
+    text: |
+      A platform team changes the default checkpoint interval. Workers spend less time saving state. After a failure they repeat more work. The GPU dashboard shows more time in computation. Is the change worth keeping?
+
+      Pick a unit of work before the trial. Suppose one job must produce a checkpoint that passes a restore test and a quality limit within six hours. Keep the same job ID across attempts. Count a job once when it meets all three conditions. A second output for that job does not earn a second success.
+
+      Include the expense of failed and repeated attempts. Record the rule for idle reservations. In this example the team pays for allocated GPU-hours, and pending quota alone is free. Also count operator time for repairs. If a job has no acceptable output, its expense stays in the total. If the entire batch fails, report the full expense and zero results. A cost per result is undefined.
+  - title: Compare the two defaults
+    text: |
+      Run the same 100 jobs once under each default. Hold the pool size, failure schedule and deadlines fixed. Both batches include every retry. Each allocated GPU-hour costs 200 cents. One minute of operator time costs 100 cents.
+
+      | Measure | Current | Candidate |
+      |---|---|---|
+      | Median time on successful jobs | 42 min | 35 min |
+      | Jobs with an accepted result | 96 | 80 |
+      | Allocated GPU-hours | 420 | 360 |
+      | Operator minutes | 120 | 160 |
+
+      The current batch costs 96,000 cents. One accepted result costs 1,000 cents. The candidate costs 88,000 cents. Its 80 accepted results cost 1,100 cents each. A lower total bill hid a 10% increase per result. Its median also excludes more failures.
+
+      The service owner requires at least 95 successes per 100 jobs. Even if the candidate matched the cost target at 88 successes, it would still fail that requirement.
+    code:
+      lang: python
+      text: |
+        for name, hours, minutes, accepted in [
+            ("current", 420, 120, 96),
+            ("candidate", 360, 160, 80),
+        ]:
+            cost = 200 * hours + 100 * minutes
+            meets_cost = accepted > 0 and cost <= 1000 * accepted
+            print(name, cost, meets_cost, accepted >= 95)
+      output: |
+        current 96000 True True
+        candidate 88000 False False
+      caption: Compare integer cents before rounding the cost per result.
+  - title: Find who pays
+    text: |
+      Split the results by team. Suppose one team goes from 18 accepted jobs to 8 out of 20. Its jobs restart from larger checkpoints. The other teams account for the remaining six lost results. Reproduce one failure on the large format before changing every team.
+
+      Set the terms before release. The platform team pays for retries caused by its trial from a fixed budget. The job owner pays for a new experiment with different inputs. The release owner can stop new use of the candidate when a limit fails. Keep a record of the reason for each retry so the two owners can check a charge.
+
+      For a live comparison, assign eligible jobs to a default within each team and size group. Keep each retry in the original group. A shared queue can let one group's retries delay the other group. Use isolated capacity or repeat with separate time windows and comparable demand.
+  - title: Rehearse a way out
+    text: |
+      A team can leave only if it can run its work elsewhere. Export the recipe, input revisions and a complete checkpoint. Give an engineer outside the platform team a clean environment. Disable the platform route. Ask the engineer to restore, produce a checked result and remove the temporary resources.
+
+      Include time for access and publication. Compare the result with a known replay. Confirm that no old attempt can publish a later result. Check that the old workspace no longer holds quota. Keep support available until the team can finish this test within its recovery limit.
+
+      If the candidate fails, keep the current default for new jobs. For jobs in progress, first check whether the current reader accepts the candidate's checkpoints. Keep a compatible reader until the last affected job has finished or moved.
+worked:
+  problem: A batch costs 76,500 cents including support. The current cost is 900 cents per accepted result. The service needs 90 successes out of 100. How many accepted results must the batch deliver to match both limits?
+  steps:
+    - Divide 76,500 by 900. At 85 successes the cost equals the current cost.
+    - The service requires 90 successes, five more than the cost limit requires.
+    - At 90 successes the cost is 850 cents per result.
+  answer: Require 90 accepted jobs. A cheaper batch with 89 successes still fails the service limit.
+exercise:
+  prompt: An independent team has 45 minutes to switch back. Access takes 7 minutes, transfer takes 12, restore takes 10, verification takes 9, publication takes 4 and cleanup takes 5. The steps run in order. Can the team leave? Which part could it prepare in advance?
+  hint: The recovery limit includes removal of the old workspace.
+  solution: |
+    The complete run takes 47 minutes. Publication alone finishes at minute 42. If an approved copy is ready in advance, a 3-minute revision check can replace the transfer. The total becomes 38 minutes. Repeat the test after a checkpoint update and include the cost of maintaining the copy. If the copy is stale, keep the old service available.
+questions:
+  - id: accepted
+    kind: number
+    prompt: A team runs 60 attempts for 50 requested jobs. Eight jobs never pass. How many jobs enter the denominator of cost per accepted result?
+    answer: 42
+    unit: jobs
+    tolerance: 0
+    check: "50-8"
+    difficulty: 2
+    why: A repeat costs time but does not add another requested job. Subtract the failures from 50.
+  - id: cost
+    kind: number
+    prompt: A batch uses 150 GPU-hours at 200 cents each and 60 support minutes at 100 cents each. It yields 40 accepted results. How many cents does one accepted result cost?
+    answer: 900
+    unit: cents
+    tolerance: 0
+    check: "(150*200+60*100)/40"
+    difficulty: 2
+    why: Support adds 6,000 cents. Counting only GPU charges would omit 150 cents per result.
+  - id: empty
+    kind: choice
+    prompt: A batch costs 8,000 cents and no job passes. What should the report show?
+    choices:
+      - Zero cents per result because nothing passed
+      - The full cost, zero successes and no unit cost
+      - One result at 8,000 cents to keep the ratio finite
+    answer: 1
+    difficulty: 2
+    why: A zero denominator leaves the ratio undefined. The batch still consumed resources.
+  - id: threshold
+    kind: number
+    prompt: A batch costs 90,100 cents. To spend at most 1,000 cents per result, how many results must it produce at a minimum?
+    answer: 91
+    unit: results
+    tolerance: 0
+    check: "ceil(90100/1000)"
+    difficulty: 2
+    why: At 90 results the total allowance is 90,000 cents. Rounding the threshold down would admit an overrun.
+  - id: success
+    kind: choice
+    prompt: The median time among successes fell. More jobs missed the deadline. What should decide whether to change the default?
+    choices:
+      - Compare acceptance and full cost on all assigned jobs
+      - Compare GPU activity only during successful training steps
+      - Compare the median only on jobs that finished under both defaults
+    answer: 0
+    difficulty: 3
+    why: A median on survivors drops failures. Even a matched subset of successes excludes the jobs lost under one default.
+  - id: experiment
+    kind: choice
+    prompt: The candidate retries more often and blocks current jobs in the same queue. Which change can isolate that effect?
+    choices:
+      - Move jobs between groups on every new attempt
+      - Remove waiting from the measured completion time
+      - Repeat on separate pools with equal capacity
+    answer: 2
+    difficulty: 3
+    why: A common queue lets each group change the other group's wait. Removing wait hides a real cost.
+  - id: fallback
+    kind: multi
+    prompt: Which observations would prevent a team from accepting an exit test that requires independent publication and cleanup?
+    choices:
+      - The temporary workspace still holds quota
+      - The job uses a different worker ID after restart
+      - The old platform must sign the exported result
+      - The new route restores from a verified copy
+    answers: [0, 2]
+    difficulty: 3
+    why: A remaining reservation fails cleanup. A required signature from the old service prevents independent publication. A fresh worker ID is expected.
+cards:
+  - id: unit
+    kind: basic
+    front: What counts as one accepted training result?
+    back: One requested job that meets the agreed quality, recovery and deadline checks, regardless of retries.
+  - id: expense
+    kind: basic
+    front: Which attempts contribute to cost per accepted result?
+    back: All attempts in the comparison, including work that failed or repeated.
+  - id: empty
+    kind: basic
+    front: What is the unit cost when no job passes?
+    back: Undefined. Give total expense and zero successes.
+  - id: retry
+    kind: basic
+    front: Why keep retries in their original trial group?
+    back: Moving failed jobs can shift the cost of a bad default to the other group.
+  - id: exit
+    kind: basic
+    front: What must a team demonstrate before leaving a shared platform?
+    back: Restore, verify, publish and clean up within the limit with the old route unavailable.
+interview:
+  - id: faster-workers
+    level: staff
+    prompt: The new default reduced the median job time and increased the number of failures. Decide whether to keep it.
+    strong:
+      - Sets a minimum success rate and counts every attempt and repair in the cost.
+      - Checks results by team and accounts for delays in a shared queue.
+      - Names who can stop the change and tests recovery from a new checkpoint.
+    weak:
+      - Declares success from worker activity or one average.
+    followUps:
+      - Which team pays when a platform trial causes retries?
+      - What if the previous version cannot read a new checkpoint?

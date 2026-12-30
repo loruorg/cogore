@@ -1,0 +1,163 @@
+id: compare-training-examples
+track: pretraining
+title: Does a new explanation teach the model more?
+minutes: 22
+depth: advanced
+summary: Compare repetition, new wording and explanations at a fixed token budget. Check whether a small run picks the right data for a larger one.
+requires: [mid-training, small-scale-proxies]
+outcomes:
+  - Make three training sets from the same facts and price each in tokens.
+  - Separate recall from a new use of two facts.
+  - Count ranking errors across model sizes and decide which comparison to repeat.
+sections:
+  - title: Write the test before the explanation
+    text: |
+      A depot has two rules. A blue bin holds six trays. Each tray holds four valves. A training example states both rules. A new question asks for the capacity of a blue bin in valves.
+
+      Give one group the original wording again. Give another group a rewrite such as "Four valves fit in a tray. A blue bin takes six trays." For the third group, explain how the rules fit together. For example, count each tray as a group of valves and add one group for each tray in the bin.
+
+      Check every explanation against the rules. If the text gives the number 24 as the capacity, the test can reward recall of the final answer. Keep such examples in a separate condition. Remove the answer in words, diagrams and intermediate equations too.
+
+      Separate two kinds of test. To measure a new use of a known fact, keep the fact in training and hold back the question and its solution. To test a new family of rules, reserve entire depots before writing variants. Give the new rules in the test prompt. A model cannot infer an arbitrary tray size that it never saw.
+  - title: Decide what stays equal
+    text: |
+      Set a limit of 12 million tokens for the depot examples in each run. Use the training tokenizer after formatting. At 60 tokens each the repeats fill 200,000 records. At 80 tokens the rewrites fill 150,000. At 120 tokens the explanations fill 100,000.
+
+      Draw from the same list of 10,000 rule pairs. With uniform coverage, each pair occurs 20, 15 or 10 times. Match the other text, sequence lengths, optimizer updates and learning rates. Compare the runs from the same starting state. Record actual counts after packing.
+
+      This comparison answers a budget question. To separate the effect of wording from the number of visits, run a second comparison with ten visits per pair. Fill the extra space with measured amounts of the same general text. That changes the share of general text. Report the two comparisons separately. A padding token that never enters the loss cannot stand in for an extra example.
+    code:
+      lang: python
+      text: |
+        for length in (60, 80, 120):
+            count, spare = divmod(12_000_000, length)
+            visits, extra = divmod(count, 10_000)
+            print(length, count, visits, extra, spare)
+      output: |
+        60 200000 20 0 0
+        80 150000 15 0 0
+        120 100000 10 0 0
+      caption: Each row gives tokens per record, records, full visits, extra records and unused tokens.
+  - title: Find the source of a correct answer
+    text: |
+      Ask for a tray size in the original words. Then ask how many valves a tray can carry without using the word "holds". Finally ask for the capacity of a bin. Keep the answer format fixed. Report each score and the fraction of rule pairs for which the model answers both single questions and the combined question correctly.
+
+      For a second test, change four valves to five in a supplied rule and keep the other rule fixed. The answer must move from 24 to 30. Give the local rules priority in the instructions. Include unchanged pairs so that a model that always changes its answer cannot pass.
+
+      Repeat the test after equal instruction tuning. Save the results for each rule pair before and after tuning. Draw whole pairs when estimating uncertainty. A hundred questions about one bin share an error if the model learned the wrong tray size.
+  - title: Predict the best mixture at a larger size
+    text: |
+      Suppose four data mixtures score 62, 64, 68 and 69 on new combinations in a small run. Call the mixtures A through D. Before you inspect the next size, write the predicted order and choose two mixtures for a second seed. Consider the cost of dropping a winner.
+
+      Check the order at the larger size by counting pairs. If A beats B at one size and loses at another, count one reversal. Report ties separately. A high fraction of correct pairs can still hide a reversal between the best two choices.
+
+      Use a small run to screen a method only on tasks it can perform. When every score is close to chance, inspect the score spread across seeds and try the next size. Keep the task and data split fixed. A preference for explanations at one scale need not hold at another.
+worked:
+  problem: |
+    At a small size, A through D score 62, 64, 68 and 69. At the next size they score 70, 72, 78 and 74. How well did the first ranking predict the second? What did a policy of advancing only the winner cost?
+  steps:
+    - The first ranking puts D ahead of C, then B and A.
+    - The second puts C ahead of D. All other comparisons agree.
+    - Four mixtures give 4 times 3 divided by 2, or 6 pairs. Five pairs agree.
+    - Advancing D alone misses C by 78 minus 74, or 4 points.
+  answer: The two sizes agree on 5 of 6 pairs. Repeat C and D on matched seeds before excluding either. One large run per mixture cannot show how stable the reversal is.
+exercise:
+  prompt: |
+    You have 9 million tokens and 5,000 rule pairs. Repeating costs 60 tokens per record. An explanation costs 150. At equal token count, recall falls from 94% to 91% and combined answers rise from 55% to 68%. The minimum recall is 92%. Plan the next trial.
+  hint: Count visits per rule. Check the minimum before comparing combined answers.
+  solution: |
+    Repetition gives 150,000 records or 30 visits per rule. Explanations give 60,000 records or 12 visits. Only repetition meets the recall limit on these scores. Keep it as the control.
+
+    Try 15 repeats and 6 explanations per rule. Each rule costs 900 plus 900 tokens, so the run fits. Fix this trial before scoring. Require at least 92% recall and a gain on held-out combinations. Check source families for overlap and repeat the trial with another seed. Scores from the two original runs cannot predict the score of the mixture.
+questions:
+  - id: fixed-budget
+    kind: number
+    prompt: A run has 8 million tokens for 4,000 facts. Each record costs 100 tokens and covers one fact. How many visits per fact fit with uniform coverage?
+    answer: 20
+    unit: visits
+    tolerance: 0
+    check: 8000000 / 100 / 4000
+    difficulty: 2
+    why: Divide the token budget by the record size before dividing by the number of facts.
+  - id: missing-rule
+    kind: choice
+    prompt: A new depot uses an arbitrary number of trays per bin. Where must that number appear in a test of reasoning about unseen depots?
+    choices:
+      - In one training example about that depot
+      - In the rules given with the question
+      - In the answer key and nowhere else
+    answer: 1
+    difficulty: 2
+    why: The model needs the rule to compute the answer. Showing that depot in training would change the test of a new family.
+  - id: leaked-result
+    kind: choice
+    prompt: The training explanation gives the exact result in words. The test asks for the same result in digits. What can explain a high score?
+    choices:
+      - Recall followed by a format change
+      - Transfer to an unfamiliar set of rules
+      - A necessary gain in two-step reasoning
+    answer: 0
+    difficulty: 2
+    why: A model can convert words to digits without combining the two rules. The question cannot isolate the new skill.
+  - id: comparison-count
+    kind: number
+    prompt: Five mixtures have no ties at either of two sizes. There are two reversals. How many pairs agree?
+    answer: 8
+    unit: pairs
+    tolerance: 0
+    check: 5 * 4 / 2 - 2
+    difficulty: 2
+    why: Ten unordered pairs are possible. Each reversal removes one agreement, regardless of how many ranks a mixture moves.
+  - id: close-call
+    kind: choice
+    prompt: Two small runs differ by one point. Paired differences across earlier seeds had a spread of three points. The next size can take two mixtures. Which plan best protects against dropping the winner?
+    choices:
+      - Use both runs for the leader with different schedules
+      - Score the leader twice on the same saved outputs
+      - Advance both with matched settings
+    answer: 2
+    difficulty: 3
+    why: The difference is small relative to past variation. Rescoring fixed outputs cannot reveal seed variation or a reversal at the next size.
+  - id: local-rule
+    kind: multi
+    prompt: A prompt instructs the model to use local overrides. Which tests together expose a model that ignores them or always changes its answer?
+    choices:
+      - Replace one required value and recalculate the answer
+      - Keep the required values and change a label
+      - Replace the answer key with the model response
+      - Give every changed version the same expected answer
+    answers: [0, 1]
+    difficulty: 3
+    why: One edit requires a different answer. The other preserves it. A fixed answer key across all edits would penalize valid changes.
+cards:
+  - id: split
+    kind: basic
+    front: When do you reserve a family of rules for a transfer test?
+    back: Before producing any training variants from that family.
+  - id: tokens
+    kind: basic
+    front: What changes when record length doubles at a fixed token budget?
+    back: Half as many complete records fit, apart from rounding.
+  - id: transfer
+    kind: basic
+    front: Why test each fact as well as the combined answer?
+    back: A missing fact can cause a failed combination even if the model can apply the rule.
+  - id: ranking
+    kind: basic
+    front: Which reversal can change the winner even when most pairs agree?
+    back: A reversal between the first and second mixtures.
+  - id: unit
+    kind: cloze
+    front: When many questions depend on one rule pair, resample {{whole rule pairs}} to retain their shared errors.
+interview:
+  - id: explain-or-repeat
+    level: senior
+    prompt: A team wants to replace all repeated examples with longer explanations. How would you decide?
+    strong:
+      - Prices each version with the training tokenizer and counts visits per fact.
+      - Reserves unseen questions and checks for answers hidden in the explanations.
+      - Tests the leading mixtures on matched seeds at the next size.
+    weak:
+      - Holds the number of records fixed and ignores the change in cost.
+    followUps:
+      - What would you do if recall improved but the combined answers got worse?

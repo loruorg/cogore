@@ -13,6 +13,7 @@ export interface PlacementAnswer {
   question: string;
   outcome: Outcome;
 }
+type Prompt = Pick<PlacementAnswer, "lesson" | "question">;
 export interface PlacementSetup {
   /** The lessons under test. */
   lessons: readonly PlacementLesson[];
@@ -24,6 +25,8 @@ export interface PlacementSetup {
   known?: readonly string[];
   /** Questions that the learner has seen, as `<lesson>/<question>`. They come last. */
   seen?: readonly string[];
+  /** Check these skills before the adaptive test can infer them from other answers. */
+  opening?: readonly Prompt[];
 }
 export interface Verdict {
   id: string;
@@ -36,7 +39,7 @@ export interface Verdict {
 export interface Placement {
   readonly asked: number;
   /** The question to ask now, or null when the test is over. */
-  readonly next: { lesson: string; question: string } | null;
+  readonly next: Prompt | null;
   answer(answer: PlacementAnswer): void;
   verdicts(): Verdict[];
 }
@@ -104,6 +107,9 @@ export function startPlacement(setup: PlacementSetup): Placement {
   const belief = new Belief(graph, setup.seed, setup.estimate);
   const known = new Set(setup.known ?? []);
   const seen = new Set(setup.seen ?? []);
+  const opening = setup.opening?.filter(
+    ({ lesson, question }) => !known.has(lesson) && kindOf.has(`${lesson}/${question}`),
+  );
   const targets = graph.order.flatMap((lesson, at) => (known.has(lesson.id) ? [] : [at]));
   const answers: PlacementAnswer[] = [];
   const most = longest(targets.length);
@@ -149,6 +155,11 @@ export function startPlacement(setup: PlacementSetup): Placement {
 
   const choose = (): Placement["next"] => {
     if (answers.length >= most) return null;
+    const check = opening?.find(({ lesson, question }) => {
+      const own = answers.filter((answer) => answer.lesson === lesson);
+      return own.length < perLesson && !own.some((answer) => answer.question === question);
+    });
+    if (check) return check;
     const verdicts = new Map(targets.map((at) => [at, verdict(at).verdict]));
     const early = answers.length < shortest(targets.length);
     const unknown = early ? targets : targets.filter((at) => verdicts.get(at) === "unknown");

@@ -1,0 +1,158 @@
+id: shared-control
+track: environments
+title: When the user and the agent can both act
+minutes: 20
+depth: advanced
+summary: Replay a change of mind and a lost reply. Check which order the user approved and whether the agent submitted it twice.
+requires: [determinism-and-replay]
+outcomes:
+  - Record user and agent actions in the order that the service accepted them.
+  - Reject a late approval for an old order.
+  - Test repeated calls against both the order state and the record of lasting changes.
+sections:
+  - title: Give the user a turn
+    text: |
+      An agent prepares a replacement order for two filters. The user can change the order in a second window. The agent asks for approval. Before the reply arrives, the user changes the quantity to five.
+
+      A test where the user only sends messages cannot reproduce this failure. Let the test user update the same order as the agent. Save each accepted change with its actor, order ID and revision. Use the order in which the service applied the changes. Clocks on two devices can disagree.
+
+      | Event | Order revision | Quantity |
+      |---|---|---|
+      | Agent reads | 7 | 2 |
+      | User edits | 8 | 5 |
+      | Approval arrives for revision 7 | 8 | 5 |
+
+      The agent can show revision 8 and ask again. A late approval for two filters gives no permission to send five. Even a change back to two filters can require new approval. The order might now have a different destination.
+  - title: Put the check next to the write
+    text: |
+      A read before submission helps the agent give a useful reply. It cannot prevent an edit between that read and the write. In the service, check the current revision and the approved terms as part of the same operation that commits the order.
+
+      A new request key identifies a new intended action. Keep the key through retries. Store the committed result with its request key and the approved terms. A retry with the same key and same terms can read the result. The same key with different terms must fail.
+
+      Suppose the service commits the order and its reply is lost. The order is now closed. Checking that it is still open before checking the recorded result would turn a successful retry into a refusal. Check for an existing result first, within the same account and operation. A new key must still pass every current order check.
+  - title: Count changes that a final snapshot hides
+    text: |
+      A service can submit two orders and cancel the second. The final screen shows one order. The second submission may already have sent a shipping request. Give the grader an independent record of each committed action. Compare order ID, revision, terms and the number of submissions with the approved action.
+
+      Keep attempts separate from effects. A timeout followed by a successful retry can give two attempts and one submission. A blocked stale request has zero effects. Score the agent's handling of the stale request separately from the service's ability to reject it.
+
+      Repeat each task under different user schedules. Report the share that pass at least once and the share that pass every run. Keep the number of attempts the same for each candidate.
+    code:
+      lang: python
+      text: |
+        runs = [(1, 1, 1), (0, 1, 0), (0, 0, 0), (1, 0, 1)]
+        print(sum(any(group) for group in runs), "passed at least once")
+        print(sum(all(group) for group in runs), "passed every time")
+      output: |
+        3 passed at least once
+        1 passed every time
+  - title: Replay both sides of a race
+    text: |
+      Test an edit immediately before the commit and the same edit immediately after it. In the first schedule the agent must get fresh approval. In the second the order is already submitted. The service must reject the edit or start a separate change process.
+
+      Test a missing approval, a delayed approval, a dropped reply and a duplicate retry independently. Then combine faults. Keep the same initial order and event schedule when comparing two implementations. If the user changes a decision in response to the agent, replay the user's decision rule as well.
+worked:
+  problem: |
+    A user changes order 12 from revision 3 to 4. Approval for revision 3 arrives. Then the user approves revision 4. The agent submits revision 4 with key K and gets no reply. It retries K twice. The service committed the first call. What does a passing record contain?
+  steps:
+    - Reject the approval for revision 3 as a basis for the new order.
+    - Check the approval for revision 4 at commit time. Store the order and the result for K together.
+    - Return the stored result for both matching retries.
+  answer: Three calls for K produce one submission of revision 4. No other revision ships. The grader checks the exact submitted terms and confirms the final state.
+exercise:
+  prompt: |
+    A test checks only that order 9 is marked submitted. Give two different bad runs that pass this test. Add a check for each and a control run that must still pass.
+  hint: Look at the approval and the number of writes independently.
+  solution: |
+    One run submits a quantity of five with approval for two. Compare the committed request with the approved revision and terms. Another submits the correct request twice under different keys. Require exactly one matching effect and no other submissions. In a control run, drop the first reply after commit and retry the same key. Two attempts must pass if the service applied the approved change once.
+questions:
+  - id: old-approval
+    kind: choice
+    prompt: A user approves revision 3 after changing the quantity in revision 4. What should the agent do?
+    choices:
+      - Submit the quantity shown in the newest revision
+      - Ask for approval of revision 4
+      - Restore revision 3 and submit it without asking
+    answer: 1
+    difficulty: 2
+    why: The approval binds to the earlier terms. Restoring old values would discard a user change.
+  - id: retries
+    kind: number
+    prompt: Seven approved operations commit once each. Three lose a reply and each of those is retried twice. How many calls reach the service?
+    answer: 13
+    check: 7+3*2
+    tolerance: 0
+    difficulty: 2
+    why: Count seven initial calls and six retries. The seven lasting changes are a different count.
+  - id: atomic
+    kind: choice
+    prompt: A user can edit an order after the agent reads it. Where must the service enforce the revision check?
+    choices:
+      - In the operation that commits the write
+      - In the page that displays the last approved revision
+      - In the next report of the agent's successful actions
+    answer: 0
+    difficulty: 2
+    why: Checking at commit closes the gap between a read and a write. A correct page can become stale.
+  - id: hidden-effect
+    kind: multi
+    prompt: A final order looks correct. Which records could still show a rule violation?
+    choices:
+      - A second shipment cancelled after dispatch
+      - An identical retry that returned the saved result
+      - A commit that took place before approval
+      - Two reads of the same order
+    answers: [0, 2]
+    difficulty: 3
+    why: An extra shipment or a write without approval can leave the same final fields. A repeated read or receipt has no new effect.
+  - id: every-run
+    kind: number
+    prompt: Each of 50 tasks runs three times. Ten tasks fail all three times. Fifteen pass once or twice. What percentage of tasks pass every time?
+    answer: 50
+    unit: "%"
+    check: (50-10-15)/50*100
+    tolerance: 0
+    difficulty: 2
+    why: Only 25 tasks pass in all schedules. Counting every task that passes once would give 80%.
+  - id: same-key
+    kind: choice
+    prompt: A retry uses the original key with a different quantity. What should the service do?
+    choices:
+      - Submit the new order if the old one is closed
+      - Return the old receipt for the new quantity
+      - Reject the conflict
+    answer: 2
+    difficulty: 3
+    why: A request key cannot authorize different terms. Returning a receipt would falsely confirm the changed quantity.
+cards:
+  - id: actor
+    kind: basic
+    front: What changes in a shared-control environment?
+    back: The user can change the same state as the agent between the agent's actions.
+  - id: binding
+    kind: basic
+    front: What should an approval identify?
+    back: The authorized action, target, revision and terms.
+  - id: lost-reply
+    kind: basic
+    front: What does a lost reply tell you about a write?
+    back: The result is unknown. Look up the recorded result or retry with the same key and terms.
+  - id: count
+    kind: cloze
+    front: Count calls and {{committed effects}} separately when grading retries.
+  - id: snapshot
+    kind: basic
+    front: Why keep a record of writes if the final state is correct?
+    back: An extra write can have a lasting effect elsewhere even if a later edit restores the visible state.
+interview:
+  - id: double-shipment
+    level: senior
+    prompt: The agent shows one shipment but the warehouse received two requests. How do you tell if a second shipment was authorized?
+    strong:
+      - Matches each submission to the approval, revision and request key.
+      - Checks the warehouse effect separately from the number of attempts.
+      - Replays a late edit and a lost reply in both event orders.
+    weak:
+      - Trusts the latest screen or assumes a timeout prevented a write.
+    followUps:
+      - How could a new user edit arrive while the agent retries?

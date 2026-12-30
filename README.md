@@ -12,11 +12,11 @@ Say it KOGOR, with the stress on the first O: KOG-or (`docs/name.md`).
 
 ## What is in it
 
-- 9 learning paths and 30 courses. Take a skip test or start with the first lesson. A course counts in every path that uses it.
-- 325 lessons with worked examples, tested code and a quiz. Each numeric answer shows the calculation.
-- 62 labs you can share or embed. Handle failures during pretraining, follow a ring all-reduce, inspect a KV cache or see how a policy learns to trick a grader.
+- 9 learning paths and 34 courses. Take a skip test or start with the first lesson. A course counts in every path that uses it.
+- 345 lessons with worked examples, tested code and a quiz. Each numeric answer shows the calculation.
+- 63 labs you can share or embed. Handle failures during pretraining, follow a ring all-reduce, inspect a KV cache or see how a policy learns to trick a grader.
 - [Keep the run alive](https://cogore.com/run): diagnose failures from their symptoms over 14 days on call for 1,024 simulated GPUs.
-- A daily estimate, 34 number drills, spaced review, coding workshops with checks, and 22 interview cases with a clock and a rubric.
+- A daily estimate, 34 number drills, spaced review, 21 coding workshops with checks, and 27 interview cases with a clock and a rubric.
 - 306 board levels in 18 worlds, each checked by the simulator before it ships.
 
 A free account syncs your progress. Lessons, cases and levels are in English, and the interface is in 11 languages.
@@ -44,6 +44,8 @@ node packages/study/src/lint.ts --code
 ```
 
 The check recalculates numeric answers from their formulas and compares the Python output with the expected results. It also flags answers whose length gives them away.
+
+[Compare the two course versions](docs/study-trial.md) with the same interview prompts and a second test after seven days.
 
 ## Requirements
 

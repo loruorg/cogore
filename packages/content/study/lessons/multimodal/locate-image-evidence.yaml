@@ -1,0 +1,196 @@
+id: locate-image-evidence
+track: multimodal
+title: Find the evidence in an image
+minutes: 21
+depth: advanced
+summary: Train two probes on saved features. Check whether a model can locate a needle and read the scale under it.
+requires: [vision-language-models]
+outcomes:
+  - Train the same classifier on two layers of a frozen encoder.
+  - Test the effect of moving a needle separately from the effect of changing the scale.
+  - Score the reading, its location and the two together.
+sections:
+  - title: One pointer, two readings
+    text: |
+      A technician sends a photo of a dial. The needle sits three quarters of the way around the marked arc. The first mark is 0 and the last is 8. On this uniform scale, the reading is 6.
+
+      Keep the needle fixed. Replace the scale with one from 0 to 16. The new reading is 12. A system that maps angles directly to values can pass every test on the first dial. The second dial exposes the assumption.
+
+      Build another pair with the same scale and a different needle angle. On the 0 to 8 scale, move the needle to one quarter of the arc. The reading becomes 2. Keep glare, framing and compression constant within a pair. Make the same edits to examples where the answer stays the same, so an edit mark cannot tell the model to change its answer.
+  - title: Read a signal from a layer
+    text: |
+      An encoder produces a vector for each image patch. A small classifier trained on fixed vectors is a probe. To test position, give it the same patch locations from each layer in the same order. The target is the side of the dial that contains the tip.
+
+      Here each saved vector has two values. Fit one center per side by averaging the training vectors. Predict the side with the nearest center by squared distance. Both layers get the same examples. The final four rows of each set come from other dials.
+
+      The second probe misses both test tips on the right. A low score can mean that the signal needs a different classifier. A high score means the probe can read the signal. It does not tell us whether the model uses it to answer.
+    code:
+      lang: python
+      text: |
+        from math import dist
+        from statistics import mean
+
+        labels = "LLRR"
+        test = "LRLR"
+        layers = {
+            6: [(0, 0), (0, 2), (4, 0), (4, 2),
+                (1, 1), (3, 1), (0, 3), (4, 3)],
+            12: [(0, 0), (0, 2), (2, 0), (2, 2),
+                 (0, 1), (0, 1), (0, 3), (0, 3)],
+        }
+
+        def fit(rows):
+            centers = {}
+            for side in "LR":
+                group = [x for x, y in zip(rows, labels, strict=True) if y == side]
+                centers[side] = tuple(map(mean, zip(*group)))
+            return centers
+
+        for layer, rows in layers.items():
+            centers = fit(rows[:4])
+            def predict(x):
+                return min(centers, key=lambda s: dist(x, centers[s]) ** 2)
+            guesses = "".join(map(predict, rows[4:]))
+            hits = sum(a == b for a, b in zip(guesses, test, strict=True))
+            print(layer, guesses, hits)
+      output: |
+        6 LRLR 4
+        12 LLLL 2
+      caption: The values are example features. Each test uses the same four tip positions.
+  - title: Check the evidence on the original photo
+    text: |
+      Ask for a number, a unit and the coordinates of the needle tip. Save the two printed marks that set the scale. If you crop the image, map the predicted point back to the original pixels before scoring.
+
+      A crop starts at pixel (200, 100) and measures 400 by 300 pixels. The model sees it at 200 by 150 pixels with no padding. A point at (60, 40) maps to (320, 180). Multiply each coordinate by 2 before adding the crop origin. For a padded image, remove the padding first. Use the same coordinate convention for labels and predictions.
+
+      Give credit for location within a fixed radius of the reference point. For the reading, require the right unit and a value inside a stated tolerance. Count how often both pass on the same image. A correct location can accompany a wrong unit. A correct number can come from a second dial.
+  - title: Choose a layer for the task
+    text: |
+      Compare a final layer with an earlier layer on the same validation dials. Keep the patch count and probe training budget fixed. A global average can remove location information, so compare layers before pooling. Test the chosen layer with the connector and decoder that will serve requests.
+
+      Keep all photos and edited copies of one instrument in one split. Otherwise the probe can learn a mark on the instrument. Reserve different dial designs for a final test. Report performance by design and input size. On one group, hide the printed marks. If the model still gives exact readings for arbitrary scales, check for clues in the frame or file name.
+worked:
+  problem: |
+    A model reads 85 of 100 dials correctly. It locates 90 tips. On 7 images both tests fail. An operator requires both checks on at least 80 images. Does this model pass?
+  steps:
+    - The model gets 15 readings wrong and misses 10 tips.
+    - Seven images occur in both error counts. The number with at least one error is 15 + 10 - 7 = 18.
+    - The other 82 images pass both checks.
+  answer: It passes the sample requirement with 82 of 100. Multiplying 0.85 by 0.90 would assume independent errors.
+exercise:
+  prompt: |
+    The model reads every example on the 0 to 8 scale. On the 0 to 16 scale it gives half the correct value. Its tip predictions are within tolerance. Design a test that separates lost detail from a fixed conversion rule.
+  hint: First ask for the printed limits on the same crop.
+  solution: |
+    Keep the angle fixed and ask for the scale limits and the reading separately. Try the same crop at two resolutions. If the upper limit becomes legible only at higher resolution, check the resize step and encoder.
+
+    If the model reports 16 but still returns 6 at three quarters, give a calculator the reported limits and fraction. It returns 12. Test a new scale that starts above zero. Compare the model with the calculator on held-out dials. A decoder that reports a correct limit may still ignore it in the conversion.
+questions:
+  - id: crop-origin
+    kind: number
+    prompt: A crop starts at x = 140 and has width 600. It is resized to width 200 without padding. A tip lies 40 pixels from the left edge in the resized image. What is its original x coordinate, measured from the image edge?
+    answer: 260
+    unit: px
+    tolerance: 0
+    check: 140 + 40 * 600 / 200
+    difficulty: 2
+    why: Scale the offset by 3 and add the original crop origin. Adding 140 before scaling would also scale the origin.
+  - id: offset-scale
+    kind: number
+    prompt: A uniform gauge starts at 20 and ends at 80. What value does a needle at one quarter of the arc indicate?
+    answer: 35
+    tolerance: 0
+    check: 20 + (80 - 20) / 4
+    difficulty: 1
+    why: The arc spans 60 units. Add a quarter of 60 to the starting value. A quarter of 80 ignores the offset.
+  - id: joint-score
+    kind: number
+    prompt: Of 70 images, 8 have a wrong value, 12 have a wrong tip location and 3 have both faults. How many pass both checks?
+    answer: 53
+    unit: images
+    tolerance: 0
+    check: 70 - 8 - 12 + 3
+    difficulty: 2
+    why: Subtracting each fault count removes three images twice. Add those three back to count each faulty image once.
+  - id: layer-claim
+    kind: choice
+    prompt: A probe predicts the correct side of a dial on new instruments. What can this result establish?
+    choices:
+      - The decoder uses that layer to choose the unit
+      - The probe can read side information at that layer
+      - Every later layer retains the same information
+      - The connector passes tip position to the decoder
+    answer: 1
+    difficulty: 2
+    why: Only the probe saw the saved features in this test. The connector could discard the position before the decoder reads it.
+  - id: split
+    kind: choice
+    prompt: You want to estimate accuracy on new instruments. Each instrument appears in several sessions. How do you split the photos?
+    choices:
+      - Randomly assign crops within each photo
+      - Hold back the last session of every dial
+      - Keep each instrument in one split
+      - Hold back one angle on each instrument
+    answer: 2
+    difficulty: 2
+    why: A session split can leave the same scratches in training and test. Group every session and edited copy by instrument.
+  - id: inspect-scale
+    kind: choice
+    prompt: The reader performs well at every angle on one scale. Which test best checks whether it uses printed marks for the conversion?
+    choices:
+      - Change the scale under a fixed needle
+      - Move the needle while keeping the scale
+      - Reduce the glare over the tip at each angle
+      - Ask for a reason with each existing answer
+    answer: 0
+    difficulty: 3
+    why: A fixed angle can require a new value when the scale changes. Moving the needle still lets a fixed conversion pass.
+  - id: paired-test
+    kind: multi
+    prompt: Which two controls help isolate layer choice in a probe experiment?
+    choices:
+      - Use identical validation instruments
+      - Tune one probe on the final test set
+      - Pool only the final layer into a single vector
+      - Match probe capacity and training budget
+    answers: [0, 3]
+    difficulty: 3
+    why: The same instruments and probe budget keep the comparison fair. Different pooling changes what the classifier can see.
+cards:
+  - id: signal
+    kind: basic
+    front: What does a successful probe on held-out images show?
+    back: The probe can recover a target from those features. Test decoder use separately.
+  - id: change-scale
+    kind: basic
+    front: How can you expose a reader that converts angle to value with a fixed scale?
+    back: Change the printed scale while keeping the needle fixed at an angle where the reading must change.
+  - id: original
+    kind: basic
+    front: How do you map a predicted point back to the original photo?
+    back: Remove padding, undo the resize and add the crop origin.
+  - id: split-unit
+    kind: basic
+    front: What belongs in one split when testing on new instruments?
+    back: All sessions, crops and edits of the same instrument.
+  - id: paired-faults
+    kind: basic
+    front: How many images have either of two faults?
+    back: Add the two fault counts and subtract the count with both faults.
+  - id: location
+    kind: basic
+    front: Why score both the value and the tip position on one photo?
+    back: A correct value may come from the wrong dial. A correct point may have the wrong scale or unit.
+interview:
+  - id: two-dials
+    level: senior
+    prompt: A model reads the wrong dial when two dials share a panel. How would you isolate the error before changing training?
+    strong:
+      - Scores the requested dial, tip coordinates and reading separately on the original panel.
+      - Changes the other dial while keeping the target fixed, then reverses the test.
+      - Compares full panels with matched crops and reports results by instrument.
+    weak:
+      - Reports only mean value error on cropped dials.
+    followUps:
+      - What if the two dials usually have the same reading?
+      - How would you detect a crop that removes the unit?

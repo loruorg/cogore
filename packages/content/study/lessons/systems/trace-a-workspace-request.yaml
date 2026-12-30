@@ -1,0 +1,168 @@
+id: trace-a-workspace-request
+track: systems
+title: Trace a workspace request
+minutes: 17
+depth: core
+summary: Follow a job from the first request to a usable result. Find out why a team needs help even when all the platform services report success.
+requires: []
+outcomes:
+  - Separate the work of a portal, a control plane and a worker.
+  - Account for waiting, active work and support time without counting an interval twice.
+  - Test whether a new engineer can recover from a fault without help.
+sections:
+  - title: Which service can answer the question?
+    text: |
+      A developer needs a temporary workspace with a GPU to check a training change. The portal accepts the request. It shows a green check. Twenty minutes later the developer still cannot read the training data.
+
+      The portal is one client of the platform. A build script can request the same workspace through the API. Both clients need the same checks and the same explanation if a check fails.
+
+      The control plane records what the team requested. It checks permission, reserves capacity and asks a scheduler to place the worker. The worker reads the data and runs the training code. Each can report success for its part while the developer still has no result.
+
+      Give the request a stable ID. Return it as soon as the request is durable. Report which operation finished and which must happen next. A receipt proves that the platform has the request. To claim a successful run, require an output that the team can read and verify.
+  - title: Account for a lost hour
+    text: |
+      Follow one new engineer on the first run. Start the clock when the engineer starts the request. Stop when the engineer can open the checked output.
+
+      | Minute | Observation |
+      |---|---|
+      | 0 to 6 | Engineer prepares and submits the request |
+      | 6 to 24 | Wait for the data check |
+      | 24 to 31 | Engineer looks for the cause of a refusal |
+      | 31 to 40 | Wait for help |
+      | 40 to 50 | Engineer and operator repair the request together |
+      | 50 to 60 | Worker runs and the output check passes |
+
+      The engineer spends 23 minutes on the task and waits 37 minutes. The operator adds 10 minutes of work. Total effort is 33 person-minutes. Elapsed time is still 60 minutes. The 10 minutes with the operator count once for each person, but only once on the clock.
+
+      Removing the wait for help saves at most 9 elapsed minutes if all other steps stay the same. Making the repair possible without an operator can save support effort even if it takes the engineer the same time.
+  - title: Give the user a repair they can test
+    text: |
+      Suppose the data check returns "Permission denied". The team has access to revision 6. The workspace requests revision 7. The operator can change the request only after the team confirms that revision 6 satisfies the experiment.
+
+      Return the requested revision and the failed check to the authorized caller. For example, "The team lacks read access to revision 7. Request access from the data owner or select a revision approved for this run." Keep private dataset details out of responses to other teams. Do not silently substitute an older revision. That can change the result.
+
+      Test the message with engineers who have never used the service. Give each person an isolated workspace and assign the old or new message at random. Count a recovery only if the engineer produces the required result within the limit, with no outside help. Record support time for everyone who asks, including those who give up.
+
+      Repeat with a different fault, such as a workspace that expired before a download. Can the engineer find the owner and decide whether to resume or start again? Repeating the same refusal can measure memory of the repair.
+  - title: Include the people who leave
+    text: |
+      Suppose 40 first requests arrive. Of these, 26 produce a checked result without help, 8 finish with help, 4 fail and 2 still have time left. The deadline is 30 minutes from each request.
+
+      So far, 26 of 40 meet the independent completion rule. At best, the two pending requests raise that to 28 of 40. Dividing by the 34 completed jobs gives a different number. It hides the people who left.
+
+      Compare groups after each has had the full 30 minutes. Keep a separate count of people who cannot submit at all. A broken form can reduce the number of recorded failures.
+worked:
+  problem: A team starts at minute 0. It works for 8 minutes, waits until minute 20 and works with an operator until minute 26. The output is ready at minute 35. The operator also spent minutes 16 to 20 on preparation. Find elapsed time, team wait and total effort for one developer and one operator.
+  steps:
+    - The developer works for 8 minutes alone and 6 with the operator.
+    - The developer waits 12 minutes before the repair and 9 minutes after it.
+    - The operator works for 4 minutes alone and 6 with the developer.
+  answer: The job takes 35 minutes. The developer waits 21 minutes. The total effort is 24 person-minutes.
+exercise:
+  prompt: A new form cuts requests for help from 12 to 4. In both groups, 30 developers attempt a job. Independent successes fall from 16 to 15. No one is still waiting. Did the new form help? Give one test to find the cause.
+  hint: A person who cannot find the help link may leave without opening a ticket.
+  solution: |
+    The independent success rate fell from 16 of 30 to 15 of 30. The support count alone cannot establish a gain. Ask each group to recover from the same invalid revision. Observe who finds the repair, who asks for help and who leaves. Check the final artifact. A correct response may require help from the data owner. Record those cases separately.
+questions:
+  - id: receipt
+    kind: choice
+    prompt: The API sends a receipt as soon as it saves the request. What does the receipt establish?
+    choices:
+      - The worker can read the selected data
+      - The request is on record
+      - The team has enough quota for the run
+    answer: 1
+    difficulty: 1
+    why: The data check and the quota decision can happen after the write. The receipt covers only the write.
+  - id: effort
+    kind: number
+    prompt: A developer works alone for 12 minutes and then with two operators for 5 minutes. How many person-minutes does this take?
+    answer: 27
+    unit: person-minutes
+    tolerance: 0
+    check: "12+3*5"
+    difficulty: 2
+    why: Three people work during the last 5 minutes. The elapsed 17 minutes omit the operators' effort.
+  - id: independent
+    kind: number
+    prompt: All 50 first attempts reached the deadline. Of 38 successes, 8 needed help. What percentage of attempts succeeded without help?
+    answer: 60
+    unit: "%"
+    tolerance: 0
+    check: "100*(38-8)/50"
+    difficulty: 2
+    why: Divide the 30 independent successes by all 50 attempts. Dividing by 38 hides unsuccessful attempts.
+  - id: second-client
+    kind: choice
+    prompt: A build script can request a workspace without opening the portal. Where must the service enforce team access?
+    choices:
+      - In the portal before it submits the request
+      - In a client library that the build script may use
+      - At the service that acts on the request
+    answer: 2
+    difficulty: 2
+    why: The service sees both clients. A form check can help users correct input but cannot protect another route.
+  - id: wrong-result
+    kind: choice
+    prompt: A job must reproduce a result from revision 9. The team can read only revision 8. Which action preserves the experiment?
+    choices:
+      - Request access to revision 9 and wait
+      - Run revision 8 and label the output as a retry
+      - Select the newest revision the team can read
+    answer: 0
+    difficulty: 3
+    why: Changing the data changes the experiment. An available revision may produce a valid result for a different question.
+  - id: pending
+    kind: number
+    prompt: Of 80 requests, 46 succeeded without help and 6 still have time left. All others need help or have failed. What is the highest possible independent success rate?
+    answer: 65
+    unit: "%"
+    tolerance: 0
+    check: "100*(46+6)/80"
+    difficulty: 2
+    why: At most 52 requests can qualify. The 6 open requests stay in the original group.
+  - id: transfer
+    kind: choice
+    prompt: An engineer can now fix one expired workspace. Which test gives the best evidence that the engineer can use the status record on a new fault?
+    choices:
+      - Repeat the same task with a shorter time limit
+      - Give a different refusal with a known repair
+      - Ask for the exact wording of the previous error
+    answer: 1
+    difficulty: 3
+    why: A different refusal requires a new decision. Speed on the old fault can come from memory.
+cards:
+  - id: end
+    kind: basic
+    front: When does a first training run count as useful to the developer?
+    back: When the developer can read the output and verify it against the task.
+  - id: clock
+    kind: basic
+    front: How does one minute of work by two people affect effort and elapsed time?
+    back: It costs two person-minutes and takes one minute.
+  - id: response
+    kind: basic
+    front: What should a refusal tell an authorized caller?
+    back: Which check failed, what the caller can change and who can approve an exception or grant access.
+  - id: upper
+    kind: basic
+    front: How do pending attempts affect the upper bound on independent success?
+    back: Add all pending attempts that can still qualify to the successes. Keep the original denominator.
+  - id: portal
+    kind: basic
+    front: Why check a workspace request again at the API?
+    back: Other clients can call the API without using the portal.
+interview:
+  - id: fewer-tickets
+    level: senior
+    prompt: Support tickets fell by half after a portal change. How would you tell if more people can finish their first training job?
+    strong:
+      - Counts everyone who starts and follows each attempt to a fixed deadline.
+      - Checks the actual output, then separates active time, waiting and operator effort.
+      - Gives a fresh user a different fault and observes the repair.
+    weak:
+      - Uses ticket count as the only measure.
+      - Measures only successful jobs.
+    followUps:
+      - What if a command line client still returns the old error?
+      - How do you count someone who gave up before submission?

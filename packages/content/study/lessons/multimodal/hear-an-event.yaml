@@ -1,0 +1,195 @@
+id: hear-an-event
+track: multimodal
+title: Hear an event beyond the words
+minutes: 18
+depth: core
+summary: Move a tone across a spoken instruction. Measure the error in event order even when the transcript stays correct.
+requires: [speech-and-audio]
+outcomes:
+  - Build a matched pair that changes the right answer without changing the words.
+  - Measure event detection, time error and word error separately.
+  - Trace a conflict in an order to a region of a photo and a time in a voice note.
+sections:
+  - title: An alarm before or after a command
+    text: |
+      A sorting machine records the instruction "Open tray four" from 1.2 to 1.8 seconds. A short alarm sounds from 0.5 to 0.7 seconds. The operator asks whether the alarm ended before the instruction began.
+
+      Keep the same speech and background. Move the alarm to 2.2 to 2.4 seconds. The correct answer changes from yes to no. The transcript still contains the same three words. A deterministic model that receives only those words must give the same answer twice.
+
+      Use the same mixing process for both copies. Match the volume and clip length. Strip file names and captions. Randomize which copy comes first. Add clips with no alarm and clips where the alarm overlaps the speech. Otherwise a system could label every pause as an alarm.
+  - title: Keep time through the encoder
+    text: |
+      Suppose the input has 16,000 samples per second. The feature extractor starts a window every 160 samples. The encoder returns one vector for every four windows. The steps between vectors are 40 ms apart.
+
+      Store the time of the first step and the rule that places each timestamp. The center of a window differs from its start. The audio that affects a vector can span several steps, particularly when the encoder reads future windows. A spacing of 40 ms does not guarantee a timing error below 40 ms.
+
+      For a repeated sound, match each predicted onset to at most one labeled onset of the same kind. One possible rule takes predictions in time order and selects the closest remaining label within 80 ms. Break ties by the earlier label. Record the rule before comparing versions. A greedy match can miss a better assignment in a crowd of events.
+    code:
+      lang: python
+      text: |
+        def score(labels, predictions, limit):
+            left = sorted(labels)
+            errors = []
+            for onset in sorted(predictions):
+                if not left:
+                    break
+                target = min(left, key=lambda t: (abs(t - onset), t))
+                if abs(onset - target) <= limit:
+                    left.remove(target)
+                    errors.append(onset - target)
+            return errors, len(predictions) - len(errors), len(left)
+
+        print(score([500, 1400, 2200], [540, 550, 1340, 2400], 80))
+      output: |
+        ([40, -60], 2, 1)
+      caption: Signed errors in milliseconds, extra detections and missed alarms. The second report near 500 ms earns no extra credit.
+  - title: Score speech and events separately
+    text: |
+      On 100 clips with 300 reference words, a recognizer makes 3 substitutions and no other word errors. Its word error rate is 1%. If all 3 substitutions change a tray number, 3 orders can still go to the wrong tray.
+
+      Count alarms found out of all labeled alarms. Count valid detections out of all detections. On matched events, report the absolute onset error. On all clips, report whether the system got the relation to the instruction right. Include missed alarms in that last denominator. Otherwise a detector could raise its order score by skipping hard clips.
+
+      Run the same questions with audio, plain transcripts and transcripts with event times. A gain from the last input shows that event times help. It does not test whether the system can extract those times from audio.
+  - title: Resolve a conflict in a service order
+    text: |
+      Order 31 has a photo and a voice note. In photo revision 2 the rectangle from (40, 70) to (210, 100) reads "Tray 4". In the note, revision 3, the speaker says "Tray five" from 1.2 to 1.8 seconds. The word "two" at 2.4 seconds gives the quantity.
+
+      Store each proposed field with its evidence. Keep the tray conflict separate from the quantity. Refer the order to a reviewer with the rectangle and the audio span. Hold dispatch until the requester confirms the tray. If a new photo arrives, check it against the current note before accepting the old approval.
+
+      A transcript that changes "five" to "four" would hide this conflict. Test disputed fields against the recording. Keep one order and all its revisions in the same evaluation split.
+worked:
+  problem: A detector reports 65 alarms. There are 60 real alarms. The matching rule accepts 54 detections. In 48 of those cases the model also puts the alarm on the right side of the instruction. Find precision, recall and the fraction of real alarms put in the correct order.
+  steps:
+    - The detector has 54 valid reports out of 65. Precision is about 83.1%.
+    - It finds 54 of 60 real alarms. Recall is 90%.
+    - The complete test passes on 48 of 60 alarms, or 80%.
+  answer: Of the real alarms, 6 go undetected and 6 more receive the wrong order. Reporting 48 of 54 would hide the misses.
+exercise:
+  prompt: |
+    On 40 matched pairs, a model gives two right answers on 19 pairs, one on 18 pairs and none on 3 pairs. A words-only baseline always says the alarm came first. Each pair contains one alarm before and one after the instruction. Compare individual and pair scores. What should you check before claiming the gain comes from hearing the alarm?
+  hint: Count individual answers out of 80 and complete pairs out of 40.
+  solution: |
+    The model gets 56 of 80 clips right, or 70%. It passes 19 of 40 pairs, or 47.5%. The baseline gets 40 of 80 clips and no complete pair.
+
+    Hide metadata and discard ordering clues. Repeat with the alarm muted and the speech intact. A model that still distinguishes the two copies may use an edit artifact. Repeat with fresh recordings from other machines.
+questions:
+  - id: vector-step
+    kind: number
+    prompt: A feature window starts every 240 samples at 24,000 samples per second. The encoder emits one vector for every 5 windows. How many milliseconds separate vectors?
+    answer: 50
+    unit: ms
+    tolerance: 0
+    check: 1000 * 240 * 5 / 24000
+    difficulty: 2
+    why: The window step is 10 ms. Five of those steps take 50 ms. The window length can be larger than its step.
+  - id: double-report
+    kind: choice
+    prompt: One alarm starts at 500 ms. A detector reports 490 and 510 ms. Both pass the timing limit. How should a one-to-one match count them?
+    choices:
+      - Two hits because each passes the limit
+      - One hit and one extra detection
+      - One hit and one missed alarm
+      - No hits because the times disagree
+    answer: 1
+    difficulty: 2
+    why: The first match uses the single reference alarm. A second report has no other alarm to match.
+  - id: all-alarms
+    kind: number
+    prompt: Of 80 alarms, 72 are detected. Of the detected alarms, 9 have the wrong order. What percentage of all alarms pass both checks?
+    answer: 78.75
+    unit: percent
+    tolerance: 0.001
+    check: 100 * (72 - 9) / 80
+    difficulty: 2
+    why: There are 63 valid results. Dividing by 72 measures order only on detected events.
+  - id: identical-words
+    kind: choice
+    prompt: Two clips have identical words. The alarm is before the words in one and after them in the other. Which input contains enough evidence to distinguish these cases?
+    choices:
+      - A transcript with the count of alarms
+      - The exact times of the words alone
+      - Times of both speech and alarm
+      - The duration of each complete clip
+    answer: 2
+    difficulty: 1
+    why: The order depends on both times. The duration and count can be equal across the pair.
+  - id: changed-claim
+    kind: choice
+    prompt: A service note says "tray three" but the attached photo shows tray eight. The contract requires agreement. What should the service do?
+    choices:
+      - Keep both readings and request review
+      - Use the photo because it has coordinates
+      - Prefer the latest attachment regardless of type
+      - Use the smaller number if the model is unsure
+    answer: 0
+    difficulty: 3
+    why: Neither timestamp nor location resolves disagreement about the requested tray. The reviewer needs both pieces of evidence before dispatch.
+  - id: false-alarms
+    kind: number
+    prompt: Of 150 clips with no alarm, 6 trigger an alarm report. What percentage of these clips give a false alarm?
+    answer: 4
+    unit: percent
+    tolerance: 0
+    check: 100 * 6 / 150
+    difficulty: 2
+    why: Count affected clips among the 150 negatives. The total number of detections would give a different denominator.
+  - id: isolate
+    kind: multi
+    prompt: Which two controls help test whether a model uses alarm timing?
+    choices:
+      - Move the alarm over identical background and speech
+      - Use a different speaker only on late alarms
+      - Test the same examples with the alarm removed
+      - Keep file names that say which event came first
+    answers: [0, 2]
+    difficulty: 3
+    why: A change in the alarm should affect the answer. A change in speaker or file name can signal the answer without the alarm.
+  - id: review-record
+    kind: multi
+    prompt: A service photo shows tray six. A voice note says tray seven. The reviewer needs to verify both readings after a photo replacement. Which two records preserve the original evidence?
+    choices:
+      - Photo revision 2 and the rectangle around the tray label
+      - A link to whichever photo is current when the reviewer opens it
+      - The word "seven" without the audio or its position
+      - Note revision 4 and the time span containing the tray number
+    answers: [0, 3]
+    difficulty: 3
+    why: Each value needs a stable revision and a location in that revision. A link to the current image can change while the order waits.
+cards:
+  - id: event-control
+    kind: basic
+    front: How can you test sound order with unchanged words?
+    back: Move a sound from before to after the same speech and require both answers.
+  - id: step
+    kind: basic
+    front: How do you get the step in seconds between audio vectors?
+    back: Multiply the window step in samples by the encoder stride and divide by the sample rate.
+  - id: extra-report
+    kind: basic
+    front: Why use a one-to-one match for repeated alarms?
+    back: Several detections of the same alarm must earn at most one hit.
+  - id: clock
+    kind: basic
+    front: What time convention must accompany an audio window?
+    back: Specify the clock origin and whether the timestamp marks the start, center or another point.
+  - id: end-result
+    kind: basic
+    front: Which alarms count in an end-to-end order score?
+    back: Every labeled alarm, including those the detector missed.
+  - id: note
+    kind: basic
+    front: What evidence should a reviewer receive for a conflict between a photo and a voice note?
+    back: Send both values with their revisions, the image region and the time span in the recording.
+interview:
+  - id: perfect-words
+    level: senior
+    prompt: A model transcribes every word correctly and still misorders half the alarms. How do you identify the failing stage?
+    strong:
+      - Tests alarm detection and timestamps before asking for an order.
+      - Compares audio with words alone and with a record of labeled event times.
+      - Includes repeated alarms and examples with no alarm.
+    weak:
+      - Proposes more clean speech data without testing sound detection.
+    followUps:
+      - What if events near a window boundary fail most often?
+      - What could identify an edited clip after its alarm is muted?

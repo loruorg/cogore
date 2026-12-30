@@ -1,0 +1,158 @@
+id: choose-a-checkpoint
+title: Choose a checkpoint for the next training run
+area: pretraining
+kind: research
+minutes: 60
+summary: Two runs trade recall for performance on new combinations. Choose a repeat within 120 GPU-hours, recover from a crash and respond to a test leak.
+prompt: |
+  Our model answers maintenance questions. It must retain the skills it had before we introduced new manuals. We also want it to combine familiar rules in an order absent from training.
+
+  Two teams continued from the same checkpoint. Team A repeated the manuals. Team B replaced some repeats with checked explanations of the same facts. We have 120 GPU-hours for the next trial. The owner wants the highest score on new combinations with at least 96% on old tasks.
+
+  Recommend which run to repeat. Tell me what to save so we can resume the trial on another machine. Show the evidence you would need before I commit to a larger run. I will change the requirements during the review.
+clarify:
+  - ask: Which model will users get?
+    answer: Users receive an instruction-tuned copy of the selected base model. The team can repeat one branch and its tuning. The previous release stays available during the trial.
+  - ask: What did the two branches hold fixed?
+    answer: Both used the same starting state, token count, length distribution, update count and rate schedule. They used the same tuning examples, update budget and decoding rules. Longer explanations leave room for fewer visits to each fact.
+  - ask: How did the base models do before tuning?
+    answer: On the same 200 direct recall questions, A answered 186 correctly and B answered 180 correctly.
+  - ask: What happened on old tasks and new combinations after tuning?
+    answer: Each test has 200 items. Both models saw the same items in the same order. A passed 194 old items and 120 new ones. B passed 192 old items and 144 new ones. We have totals for one seed per branch.
+  - ask: Does 96% apply to the measured score or a confidence bound?
+    answer: Use the measured score to choose a repeat. A larger run needs fresh evidence. The owner will not accept a drop of more than 2 percentage points below 96% on old tasks under a one-sided 95% confidence check.
+  - ask: What does the budget include?
+    answer: A repeat of A needs 100 GPU-hours. B needs 110. Both include tuning and evaluation. A machine failure may cost extra. Eight GPUs run together. The budget includes lost work and time spent restoring state.
+  - ask: What makes the new combinations independent?
+    answer: The team held back the order of operations when it wrote the test. Several questions can come from one machine family. The team has the original records and the generated examples but has not checked every transformation for overlap.
+  - ask: Which saved state can we restore?
+    answer: The team saves the model, optimizer, scheduler, random state and data cursor together. It records the next batch IDs and a reference loss. It can load the last complete save on another group of eight GPUs.
+plan:
+  - phase: Define the choice
+    minutes: 8
+    aim: Identify the model users receive, the decision rule and what the two runs share.
+    cue: Which score would you use if I gave you only one more trial?
+  - phase: Choose a repeat
+    minutes: 12
+    aim: Apply the retention constraint first. Compare transfer and compute among eligible runs.
+    cue: How many additional old-task errors can the leading branch afford?
+  - phase: Recover the run
+    minutes: 12
+    aim: Reserve a recovery budget and specify a check before more updates.
+    cue: A machine stops. What evidence would let you resume?
+  - phase: Check the training claim
+    minutes: 15
+    aim: Separate wording from exposure and choose the units for a paired comparison.
+    cue: What could explain a gain even if the model learned no new rule?
+  - phase: Revise the recommendation
+    minutes: 13
+    aim: Respond to a stricter requirement and a leak. Set conditions for the next scale.
+    cue: What part of your decision survives either change?
+numbers:
+  - label: Minimum old answers at the initial limit
+    value: 192
+    unit: answers
+    check: 200 * 0.96
+  - label: Old-task accuracy of A
+    value: 97
+    unit: percent
+    check: 100 * 194 / 200
+  - label: Old-task accuracy of B
+    value: 96
+    unit: percent
+    check: 100 * 192 / 200
+  - label: New combinations solved by A
+    value: 60
+    unit: percent
+    check: 100 * 120 / 200
+  - label: New combinations solved by B
+    value: 72
+    unit: percent
+    check: 100 * 144 / 200
+  - label: Gain on new combinations
+    value: 12
+    unit: points
+    check: 100 * (144 - 120) / 200
+  - label: Time left on eight GPUs after reserving B
+    value: 75
+    unit: minutes
+    check: (120 - 110) * 60 / 8
+  - label: Additional cost to restore for 15 minutes and repeat 45 minutes
+    value: 8
+    unit: GPU-hours
+    check: 8 * (15 + 45) / 60
+walkthrough:
+  - title: Choose the model that will serve
+    text: |
+      I would repeat B while the old-task minimum is 96%. A gets 93% on direct recall before tuning and B gets 90%. This favors A on one base-model test. The product uses the tuned model.
+
+      | Branch | Old tasks | New combinations | Repeat |
+      |---|---|---|---|
+      | A | 194 of 200 | 120 of 200 | 100 GPU-hours |
+      | B | 192 of 200 | 144 of 200 | 110 GPU-hours |
+
+      Both pass the limit of 192. B has no margin. One extra old-task error would put it at 95.5%. B answers 24 more new questions correctly in total. We cannot tell whether B also lost some questions that A solved. I would request both item files.
+  - title: State what the trial can buy
+    text: |
+      Both repeats together cost 210 GPU-hours. I reserve 110 for B and 10 for recovery. That gives 75 spare minutes on eight GPUs. I would save the rule, seed and exact training manifest before the repeat. Keep the previous release in service.
+
+      The new seed can detect a large change in B. It cannot tell us how the difference between A and B varies with seed. For that claim I would request a matched repeat of A or run shorter matched trials within a separate agreed budget. A short run can change the ranking. I would record its prediction before opening a larger result.
+  - title: Resume without moving the training data
+    text: |
+      I would verify the last complete checkpoint and its data manifest. Load the weights and optimizer state together. Restore the schedule, random generators and cursor for the next committed batch. The loader may already have read later batches into memory.
+
+      Rebuild the next global batch. Check the ordered record IDs, packed boundaries and scored target count. Run a forward pass with the recorded random state. Check the loss within an agreed numerical tolerance. Restore the random state again before the real update. If IDs or masks differ, stop and fix the replay before spending the reserve.
+  - title: Test why the new mixture won
+    text: |
+      Check direct recall, a new wording and a new combination on the same families. Check whether an explanation gives the answer in another unit or spells out the reserved order. Separate test families before generating any new examples.
+
+      Keep token count fixed for the budget decision. Count visits per fact. A separate trial can match visits and fill the spare tokens with general data. Compare the full mixture at the same input budget with the result after equal instruction tuning. If the gain appears only on familiar wording, withdraw the claim about combinations.
+  - title: Set the condition for a larger run
+    text: |
+      Freeze the decision before the fresh test. Require an old-task point estimate of at least 96% and a one-sided 95% lower bound of at least 94%. For the new combinations, require a positive lower bound on B minus A with a predeclared confidence level. Check the cost estimate again at the target size.
+
+      Draw whole independent machine families, with the same family draw for both branches. Keep all questions for a family together. Retain the item weights of the target population. If only a few families are available, collect more before relying on a narrow interval. Use paired training seeds to check whether the gain survives a different run. The current totals alone do not settle either question.
+turns:
+  - ask: The owner raises the observed old-task minimum for the repeat to 97%. Which branch do you reserve?
+    answer: A qualifies with 194 of 200. B misses by two answers. Reserve A for 100 GPU-hours and leave 20 for recovery. State that the change costs 12 observed points on combinations. If neither branch meets the quality rule on a fresh test, keep the previous release.
+  - ask: Before we change the budget, B loses 45 minutes of work. Loading the save takes another 15 minutes. Can we finish?
+    answer: At eight GPUs the extra hour costs 8 GPU-hours. B now needs 118 of 120. The remaining 2 GPU-hours give 15 minutes on eight devices. Include the replay check in that allowance. Stop for a new decision if the forecast exceeds it.
+  - ask: We find several new test questions in B's generated data. Can we remove those questions from B's score and keep the comparison?
+    answer: Withdraw the affected comparison. Removing items from B alone changes the task mix. Check related records and both pipelines for overlap. Freeze a clean set of new families and rescore both branches under the same procedure. Old-task scores remain usable only if their own checks pass. Do not spend the repeat budget on the strength of the affected gain.
+  - ask: The next run gets 96% overall on old tasks, but one machine family falls from 95% to 70%. What changes?
+    answer: Report the family size and paired errors. Check whether a missing field or a different template caused them. Keep the prior release for that family while the owner assesses the impact. If the family needs its own minimum, set that rule before the next evaluation and reserve enough examples to test it.
+rubric:
+  - id: choice
+    criterion: Applies the observed retention limit to the correct model
+    weight: 0.25
+    weak: Selects A from direct recall or B from the combined score alone.
+    senior: Picks B at 96% and A at 97%. Explains the cost of the change.
+    staff: Separates a decision to repeat from a claim that the larger run will pass.
+  - id: budget
+    criterion: Prices recovery and checks the next update
+    weight: 0.25
+    weak: Restores weights and assumes the loader resumes in the right place.
+    senior: Prices the interruption and checks the next batch and loss.
+    staff: Accounts for prefetched records, random state and the remaining time before another stop.
+  - id: comparison
+    criterion: Tests the reason for a difference
+    weight: 0.25
+    weak: Attributes the entire gain to better explanations.
+    senior: Counts visits and compares matched data, schedules and tuning.
+    staff: Separates paired task uncertainty from training variation and sets a limit before the fresh test.
+  - id: leak
+    criterion: Revises the decision when the test is compromised
+    weight: 0.25
+    weak: Removes the known overlaps from one score.
+    senior: Suspends the comparison and tests both candidates on clean families.
+    staff: Traces the leak through generated variants and identifies which earlier conclusions still hold.
+pitfalls:
+  - Counting an exact pass at 96% as enough evidence for a population guarantee.
+  - Calling a 12 percentage point gain a 12% relative improvement.
+  - Counting one hour on eight GPUs as one GPU-hour.
+lessons: [compare-training-examples, retain-old-skills, learn-from-tool-replies, replay-a-training-batch, pretraining-evaluation, benchmark-decontamination, small-scale-proxies]
+followUp:
+  ask: >-
+    After identical tuning, A solves 489 old tasks and 343 new tasks. B solves 480 old tasks and 370 new tasks. Each set has 500 items. Both runs fit the budget. The team used to require 96% on old tasks. It now requires 97%. Which run maximizes new successes at each limit? What changes if A trained on part of the old test?
+  answer: >-
+    At 96%, both qualify. Choose B for its 370 new successes. The new limit requires 485 old successes. Only A qualifies, at 97.8%. With overlap, A has no valid score for that limit. B still falls short. Use a fresh old-task test before choosing either run.

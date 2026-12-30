@@ -1,5 +1,16 @@
+import { resolvePaths } from "@cogore/study";
+import { readStudy } from "@cogore/study/node";
+import { startPlacement } from "@cogore/study/placement";
 import { expect, it } from "vitest";
-import { distances, questionRange, related, scopeOf, type TestPath, trailMessage } from "./scope";
+import {
+  distances,
+  entryModules,
+  questionRange,
+  related,
+  scopeOf,
+  type TestPath,
+  trailMessage,
+} from "./scope";
 
 const step = (kind: "lesson" | "level", id: string) => ({
   kind,
@@ -18,6 +29,61 @@ const path: TestPath = {
   ],
 };
 const scope = (query: string) => scopeOf(path, new URLSearchParams(query));
+
+it("checks each outside prerequisite once without changing the path or its test", () => {
+  const catalog = new Map([
+    ["a", { title: "A", minutes: 5, requires: ["x", "y"] }],
+    ["b", { title: "B", minutes: 5, requires: ["x", "a", "z"] }],
+    ["x", { title: "X", minutes: 7, requires: [] }],
+    ["y", { title: "Y", minutes: 12, requires: [] }],
+    ["z", { title: "Z", minutes: 9, requires: [] }],
+  ]);
+  const entry = entryModules(path, catalog);
+  const query = new URLSearchParams("entry=1");
+  expect(entry.map((m) => m.lessons.map((l) => l.id))).toEqual([["x", "y"], ["z"]]);
+  expect(entry[0]?.lessons[0]).toMatchObject({ href: "/lessons/x", title: "X", minutes: 7 });
+  expect(scopeOf({ ...path, entry }, query)).toEqual({
+    key: "path/p/entry",
+    kind: "entry",
+    title: "Path",
+    modules: entry,
+  });
+  expect(scopeOf({ ...path, entry }, new URLSearchParams())).toEqual(scope(""));
+  expect(scopeOf({ ...path, entry, course: true }, query).kind).toBe("path");
+  expect(scope("entry=1").kind).toBe("path");
+});
+
+it("opens the two entry tests with three questions from their current prerequisites", () => {
+  const study = readStudy();
+  const catalog = new Map(study.lessons.map((lesson) => [lesson.id, lesson]));
+  const item = { title: "Step", minutes: 1, href: "/" };
+  const { paths } = resolvePaths(
+    study,
+    () => item,
+    () => item,
+  );
+  for (const id of ["research-engineer", "training-infrastructure"]) {
+    const path = paths.find((path) => path.id === id);
+    if (!path) throw new Error(`Missing path ${id}`);
+    const target = { ...path, entry: entryModules(path, catalog) };
+    const scope = scopeOf(target, new URLSearchParams("entry=1"));
+    expect(scope.key).toBe(`path/${id}/entry`);
+    expect(scopeOf(target, new URLSearchParams()).opening).toBeUndefined();
+    const ids = new Set(scope.modules.flatMap((m) => m.lessons.map((l) => l.id)));
+    const opening = scope.opening ?? [];
+    expect(opening).toHaveLength(3);
+    const test = startPlacement({
+      lessons: study.lessons.filter((lesson) => ids.has(lesson.id)),
+      graph: study.lessons,
+      seed: 1,
+      opening,
+    });
+    for (const check of opening) {
+      expect(test.next).toEqual(check);
+      test.answer({ ...check, outcome: "wrong" });
+    }
+  }
+}, 60_000);
 
 it("covers the path, a module or a lesson", () => {
   expect(scope("").modules.map((module) => module.id)).toEqual(["one", "two"]);

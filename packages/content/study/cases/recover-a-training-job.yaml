@@ -1,0 +1,161 @@
+id: recover-a-training-job
+title: Recover a training job after a lost reply
+area: infrastructure
+kind: debugging
+minutes: 50
+summary: Find why a job shows as running with no worker. Recover a retry, handle a late approval and test whether a second team can operate the service.
+prompt: |
+  A team requests a temporary workspace with 8 GPUs. The service saves the request and reserves quota. The client loses the reply and repeats the request. The portal shows "Running". The operator sees no worker. A data access check has been pending for 15 minutes.
+
+  Tell the team what has happened and what it can do next. Give the operator a test for a duplicate reservation and a safe recovery plan. Show me the evidence that would permit a worker to start. I will change the request while you work.
+
+  The platform owner wants to open this service to more teams. End with a decision and a test another team can repeat.
+clarify:
+  - ask: What identifies the original request?
+    answer: Both calls use key 42 and the same inputs. The authenticated team is A. Team B can also use key 42. The API recorded one workspace ID for team A.
+  - ask: Which services can confirm whether a second allocation exists?
+    answer: The quota service lists reservations by team and workspace. The scheduler lists worker attempts. The portal caches only the last event it received. The event stream can repeat events or deliver them out of order.
+  - ask: What does quota cost?
+    answer: A reservation reduces available team quota. It does not assign physical GPUs. A worker allocation costs 300 cents per GPU-hour. We have no worker allocation report yet.
+  - ask: When may a job start?
+    answer: The job must be active and hold quota. Data access and a restore check must pass for the current revision. The worker service can reject old starts once it records a cancellation.
+  - ask: What must cleanup remove?
+    answer: Block further starts, stop any worker, revoke temporary access, remove the scratch disk and release quota. Preserve the result in the team's separate output store. Cleanup must finish within 10 minutes of cancellation.
+  - ask: Which checkpoint can a replacement worker use?
+    answer: In a separate restart test, step 360 has a complete manifest. Step 400 lacks a shard. The worker had reached step 420. An update takes 15 seconds on 8 GPUs. The owner accepts at most 20 minutes of replay.
+  - ask: What did the next team see in its trial?
+    answer: Of 20 first requests, 17 produced a verified output without help within one hour. Two needed help and one failed. The team requires 18 independent successes, no duplicate allocations and no late starts. Its cleanup test took 12 minutes.
+plan:
+  - phase: Establish the state
+    minutes: 8
+    aim: Separate the receipt, quota, checks and worker evidence.
+    cue: What can I tell the user now and which record do you need next?
+  - phase: Trace the retry
+    minutes: 10
+    aim: Prove one operation for team A without touching team B.
+    cue: The reservation service timed out after a write. Show your next call.
+  - phase: Cancel the request
+    minutes: 12
+    aim: Prevent an old approval and a delayed start from recreating work.
+    cue: The user cancels. The approval then arrives. What happens to the workspace?
+  - phase: Restart a different job
+    minutes: 10
+    aim: Select a complete checkpoint and estimate the cost of repeating work.
+    cue: The newest checkpoint lacks one shard. Which step do you restore?
+  - phase: Decide on expansion
+    minutes: 10
+    aim: Hand a rehearsal to a second team and set release conditions.
+    cue: Which results would let us offer the service to more teams?
+numbers:
+  - label: Quota time for one reservation during the pending check
+    value: 2
+    unit: GPU-hours
+    check: "8*15/60"
+    note: The retry does not double this figure unless a second reservation exists.
+  - label: Updates to repeat in the restart test
+    value: 60
+    unit: updates
+    check: "420-360"
+  - label: Time to repeat the updates
+    value: 15
+    unit: minutes
+    check: "(420-360)*15/60"
+  - label: Worker allocation during replay
+    value: 2
+    unit: GPU-hours
+    check: "(420-360)*15*8/3600"
+  - label: Cost of replay
+    value: 600
+    unit: cents
+    check: "(420-360)*15*8*300/3600"
+  - label: First runs that succeeded without help
+    value: 85
+    unit: "%"
+    check: "100*17/20"
+  - label: Cleanup time above the limit
+    value: 2
+    unit: minutes
+    check: "12-10"
+walkthrough:
+  - title: Correct the status before asking for a retry
+    text: |
+      Tell the team, "Quota reserved for 8 GPUs. Data access pending for 15 minutes. No worker confirmed. Check the request with the data owner. Keep the same request key."
+
+      Read the latest request and check results. Compare the revision on the cached event with the current revision. Read the reservation ledger and the scheduler. If either service is unavailable, show the time of the last observation and which fact is unknown.
+
+      A single reservation covers 8 times 15 minutes, or 2 GPU-hours of quota. A reservation alone cannot establish what a worker consumed. Check the allocation history for the whole interval before accepting a charge. A current count of zero can miss an earlier short run.
+  - title: Recover the first operation
+    text: |
+      Authenticate each call. Match team A and key 42 in the request store. Confirm that the original inputs match the retry. Return the workspace ID already on record. A change of GPU count under key 42 is a conflict. A call by team B uses a separate record.
+
+      Check for reservations under that workspace, including any created by an earlier attempt. If the ledger is stale, repeat the request with the same unique reservation key. Require the quota service to return the original reservation on a duplicate write. If two reservations already exist, stop admission for the workspace until the operator identifies which reservation covers real work. Release the excess and verify the new balance.
+
+      Admission needs a current active request, a live reservation and both approvals for that revision. A worker start also needs a unique attempt ID. Do not mark the job running until the scheduler and worker confirm the current attempt.
+  - title: Close the race with the worker service
+    text: |
+      Record the user's cancellation as a new revision. A later approval for the old revision has no effect. A worker request could already be in transit. Record a closure at the service that accepts starts. Order that closure against creation for the workspace. Confirm that earlier calls can no longer create a worker.
+
+      Find and stop any worker that won the race. Revoke temporary access, remove scratch storage and return quota. Confirm each change before marking cleanup complete. A failed confirmation leaves the workspace in cleanup with the operation and owner visible. Retry from durable state after a crash. Keep enough identity to reject a delayed request after cleanup.
+  - title: Verify a restart before accepting output
+    text: |
+      The cancelled workspace stays closed. In the separate restart test, stop the old attempt or revoke its right to publish. Verify all files in the manifest at step 360, including optimizer state and the next data position. Reject step 400 until its missing shard is available and verified.
+
+      Repeat 60 updates at 15 seconds each. This takes 15 minutes, within the 20-minute replay limit. The 8 GPUs together cost 600 cents for the repeated work. Measure checkpoint loading separately. Verify the first resumed batch and compare the resulting output with a known replay. Accept only the current attempt's result.
+  - title: Withhold expansion
+    text: |
+      The team met neither the independent completion target nor the cleanup limit. Seventeen of 20 first attempts finished without help. The target was 18. Cleanup took 12 minutes against a limit of 10. Check for duplicate allocations and late starts independently. Silence from support does not establish either result.
+
+      Ask the second team to provision a workspace, handle a refusal and restore a job without operator help. Then have it publish the result and remove the workspace. Supply an error message that names the failed check and the next safe action. Repeat with a new fault and the same deadline. Measure elapsed time, operator minutes and cost per accepted output. Require the platform owner to stop expansion if any release condition fails.
+turns:
+  - ask: A duplicate approval arrives after the user cancels. The controller has not yet reached the worker service. Can you mark the workspace closed?
+    answer: No. The current request rejects the approval but a previous start could still be in transit. Keep cleanup pending until the worker service blocks new starts for this ID and confirms no worker remains. Verify the other resources and quota as well.
+  - ask: The quota service reports a second reservation for another team under key 42. Should the operator release it?
+    answer: No. The team is part of the identity. Match the authenticated team and workspace before changing a reservation. Team B may have a valid job.
+  - ask: Can we start the job on a different dataset while the access check waits?
+    answer: A different input changes the experiment. Require a separate authorized request and checks for that dataset. The original job must remain pending or be cancelled.
+  - ask: The reviewer finds the missing shard and verifies the complete checkpoint for step 400. What changes in the restart test?
+    answer: Restore step 400 if its state and data position match. Repeat 20 updates. At 15 seconds each that takes 5 minutes. Eight GPUs for 5 minutes cost 200 cents at the stated rate.
+  - ask: On the next trial, 19 of 20 finish independently. Cleanup takes 8 minutes. The ledger confirms no duplicate allocation, but the team never tested a late start.
+    answer: Hold expansion until a delayed create reaches the worker service after closure. Check that it cannot start a worker. Then repeat with creation immediately before closure and verify that cleanup stops the worker.
+rubric:
+  - id: evidence
+    criterion: Distinguishes a workspace request from a running worker
+    weight: 0.2
+    weak: Accepts the portal status as proof of execution.
+    senior: Checks the reservation, approvals and current worker separately.
+    staff: Also reconciles allocation history before charging the team and reports unknown state accurately.
+  - id: retry
+    criterion: Handles a lost reply without a duplicate reservation
+    weight: 0.2
+    weak: Repeats the request with another key.
+    senior: Checks team, key and inputs, then reuses the original reservation identity.
+    staff: Tests concurrent calls, a stale lookup and a collision across teams.
+  - id: closure
+    criterion: Prevents late creation and verifies cleanup
+    weight: 0.25
+    weak: Deletes the workspace record as soon as the user cancels.
+    senior: Rejects stale approvals and verifies removal of each resource.
+    staff: Orders closure against a delayed start at the worker service and tests a crash during cleanup.
+  - id: restart
+    criterion: Restores a complete checkpoint and measures replay cost
+    weight: 0.2
+    weak: Chooses the latest step without checking the manifest.
+    senior: Restores step 360 and calculates the time and cost of the repeat.
+    staff: Also verifies the next batch and prevents the old attempt from publishing.
+  - id: decision
+    criterion: Sets a measurable release decision for a second team
+    weight: 0.15
+    weak: Uses the total number of completed jobs alone.
+    senior: Holds expansion on the independent success rate and cleanup time.
+    staff: Gives the other team a repeatable test and assigns a stop decision to an owner.
+pitfalls:
+  - Charging for physical work from a quota reservation alone.
+  - Assuming that two requests imply two reservations.
+  - Accepting a late approval because it refers to the same user.
+  - Restoring a cancelled job instead of testing a separate restart.
+lessons: [trace-a-workspace-request, reconcile-a-workspace, enforce-a-platform-policy, cost-per-accepted-run]
+followUp:
+  ask: >-
+    A request holds six GPUs for 20 minutes. A cancellation for revision 7 arrives, then an approval for revision 7. The owner submits a new request with a different ID. It has its own quota, current approval and a verified restore point. Which job may start? How much quota time did the first request hold? What if the second receipt was a retry of the first request?
+  answer: >-
+    Keep the original request cancelled. Release its reservation once and check that no worker remains. It held 6 × 20 / 60 = 2 GPU-hours of quota. The independent request can start after its current checks pass. A retry with the first ID must return the cancellation and start nothing. Quota time does not prove a worker ran.

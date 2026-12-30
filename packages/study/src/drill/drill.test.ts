@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { computeOptimalSize } from "./bank/compute-optimal-size.ts";
 import {
   amount,
   type Draw,
@@ -185,6 +186,11 @@ const sensible: Record<string, [number, number]> = {
 const seeds = Array.from({ length: 200 }, (_, seed) => seed);
 
 describe("the drill bank", () => {
+  it("uses the same compute budget as the published daily estimate", () => {
+    const draw = computeOptimalSize.generate(7);
+    expect(draw.given[0]?.value).toBe(1e23);
+    expect(draw.answer).toBe(Math.sqrt(1e23 / (6 * 200)));
+  });
   it("lists each file once, under its own ID", () => {
     const files = readdirSync(fileURLToPath(new URL("./bank", import.meta.url))).map((name) =>
       name.replace(".ts", ""),
