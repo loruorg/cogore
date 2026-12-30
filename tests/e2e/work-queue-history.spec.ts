@@ -61,10 +61,7 @@ async function expectEmptyHistory(page: Page, f: Fixture) {
 }
 
 async function toV2(page: Page, f: Fixture) {
-  await control(f, "switch-v2");
-  // Both builds can have the same history registry. Wait for the new worker
-  // before navigation can activate it through the existing pagehide handler.
-  await replaceWorker(page, f, true);
+  await replaceWorker(page, f, "switch-v2");
   // Wait for the account check on the new build before taking the replay baseline.
   const history = page.locator(".challenge-history");
   await expect(history).toBeVisible();
@@ -286,10 +283,8 @@ test("V1 history without a registered archive shows saved evidence and has no re
   const f = historyFixture();
   await earnV1(page, f, 1);
   const original = savedProgress(await stores(page), null, f.archive.identity);
-  const missing = await control(f, "switch-v2-without-history");
-  await page.goto(f.url());
-  // This shell has an empty compiled registry; it is a separate explicit build input.
-  await replaceWorker(page, f, false, missing.registryVersion);
+  // This shell has an empty compiled registry.
+  await replaceWorker(page, f, "switch-v2-without-history");
   const before = await stores(page),
     writes = recordMutations(context);
   const history = await openHistory(page, f, info);
@@ -421,8 +416,7 @@ async function coldHistory(info: TestInfo, account: boolean) {
     await openHistory(page, f, info);
     await installHistory(page, f);
     const warm = await replay(page, f, info, original.burnIn.result.inputHash, 7);
-    await control(f, "bump-v2-sw");
-    await replaceWorker(page, f, true);
+    await replaceWorker(page, f, "bump-v2-sw");
     await openHistory(page, f, info);
     await installHistory(page, f);
     const afterUpdate = await replay(page, f, info, original.burnIn.result.inputHash, 7);

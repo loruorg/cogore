@@ -14,6 +14,7 @@ import {
   webkit,
 } from "@playwright/test";
 import { enterCode, finishEmailSignIn, startEmail } from "./auth";
+import { waitForControl } from "./offline-origin";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Words = (key: string) => string;
@@ -408,35 +409,41 @@ export async function waitSynced(page: Page, ownerId: string, count: number) {
 export async function replaceWorker(
   page: Page,
   f: Fixture,
-  requireChange = false,
-  registryVersion = f.registryVersion,
+  action: "switch-v2" | "switch-v2-without-history" | "bump-v2-sw",
 ) {
-  await page.evaluate(async (requireChange) => {
+  // Finish the first install before the server starts serving a different shell.
+  await waitForControl(page);
+  const { registryVersion } = await control(f, action);
+  if (action !== "switch-v2-without-history") expect(registryVersion).toBe(f.registryVersion);
+  await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.ready;
-    const changed = requireChange
-      ? new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(
-            () => reject(new Error("The replacement worker did not take control.")),
-            30_000,
-          );
-          navigator.serviceWorker.addEventListener(
-            "controllerchange",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        })
-      : Promise.resolve();
     await registration.update();
-    if (registration.waiting) registration.waiting.postMessage({ type: "ACTIVATE_UPDATE" });
-    if (registration.installing)
-      registration.installing.addEventListener("statechange", () => {
-        registration.waiting?.postMessage({ type: "ACTIVATE_UPDATE" });
-      });
-    await changed;
-  }, requireChange);
+  });
+  // Firefox can report a state change before registration.waiting is set.
+  // Both builds can share a registry. Check which worker took control before reloading.
+  const replacement = await page.waitForFunction(
+    async () => (await navigator.serviceWorker.getRegistration())?.waiting,
+    undefined,
+    { polling: 100, timeout: 30_000 },
+  );
+  try {
+    await replacement.evaluate((worker) => {
+      if (worker?.state !== "installed") throw new Error("Missing installed update.");
+      worker.postMessage({ type: "ACTIVATE_UPDATE" });
+    });
+    await expect
+      .poll(
+        () =>
+          replacement.evaluate(
+            (worker) =>
+              worker?.state === "activated" && worker === navigator.serviceWorker.controller,
+          ),
+        { timeout: 30_000 },
+      )
+      .toBe(true);
+  } finally {
+    await replacement.dispose();
+  }
   await expect
     .poll(
       () =>
