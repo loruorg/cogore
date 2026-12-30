@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Line up a warp read",
   goal: "Align 32 words for four memory transactions.",
   track: "hardware",
-  height: [558, 448],
+  height: [558, 456],
 };

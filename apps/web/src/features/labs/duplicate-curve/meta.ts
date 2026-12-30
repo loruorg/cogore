@@ -5,5 +5,5 @@ export const meta: LabMeta = {
   title: "Catch near duplicates",
   goal: "Set bands to catch 90% of close pairs with under 10% false matches.",
   track: "data",
-  height: [507, 465],
+  height: [514, 492],
 };

@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Find the largest part of the decoder",
   goal: "Extend the context until attention costs more than the feed-forward layers.",
   track: "architecture",
-  height: [708, 710],
+  height: [711, 619],
 };

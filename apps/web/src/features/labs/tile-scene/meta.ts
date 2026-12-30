@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Find small objects in tiles",
   goal: "Find all six people once in at most six passes.",
   track: "vision",
-  height: [652, 601],
+  height: [672, 605],
 };

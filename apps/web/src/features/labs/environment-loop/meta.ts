@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Resolve a double charge",
   goal: "Refund the duplicate and close ticket 42 in three calls.",
   track: "environments",
-  height: [528, 521],
+  height: [523, 513],
 };

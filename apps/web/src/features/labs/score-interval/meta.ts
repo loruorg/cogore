@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Test a five-point lead",
   goal: "Change overlap until the 95% interval excludes zero.",
   track: "evaluation",
-  height: [596, 584],
+  height: [624, 668],
 };

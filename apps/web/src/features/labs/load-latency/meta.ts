@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Push the request rate",
   goal: "Deliver at least 30 requests/s within 200 ms.",
   track: "inference",
-  height: [448, 496],
+  height: [437, 502],
 };

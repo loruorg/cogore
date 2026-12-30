@@ -515,10 +515,10 @@ fn board_size(query: &OembedQuery) -> Result<(u32, u32), &'static str> {
     }
     Ok((unit * 16, unit * 9))
 }
-/// A lab page is at most 768 pixels wide. Its goal and its link need 136 pixels of height.
+/// A lab page is at most 768 pixels wide. Its goal and its link need 140 pixels of height.
 fn lab_size(query: &OembedQuery, [phone, wide]: [u32; 2]) -> Result<(u32, u32), &'static str> {
     let width = query.maxwidth.unwrap_or(768).min(768);
-    let full = 136 + if width < 640 { phone } else { wide };
+    let full = 140 + if width < 640 { phone } else { wide };
     let height = query.maxheight.unwrap_or(full).min(full);
     if width < 320 || height < 180 {
         return Err("The embed is at least 320 by 180 pixels.");
@@ -569,9 +569,9 @@ mod tests {
             settings: "#v1:W10".into(),
         };
         assert_eq!(embed_target(site, &q).unwrap(), shared);
-        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (768, 536));
+        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (768, 540));
         q.maxwidth = Some(390);
-        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (390, 736));
+        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (390, 740));
         q.maxheight = Some(500);
         assert_eq!(lab_size(&q, [600, 400]).unwrap(), (390, 500));
         q.maxheight = Some(100);

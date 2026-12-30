@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Divide the optimizer state",
   goal: "Fit the 7B model in 24 GB per rank.",
   track: "distributed",
-  height: [558, 448],
+  height: [566, 456],
 };

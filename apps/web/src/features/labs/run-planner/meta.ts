@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Fit a run into 14 days",
   goal: "Train the 70B model in 14 days for less than 950,000 USD.",
   track: "pretraining",
-  height: [728, 604],
+  height: [786, 654],
 };

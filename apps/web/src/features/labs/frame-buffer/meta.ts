@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Keep the video current",
   goal: "Set the buffer to keep the result at most 120 ms old.",
   track: "vision",
-  height: [564, 541],
+  height: [580, 549],
 };

@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Control the next token",
   goal: "Keep only true and false in the sample.",
   track: "inference",
-  height: [640, 552],
+  height: [668, 578],
 };

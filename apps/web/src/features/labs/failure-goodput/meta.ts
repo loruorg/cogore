@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Set the checkpoint interval",
   goal: "Move the checkpoint to maximize useful work between failures.",
   track: "cluster",
-  height: [558, 448],
+  height: [558, 456],
 };

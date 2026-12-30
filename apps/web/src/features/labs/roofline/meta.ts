@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Find the roofline limit",
   goal: "Find the smallest batch that reaches the compute limit.",
   track: "hardware",
-  height: [558, 448],
+  height: [558, 456],
 };

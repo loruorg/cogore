@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Turn a rotary pair",
   goal: "Move Q and K until their score is below −0.95.",
   track: "architecture",
-  height: [553, 408],
+  height: [577, 412],
 };

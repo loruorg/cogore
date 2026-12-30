@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Find the slow rank",
   goal: "Find the largest group with less than 5% idle time.",
   track: "distributed",
-  height: [558, 448],
+  height: [558, 456],
 };

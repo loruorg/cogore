@@ -5,5 +5,5 @@ export const meta: LabMeta = {
   title: "Teach a tokenizer",
   goal: "Merge the most common pair until half the tokens remain.",
   track: "data",
-  height: [454, 390],
+  height: [460, 396],
 };
