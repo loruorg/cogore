@@ -56,6 +56,9 @@ test("Fabric simulates each selected design and preserves the correct choice aft
     await checkPathResult(page, option === "tensor");
   }
   await page.reload();
+  // The stored answer must select the same card and native control after a reload.
+  const selected = page.locator('.pz-option[data-selected="true"]');
+  await expect(selected.getByRole("radio")).toHaveValue("tensor");
   await expect(page.getByRole("radio", { name: words.options.tensor, exact: true })).toBeChecked();
   await checkPathResult(page, true);
   await page.close();
