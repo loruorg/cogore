@@ -130,9 +130,15 @@ export async function checkMigrations(root, base = "HEAD") {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
-  if (args.length > 1 || (args[0] && !args[0].startsWith("--base=")))
-    throw new Error("Use migration-check.mjs with an optional --base=commit.");
-  const result = await checkMigrations(process.cwd(), args[0]?.slice(7));
+  if (args.length > 1 || (args[0] && args[0] !== "--release" && !args[0].startsWith("--base=")))
+    throw new Error("Use migration-check.mjs with an optional --base=commit or --release.");
+  const release = args[0] === "--release";
+  const result = await checkMigrations(process.cwd(), release ? undefined : args[0]?.slice(7));
+  // Production compares the bytes of each migration that it ran. The lock keeps them.
+  if (release && result.added)
+    result.failures.push(
+      `${result.added} migrations are not in ${lockFile}. Run "node tools/migration-lock.mjs" and commit.`,
+    );
   console.log(
     `${result.fixed} fixed migrations; ${result.added} appended migrations; ${result.failures.length} failures.`,
   );

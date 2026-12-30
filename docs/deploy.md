@@ -69,12 +69,15 @@ GitHub-hosted runners, and the images are public. The server does not build.
    | `backup` | service | WAL upload every minute, base backup every 7 days, nightly dump, expiry after 30 days, alert emails. |
    | `release-done` | one-shot | Waits for a healthy `api` and a healthy `worker`. |
 
-5. `live` waits until `https://api.cogore.com/healthz` reports the new revision (at most 15
-   minutes). Then `infra/cloudflare/site-deploy.mjs` runs `wrangler deploy` for the Worker
+5. `live` waits until `https://api.cogore.com/healthz` reports the new revision (at most 7
+   minutes). If it does not, `live` points `latest` at the previous image and deploys again. Then `infra/cloudflare/site-deploy.mjs` runs `wrangler deploy` for the Worker
    `cogore-site` and for the email Worker `cogore-email`. The smoke tests end the job.
 
-A failed step stops the deploy, and the workflow run fails. Before `migrate` finishes, the old
-`api` and `worker` keep running. When the site step fails, the previous site version stays on
+A failed step stops the deploy, and the workflow run fails. Compose stops the old `api` and
+`worker` before `migrate` finishes, so a migration that fails stops the API for some minutes, until
+the previous image runs again. Before a release, lock its new migrations with
+`node tools/migration-lock.mjs`. The build refuses a migration that is not locked, because the
+database refuses a file whose bytes changed after it ran. When the site step fails, the previous site version stays on
 Cloudflare; the new API works with it, because migrations are expand-only (`docs/release.md`).
 
 ### Settings on GitHub

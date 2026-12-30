@@ -76,31 +76,38 @@ jobs:
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       # The Compose file on the server names the tag `latest`. Only this job moves it.
       - name: Point latest at the new images
+        id: latest
         env:
           RELEASE: ${{ needs.images.outputs.image }}
           RELEASE_DIGEST: ${{ needs.images.outputs.digest }}
           POSTGRES: ${{ needs.postgres.outputs.image }}
           POSTGRES_DIGEST: ${{ needs.postgres.outputs.digest }}
         run: |
+          previous="$(docker buildx imagetools inspect "$RELEASE:latest" --format '{{.Manifest.Digest}}' || true)"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
           docker buildx imagetools create --tag "$RELEASE:latest" "$RELEASE@sha256:$RELEASE_DIGEST"
           docker buildx imagetools create --tag "$POSTGRES:latest" "$POSTGRES@sha256:$POSTGRES_DIGEST"
 
       - name: Start the API deploy on Dokploy
         env:
           HOOK: ${{ secrets.DOKPLOY_DEPLOY_HOOK }}
+        run: .github/scripts/dokploy-deploy.sh
+      - name: The new API answers
+        id: api
+        run: node tools/release-smoke.mjs api --api https://api.cogore.com --revision "$GITHUB_SHA" --wait 420
+      # Compose stops the old API before the migration ends. Without this step, a migration
+      # that fails leaves the site with no API.
+      - name: Start the previous API again
+        if: failure() && steps.api.outcome == 'failure' && steps.latest.outputs.previous != ''
+        env:
+          HOOK: ${{ secrets.DOKPLOY_DEPLOY_HOOK }}
+          RELEASE: ${{ needs.images.outputs.image }}
+          PREVIOUS: ${{ steps.latest.outputs.previous }}
         run: |
-          set -euo pipefail
-          # The watch path of the service is .dokploy-deploy, a file that no commit changes, so
-          # the push itself starts no deploy before the images exist.
-          body="$(jq -n --arg sha "$GITHUB_SHA" --arg msg "$(git log -1 --format=%s)" \
-            '{ref: "refs/heads/main", after: $sha, head_commit: {id: $sha, message: $msg},
-              commits: [{added: [], removed: [], modified: [".dokploy-deploy"]}]}')"
-          # A refused call (watch path, branch) answers 301, so check the code and not only -f.
-          code="$(curl -sS -o "$RUNNER_TEMP/hook.json" -w '%{http_code}' -X POST "$HOOK" \
-            -H 'Content-Type: application/json' -H 'X-GitHub-Event: push' --data "$body")"
-          test "$code" = 200 || { echo "::error::Dokploy answered $code"; exit 1; }
+          docker buildx imagetools create --tag "$RELEASE:latest" "$RELEASE@$PREVIOUS"
+          .github/scripts/dokploy-deploy.sh
+          echo "::error::The new API did not start. The previous one starts again. Read the log of the service migrate on Dokploy."
 
-      # It waits until the public API reports the revision of the site files.
       - name: Deploy the site and the email Worker on Cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -109,6 +116,5 @@ jobs:
 
       - name: Smoke tests
         run: |
-          node tools/release-smoke.mjs api --api https://api.cogore.com --revision "$GITHUB_SHA" --wait 120
           node tools/release-smoke.mjs site --site https://cogore.com --api https://api.cogore.com \
             --revision "$GITHUB_SHA" --wait 300
