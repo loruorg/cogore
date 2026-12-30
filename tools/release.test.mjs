@@ -184,6 +184,27 @@ test("a clean release folder passes", () => {
   }
 });
 
+test("only the review page may name the Anki program of the visitor", () => {
+  const review = "/review\n  Content-Security-Policy: connect-src 'self' http://127.0.0.1:8765\n";
+  const files = { ...good, "_astro/anki.js": "fetch(`http://127.0.0.1:8765`)" };
+  const allowed = site({ ...files, _headers: `${good._headers}\n${review}` });
+  const refused = site({
+    ...files,
+    "map.html": page.replace("<main>", '<main><a href="http://127.0.0.1:8765">'),
+    _headers: `${good._headers}\n${review.replace("/review", "/map")}`,
+  });
+  try {
+    assert.deepEqual(checkRelease({ dist: allowed }), []);
+    const failures = checkRelease({ dist: refused }).join("\n");
+    for (const rule of [/local host: map\.html/, /local host: _headers/])
+      assert.match(failures, rule);
+    assert.doesNotMatch(failures, /anki\.js/);
+  } finally {
+    rmSync(allowed, { recursive: true, force: true });
+    rmSync(refused, { recursive: true, force: true });
+  }
+});
+
 test("the release check finds local hosts, maps, test sign-in, and dev packs", () => {
   const dist = site({
     ...good,

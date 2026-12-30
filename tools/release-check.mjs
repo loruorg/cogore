@@ -22,6 +22,15 @@ const TEXT = /\.(?:html|js|mjs|css|json|txt|xml|svg|webmanifest|map)$|(?:^|\/)_h
 // only the URL form fails. `_headers` must not name a local host in any form.
 const LOCAL_URL = /\b(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?![\w.-])/i;
 const LOCAL_WORD = /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b|\[::1\]/;
+// The review page sends cards to the Anki program on the device of the visitor. Only a script
+// and the headers of that page may name this address.
+const ANKI = /http:\/\/127\.0\.0\.1:8765(?!\d)/g;
+const withoutAnki = (name, text) => {
+  if (name.startsWith("_astro/")) return text.replaceAll(ANKI, "");
+  if (name !== "_headers") return text;
+  const rules = text.split(/^(?=\/)/m);
+  return rules.map((rule) => (/^\/review\n/.test(rule) ? rule.replace(ANKI, "") : rule)).join("");
+};
 const DEV_PACK = /\bdev-(?:path-)?[0-9a-f]{16}\b/g;
 // Workers static assets limits (docs/deploy.md).
 const MAX_FILES = 20_000;
@@ -100,7 +109,7 @@ export function checkRelease({ dist, allowPartialContent = false }) {
       fail("private file", name);
     for (const [pack] of name.matchAll(DEV_PACK)) devPacks.add(pack);
     if (!TEXT.test(name)) continue;
-    const text = read(name);
+    const text = withoutAnki(name, read(name));
     const local = (name === "_headers" ? LOCAL_WORD : LOCAL_URL).exec(
       name.endsWith(".html") ? htmlCode(text) : text,
     );
