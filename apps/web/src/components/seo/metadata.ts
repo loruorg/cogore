@@ -65,6 +65,13 @@ export function pageUrl(value: string): string {
     throw new Error("SEO: use an absolute page path without a query, fragment or final slash.");
   return site + value;
 }
+/** A search result shows about 60 characters of a title, with the site name. */
+const TITLE_LIMIT = 60;
+/** The first title that fits a search result with " | Cogore". The last one is the fallback. */
+export function fitTitle(...titles: readonly [string, ...string[]]): string {
+  const fits = titles.find((title) => [...`${title} | Cogore`].length <= TITLE_LIMIT);
+  return fits ?? titles[titles.length - 1] ?? titles[0];
+}
 export function scriptJson(value: unknown): string {
   const json = JSON.stringify(value);
   if (!json) throw new Error("SEO: structured data must be JSON.");
