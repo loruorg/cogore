@@ -291,12 +291,14 @@ export function footerGroups(): FooterGroup[] {
       label: "footer.rowProject",
       links: [
         ...when("/about", { label: "footer.about", href: "/about" }),
+        ...when("/pricing", { label: "footer.pricing", href: "/pricing" }),
         ...when("/blog", { label: "footer.blog", href: "/blog" }),
         ...when("/guides", { label: "footer.guides", href: "/guides" }),
         ...when("/open-source", { label: "footer.openSource", href: "/open-source" }),
         ...when("/press", { label: "footer.press", href: "/press" }),
         ...communityLinks.flatMap(({ label, href }) => (href ? [{ label, href }] : [])),
         { label: "nav.settings", href: "/settings" },
+        { label: "footer.assistants", href: "/llms.txt" },
       ],
     },
     {

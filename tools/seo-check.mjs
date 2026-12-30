@@ -93,7 +93,7 @@ function expectedPolicy(route) {
   )
     return "noindex";
   if (
-    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|numbers|about|open-source|privacy|terms|press)(?:\/|$)/.test(
+    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|numbers|about|pricing|open-source|privacy|terms|press)(?:\/|$)/.test(
       route,
     ) ||
     route === "/"
