@@ -3,7 +3,7 @@
 use crate::outreach::Question;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 use time::{Date, macros::date};
 
 pub const API: &str = "https://discord.com/api/v10";
@@ -41,9 +41,12 @@ pub struct Page {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Catalog {
     pub lessons: Vec<Page>,
     pub labs: Vec<Page>,
+    /// The height that each lab reserves, in pixels, at 390 and at 720 pixels wide.
+    pub lab_heights: BTreeMap<String, [u32; 2]>,
 }
 
 #[derive(Debug, Deserialize)]
