@@ -137,7 +137,7 @@ describe("the copies of a build", () => {
     // A page with little text says what it is.
     expect(await read("index.md")).toBe("# Home\n\nhttps://cogore.com/\n\nAbout Home.\n");
     expect(await read("map.md")).toBe(
-      "# Levels\n\nhttps://cogore.com/map\n\nAbout Levels.\n\nThe game has 1 levels. The page of a level has its goals and limits.\n\n- [A slow database](https://cogore.com/l/signal-01.md): Build\n",
+      "# Levels\n\nhttps://cogore.com/map\n\nAbout Levels.\n\nThese 1 levels have a page with their goals and limits. The others are only in the game.\n\n- [A slow database](https://cogore.com/l/signal-01.md): Build\n",
     );
     await expect(read("sandbox.md")).rejects.toThrow();
     const index = JSON.parse(await read("page-index.json")) as { pages: unknown[][] };

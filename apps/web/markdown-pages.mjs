@@ -510,7 +510,7 @@ function levelList(html, pages) {
     `# ${headingOf(html)}`,
     `${SITE}/map`,
     metaOf(html, "description"),
-    `The game has ${levels.length} levels. The page of a level has its goals and limits.`,
+    `These ${levels.length} levels have a page with their goals and limits. The others are only in the game.`,
     rows.join("\n"),
   ])}\n`;
 }
