@@ -8,7 +8,7 @@ Cogore is run by Internet Technology Services LLC, a company in the United State
 
 You can use Cogore without an account. Your progress then stays in your browser. Our servers see the technical data of your visit, such as your IP address, your browser and the page you open. We use it for security and for visit statistics.
 
-If you make an account, we also keep your email address or sign-in ID, your profile, your progress and whatever you post or send us. If you connect another service, such as GitHub, we receive your ID there.
+We keep whatever you post or send us. If you make an account, we also keep your email address or sign-in ID, your profile and your progress. If you connect another service, such as GitHub, we receive your ID there.
 
 We only use the cookies and browser storage that Cogore needs to work.
 

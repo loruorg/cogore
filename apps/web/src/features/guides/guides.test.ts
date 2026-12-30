@@ -71,7 +71,8 @@ describe("guides", () => {
 
 describe("guide files", () => {
   const guides = readGuides();
-  const slugs = new Set(guides.map((item) => item.slug));
+  // The card guide is a page of its own (pages/guides/cards.astro).
+  const slugs = new Set([...guides.map((item) => item.slug), "cards"]);
 
   it("publish the index and every guide with its update date", () => {
     expect(guides.length).toBeGreaterThanOrEqual(8);
