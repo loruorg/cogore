@@ -72,10 +72,33 @@ function queueIdentities(core: CorePack): void {
     throw new Error("The V2 catalog has no matching trusted level.");
 }
 
+/** A page that changes the shared content of a build would change every later page. */
+function frozen<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) frozen(child);
+  }
+  return value;
+}
+type Content = ReturnType<typeof checkedContent>;
+const built = new Map<string, Content>();
+
+/** The checked content packs. The files do not change during a build, so it reads them once. */
 export function readContent(
   locale: Locale = "en",
   directory = process.env.COGORE_CONTENT_PACKS_DIR ?? "public/packs",
-) {
+): Content {
+  if (!import.meta.env.PROD) return checkedContent(locale, directory);
+  const key = JSON.stringify([locale, resolve(directory)]);
+  let content = built.get(key);
+  if (!content) {
+    content = frozen(checkedContent(locale, directory));
+    built.set(key, content);
+  }
+  return content;
+}
+
+function checkedContent(locale: Locale, directory: string) {
   const root = realpathSync(resolve(directory));
   const manifest = v.parse(
     PackManifestSchema,

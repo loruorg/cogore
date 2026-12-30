@@ -2,9 +2,23 @@ import type { MapLevel } from "../features/map/LevelMap";
 import { readContent } from "./content";
 import { readPathContent } from "./path-content";
 
+const maps = new WeakMap<object, readonly MapLevel[]>();
+
 /** Navigation uses checked page data. Each pack keeps its own execution resources. */
 export function readLevelMap(): MapLevel[] {
   const { core, text } = readContent();
+  let map = maps.get(core);
+  if (!map) {
+    map = levelRows(core, text);
+    maps.set(core, map);
+  }
+  return [...map];
+}
+
+function levelRows(
+  core: ReturnType<typeof readContent>["core"],
+  text: ReturnType<typeof readContent>["text"],
+): MapLevel[] {
   const rows = [
     ...Object.values(core.levels).map((level) => ({
       level,
