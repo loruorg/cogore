@@ -873,7 +873,11 @@ export function startHero(root: HTMLElement, stage: HTMLElement): HeroHandle | n
     (dotsGeo.getAttribute("color") as BufferAttribute).needsUpdate = true;
   }
 
+  // The shaders compile outside the page thread. The poster stays until they are ready.
+  let ready = false,
+    wanted = true;
   function render() {
+    if (!ready) return;
     renderer.render(scene, camera);
   }
 
@@ -1010,7 +1014,8 @@ export function startHero(root: HTMLElement, stage: HTMLElement): HeroHandle | n
   }, LOOP * 1000);
   const quiet = onInteraction(stage, pace.wake);
   function setActive(active: boolean) {
-    if (!disposed) pace.setActive(active);
+    wanted = active;
+    if (!disposed && ready) pace.setActive(active);
   }
 
   // Theme changes: read the tokens again.
@@ -1034,10 +1039,14 @@ export function startHero(root: HTMLElement, stage: HTMLElement): HeroHandle | n
   // Warm the traffic, so the first frame already shows flow, then draw story time 0: the
   // same picture as the poster. Then fade the canvas in.
   for (let i = 0; i < 40; i++) stepTraffic(0.03, true);
-  story = -0.0001;
-  frame(0.0001);
-  requestAnimationFrame(() => stage.classList.add("is-live"));
-  setActive(true);
+  void renderer.compileAsync(scene, camera).then(() => {
+    if (disposed) return;
+    ready = true;
+    story = -0.0001;
+    frame(0.0001);
+    requestAnimationFrame(() => stage.classList.add("is-live"));
+    setActive(wanted);
+  });
 
   return {
     setActive,
