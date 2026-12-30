@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readGuides } from "../features/guides/sources";
-import { keyFacts } from "./facts";
 import { tools } from "../features/tools/tools";
+import { keyFacts } from "./facts";
 import {
   llmsDocument,
   type PublishedRoute,
