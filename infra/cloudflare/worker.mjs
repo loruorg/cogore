@@ -206,6 +206,8 @@ async function sitePage(request, url, env) {
   }
   const response = await env.ASSETS.fetch(request);
   if (response.status === 404) return missingPage(request, url, response, () => lookup(env));
+  // The asset layer moves /map/ and /map.html to /map with a 307. The move is permanent.
+  if (response.status === 307) return new Response(null, { status: 308, headers: response.headers });
   if (found(response) && page.endsWith(".md"))
     return markdown(response, page.replace(/(?:^\/index)?\.md$/, "") || "/");
   // A page gets no `Vary: accept`: the caches of the service worker obey it and would lose the
