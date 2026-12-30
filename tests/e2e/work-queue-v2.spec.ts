@@ -34,7 +34,15 @@ const words = queueWords(),
   messages = queueMessages();
 const alternative = queueContent("challenges/work-queue.alt.json") as BoardSnapshot;
 const locales = ["en", "fr", "de", "zh", "ja", "es", "pt", "ko", "it", "ru", "tr"];
-const source = queueChallenge.stages[0]!.level.lab;
+function required<T>(value: T | undefined | null, label: string): T {
+  if (value == null) throw new Error(`Missing ${label}. Check the V2 queue fixture.`);
+  return value;
+}
+async function savedQueue(page: Page) {
+  return required((await progressRows(page))[0], "saved queue progress").value;
+}
+const first = required(queueChallenge.stages[0], "first stage");
+const source = first.level.lab;
 if (source?.kind !== "workQueue" || source.source.schema !== 2)
   throw new Error("Build the V2 queue pack before running this suite.");
 const inbox = source.source.bindings.queueId;
@@ -51,9 +59,10 @@ async function observeQueueReplies(page: Page) {
         super(url, options);
         this.addEventListener("message", (event: MessageEvent) => {
           const reply = event.data as { id?: string; type?: string; value?: unknown };
-          const method = reply?.id ? this.calls.get(reply.id) : undefined;
+          if (!reply?.id) return;
+          const method = this.calls.get(reply.id);
           if (!method) return;
-          this.calls.delete(reply.id!);
+          this.calls.delete(reply.id);
           if (reply.type === "RAW") replies.push({ method, value: structuredClone(reply.value) });
         });
       }
@@ -210,13 +219,16 @@ test("V2 rejects imported foreign roles and invalid native routes then accepts a
     [inbox, "queue.records"],
     [dispatcher.id, "cache.redis"],
     [dispatcher.id, "queue.unknown"],
-  ]) {
+  ] as const) {
     const changed = structuredClone(valid);
-    changed.snapshot.nodes[id!]!.type = type!;
+    required(changed.snapshot.nodes[id], "actor").type = type;
     badRoles.push(changed);
   }
   const sourceProperty = structuredClone(valid);
-  sourceProperty.snapshot.nodes[inbox]!.props.source = JSON.stringify({ schema: 2, jobs: [] });
+  required(sourceProperty.snapshot.nodes[inbox], "inbox").props.source = JSON.stringify({
+    schema: 2,
+    jobs: [],
+  });
   badRoles.push(sourceProperty);
   for (const invalid of badRoles) {
     await importQueueFile(page, valid);
@@ -230,7 +242,7 @@ test("V2 rejects imported foreign roles and invalid native routes then accepts a
   const badRoutes: BoardFile[] = [];
   for (const which of ["unknown-port", "wrong-role-port", "duplicate-output"] as const) {
     const changed = structuredClone(valid);
-    const link = changed.snapshot.links[route.id]!;
+    const link = required(changed.snapshot.links[route.id], "submit link");
     if (which === "unknown-port") link.from.port = "caller-port";
     else if (which === "wrong-role-port") link.to = { node: dispatcher.id, port: "records" };
     else changed.snapshot.links.callerRoute1 = structuredClone(link);
@@ -331,7 +343,7 @@ for (const [name, reference] of [
       await importQueueV2(page, reference);
       await testQueue(page, true);
       await nextQueueStage(page);
-      const saved = (await progressRows(page))[0]!.value.stages[index - 1]!;
+      const saved = required((await savedQueue(page)).stages[index - 1], "stage result");
       expect(saved.report.pass).toBe(true);
       expect(saved.inputHash).toMatch(/^[0-9a-f]{64}$/);
       expect(saved.board.connections.map((link) => [link.id, link.from, link.to])).toEqual(
@@ -345,8 +357,8 @@ for (const [name, reference] of [
       await expect(field).toBeDisabled();
     await panel.getByRole("button", { name: messages["board.closePanel"], exact: true }).click();
     await testQueue(page, true, "en", "pointer", true);
-    const saved = (await progressRows(page))[0]!.value;
-    expect(saved.burnIn?.board).toEqual(saved.stages[5]!.board);
+    const saved = await savedQueue(page);
+    expect(saved.burnIn?.board).toEqual(required(saved.stages[5], "last stage").board);
     await page.reload();
     await startQueue(page);
     await page
@@ -354,7 +366,7 @@ for (const [name, reference] of [
       .first()
       .click();
     await expect(page.locator('.challenge-actions > output[data-pass="true"]')).toBeVisible();
-    expect((await progressRows(page))[0]!.value).toEqual(saved);
+    expect(await savedQueue(page)).toEqual(saved);
     await page.goto(queueUrl("/challenges"));
     await expect(
       page.locator('[data-challenge="work-queue"] [data-challenge-final="passed"]'),
@@ -376,7 +388,7 @@ test("V2 graph is built with real part additions and explicit keyboard or touch 
   const method = isMobile ? "touch" : "keyboard";
   await openQueue(page);
   await startQueue(page);
-  const given = structuredClone(queueChallenge.stages[0]!.level.given);
+  const given = structuredClone(first.level.given);
   given.connections = [];
   await importQueueV2(page, given);
   const actors = new Map(given.parts.map((part) => [part.id, part.id]));
@@ -407,13 +419,13 @@ test("V2 graph is built with real part additions and explicit keyboard or touch 
       ([id, node]) => node.type === part.type && ![...actors.values()].includes(id),
     );
     expect(added).toBeTruthy();
-    actors.set(part.id, added![0]);
+    actors.set(part.id, required(added, "placed actor")[0]);
   }
   for (const link of queueReference.connections)
     await connectQueueV2(
       page,
-      actors.get(link.from.node)!,
-      actors.get(link.to.node)!,
+      required(actors.get(link.from.node), "link source"),
+      required(actors.get(link.to.node), "link target"),
       link.from.port,
       link.to.port,
       method,
@@ -460,9 +472,10 @@ test("V2 Inbox controls honor source limits, undo, redo and protected geometry",
   await expect(page.locator(".board-status")).not.toHaveText(messages["board.savedLocal"]);
   await panel.getByRole("button", { name: messages["board.closePanel"], exact: true }).click();
   const after = await exportQueueBoard(page);
-  expect({ ...after.snapshot.nodes[inbox], props: before.snapshot.nodes[inbox]!.props }).toEqual(
-    before.snapshot.nodes[inbox],
-  );
+  expect({
+    ...after.snapshot.nodes[inbox],
+    props: required(before.snapshot.nodes[inbox], "inbox").props,
+  }).toEqual(before.snapshot.nodes[inbox]);
 });
 
 test("V2 event replay shows complete receipt and closure fields without moving live time", async ({
@@ -480,7 +493,7 @@ test("V2 event replay shows complete receipt and closure fields without moving l
   await testQueue(page, true);
   const state = page.locator(".queue-state-v2"),
     cursor = page.locator(".challenge-cursor input");
-  const maximum = await cursor.getAttribute("max");
+  const maximum = required(await cursor.getAttribute("max"), "cursor maximum");
   expect(Number(maximum)).toBeGreaterThan(1);
   await state.locator("details").evaluateAll((items) => {
     for (const node of items) (node as HTMLDetailsElement).open = true;
@@ -500,8 +513,8 @@ test("V2 event replay shows complete receipt and closure fields without moving l
   await cursor.press("ArrowRight");
   await expect(cursor).toHaveValue("1");
   await page.getByRole("button", { name: messages["challenge.step"], exact: true }).click();
-  await expect(cursor).toHaveValue(maximum!);
-  expect((await progressRows(page))[0]!.value.stages).toHaveLength(5);
+  await expect(cursor).toHaveValue(maximum);
+  expect((await savedQueue(page)).stages).toHaveLength(5);
 });
 
 test("V2 source-scoped palette, ports and state work in all locales and both house themes", async ({
@@ -569,7 +582,7 @@ test("V2 keeps accepted progress and executes the next native stage after its or
     await testQueue(page, true);
     await nextQueueStage(page);
     await waitForSavedQueue(page);
-    const saved = (await progressRows(page))[0]!.value;
+    const saved = await savedQueue(page);
     await origin.stop();
     await expect(fetch(`${origin.url}/c/work-queue`)).rejects.toThrow();
     context.on("request", record);
@@ -577,10 +590,10 @@ test("V2 keeps accepted progress and executes the next native stage after its or
     const response = await page.reload();
     expect(response?.fromServiceWorker()).toBe(true);
     await startQueue(page);
-    expect((await progressRows(page))[0]!.value).toEqual(saved);
+    expect(await savedQueue(page)).toEqual(saved);
     await testQueue(page, true);
     await nextQueueStage(page);
-    expect((await progressRows(page))[0]!.value.stages).toHaveLength(2);
+    expect((await savedQueue(page)).stages).toHaveLength(2);
     const packsOrigin = process.env.COGORE_WORK_QUEUE_PACKS_ORIGIN;
     if (packsOrigin) {
       expect(new URL(packsOrigin).origin).not.toBe(origin.url);
