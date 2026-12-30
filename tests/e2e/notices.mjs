@@ -1744,8 +1744,13 @@ export async function runNotices(env = process.env) {
                     { timeout: 15_000 },
                   )
                   .toBeGreaterThan(0);
-                await page.evaluate(async () => {
-                  await navigator.serviceWorker.ready;
+                // ready can resolve before clients.claim() finishes. A reload during
+                // the change of controller can abort the navigation in Firefox.
+                await page.waitForFunction(async () => {
+                  const worker = (await navigator.serviceWorker.getRegistration())?.active;
+                  return (
+                    worker?.state === "activated" && worker === navigator.serviceWorker.controller
+                  );
                 });
                 await page.reload();
                 await page.waitForLoadState("networkidle");

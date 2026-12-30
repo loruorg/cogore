@@ -61,6 +61,8 @@ test("V2 Challenge-only guest work requires consent, syncs six real stages, and 
     await expect(signIn.choice).toBeVisible();
     expect(traffic.submissions).toEqual([]);
     const owner = await chooseQueueConsent(page, true, signIn.email);
+    // Finish sign-in returns from the link page before the settings assets finish loading.
+    await page.waitForURL(queueUrl("/settings"), { waitUntil: "load" });
     const campaign = await queueCampaignSnapshot(context);
     expect(campaign.entries).toEqual([]);
     await openQueue(page);
