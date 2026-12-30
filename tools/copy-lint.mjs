@@ -33,6 +33,22 @@ if (
   console.error("Copy checks require a non-empty forbidden terms list in CI.");
   process.exit(1);
 }
+// A cited page title in a blog's structured data must retain its punctuation.
+function hasEmDash(file, text) {
+  const dash = String.fromCodePoint(0x2014);
+  if (!text.includes(dash)) return false;
+  if (
+    path.dirname(file) !== path.join("apps", "web", "src", "content", "blog") ||
+    !file.endsWith(".md")
+  )
+    return true;
+  const lines = text.split(/\r?\n/);
+  const end = lines.indexOf("---", 1);
+  if (lines[0] !== "---" || end < 0) return true;
+  return lines.some(
+    (line, index) => line.includes(dash) && (index >= end || !line.startsWith("schema_json:")),
+  );
+}
 const failures = [];
 async function visit(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -44,7 +60,7 @@ async function visit(dir) {
     }
     if (!/\.(?:ts|tsx|js|mjs|rs|json|css|astro|md|html|yaml|yml)$/.test(file)) continue;
     const text = await readFile(file, "utf8");
-    if (text.includes(String.fromCodePoint(0x2014))) failures.push(`${file}: em dash`);
+    if (hasEmDash(file, text)) failures.push(`${file}: em dash`);
     for (const term of terms)
       if (text.toLowerCase().includes(term.toLowerCase())) failures.push(`${file}: forbidden term`);
   }

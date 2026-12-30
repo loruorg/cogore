@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -76,4 +76,23 @@ test("copy punctuation is still checked with a valid CI list", async (t) => {
   const result = input.run("true", "fixture prohibited phrase");
   assert.equal(result.status, 1);
   assert.match(result.stderr, /copy.md: em dash/);
+});
+
+test("only the blog schema line can retain an em dash in a cited title", async (t) => {
+  const input = await fixture(t);
+  const dir = join(input.cwd, "apps/web/src/content/blog");
+  await mkdir(dir, { recursive: true });
+  const blog = join(dir, "post.md");
+  const name = `Source ${String.fromCodePoint(0x2014)} citation`;
+  const schema = `schema_json: ${JSON.stringify({ name })}`;
+  const valid = ["---", schema, "---", "Article"].join("\r\n");
+  await writeFile(blog, valid);
+  assert.equal(input.run("true", "unrelated").status, 0);
+  assert.match(input.run("true", "citation").stderr, /post.md: forbidden term/);
+  for (const text of [`${valid}\n${schema}`, valid.replace("schema_json:", "title:"), schema]) {
+    await writeFile(blog, text);
+    assert.match(input.run("true", "unrelated").stderr, /post.md: em dash/);
+  }
+  await writeFile(join(input.cwd, "copy.md"), valid);
+  assert.match(input.run("true", "unrelated").stderr, /copy.md: em dash/);
 });
