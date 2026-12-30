@@ -170,24 +170,37 @@ export function clock(seconds: number): string {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-/** A search description of 120 to 155 characters for a level page. */
+const size = (text: string) => [...text].length;
+const LEVEL_TAILS = [
+  "",
+  " Free system design game.",
+  " A free system design level.",
+  " Play this free system design level in your browser.",
+  " A free system design level in Cogore. Play in your browser with no account.",
+];
+
+/**
+ * A search description of 120 to 155 characters for a level page. It ends with a whole
+ * sentence: as much of the brief as fits, then the longest closing line that fits.
+ */
 export function levelDescription(title: string, brief: string): string {
-  const fit = (text: string) => {
-    if ([...text].length <= 155) return text;
-    const cut = [...text].slice(0, 154).join("");
-    // A whole sentence reads better than a cut one, when enough text stays.
-    const sentence = cut.lastIndexOf(". ");
-    if (sentence >= 119) return cut.slice(0, sentence + 1);
-    return `${cut.slice(0, cut.lastIndexOf(" "))}.`.replace(/[,;:]\.$/, ".");
-  };
-  const tails = [
-    " A free system design level in Cogore. Play in your browser with no account.",
-    " Play this free system design level in your browser.",
-    " Free system design game.",
-  ];
-  for (const tail of tails) {
-    const text = fit(`${brief.trim()}${tail}`);
-    if ([...text].length >= 120) return text;
+  const best = (text: string): string | undefined =>
+    [text, `${title}: ${text}`]
+      .flatMap((start) => LEVEL_TAILS.map((tail) => start + tail))
+      .filter((line) => size(line) >= 120 && size(line) <= 155)
+      .sort((a, b) => size(b) - size(a))[0];
+  const sentences = brief.trim().split(/(?<=[.?!])\s+/u);
+  for (let count = sentences.length; count > 0; count--) {
+    const whole = best(sentences.slice(0, count).join(" "));
+    if (whole) return whole;
   }
-  return fit(`${title}: ${brief.trim()} ${tails[0]?.trim()}`);
+  // No set of whole sentences fits: end the brief at a comma, a colon or a semicolon.
+  const text = brief.trim();
+  const ends = [...text.matchAll(/[,;:] /gu)].map(({ index }) => index).reverse();
+  for (const end of ends) {
+    const part = best(`${text.slice(0, end)}.`);
+    if (part) return part;
+  }
+  const words = [...text].slice(0, 152).join("");
+  return `${words.slice(0, words.lastIndexOf(" ")).replace(/[,;:.]$/u, "")}...`;
 }
