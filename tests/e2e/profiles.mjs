@@ -48,14 +48,14 @@ const apiBuild = await assertLocalApiBuild({
 });
 const remoteRequests = [];
 async function localOnly(context) {
-  await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+  await context.route(
+    (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+    (route) => {
+      const url = new URL(route.request().url());
       remoteRequests.push(url.origin + url.pathname);
       return route.abort("blockedbyclient");
-    }
-    return route.continue();
-  });
+    },
+  );
 }
 const profiles = [
   ["desktop-chromium", chromium, devices["Desktop Chrome"]],
@@ -667,6 +667,11 @@ try {
         }),
         [],
       );
+      // Check a live public document before the owner changes the setting in another tab.
+      await page.bringToFront();
+      await page.goto(profileUrl);
+      await expect(page.locator("#profile-initial")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Share profile", exact: true })).toBeVisible();
       const settings = await context.newPage();
       await openSignedInSettings(settings, `${site}/settings`);
       const optedOut = settings.waitForResponse(
