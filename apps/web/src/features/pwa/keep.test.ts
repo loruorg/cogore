@@ -4,6 +4,7 @@ import { pageClosure, pageItems, scriptAssets } from "./assets";
 import { mayFetchAhead } from "./background";
 import {
   checkSavedPages,
+  completeOpenPage,
   laterSteps,
   levelsAhead,
   linkedPages,
@@ -156,6 +157,17 @@ it("retries only the interrupted build file before publishing the page", async (
   expect(asked.filter((file) => file === "/_astro/part.js")).toHaveLength(2);
   expect(asked.filter((file) => file === "/_astro/app.js")).toHaveLength(1);
   expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");
+});
+
+it("fills a missed navigation once and never stores a private or live page", async () => {
+  site.set("/map", page("map"));
+  await completeOpenPage("/map/");
+  expect(await (await savedPage("/map"))?.text()).toContain("map");
+  const before = [...asked];
+  await completeOpenPage("/map");
+  await completeOpenPage("/u/private");
+  await completeOpenPage("/daily");
+  expect(asked).toEqual(before);
 });
 
 it("never serves a first visit that failed to save its scripts", async () => {

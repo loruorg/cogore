@@ -125,6 +125,12 @@ export async function saveOpenPage(path: string, response?: Response): Promise<v
   for (const file of openedFiles(path)) await saveFile(file, RUNTIME_CACHE.content);
 }
 
+/** A tab can open during installation, after the worker listed the open pages. */
+export async function completeOpenPage(pathname: string): Promise<void> {
+  const path = pageKey(pathname);
+  if (pageCache(path) && !isComplete(await savedPage(path))) await saveOpenPage(path);
+}
+
 /** Is a complete copy saved, and is it recent? */
 async function isFresh(path: string): Promise<boolean> {
   const page = await (await caches.open(RUNTIME_CACHE.kept)).match(path, { ignoreVary: true });

@@ -341,6 +341,7 @@ test("An opened level and the map work offline and an unsaved level explains how
     await page.getByRole("link", { name: "Back to levels", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Levels", exact: true })).toBeVisible();
     // Each level has one anchored row. With all levels open, every row is a link.
+    await expect(page.locator("astro-island:not([ssr]) .map")).toBeVisible();
     await expect(page.locator(".map-row[data-level]")).toHaveCount(expectedRoutes.length);
     await page.getByRole("button", { name: "Open all levels", exact: true }).click();
     const rows = page.locator("a.map-row-body");

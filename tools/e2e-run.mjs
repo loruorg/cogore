@@ -56,6 +56,7 @@ const renderer = [
   "b2-traffic.spec.ts",
   "b3-span-timing.spec.ts",
   "core-levels.spec.ts",
+  "quorum-tune.spec.ts",
 ];
 for (const file of renderer)
   if (!files.includes(file)) throw new Error(`Missing renderer test: ${file}`);

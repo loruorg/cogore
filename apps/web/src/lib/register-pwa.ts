@@ -6,33 +6,54 @@ export function registerOffline(): Promise<void> {
   });
   return registrationStarted;
 }
+// Registration can succeed before the first worker finishes installation. If that
+// worker fails, serviceWorker.ready waits forever unless another install succeeds.
+async function installed(registration: ServiceWorkerRegistration) {
+  if (registration.active || registration.waiting) return true;
+  const worker = registration.installing;
+  if (!worker) return false;
+  return new Promise<boolean>((resolve) => {
+    const check = () => {
+      if (worker.state === "installing" || worker.state === "parsed") return;
+      worker.removeEventListener("statechange", check);
+      resolve(worker.state !== "redundant");
+    };
+    worker.addEventListener("statechange", check);
+    check();
+  });
+}
+
 async function register(): Promise<void> {
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
-  const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-  // This page loaded before the worker controlled it. When the worker takes control, give
-  // it the build and content files that the page loaded, so its runtime caches keep the
-  // ones that are not precached (for example the messages of another locale).
-  if (!navigator.serviceWorker.controller)
-    navigator.serviceWorker.addEventListener(
-      "controllerchange",
-      () => {
-        const urls = performance
-          .getEntriesByType("resource")
-          .map((entry) => entry.name)
-          .filter((name) => {
-            const url = new URL(name);
-            return (
-              url.origin === location.origin &&
-              (url.pathname.startsWith("/_astro/") || /^\/packs\/[^/]+\/[^/]+$/.test(url.pathname))
-            );
-          });
-        navigator.serviceWorker.controller?.postMessage({
-          type: "CACHE_URLS",
-          payload: { urlsToCache: [...new Set(urls)] },
+  const uncontrolled = !navigator.serviceWorker.controller;
+  const start = () => navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  let registration = await start();
+  if (!(await installed(registration))) {
+    if (navigator.onLine) registration = await start();
+    if (!(await installed(registration)))
+      throw new Error("Offline installation failed. Reconnect and reload the page.");
+  }
+  // A first visit can load scripts before the worker takes control.
+  if (uncontrolled) {
+    const cacheLoaded = () => {
+      const urls = performance
+        .getEntriesByType("resource")
+        .map((entry) => entry.name)
+        .filter((name) => {
+          const url = new URL(name);
+          return (
+            url.origin === location.origin &&
+            (url.pathname.startsWith("/_astro/") || /^\/packs\/[^/]+\/[^/]+$/.test(url.pathname))
+          );
         });
-      },
-      { once: true },
-    );
+      navigator.serviceWorker.controller?.postMessage({
+        type: "CACHE_URLS",
+        payload: { urlsToCache: [...new Set(urls)] },
+      });
+    };
+    if (navigator.serviceWorker.controller) cacheLoaded();
+    else navigator.serviceWorker.addEventListener("controllerchange", cacheLoaded, { once: true });
+  }
   // After the open page and the shell are saved: clean up, then fetch ahead on a free line.
   void navigator.serviceWorker.ready.then(async (ready) => {
     ready.active?.postMessage({ type: "PRUNE" });

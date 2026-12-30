@@ -670,10 +670,13 @@ try {
       } finally {
         await formContext.close();
       }
-      await page.goto(`${site}/settings`);
+      await openSignedInSettings(page, `${site}/settings`);
       const country = page.getByRole("textbox", { name: "Country code (optional)", exact: true });
       await expect(country).toHaveValue("FR");
-      await page.getByRole("checkbox", { name: "Show me on ranks", exact: true }).uncheck();
+      const ranks = page.getByRole("checkbox", { name: "Show me on ranks", exact: true });
+      await expect(ranks).toBeChecked();
+      await ranks.click();
+      await expect(ranks).not.toBeChecked();
       await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
         "Privacy saved.",
       );
@@ -681,7 +684,9 @@ try {
       await expect(rankedLine(page)).toBeVisible();
       await expect(page.locator('tr[data-current="true"]')).toHaveCount(0);
       await openSignedInSettings(page, `${site}/settings`);
-      await page.getByRole("checkbox", { name: "Show me on ranks", exact: true }).check();
+      await expect(ranks).not.toBeChecked();
+      await ranks.click();
+      await expect(ranks).toBeChecked();
       await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
         "Privacy saved.",
       );

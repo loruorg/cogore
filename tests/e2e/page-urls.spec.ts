@@ -93,9 +93,13 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
       expect(response?.status()).toBe(200);
       expect(new URL(page.url()).pathname).toBe(route);
       await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
-      await page.goto(`${origin.url}${route}/`);
-      expect(new URL(page.url()).pathname).toBe(route);
-      await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      // Firefox can cancel a same-document redirect while the first page still loads.
+      const alias = await page.context().newPage();
+      const redirected = await alias.goto(`${origin.url}${route}/`);
+      expect(redirected?.status()).toBe(200);
+      expect(new URL(alias.url()).pathname).toBe(route);
+      await expect(alias.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await alias.close();
     }
   } finally {
     await origin.stop();

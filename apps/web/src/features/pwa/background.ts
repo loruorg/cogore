@@ -1,4 +1,4 @@
-import { laterSteps } from "./keep";
+import { completeOpenPage, laterSteps } from "./keep";
 
 /** What the browser says about the line. Most desktop browsers give no `type`. */
 export interface Line {
@@ -31,7 +31,7 @@ function allowed() {
 
 /** Save the main pages one at a time, while the visitor does nothing else. */
 export async function fetchAhead(): Promise<void> {
-  if (!allowed()) return;
+  const opened = location.pathname;
   let act = performance.now();
   const listening = new AbortController();
   for (const name of ACTS)
@@ -43,7 +43,6 @@ export async function fetchAhead(): Promise<void> {
       { capture: true, passive: true, signal: listening.signal },
     );
   const work = async () => {
-    await wait(START_MS);
     for (const step of await laterSteps()) {
       while (document.hidden || performance.now() - act < QUIET_MS) await wait(PAUSE_MS);
       if (!allowed()) return;
@@ -52,6 +51,12 @@ export async function fetchAhead(): Promise<void> {
     }
   };
   try {
+    // Give the navigation its first chance to save the open page. This page is
+    // needed on every connection, even when the browser cannot fetch ahead.
+    await wait(START_MS);
+    if (!navigator.onLine || location.pathname !== opened) return;
+    await completeOpenPage(opened);
+    if (!allowed()) return;
     // One tab does the work for all.
     if (navigator.locks)
       await navigator.locks.request("cogore-fetch-ahead", { ifAvailable: true }, (lock) =>
