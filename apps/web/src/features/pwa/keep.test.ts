@@ -141,10 +141,28 @@ it("saves a page with its code and its security headers", async () => {
   ]);
 });
 
+it("retries only the interrupted build file before publishing the page", async () => {
+  const cache = store(RUNTIME_CACHE.assets);
+  const put = cache.put;
+  let interrupted = false;
+  cache.put = async (key, response) => {
+    if (key === "/_astro/part.js" && !interrupted) {
+      interrupted = true;
+      throw new DOMException("Connection closed", "NetworkError");
+    }
+    await put(key, response);
+  };
+  await savePage("/");
+  expect(asked.filter((file) => file === "/_astro/part.js")).toHaveLength(2);
+  expect(asked.filter((file) => file === "/_astro/app.js")).toHaveLength(1);
+  expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");
+});
+
 it("never serves a first visit that failed to save its scripts", async () => {
   site.set("/_astro/part.js", "down");
   await expect(savePage("/")).rejects.toThrow("Failed to fetch");
   expect(await savedPage("/")).toBeUndefined();
+  expect(asked.filter((file) => file === "/_astro/part.js")).toHaveLength(2);
   site.set("/_astro/part.js", "restored");
   await savePage("/");
   expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");

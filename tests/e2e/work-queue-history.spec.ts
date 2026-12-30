@@ -64,7 +64,12 @@ async function toV2(page: Page, f: Fixture) {
   // Both builds can have the same history registry. Wait for the new worker
   // before navigation can activate it through the existing pagehide handler.
   await replaceWorker(page, f, true);
-  await expect(page.locator(".challenge-history")).toBeVisible();
+  // Wait for the account check on the new build before taking the replay baseline.
+  const history = page.locator(".challenge-history");
+  await expect(history).toBeVisible();
+  await expect(history.locator(".history-actions > button").first()).toBeEnabled({
+    timeout: 30_000,
+  });
 }
 
 test("V1 guest history replays six earned stages and its final without current progress writes", async ({

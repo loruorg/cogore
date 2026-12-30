@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 
 test("static page URLs load without redirects and final slashes keep the query", async ({
   context,
@@ -55,16 +55,7 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
   const origin = await offlineOrigin();
   try {
     await page.goto(origin.url);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller) {
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-      }
-    });
+    await waitForControl(page);
     // Open each document in a new tab. The saved copy belongs to the whole origin.
     for (const route of ["/settings", "/map", "/play/signal-01"]) {
       const tab = await page.context().newPage();

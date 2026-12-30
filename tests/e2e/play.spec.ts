@@ -11,7 +11,7 @@ import {
 } from "./support/c-board";
 import { fillNumber } from "./support/fields";
 import { cacheTile } from "./support/first-level";
-import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 async function openLevel(page: Page, id: string) {
@@ -321,15 +321,7 @@ test("An opened level and the map work offline and an unsaved level explains how
     expect(new Set(levels).size).toBe(levels.length);
     const expectedRoutes = levels.map((id) => `/play/${id}`).sort();
     expect(expectedRoutes).toContain("/play/signal-05");
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    await waitForControl(page);
     await page.goto(`${origin.url}/map`);
     await waitForSavedPage(page);
     await page.goto(`${origin.url}/play/signal-05`);
@@ -351,9 +343,11 @@ test("An opened level and the map work offline and an unsaved level explains how
     // Each level has one anchored row. With all levels open, every row is a link.
     await expect(page.locator(".map-row[data-level]")).toHaveCount(expectedRoutes.length);
     await page.getByRole("button", { name: "Open all levels", exact: true }).click();
-    const hrefs = await page
-      .locator("a.map-row-body")
-      .evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
+    const rows = page.locator("a.map-row-body");
+    await expect(rows).toHaveCount(expectedRoutes.length);
+    const hrefs = await rows.evaluateAll((links) =>
+      links.map((link) => link.getAttribute("href") ?? ""),
+    );
     expect([...new Set(hrefs)].sort()).toEqual(expectedRoutes);
   } finally {
     await origin.stop();

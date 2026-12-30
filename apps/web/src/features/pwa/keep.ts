@@ -61,9 +61,8 @@ const isComplete = (page: Response | undefined): page is Response =>
 async function saveAssets(html: string, path: string) {
   const cache = await caches.open(RUNTIME_CACHE.assets);
   const saved = new Set<string>();
-  const save = async (file: string, read = false) => {
+  const load = async (file: string, read: boolean) => {
     const url = ASSET_FOLDER + file;
-    saved.add(file);
     const existing = await cache.match(url, { ignoreVary: true });
     if (existing) return read ? existing.text() : undefined;
     const response = await fetch(url, later);
@@ -74,6 +73,21 @@ async function saveAssets(html: string, path: string) {
     const stored = await cache.match(url, { ignoreVary: true });
     if (!stored) throw new Error(`Could not read the saved asset ${url}. Retry the save.`);
     return stored.text();
+  };
+  const save = async (file: string, read = false) => {
+    saved.add(file);
+    try {
+      return await load(file, read);
+    } catch (error) {
+      // A connection can close during the fetch or while the cache reads the body.
+      // Retry only the interrupted file. HTTP and storage errors still fail the save.
+      if (
+        !(error instanceof TypeError) &&
+        !(error instanceof DOMException && ["AbortError", "NetworkError"].includes(error.name))
+      )
+        throw error;
+      return load(file, read);
+    }
   };
   const files = await pageClosure(html, path, (file) => save(file, true));
   for (const file of files) if (!saved.has(file)) await save(file);

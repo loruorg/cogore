@@ -233,11 +233,9 @@ async function stopFront() {
 startFront();
 const results = [];
 const startupCleanup = { timeout: false, invalidJson: false };
-// Control+Enter makes a scored run on purpose, also a failing one. Only a run grades a
-// board: a passing live check shows "All goals met. Press Run." and records nothing.
+// A passing live check records nothing until the player starts a scored run.
 async function submit(page, pass) {
-  await page.getByRole("button", { name: "Hint", exact: true }).focus();
-  await page.keyboard.press("Control+Enter");
+  await page.getByRole("button", { name: "Run", exact: true }).click();
   await expectReport(page, pass);
 }
 async function expectReport(page, pass) {

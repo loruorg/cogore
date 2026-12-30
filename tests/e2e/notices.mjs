@@ -554,7 +554,6 @@ async function failingPlay(h, actor, changed = false) {
   ]);
   assert.equal((await checked(identity)).id, actor.user.id);
   await actor.page.waitForFunction(() => window.noticePlayerLoaded);
-  // Build levels have no run button. Control+Enter makes the scored run on purpose.
   await expect(actor.page.locator(".tray-part").first()).toBeEnabled({ timeout: 30_000 });
   if (changed) {
     // The play page opens the board parts list from its bar or its More actions menu.
@@ -587,10 +586,7 @@ async function failingPlay(h, actor, changed = false) {
       (response) => response.url() === `${api}/v1/runs` && response.request().method() === "POST",
       { timeout: 30_000 },
     ),
-    (async () => {
-      await actor.page.getByRole("button", { name: "Hint", exact: true }).focus();
-      await actor.page.keyboard.press("Control+Enter");
-    })(),
+    actor.page.getByRole("button", { name: "Run", exact: true }).click(),
   ]);
   const body = response.request().postDataJSON();
   assert.equal(body.levelRef, "signal-01");
