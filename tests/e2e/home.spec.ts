@@ -162,25 +162,6 @@ test("a player who finished the core path gets the map as the next step", async 
   await expect(hero.locator("[data-home-where]")).toHaveText("You finished the core path.");
 });
 
-test("the live board replaces the poster in the same box, and stops off screen", async ({
-  page,
-  browserName,
-}) => {
-  test.skip(browserName !== "chromium", "The live board needs WebGL in the page.");
-  await page.goto("/");
-  const stage = page.locator("[data-hero-stage]");
-  await stage.scrollIntoViewIfNeeded();
-  const before = await stage.boundingBox();
-  await expect(stage).toHaveClass(/is-live/, { timeout: 30_000 });
-  await expect(stage.locator("canvas")).toHaveCount(1);
-  const after = await stage.boundingBox();
-  expect(Math.abs((after?.height ?? 0) - (before?.height ?? 0))).toBeLessThan(1);
-  // The goal chip follows the story: it goes hot while the cache is off the board.
-  await expect(page.locator("[data-hero-goal]")).toHaveAttribute("data-state", "hot", {
-    timeout: 12_000,
-  });
-});
-
 test("reduced motion keeps the static poster and loads no 3D code", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   const scripts: string[] = [];
@@ -263,7 +244,7 @@ for (const width of [320, 390, 768, 1024, 1440]) {
           "data-theme",
           colorScheme === "dark" ? "oxblood" : "white-mask",
         );
-        for (const selector of [".stage", ".landing-game"]) {
+        for (const selector of [".stage", ".landing-game", ".questions"]) {
           await page
             .locator(selector)
             .first()

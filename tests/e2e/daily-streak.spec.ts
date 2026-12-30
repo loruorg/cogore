@@ -419,7 +419,7 @@ test("the Daily fits phones with 44 px targets and one filled button", async ({
   context,
   baseURL,
   isMobile,
-}) => {
+}, info) => {
   test.skip(!isMobile, "Touch layout.");
   await mock(context, new URL(baseURL ?? "").origin);
   await openDaily(page);
@@ -441,4 +441,17 @@ test("the Daily fits phones with 44 px targets and one filled button", async ({
     };
   });
   expect(result).toEqual({ sideways: false, small: [], filled: 1 });
+  if (info.project.name !== "mobile-chromium") return;
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    for (const colorScheme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        colorScheme === "dark" ? "oxblood" : "white-mask",
+      );
+      await page.locator(".daily-about a").scrollIntoViewIfNeeded();
+      await page.screenshot({ path: info.outputPath(`daily-${width}-${colorScheme}.png`) });
+    }
+  }
 });

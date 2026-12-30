@@ -55,6 +55,7 @@ const renderer = [
   "b2-governor.spec.ts",
   "b2-traffic.spec.ts",
   "b3-span-timing.spec.ts",
+  "home-live.spec.ts",
   "core-levels.spec.ts",
   "quorum-tune.spec.ts",
 ];

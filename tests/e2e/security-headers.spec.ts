@@ -214,6 +214,8 @@ test("the built headers are strict and hash every inline script", async () => {
   expect(snapshot("/privacy")).toEqual(security);
   expect(snapshot("/_astro/app.js")).toEqual({
     ...security,
+    "access-control-allow-origin": "*",
+    "cross-origin-resource-policy": "cross-origin",
     "cache-control": "public, max-age=31536000, immutable",
   });
   expect(snapshot("/packs/core.json")).toEqual({

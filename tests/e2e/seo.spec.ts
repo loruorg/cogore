@@ -15,7 +15,7 @@ test("indexed pages expose complete metadata and decodable preview images withou
     // Level pages (/l/{id}) are indexable learning pages. The level list itself is in the
     // level sitemap (see crawl.spec.ts), so the map page carries only its breadcrumb.
     for (const [route, expectedSchemas] of [
-      ["/", ["WebSite", "ItemList", "VideoGame", "WebApplication"]],
+      ["/", ["ItemList", "VideoGame", "WebApplication", "FAQPage"]],
       ["/map", ["BreadcrumbList"]],
       ["/l/signal-01", ["LearningResource", "BreadcrumbList"]],
       ["/numbers", ["LearningResource", "BreadcrumbList"]],
@@ -95,12 +95,16 @@ test("indexed pages expose complete metadata and decodable preview images withou
         .allTextContents();
       const data = schemas.map((json) => JSON.parse(json) as Record<string, unknown>);
       expect(data.map((entry) => entry["@type"]).sort()).toEqual(
-        ["Organization", ...expectedSchemas].sort(),
+        ["Organization", "WebSite", ...expectedSchemas].sort(),
       );
       expect(data.find((entry) => entry["@type"] === "Organization")).toMatchObject({
         "@id": "https://cogore.com/#organization",
         name: "Cogore",
         url: "https://cogore.com/",
+      });
+      expect(data.find((entry) => entry["@type"] === "WebSite")).toMatchObject({
+        "@id": "https://cogore.com/#website",
+        name: "Cogore",
       });
       for (const entry of data) expect(entry["@context"]).toBe("https://schema.org");
       // A breadcrumb ends at the page itself, and each step is a page of the site.
