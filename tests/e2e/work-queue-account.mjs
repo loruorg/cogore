@@ -46,8 +46,9 @@ export function workQueueBatches() {
 export async function reportQueueFailure(cause, reportPath) {
   const locations = new Set();
   function collect(stack) {
-    for (const match of stack?.matchAll(/tests\/e2e\/(?:support\/)?[\w.-]+\.(?:ts|mjs):\d+:\d+/g) ??
-      [])
+    for (const match of stack?.matchAll(
+      /(?:support\/)?work-queue[\w.-]*\.(?:ts|mjs):\d+(?::\d+)?/g,
+    ) ?? [])
       locations.add(match[0]);
   }
   collect(cause.stack);
@@ -55,15 +56,33 @@ export async function reportQueueFailure(cause, reportPath) {
   try {
     const report = JSON.parse(await readFile(reportPath, "utf8"));
     function inspect(suite) {
-      for (const spec of suite.specs ?? [])
-        for (const test of spec.tests)
-          for (const result of test.results)
-            for (const error of result.errors ?? []) collect(error.stack);
+      for (const spec of suite.specs ?? []) {
+        for (const test of spec.tests) {
+          for (const result of test.results) {
+            if (["failed", "timedOut", "interrupted"].includes(result.status)) {
+              collect(`${spec.file}:${spec.line}`);
+              console.error("Queue case", result.status, "after", result.duration, "ms");
+            }
+            for (const error of result.errors ?? []) {
+              collect(error.stack);
+              collect(error.message);
+              if (error.location) collect(`${error.location.file}:${error.location.line}`);
+            }
+          }
+        }
+      }
       for (const child of suite.suites ?? []) inspect(child);
     }
     inspect(report);
+    for (const error of report.errors ?? []) collect(error.stack);
   } catch (error) {
     if (error.code !== "ENOENT") console.error("Cannot read the queue test report.");
+  }
+  try {
+    const log = await readFile(path.join(path.dirname(reportPath), "playwright.log"), "utf8");
+    collect(log);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Cannot read the queue test log.");
   }
   if (locations.size) console.error("Check these queue test locations", ...locations);
 }
@@ -224,7 +243,9 @@ export async function runWorkQueueAccount(options, dependencies = {}) {
   if (options.signal?.aborted) controller.abort();
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
-  const plan = options.batches ?? workQueueBatches();
+  const all = options.batches ?? workQueueBatches();
+  const plan = options.project ? all.filter((batch) => batch.project === options.project) : all;
+  if (!plan.length) throw Error("No work queue tests match the selected project.");
   const batches = [];
   let failed = false;
   try {

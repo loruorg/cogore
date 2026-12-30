@@ -11,6 +11,7 @@ import {
   workQueueProfiles,
 } from "../tests/e2e/work-queue-account.mjs";
 
+import { queueProject } from "./e2e-batches.mjs";
 import { checkE2EOrigins } from "./e2e-origins.mjs";
 
 const apiUrl = "http://localhost:8081";
@@ -393,8 +394,10 @@ export async function runWorkQueueE2E(options, dependencies = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    if (process.argv.length !== 2) throw Error("The work queue E2E wrapper has no CLI options.");
-    const result = await runWorkQueueE2E(workQueueE2EOptions());
+    const result = await runWorkQueueE2E({
+      ...workQueueE2EOptions(),
+      project: queueProject(process.argv.slice(2)),
+    });
     console.log(JSON.stringify({ folder: result.folder, exit: result.exit, error: result.error }));
     process.exitCode = result.exit;
   } catch (error) {

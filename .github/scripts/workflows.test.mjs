@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { browserBatches, selectBrowserBatch } from "../../tools/e2e-batches.mjs";
+import { browserBatches, projects, queueProject, selectBrowserBatch } from "../../tools/e2e-batches.mjs";
 import { triage } from "./triage.mjs";
 
 const workflow = (name) =>
@@ -124,10 +124,14 @@ test("each browser batch runs once and all page shards use the same build", () =
   const expected = [
     ...browserBatches.filter((name) => name !== "pages"),
     ...Array.from({ length: count }, (_, index) => `pages-${index + 1}`),
-    "work-queue-history",
-    "work-queue-v2",
   ];
   assert.deepEqual(jobs.sort(), expected.sort());
+  for (const project of projects) {
+    assert.equal(queueProject([`--project=${project}`]), project);
+    for (const suite of ["queue", "work-queue-v2", "work-queue-history"])
+      assert.ok(jobs.includes(`${suite}-${project}`));
+  }
+  assert.throws(() => queueProject(["--project=unknown"]));
   const archive = workflow("check").split("tar --zstd -cf browser.tar.zst")[1].split("\n      -")[0];
   assert.ok(archive.includes(".local/bundle-sizes.json"));
   for (let index = 1; index <= count; index++) {

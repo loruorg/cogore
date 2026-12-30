@@ -6,6 +6,7 @@ import {
   verifyWorkQueueV2Content,
   workQueueV2AccountBatches,
 } from "../tests/e2e/work-queue-v2-account.mjs";
+import { queueProject } from "./e2e-batches.mjs";
 import { queueGatePreflight } from "./e2e-specialized.mjs";
 import { runWorkQueueE2E, workQueueE2EOptions } from "./work-queue-e2e.mjs";
 
@@ -24,7 +25,7 @@ export function workQueueV2BrowserBatches() {
   ]);
 }
 
-export async function runWorkQueueV2E2E(env = process.env, dependencies = {}) {
+export async function runWorkQueueV2E2E(env = process.env, dependencies = {}, project) {
   await queueGatePreflight({ v2: true, history: false, focused: true }, env);
   const metadata = JSON.parse(await readFile(env.WORK_QUEUE_V2_RUN_INPUTS, "utf8"));
   const contentDirectory = await verifyWorkQueueV2Content(metadata);
@@ -38,6 +39,7 @@ export async function runWorkQueueV2E2E(env = process.env, dependencies = {}) {
       (dependencies.runAccount ?? runWorkQueueAccount)(
         {
           ...accountOptions,
+          project,
           contentDirectory,
           batches: workQueueV2BrowserBatches(),
         },
@@ -48,7 +50,7 @@ export async function runWorkQueueV2E2E(env = process.env, dependencies = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const result = await runWorkQueueV2E2E();
+    const result = await runWorkQueueV2E2E(process.env, {}, queueProject(process.argv.slice(2)));
     console.log(JSON.stringify({ folder: result.folder, exit: result.exit, error: result.error }));
     process.exitCode = result.exit;
   } catch (error) {

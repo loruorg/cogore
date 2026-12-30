@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { projects, proofs, selectBrowserBatch } from "./e2e-batches.mjs";
+import { projects, proofs, queueSuites, selectBrowserBatch } from "./e2e-batches.mjs";
 import { queueRunEnvironment } from "./e2e-queue-inputs.mjs";
 import {
   queueGatePreflight,
@@ -36,8 +36,12 @@ const { group, shard } = selectBrowserBatch(options);
 const config = options.find((option) => option.startsWith("--config="));
 const pnpm = process.env.npm_execpath;
 if (!pnpm) throw new Error("Run this task through pnpm test:e2e.");
-// The two dedicated queue jobs invoke their own controllers.
-const queueSelection = queueGateSelection(options, { grouped: Boolean(group) });
+// Each project owns its server and private database. The default local run covers all projects.
+const suite = queueSuites.find((name) => group?.startsWith(`${name}-`));
+const projectArgs = suite ? [`--project=${group.slice(suite.length + 1)}`] : [];
+const queueSelection = queueGateSelection(suite ? [`--${suite}`] : options, {
+  grouped: Boolean(group),
+});
 Object.assign(process.env, await queueRunEnvironment(process.env, process.cwd(), queueSelection));
 await queueGatePreflight(queueSelection, process.env);
 const files = (await readdir("tests/e2e")).filter((file) => file.endsWith(".spec.ts"));
@@ -89,7 +93,11 @@ async function runSelectedQueueGates(binary) {
     [queueSelection.history, "tests/e2e/work-queue-history.mjs", "queue history"],
   ]) {
     if (!selected) continue;
-    const code = await execute(process.execPath, [file], binary ? { TEST_API_BINARY: binary } : {});
+    const code = await execute(
+      process.execPath,
+      [file, ...projectArgs],
+      binary ? { TEST_API_BINARY: binary } : {},
+    );
     if (code !== 0) {
       console.error(`The ${label} browser gate failed.`);
       return false;
@@ -175,8 +183,8 @@ if (!failed && (!group || offlineProject) && !options.includes("--accounts-only"
   }
 }
 // The queue cases need matching fault/source fixtures and quota-safe batches.
-if (!failed && (!group || group === "queue")) {
-  const code = await execute(process.execPath, ["tools/work-queue-e2e.mjs"], {
+if (!failed && (!group || suite === "queue")) {
+  const code = await execute(process.execPath, ["tools/work-queue-e2e.mjs", ...projectArgs], {
     TEST_API_BINARY: apiBinary,
     WORK_QUEUE_INCLUDE_GUESTS: options.includes("--accounts-only") ? "false" : "true",
   });

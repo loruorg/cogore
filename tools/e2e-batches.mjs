@@ -14,11 +14,19 @@ export const proofs = [
   { name: "notices", label: "notice", profile: "NOTICES_PROFILE", output: "NOTICES_OUTPUT" },
 ];
 
+export const queueSuites = ["queue", "work-queue-v2", "work-queue-history"];
+export function queueProject(args) {
+  if (!args.length) return undefined;
+  const project = projects.find((name) => args[0] === `--project=${name}`);
+  if (!project || args.length !== 1) throw Error("Select one queue browser project.");
+  return project;
+}
+
 export const browserBatches = [
   "pages",
   ...projects.map((project) => `offline-${project}`),
   "routing",
-  "queue",
+  ...queueSuites.flatMap((suite) => projects.map((project) => `${suite}-${project}`)),
   ...projects,
   ...proofs.map(({ name }) => name),
 ];
