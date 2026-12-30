@@ -42,6 +42,32 @@ export function workQueueBatches() {
     },
   ]);
 }
+// A browser report can contain sign-in data. Only print source locations in CI.
+export async function reportQueueFailure(cause, reportPath) {
+  const locations = new Set();
+  function collect(stack) {
+    for (const match of stack?.matchAll(/tests\/e2e\/(?:support\/)?[\w.-]+\.(?:ts|mjs):\d+:\d+/g) ??
+      [])
+      locations.add(match[0]);
+  }
+  collect(cause.stack);
+  collect(cause.cause?.cause?.stack);
+  try {
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    function inspect(suite) {
+      for (const spec of suite.specs ?? [])
+        for (const test of spec.tests)
+          for (const result of test.results)
+            for (const error of result.errors ?? []) collect(error.stack);
+      for (const child of suite.suites ?? []) inspect(child);
+    }
+    inspect(report);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Cannot read the queue test report.");
+  }
+  if (locations.size) console.error("Check these queue test locations", ...locations);
+}
+
 export function checkWorkQueueReport(report, expected) {
   const cases = [];
   const visit = (suite) => {
@@ -284,6 +310,7 @@ export default defineConfig({ ...normal, testDir: ${JSON.stringify(path.resolve(
         );
       } catch (cause) {
         error = cause.message;
+        await reportQueueFailure(cause, reportPath);
         if (!backend && cause.cause?.cleanup) cleanup = cause.cause.cleanup;
       } finally {
         const cleanupErrors = [];

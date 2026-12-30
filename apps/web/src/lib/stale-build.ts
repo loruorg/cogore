@@ -19,5 +19,20 @@ export function reopenStalePage(event: Event, reload = () => location.reload()) 
   event.preventDefault();
   reload();
 }
-if (typeof window !== "undefined")
-  window.addEventListener("vite:preloadError", (e) => reopenStalePage(e));
+// WebKit can cancel a module request during navigation. A departing document must
+// never reload over the destination. Only a page that still paints needs recovery.
+export function watchStaleBuilds(page: Window) {
+  let pending: number | undefined;
+  page.addEventListener("vite:preloadError", (event) => {
+    // The sign-in dialog has its own retry that preserves the pending verification.
+    if (page.document.querySelector("dialog.auth-sheet:modal")) return;
+    reopenStalePage(event, () => {
+      pending = page.requestAnimationFrame(() => page.location.reload());
+    });
+  });
+  page.addEventListener("pagehide", () => {
+    if (pending !== undefined) page.cancelAnimationFrame(pending);
+  });
+}
+
+if (typeof window !== "undefined") watchStaleBuilds(window);

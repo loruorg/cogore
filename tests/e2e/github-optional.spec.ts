@@ -85,8 +85,8 @@ test("a GitHub age link is not valid when GitHub is off", async ({ page, isMobil
   const answers = await githubOff(page);
   await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1440, height: 900 });
   await page.goto("/signin/link#age=github");
-  await expect(page.getByRole("alert")).toHaveText("This sign-in link is not valid.");
   const main = page.getByRole("main");
+  await expect(main.getByRole("alert")).toHaveText("This sign-in link is not valid.");
   await expect(main.getByText("GitHub")).toHaveCount(0);
   await expect(main.locator('a[href*="/auth/github/"]')).toHaveCount(0);
   await expect(page.getByRole("checkbox")).toHaveCount(0);

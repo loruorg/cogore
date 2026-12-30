@@ -294,6 +294,15 @@ test("guest appearance settings persist and the sign-in sheet restores keyboard 
     await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
       "Settings saved on this device.",
     );
+    const themeId = theme === "Night" ? "oxblood" : "white-mask";
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeId);
+    // Verify the theme on the next page before measuring all sections, including those off screen.
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeId);
+    await expect(page.getByRole("button", { name: theme, exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     const analysis = await new AxeBuilder({ page }).analyze();
     expect(
       analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),

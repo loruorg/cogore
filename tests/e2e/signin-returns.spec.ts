@@ -49,7 +49,9 @@ for (const method of ["email link", "GitHub"] as const) {
       await confirmLinkAge(page);
       const choice = page.getByRole("dialog", { name: "Keep your progress", exact: true });
       await expect(choice).toBeVisible();
-      await expect(page).toHaveURL(/\/signin\/link\/?#complete$/);
+      await expect(page).toHaveURL(
+        method === "GitHub" ? "/signin/link?from=%2Fsettings#complete" : "/signin/link#complete",
+      );
       expect(claims).toBe(0);
       expect(uploads).toBe(0);
       // A completed return stays pending through reload. Background account reads must not claim it.

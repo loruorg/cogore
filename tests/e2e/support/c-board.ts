@@ -158,6 +158,21 @@ export async function dragTrayPart(page: Page, name: string, beyond: readonly [s
   // Start from the fitted view, so an earlier pan or zoom cannot hide the free spot.
   await playAction(page, "Fit");
   let point = await spotBeyond(page, ...beyond);
+  if (!point.clear) {
+    // On a portrait board the next shard can be behind the tray even at minimum zoom.
+    await page.locator(".board-surface").evaluate((host, target) => {
+      const rect = host.getBoundingClientRect();
+      host.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaX: target.x - rect.left - rect.width / 2,
+          deltaY: target.y - rect.top - rect.height / 2,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, point);
+    point = await spotBeyond(page, ...beyond);
+  }
   for (let step = 0; !point.clear && step < 8; step++) {
     // Touch screens show no zoom buttons. The board takes the minus key.
     await page.getByRole("application", { name: "System board", exact: true }).focus();

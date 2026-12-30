@@ -1,6 +1,9 @@
 import { createHash, createHmac } from "node:crypto";
 
-const endpoint = new URL(process.env.TEST_S3_ENDPOINT ?? "http://127.0.0.1:59000");
+import { testStorage } from "./e2e-origins.mjs";
+
+const storage = testStorage(process.env);
+const endpoint = new URL(storage.TEST_S3_ENDPOINT);
 if (
   !["127.0.0.1", "localhost"].includes(endpoint.hostname) ||
   endpoint.protocol !== "http:" ||
@@ -11,8 +14,8 @@ if (
   endpoint.pathname !== "/"
 )
   throw Error("E2E storage must use a bare local HTTP endpoint.");
-const access = process.env.TEST_S3_ACCESS_KEY_ID ?? "cogore-local";
-const secret = process.env.TEST_S3_SECRET_ACCESS_KEY ?? "local-development-only";
+const access = storage.TEST_S3_ACCESS_KEY_ID;
+const secret = storage.TEST_S3_SECRET_ACCESS_KEY;
 // The app signs for the region "auto" (R2 style, crates/common/src/storage.rs), and the
 // local S3 service checks the region, so this setup signs the same way.
 const region = "auto";

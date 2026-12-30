@@ -151,12 +151,14 @@ for (const batch of batches) {
   }
 }
 // Offline cases own their exact page and pack origins in serial batches.
-if (!failed && (!group || group === "offline") && !options.includes("--accounts-only")) {
+const offlineProject = group?.startsWith("offline-") ? group.slice("offline-".length) : undefined;
+if (!failed && (!group || offlineProject) && !options.includes("--accounts-only")) {
   for (const name of ["ordinary-offline", "path-offline", "path-cdn"]) {
     const code = await run(
       [
         "test",
         `--config=tests/e2e/${name}.config.ts`,
+        ...(offlineProject ? [`--project=${offlineProject}`] : []),
         group ? "--reporter=list" : "--reporter=list,blob",
         `--output=test-results/${name}`,
       ],
@@ -168,7 +170,7 @@ if (!failed && (!group || group === "offline") && !options.includes("--accounts-
     );
     if (code !== 0) {
       failed = true;
-      break;
+      if (!group) break;
     }
   }
 }

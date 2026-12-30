@@ -121,7 +121,8 @@ test("the heat shader follows 250 ms rise and 600 ms cooling with exact final pi
     ]);
   };
   const box = [16, 16, 128, 48];
-  const cool = [0.1, 0.2, 0.3, 1];
+  // WebKit samples the texture at half precision. Use exact binary fractions for the input.
+  const cool = [0.125, 0.25, 0.375, 1];
   // The trace mixes its ink toward the hot link color (0.9, 0.6, 0.4), up to 55 percent.
   const trace = await heat(ROLE.trace, {
     geometry: [16, 16, 144, 16],

@@ -225,13 +225,16 @@ test("phones open the command palette from the play menu", async ({ page, isMobi
   ).toBeVisible();
 });
 
-test("phones open the command palette from the sandbox menu", async ({ page, isMobile }) => {
-  test.skip(!isMobile, "Wide screens use the keyboard shortcut.");
-  test.setTimeout(120_000);
-  await page.goto("/sandbox");
-  await page.getByText("Board file", { exact: true }).first().click();
-  await page.getByRole("button", { name: "Commands", exact: true }).click();
-  await expect(
-    page.getByRole("combobox", { name: "Search commands and parts", exact: true }),
-  ).toBeVisible();
+test.describe("sandbox", () => {
+  test.use({ serviceWorkers: "allow" });
+  test("phones open the command palette from the sandbox menu", async ({ page, isMobile }) => {
+    test.skip(!isMobile, "Wide screens use the keyboard shortcut.");
+    test.setTimeout(120_000);
+    await page.goto("/sandbox");
+    await page.getByText("Board file", { exact: true }).first().click();
+    await page.getByRole("button", { name: "Commands", exact: true }).click();
+    await expect(
+      page.getByRole("combobox", { name: "Search commands and parts", exact: true }),
+    ).toBeVisible();
+  });
 });

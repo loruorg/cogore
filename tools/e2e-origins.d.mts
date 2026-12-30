@@ -13,3 +13,4 @@ export function e2eOriginEnvironment(
   env?: E2EOriginEnvironment,
 ): E2EOriginEnvironment;
 export function probeE2EOrigins(record: E2EOrigins): Promise<void>;
+export function testStorage(env: E2EOriginEnvironment): Record<string, string>;

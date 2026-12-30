@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { offlineOrigin } from "./support/offline-origin";
 
 test("static page URLs load without redirects and final slashes keep the query", async ({
-  page,
+  context,
   request,
 }) => {
   const routes = [
@@ -19,6 +19,7 @@ test("static page URLs load without redirects and final slashes keep the query",
     "/press",
   ];
   for (const route of routes) {
+    const page = await context.newPage();
     const response = await page.goto(`${route}?source=url-test`, { waitUntil: "domcontentloaded" });
     expect(response?.status()).toBe(200);
     expect(response?.request().redirectedFrom()).toBeNull();
@@ -32,6 +33,7 @@ test("static page URLs load without redirects and final slashes keep the query",
       const path = new URL(href, "https://cogore.com").pathname;
       expect(path === "/" || !path.endsWith("/"), href).toBe(true);
     }
+    await page.close();
   }
   await Promise.all(
     routes.slice(1).flatMap((route) =>

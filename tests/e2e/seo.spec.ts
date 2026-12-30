@@ -92,7 +92,14 @@ test("indexed pages expose complete metadata and decodable preview images withou
         .locator('head script[type="application/ld+json"]')
         .allTextContents();
       const data = schemas.map((json) => JSON.parse(json) as Record<string, unknown>);
-      expect(data.map((entry) => entry["@type"]).sort()).toEqual([...expectedSchemas].sort());
+      expect(data.map((entry) => entry["@type"]).sort()).toEqual(
+        ["Organization", ...expectedSchemas].sort(),
+      );
+      expect(data.find((entry) => entry["@type"] === "Organization")).toMatchObject({
+        "@id": "https://cogore.com/#organization",
+        name: "Cogore",
+        url: "https://cogore.com/",
+      });
       for (const entry of data) expect(entry["@context"]).toBe("https://schema.org");
       // A breadcrumb ends at the page itself, and each step is a page of the site.
       const crumbs = data.find((entry) => entry["@type"] === "BreadcrumbList");

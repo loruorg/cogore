@@ -16,7 +16,7 @@ export const proofs = [
 
 export const browserBatches = [
   "pages",
-  "offline",
+  ...projects.map((project) => `offline-${project}`),
   "routing",
   "queue",
   ...projects,

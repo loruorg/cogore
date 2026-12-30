@@ -88,3 +88,12 @@ export async function probeE2EOrigins(record) {
       server.listen(Number(new URL(origin).port), "127.0.0.1", () => server.close(resolve));
     });
 }
+
+/** The browser, API and worker proofs use the same local storage as the setup command. */
+export function testStorage(env) {
+  return {
+    TEST_S3_ENDPOINT: env.TEST_S3_ENDPOINT ?? "http://127.0.0.1:59000",
+    TEST_S3_ACCESS_KEY_ID: env.TEST_S3_ACCESS_KEY_ID ?? "cogore-local",
+    TEST_S3_SECRET_ACCESS_KEY: env.TEST_S3_SECRET_ACCESS_KEY ?? "local-development-only",
+  };
+}

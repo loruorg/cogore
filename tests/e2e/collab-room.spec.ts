@@ -251,6 +251,13 @@ for (const colorScheme of ["dark", "light"] as const) {
       // A checked message from the room socket.
       sync.event({ type: "chat", data: message("m3", mira, "Looks good.") });
       await expect(chat).toContainText("Looks good.");
+      // The new message fades in. Check the timestamp after the text has its final color.
+      await chat
+        .locator(".room-message")
+        .last()
+        .evaluate((node) =>
+          Promise.all(node.getAnimations().map((animation) => animation.finished)).then(() => true),
+        );
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
       ).toBeLessThanOrEqual(0);

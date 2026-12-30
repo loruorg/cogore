@@ -293,6 +293,14 @@ test("reduced motion uses fixed flow arrows and counts without pulse draws", asy
   await probe(page);
   const board = await live(page);
   await expect(board).toHaveAttribute("data-traffic", "reduced");
+  // A narrow board can omit the rate when the trace is too short for its label.
+  await board.focus();
+  for (
+    let step = 0;
+    step < 4 && !(await page.evaluate(() => window.trafficProbe.text.length));
+    step++
+  )
+    await page.keyboard.press("=");
   await expect.poll(() => page.evaluate(() => window.trafficProbe.text.length)).toBeGreaterThan(0);
   await page.evaluate(async () => {
     for (let i = 0; i < 60; i++)

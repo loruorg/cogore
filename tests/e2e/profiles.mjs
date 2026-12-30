@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noUndeclaredEnvVars: Standalone local service proof.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, firefox, request, webkit } from "@playwright/test";
+import { testStorage } from "../../tools/e2e-origins.mjs";
 import { answerAge } from "./support/age.mjs";
 import { assertLocalApiBuild } from "./support/local-api-build.mjs";
 import { motionDone } from "./support/motion-done.mjs";
@@ -104,6 +106,7 @@ async function startHost(fault) {
     cwd: root,
     env: {
       ...process.env,
+      ...testStorage(process.env),
       TEST_SITE_URL: site,
       TEST_API_URL: api,
       TEST_CONTENT_MANIFEST: manifest,

@@ -4,7 +4,7 @@ import { expect, type Page, test } from "@playwright/test";
 // index and the labs. Progress lives in IndexedDB, so the tests use the page itself.
 
 const path = "/paths/pretraining";
-const course = "/courses/ml-foundations";
+const course = "/courses/ml-math";
 const firstLesson = async (page: Page) =>
   (await page.locator(".module-steps a[href^='/lessons/']").first().getAttribute("href")) ?? "";
 
@@ -26,7 +26,8 @@ test("a lesson gives feedback for each question, and finishing it moves the path
 }) => {
   await page.goto(path);
   const total = await page.locator("[data-total]").textContent();
-  await page.locator("[data-stage=ml-foundations] .step-main").click();
+  await expect(page.locator("[data-stage=ml-math]")).toHaveAttribute("aria-current", "step");
+  await page.locator("[data-stage=ml-math] .step-main").click();
   await expect(page).toHaveURL(new RegExp(`${course}$`));
   const href = await firstLesson(page);
   await page.locator(".btn-primary[data-go]").click();
@@ -41,10 +42,7 @@ test("a lesson gives feedback for each question, and finishing it moves the path
   await expect(page.locator(".step").first()).toHaveAttribute("data-status", "done");
   await expect(page.locator(".btn-primary[data-go]")).toContainText("Continue:");
   await page.goto(path);
-  await expect(page.locator("[data-stage=ml-foundations]")).toHaveAttribute(
-    "data-status",
-    "started",
-  );
+  await expect(page.locator("[data-stage=ml-math]")).toHaveAttribute("data-status", "started");
   await expect(page.locator("[data-total]")).not.toHaveText(total ?? "");
   await page.goto("/");
   await expect(page.locator("[data-hero-title]")).toHaveText("Pretraining Engineer");
@@ -102,7 +100,7 @@ test.describe("without JavaScript", () => {
       "href",
       /interview/,
     );
-    await page.locator("[data-stage=ml-foundations] .step-main").click();
+    await page.locator("[data-stage=ml-math] .step-main").click();
     await expect(page.locator(".module").first()).toBeVisible();
     await expect(page.locator(".module-steps a").first()).toBeVisible();
     await page.goto("/lessons/next-token-loss");

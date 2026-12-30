@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHistoryController } from "./support/work-queue-history-controller.mjs";
 import { createWorkQueueAdmin } from "./support/work-queue-services.mjs";
-import { checkWorkQueueReport } from "./work-queue-account.mjs";
+import { checkWorkQueueReport, reportQueueFailure } from "./work-queue-account.mjs";
 
 const message = (error) => (error instanceof Error ? error.message : String(error));
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -199,6 +199,7 @@ export async function runWorkQueueHistory(options, dependencies = {}) {
       throw Error("History test source changed during the run.");
   } catch (cause) {
     error = message(cause);
+    await reportQueueFailure(cause, path.join(folder, "results.json"));
   } finally {
     try {
       if (controller) cleanup = await controller.close();

@@ -222,8 +222,8 @@ test("the built headers are strict and hash every inline script", async () => {
     "access-control-allow-methods": "GET, HEAD",
   });
   expect(snapshot("/og/board/a.png")["cross-origin-resource-policy"]).toBe("cross-origin");
-  // Embeds may sit in any page; every other route refuses frames.
-  const embed = snapshot("/embed/abc");
+  // The static site serves lab embeds. The API checks the frame policy of shared boards.
+  const embed = snapshot("/embed/labs/next-token-loss");
   expect(embed["cross-origin-resource-policy"]).toBe("cross-origin");
   expect(directives(embed["content-security-policy"] ?? "")["frame-ancestors"]).toEqual(["*"]);
   expect(embed["content-security-policy"]).not.toContain("'unsafe-eval'");
