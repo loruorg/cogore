@@ -54,8 +54,6 @@ export async function checkCoreOffline(
     });
     expect(errors.filter((error) => !expected.includes(error))).toEqual([]);
   } finally {
-    await context.setOffline(false);
-    await page.close();
     await origin.stop();
   }
 }

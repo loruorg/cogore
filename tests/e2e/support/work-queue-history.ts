@@ -373,7 +373,8 @@ export async function earnV1(page: Page, f: Fixture, count: number, final = fals
 }
 /** Open a real current draft. It has no invented pass or report. */
 export async function startCurrentGuestAttempt(page: Page, f: Fixture) {
-  await page.goto(f.url());
+  // The worker switch already reloaded this page with the current challenge.
+  await expect(page).toHaveURL(f.url());
   await expect(page.locator(".challenge-overview > button")).toBeEnabled({ timeout: 30_000 });
   await page.locator(".challenge-overview > button").click();
   await expect(page.getByRole("application")).toBeVisible({ timeout: 30_000 });

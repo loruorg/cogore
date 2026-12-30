@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import {
+  closeReport,
   closeSettings,
   expectReportStars,
   scoredRun,
@@ -21,9 +22,6 @@ async function openLevel(page: Page, id: string) {
 }
 /** A scored run: "Check answer" or "Run" when the level has it, else Control+Enter. */
 const submit = scoredRun;
-async function closeReport(page: Page) {
-  await page.getByRole("button", { name: "Close report", exact: true }).click();
-}
 const estimate = (page: Page) =>
   page.getByRole("spinbutton", { name: "Your estimate (hosts)", exact: true });
 

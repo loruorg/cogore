@@ -57,7 +57,7 @@ export function newestPage(
 const isComplete = (page: Response | undefined): page is Response =>
   page?.headers.has(COMPLETE) === true;
 
-/** Save each build file once. Read imports from the same response that we save. */
+/** Save each build file once. Resolve imports from the cached bytes. */
 async function saveAssets(html: string, path: string) {
   const cache = await caches.open(RUNTIME_CACHE.assets);
   const saved = new Set<string>();
@@ -69,8 +69,11 @@ async function saveAssets(html: string, path: string) {
     const response = await fetch(url, later);
     if (response.status === 404) return undefined;
     if (!response.ok) throw new Error(`Could not save ${url}: ${response.status}`);
-    await cache.put(url, read ? response.clone() : response);
-    return read ? response.text() : undefined;
+    await cache.put(url, response);
+    if (!read) return undefined;
+    const stored = await cache.match(url, { ignoreVary: true });
+    if (!stored) throw new Error(`Could not read the saved asset ${url}. Retry the save.`);
+    return stored.text();
   };
   const files = await pageClosure(html, path, (file) => save(file, true));
   for (const file of files) if (!saved.has(file)) await save(file);
@@ -90,20 +93,15 @@ export async function savePage(
   const name = options.kept || inKept ? RUNTIME_CACHE.kept : pageCache(path);
   if (!name) throw new Error(`The page ${path} is never saved.`);
   const before = await savedPage(path);
-  const put = async (complete: boolean) => {
-    // Keep the security headers of the page. The body is not compressed any more.
-    const headers = new Headers(response.headers);
-    for (const header of ["content-encoding", "content-length", COMPLETE]) headers.delete(header);
-    headers.set(SAVED_AT, String(Date.now()));
-    if (complete) headers.set(COMPLETE, "1");
-    await (await caches.open(name)).put(path, new Response(html, { headers }));
-  };
-  // The first copy goes in at once: the browser loads the same files now. A later copy
-  // replaces a complete one only when its own files are saved.
-  if (!before) await put(false);
-  if (!isComplete(before) || (await before.clone().text()) !== html || options.kept)
+  // Publish the HTML last. A concurrent cleanup can remove a partial page as broken.
+  if (!isComplete(before) || (await before.text()) !== html || options.kept)
     await saveAssets(html, path);
-  await put(true);
+  // Keep the security headers. The body is no longer compressed.
+  const headers = new Headers(response.headers);
+  for (const header of ["content-encoding", "content-length"]) headers.delete(header);
+  headers.set(SAVED_AT, String(Date.now()));
+  headers.set(COMPLETE, "1");
+  await (await caches.open(name)).put(path, new Response(html, { headers }));
   return html;
 }
 

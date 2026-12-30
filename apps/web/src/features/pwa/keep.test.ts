@@ -125,16 +125,25 @@ it("saves a page with its code and its security headers", async () => {
   ]);
 });
 
-it("checks each build file once per page on install and refresh", async () => {
+it("never serves a first visit that failed to save its scripts", async () => {
+  site.set("/_astro/part.js", "down");
+  await expect(savePage("/")).rejects.toThrow("Failed to fetch");
+  expect(await savedPage("/")).toBeUndefined();
+  site.set("/_astro/part.js", "restored");
+  await savePage("/");
+  expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");
+});
+
+it("downloads each file once and checks each cached file once on refresh", async () => {
   site.set("/", `${page("home")}<link href="/_astro/theme.css">`);
   site.set("/_astro/theme.css", 'url("/_astro/font.woff2")');
   site.set("/_astro/font.woff2", "font");
+  await savePage("/", { kept: true });
+  expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
   const match = vi.spyOn(store(RUNTIME_CACHE.assets), "match");
-  for (const attempt of [1, 2]) {
-    await savePage("/", { kept: true });
-    expect(match).toHaveBeenCalledTimes(attempt * 5);
-    expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
-  }
+  await savePage("/", { kept: true });
+  expect(match).toHaveBeenCalledTimes(5);
+  expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
   expect(asked.filter((path) => path.startsWith("/_astro/"))).toHaveLength(5);
 });
 
