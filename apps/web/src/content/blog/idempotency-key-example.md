@@ -23,6 +23,7 @@ tags:
   - sql
   - distributed systems
 title: System design idempotency key example in SQL
+updatedDate: "2026-12-30"
 ---
 
 **In a system design idempotency key example, the client creates a UUID once per payment and sends it in an Idempotency-Key header on every retry. The server saves that UUID in a database row with a unique constraint before it runs the charge. When a retry arrives, the server returns the saved result, so the card is charged once.**
