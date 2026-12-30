@@ -197,3 +197,14 @@ test("an alias goes to a page of the site", () => {
     assert.equal(from, from.toLowerCase());
   }
 });
+
+test("a moved address answers 308 with the same location", async () => {
+  const moved = () => new Response(null, { status: 307, headers: { location: "/map" } });
+  const handler = createHandler(async () => new Response("api"));
+  const env = { API_ORIGIN: "https://api.cogore.com", ASSETS: { fetch: async () => moved() } };
+  for (const path of ["/map/", "/map.html"]) {
+    const response = await handler.fetch(new Request(`https://cogore.com${path}`), env, {});
+    assert.equal(response.status, 308);
+    assert.equal(response.headers.get("location"), "/map");
+  }
+});
