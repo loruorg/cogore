@@ -27,6 +27,7 @@ pub struct AppState {
     pub sync: Option<cogore_sync::service::Service>,
     pub simulations: Arc<tokio::sync::Semaphore>,
     pub llm: Option<cogore_llm::configured::Clients>,
+    pub visits: Option<crate::http::visits::Visits>,
     pub texts: Arc<std::collections::BTreeMap<cogore_content::Locale, cogore_content::LocalePack>>,
 }
 
@@ -48,6 +49,7 @@ impl AppState {
             sync: None,
             simulations: Arc::new(tokio::sync::Semaphore::new(4)),
             llm: None,
+            visits: None,
             texts: Arc::new(std::collections::BTreeMap::new()),
         }
     }
@@ -134,6 +136,7 @@ impl AppState {
             daily_html_read_gate: Default::default(),
             share_cards,
             llm,
+            visits: crate::http::visits::Visits::new(&config)?,
             texts: Arc::new(texts),
             sync,
             content,

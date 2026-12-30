@@ -174,7 +174,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let SignIn::Session { token, session } = signin else {
+        let SignIn::Session { token, session, .. } = signin else {
             panic!("Full session required")
         };
         Actor {

@@ -330,7 +330,7 @@ impl AuthService {
             }
         } else {
             PasskeyFinish::Signup {
-                signin,
+                signin: signin.made_account(true),
                 recovery_codes: recovery_codes.expect("first factor codes exist"),
             }
         })
