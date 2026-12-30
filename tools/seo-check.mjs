@@ -64,7 +64,7 @@ const schemaTypes = new Set([
   "Course",
   "EducationalOccupationalProgram",
 ]);
-/** A calculator is a web application with questions. */
+/** The product and each calculator are web applications with questions. */
 const toolTypes = new Set(["WebApplication", "FAQPage"]);
 const blogTypes = new Set(["Blog", "BlogPosting", "FAQPage"]);
 const guideTypes = new Set(["TechArticle", "CollectionPage"]);
@@ -231,7 +231,7 @@ export function checkSeo(pages) {
     const blogPost = /^\/blog\/[^/]+$/.test(localRoute);
     const blogPage = blogPost || localRoute === "/blog";
     const guidePage = /^\/guides(?:\/[^/]+)?$/.test(localRoute);
-    const toolPage = /^\/tools\/[^/]+$/.test(localRoute);
+    const toolPage = /^\/(?:|pricing|tools\/[^/]+)$/.test(localRoute);
     // A level page links to its play screen.
     const level = localRoute.match(/^\/l\/([a-z0-9]+(?:-[a-z0-9]+)*)$/)?.[1];
     if (level && !new RegExp(`<a\\b[^>]*\\bhref=["']/play/${level}["']`, "i").test(html))
