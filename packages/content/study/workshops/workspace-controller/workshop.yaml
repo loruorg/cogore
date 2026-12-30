@@ -1,0 +1,47 @@
+id: workspace-controller
+title: Write a workspace controller
+minutes: 60
+level: interview
+summary: Recover a GPU workspace after a lost reply. Stop an old approval or a delayed worker request from reversing a cancellation.
+needs: []
+brief: |
+  A developer requests a workspace. The quota service records the reservation, but its reply never arrives. Before the controller can try again, the developer cancels. Can the team still lose its quota?
+
+  Write four functions in the supplied Python file. The `jobs` dictionary and the `Pool` stand in for durable services. Each function runs without interruption from another caller. A pool write can finish and then raise `TimeoutError`. The caller will start a fresh controller step with the same stores. Do not keep recovery information in a global variable.
+
+  The arguments `team` and `key` are nonempty strings. The service supplies the authenticated team. Each request has a dataset revision and a GPU count. A workspace accepts one immutable request, then at most one cancellation. The access and restore checks come from trusted services. A successful check remains valid until cancellation.
+
+  The pool has one entry per workspace in `quota`. A member of `workers` represents a confirmed running worker. The pool starts and stops a worker in a single operation. Its `sealed` set blocks new reservations and starts. Call the pool methods to make changes. Keep the request record after cleanup.
+tasks:
+  - title: Record a request
+    ask: |
+      Implement `submit`. Require a positive integer GPU count. Exclude booleans. Store one `Job` under the pair `(team, key)` and return the pair. Return the same pair without changing the job on an identical retry, even after cancellation. Raise `ValueError` on a bad count or different input for an existing key.
+  - title: Apply a check
+    ask: |
+      Implement `approve`. Add `access` or `restore` only for the current revision of an active job. Ignore unknown checks, old or future revisions and approval after cancellation. Duplicates must have no effect.
+  - title: Cancel once
+    ask: |
+      Implement `cancel`. Record cancellation, increase the revision by one and clear earlier checks. Repeating the cancellation must leave the record unchanged. Only the controller changes the pool.
+  - title: Choose the next operation
+    ask: |
+      Implement `reconcile`. Reserve quota before waiting for checks. When both checks pass, start the worker. For a cancellation, seal first, stop any worker, then release any quota. Skip operations already complete. Make at most one change per call. Return `"updating"` after a change. On a fresh observation return `"waiting"` for pending checks, `"running"` for a live worker or `"closed"` after cleanup. Let a timeout reach the caller.
+hints:
+  - Python treats `True` as an integer in some tests. Check the exact type of the GPU count.
+  - Process cancellation before the branch that reserves quota. A cancelled job may never have had a reservation.
+  - A delayed worker request can commit until the pool seals the workspace. An empty worker list before closure cannot prove cleanup.
+  - On every call read the current store. A lost reply can mean the requested change is already visible.
+notes: |
+  The identity is a pair. Two teams can use the same key. Retaining the record keeps a delayed duplicate from turning into a new workspace. If equivalent requests arrive at the same time in a real service, enforce uniqueness where the record is written.
+
+  The controller moves one step at a time. For an active job, it first checks for the reservation. Without both approvals it stops there. On a later step it can start the worker. If the reply is lost after creation, the next observation finds that worker.
+
+  After cancellation, seal the workspace even if the worker list is empty. The tests cover both possible orders. If a delayed start wins, the controller finds the worker and stops it. If closure wins, the pool refuses the start. A later call releases quota only after the worker has stopped. A second team that chose the same key keeps its own resources.
+
+  The simulation uses current reads and serial calls. A real service must order closure against every write that can create a resource. An event that claims a check passed cannot by itself prove that the job is still active. Read the current request, and require the resource service to reject an attempt that has lost its right to start.
+
+  Each step makes a fixed number of dictionary and set lookups. The expected work per call is constant. Records and closure markers grow with the number of unique requests. A production service needs a retry limit and a way to reject older keys before it can remove these records.
+extend:
+  - Add a scratch disk that can outlive a worker. Lose a reply during disk removal and check that the status stays open until the next observation.
+  - Give a check an expiry time. Make the decision again at worker start and reject an expired approval.
+  - Add a second worker attempt after a crash. Allow only the latest attempt to publish an output.
+lessons: [trace-a-workspace-request, reconcile-a-workspace, enforce-a-platform-policy]

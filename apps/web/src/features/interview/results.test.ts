@@ -18,7 +18,9 @@ it("keeps the newest round of a case and finishes its path step", async () => {
   await saveRound({ case: "a", score: 0.2, marks: { x: "weak" }, ms: 1000 });
   vi.setSystemTime(Date.UTC(2026, 0, 2));
   await saveRound({ case: "a", score: 0.8, marks: { x: "staff" }, ms: 2000 });
-  expect((await lastRounds()).get("a")?.score).toBe(0.8);
+  const result = (await lastRounds()).get("a");
+  expect(result?.score).toBe(0.8);
+  expect(result?.followUpAt).toBe(Date.UTC(2026, 0, 8));
   expect(studySnapshot().steps.has("case:a")).toBe(true);
 });
 

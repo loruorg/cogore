@@ -1,0 +1,233 @@
+id: align-sound-and-video
+track: multimodal
+title: Match a sound to a video frame
+minutes: 24
+depth: advanced
+summary: Put sound and video on one clock. Use paired clips to check which inputs a model needs and when it should withhold an answer.
+requires: [hear-an-event, follow-video-events, locate-image-evidence]
+outcomes:
+  - Convert audio times to the video clock and bound the effect of an uncertain offset.
+  - Score a matched pair only when both answers pass.
+  - Test a model with one input removed and identify what the remaining evidence permits.
+sections:
+  - title: A common clock
+    text: |
+      A camera records lamps at the ends of a bench. A microphone records a tone. To identify the lamp that was on at the start of the tone, both events need times on the same clock.
+
+      Record a reference pulse in both streams. Suppose the pulse appears at 1,040 ms on the audio clock and 1,000 ms on the video clock. Convert audio to video time by subtracting 40 ms. A tone at audio time 1,020 ms then belongs at video time 980 ms.
+
+      A second pulse can expose drift. Suppose a 10,000 ms video interval spans 10,010 ms on the audio clock. For a constant rate difference, subtract the first audio pulse time, multiply the difference by $10000/10010$ and add the first video pulse time. Check that mapping against a third pulse. Recalibrate after a clock reset.
+
+      In the test below, the left lamp is on from 0 up to 1,000 ms. The right lamp is on from 1,000 up to 2,000 ms. The recording contains no evidence outside those times. The error bound applies to the converted tone time. Check both ends of its range.
+    code:
+      lang: python
+      text: |
+        def lamp(audio_ms, ahead_ms, error_ms):
+            if error_ms < 0:
+                raise ValueError("Use a nonnegative error bound.")
+            t = audio_ms - ahead_ms
+            low, high = t - error_ms, t + error_ms
+            if low < 0 or high >= 2000:
+                return "outside recording"
+            if high < 1000:
+                return "left"
+            if low >= 1000:
+                return "right"
+            return "uncertain"
+
+        for offset, error in [(0, 0), (40, 0), (40, 50)]:
+            print(offset, error, lamp(1020, offset, error))
+      output: |
+        0 0 right
+        40 0 left
+        40 50 uncertain
+      caption: Ignoring the clock offset changes the answer. A wide error range prevents a unique answer.
+  - title: Change the tone while the picture stays fixed
+    text: |
+      In a two-second clip the first lamp is on from 0 up to 1 second. The other is on from 1 up to 2 seconds. At exactly 1 second the second lamp is on. These are known switch times in a controlled scene.
+
+      | Clip | First lamp | Tone starts | Correct answer |
+      |---|---|---|---|
+      | A | Left | 0.4 s | Left |
+      | B | Left | 1.4 s | Right |
+      | C | Right | 0.4 s | Right |
+      | D | Right | 1.4 s | Left |
+
+      Within A and B the image sequence stays fixed. Within A and C the sound stays fixed. Each input alone leaves two possible answers. The full set also stops a rule such as "early means left" from winning both pairs.
+
+      In the lab, lamp A is on the left and lamp B is on the right. The letters on the lamps are independent of the clip IDs in the table. Try both lamp orders with the tone at 400 ms and again at 1,400 ms.
+
+      Move the tone near the switch. With a possible clock error of 50 ms, a tone at 980 ms can fall anywhere from 930 to 1,030 ms. A unique side needs a smaller error bound or a tone farther from the switch.
+    lab: lamp-timing
+  - title: Count whole pairs
+    text: |
+      Save one record per prediction. The fields are group, item, prediction, evidence and cost. The group identifies the pair. The item identifies the clip. Here the evidence is a reported tone time and the cost is in credits. Keep the correct labels in a separate table. Never give its answers or the pair order to the model.
+
+      Require the right side and the exact tone time from the test record. The predictions below always name the first lamp. Each pair gives one correct answer, yet neither pair passes. The system can report the right tone time and still select the wrong side. For a live recording, set a timing tolerance and check the lamp region at the reported time.
+    code:
+      lang: python
+      text: |
+        gold = {"AB": {"A": ("left", "0.4s"), "B": ("right", "1.4s")},
+                "CD": {"C": ("right", "0.4s"), "D": ("left", "1.4s")}}
+        rows = [
+            ("AB", "A", "left", "0.4s", 2),
+            ("AB", "B", "left", "1.4s", 2),
+            ("CD", "C", "right", "0.4s", 2),
+            ("CD", "D", "right", "1.4s", 2),
+        ]
+        hits = {}
+        spent = 0
+        for group, item, prediction, evidence, cost in rows:
+            key = (group, item)
+            if key in hits:
+                raise ValueError("Duplicate prediction. Keep one per clip.")
+            if type(cost) is not int or cost <= 0:
+                raise ValueError("Use a positive whole number of credits.")
+            if group not in gold or item not in gold[group]:
+                raise ValueError("Unknown clip. Check the pair and clip IDs.")
+            hits[key] = (prediction, evidence) == gold[group][item]
+            spent += cost
+
+        def passed(group):
+            return all(hits.get((group, item), False) for item in gold[group])
+
+        print("clips", sum(hits.values()), "of", sum(map(len, gold.values())))
+        print("pairs", sum(map(passed, gold)), "of", len(gold))
+        print("credits", spent)
+      output: |
+        clips 2 of 4
+        pairs 0 of 2
+        credits 8
+      caption: Missing predictions fail their clips. A second answer cannot replace a first attempt.
+  - title: Remove the clues one at a time
+    text: |
+      Repeat the exact question with the sound muted, with sound alone and with a single still frame. Also try a still frame with sound. Choose the frame at a fixed time independent of the tone. Picking the frame at the tone would solve the time match before the model sees the task.
+
+      A still frame and sound can suffice if the switch always occurs at 1 second and the two lamps must alternate. To test the need for motion, vary switch times independently of tone times. For example, start with the left lamp in two clips and play the tone at 800 ms in each. Switch at 600 ms in one and at 1,200 ms in the other. The first frame and sound now agree across the clips, but the answers differ.
+
+      Compare the full and reduced inputs on the same scenes. For an uncertainty interval, draw complete original scenes with replacement. Keep every edit, timing variant and control from a scene together. If all clips came from one bench recording, the test gives no estimate of variation across benches.
+worked:
+  problem: A switch occurs at exactly 1,000 ms on the video clock. The audio clock reads 30 ms ahead with an error bound of 12 ms. The tone starts at 1,018 ms on the audio clock. Can you name the lamp?
+  steps:
+    - Subtract the estimated 30 ms offset. The central estimate is 988 ms.
+    - The earliest possible start is 988 - 12 = 976 ms. The latest is 988 + 12 = 1,000 ms.
+    - The last possible instant belongs to the second lamp. Earlier times belong to the first.
+  answer: Withhold the answer. An error bound strictly below 12 ms would put the entire range before the switch.
+exercise:
+  prompt: |
+    A detector passes 18 of 20 pairs with sound. It passes 17 of 20 when muted. A team claims that exactly one pair depends on hearing. What range of counts could pass only with sound? Design a follow-up that tests whether the model uses the order of the lamp changes.
+  hint: The muted system fails on two pairs. The full system might fail on different pairs.
+  solution: |
+    Between 15 and 17 pairs pass both conditions. The lower bound is 18 + 17 - 20 = 15. The upper bound is the smaller pass count. Subtract from 18. Between 1 and 3 pairs can pass only with sound.
+
+    Join results by pair ID. Inspect gains and losses separately. Vary the switch time while keeping the first frame and tone fixed. Repeat with only the first frame and sound. Use new scenes to test the revised procedure.
+questions:
+  - id: sign
+    kind: number
+    prompt: A reference pulse reads 620 ms in audio and 570 ms in video. Both clocks run at the same rate. A tone reads 940 ms in audio. What is its video time?
+    answer: 890
+    unit: ms
+    tolerance: 0
+    check: 940 - (620 - 570)
+    difficulty: 2
+    why: The audio reading is 50 ms ahead. Subtract the difference. Adding 50 would move the pulse farther from the video reference.
+  - id: rate
+    kind: number
+    prompt: Two pulse intervals measure 2,010 ms on the audio clock and 2,000 ms on the video clock. With constant rates, how many video milliseconds correspond to 1,005 audio milliseconds?
+    answer: 1000
+    unit: ms
+    tolerance: 0
+    check: 1005 * 2000 / 2010
+    difficulty: 2
+    why: Half the audio interval corresponds to half the video interval. A fixed offset alone cannot correct the difference in rates.
+  - id: both-correct
+    kind: number
+    prompt: Of 30 pairs, 12 have two correct answers, 16 have one and 2 have none. What percentage of pairs pass a rule that requires both?
+    answer: 40
+    unit: percent
+    tolerance: 0
+    check: 100 * 12 / 30
+    difficulty: 1
+    why: Only the 12 complete pairs pass. Counting 40 correct answers out of 60 clips would give an individual score.
+  - id: ambiguous
+    kind: choice
+    prompt: A lamp switches at 800 ms. The tone starts at 820 ms with a possible timing error of 30 ms. Which response is supported?
+    choices:
+      - Choose the second lamp using the central estimate
+      - Report that either lamp could be on
+      - Choose the first lamp using the earliest time
+      - Give each side a probability of one half
+    answer: 1
+    difficulty: 2
+    why: The interval spans 790 to 850 ms. The error bound puts times on both sides and gives no probability distribution.
+  - id: still-control
+    kind: choice
+    prompt: A model can answer with the first frame and the tone time because two lamps always alternate at 1 second. Which test makes the remaining video necessary?
+    choices:
+      - Record a clearer tone at the same two times
+      - Make the two clips start on opposite sides
+      - Vary the switch time around one fixed tone
+      - Print the first lamp name beside the time
+    answer: 2
+    difficulty: 3
+    why: Use the same first lamp and tone with an earlier and a later switch. Changing only the first side still lets the original rule work.
+  - id: leaking-frame
+    kind: choice
+    prompt: You want to estimate what a system can do without hearing the tone. Which frame selection would leak the answer?
+    choices:
+      - Select the frame nearest the labeled tone
+      - Select the frame at the start of every clip
+      - Select a fixed time before filming the test
+      - Draw a frame index independently of the tone
+    answer: 0
+    difficulty: 3
+    why: Selecting by the labeled time performs the missing alignment for the system. A fixed start time uses no audio label.
+  - id: independent-unit
+    kind: choice
+    prompt: You made 10 edits of each of 40 independent recordings. How should you draw samples to estimate uncertainty across recordings?
+    choices:
+      - Draw 400 individual edits independently
+      - Draw 40 recordings with all their edits
+      - Draw only the clips on which models disagree
+      - Draw frames from the longest edited clips
+    answer: 1
+    difficulty: 3
+    why: The recording is the independent unit. Individual edits share the original scene, so sampling them separately can understate uncertainty.
+cards:
+  - id: sign
+    kind: basic
+    front: The audio clock is ahead by a known offset. How do you get video time when the rates match?
+    back: Subtract the offset from the audio time.
+  - id: second-pulse
+    kind: basic
+    front: What can a second reference pulse show that the first cannot?
+    back: Compare intervals to detect a rate difference between the clocks.
+  - id: crossing
+    kind: basic
+    front: When does a timing bound prevent a unique lamp answer?
+    back: When possible tone times include moments with different lamps on.
+  - id: paired
+    kind: basic
+    front: How can a model get half the clips right but no complete pair?
+    back: Give the same answer to both members when the correct side changes.
+  - id: hidden-answer
+    kind: basic
+    front: Why should a silent control avoid selecting a frame at the labeled tone?
+    back: That choice supplies the time match the model was supposed to find.
+  - id: resample
+    kind: basic
+    front: What stays together when estimating uncertainty across scenes?
+    back: Every variant and control from the same original scene.
+interview:
+  - id: single-frame
+    level: staff
+    prompt: A system answers correctly with one still frame and sound. What would show that the normal task needs several frames?
+    strong:
+      - Checks how the still frame was selected and whether the switch time is fixed.
+      - Changes switch time around the same tone while holding the initial frame fixed.
+      - Compares complete pairs by scene and sets aside ambiguous timing cases.
+    weak:
+      - Treats any drop with sound muted as proof that the model follows motion.
+    followUps:
+      - What if the input timestamps record arrival at the server?
+      - How would you detect clock drift in a long recording?

@@ -1,0 +1,193 @@
+id: learn-from-logged-actions
+track: rl
+title: Learn from logged actions
+minutes: 25
+depth: advanced
+summary: Compare a policy that copies successful decisions with one that estimates their value. Test which policy depends on luck.
+requires: [evaluate-a-router, temporal-difference-learning]
+outcomes:
+  - Identify an early action that changes the set of later choices.
+  - Build a return-conditioned training example and test it under random outcomes.
+  - Calculate an implicit Q-learning target using logged actions.
+sections:
+  - title: When the next request depends on the first
+    text: |
+      A routing service has one large call left. Two requests remain. A large call on the first gives 3 points. A small call gives 2. The second gets 8 points from a large call and 1 from a small call.
+
+      A rule that maximizes the immediate reward spends the call first and gets $3+1=4$. A rule that saves it gets $2+8=10$. The second request can use the large model only if the first request used the small one.
+
+      Put the remaining quota into the state. Log each action, its immediate reward and the next state. Keep an episode ID so the two requests stay together. A one-step comparison applied to the observed second state cannot tell you what would have happened with a different first action.
+    code:
+      lang: python
+      text: |
+        def trial(requests, reserve):
+            quota, total = 1, 0
+            actions = []
+            for i, (small, large) in enumerate(requests):
+                use_large = quota > 0 and (not reserve or i == len(requests) - 1)
+                total += large if use_large else small
+                quota -= int(use_large)
+                actions.append("large" if use_large else "small")
+            return actions, total
+
+        for queue in ([(2, 3), (1, 8)], [(1, 8), (2, 3)]):
+            print(trial(queue, False), trial(queue, True))
+      output: |
+        (['large', 'small'], 4) (['small', 'large'], 10)
+        (['large', 'small'], 10) (['small', 'large'], 4)
+      caption: The simulator specifies both possible rewards. Each policy sees only the reward it earns. Changing the arrival order can reverse the choice.
+  - title: Condition on a desired return
+    text: |
+      For each step, add the rewards from that step through the end of the episode. This sum is the undiscounted return to go. For the better route, the two sums are 10 and 8. A Decision Transformer can predict each recorded action from the return to go, the current state and the earlier history.
+
+      At test time, start with a desired return. Ask the policy for one action. After you observe the reward, subtract it from the desired return and give the model the new state. If the first small call gives only 1, the remaining target is 9. The last request can earn at most 8. A higher target cannot give the model extra quota.
+
+      A training example can include the desired return. The observed future rewards are unknown at decision time. Using them to select the test action leaks the answer.
+    code:
+      lang: python
+      text: |
+        def returns_to_go(rewards):
+            total = 0
+            reverse = []
+            for reward in reversed(rewards):
+                total += reward
+                reverse.append(total)
+            return reverse[::-1]
+
+        print(returns_to_go([2, 8]))
+        print(returns_to_go([3, 1]))
+      output: |
+        [10, 8]
+        [4, 1]
+  - title: Separate a useful action from a lucky outcome
+    text: |
+      In another queue you choose one of two actions. The first always earns 4. The second earns 20 with probability 0.1 and zero otherwise. The random event occurs after the choice. The policy cannot predict it from the request.
+
+      All records with a return of 20 use the second action. A policy that copies those records selects an action worth $0.1(20)=2$ on average. The first action earns twice as much.
+
+      Test the policy with fresh random draws from the same starting states. Include the failures in the average. If a feature observed before the decision predicts the random event, test that feature on new episodes. The best action can then depend on the feature.
+  - title: Learn values from the actions in the log
+    text: |
+      Offline reinforcement learning uses a fixed set of transitions. A greedy update can select a high estimated value for an action that nobody tried in that state. There is no new observation to correct the estimate.
+
+      Implicit Q-learning (IQL) fits an action value $Q$ and a state value $V$. For a logged transition, fit $Q(s,a)$ to $r+\gamma V(s')$. At a true terminal state, the target is $r$. Use a stable copy of the action values to fit $V$ on logged actions.
+
+      For each difference $d=Q(s,a)-V(s)$, use squared error $d^2$ with weight $\tau$ for a positive difference and $1-\tau$ for a negative one. This gives an expectile. With $\tau=0.5$ it gives the mean. A larger value gives more weight to actions with high estimated values. It does not select a high percentile of individual rewards.
+
+      Suppose a state has two equally frequent logged actions with estimated values 2 and 4. At $\tau=0.75$, solve $0.75(4-V)=0.25(V-2)$. The fitted value is 3.5.
+
+      Finally, fit a policy to the logged actions with more weight on positive advantages. For example, use $\exp(\beta(Q-V))$ with a cap on the weight. IQL avoids a maximum over unseen actions during the value update. A learned policy can still choose poorly on a new state. Enforce the quota when the policy acts.
+  - title: Test the policy on whole runs
+    text: |
+      Reserve entire queues for the test. Keep the arrival order fixed for each pair of trials. Give both policies the same initial quota, the same time limit and matching random conditions. Let each policy produce its own later states.
+
+      Measure total reward, refused calls and remaining capacity. A simulated win depends on how the simulator handles the actions that differ from the log. Check that part against fresh outcomes before you increase traffic.
+worked:
+  problem: |
+    A router has one large call for three requests. The small rewards are 2, 4 and 3. The large rewards are 4, 5 and 9. There is no discount. Find the best schedule and the return to go at each step.
+  steps:
+    - The three small calls would earn 9.
+    - Using the large call adds 2, 1 or 6. Reserve it for the last request.
+    - Sum the rewards 2, 4 and 9 backward. The returns to go are 15, 13 and 9.
+  answer: Save the call for request three. The total is 15. Spending it on the first request would give 11.
+exercise:
+  prompt: |
+    A log has two equally frequent actions in one state. Their fitted values are 1 and 5. Use an expectile weight of 0.8. Find the state value, then the target for a previous transition with reward 2 and discount 0.9. A third action has predicted value 50 but never occurs in this state. Does that value enter either calculation?
+  hint: Balance the weighted distances to the two observed values. Count a transition that ends the episode separately.
+  solution: |
+    Solve $0.8(5-V)=0.2(V-1)$ to get $V=4.2$. The earlier transition leads to this state, so its target is $2+0.9(4.2)=5.78$. The value 50 has no logged action in the fit. A terminal transition with reward 2 would have target 2.
+questions:
+  - id: remaining-return
+    kind: number
+    prompt: A sequence starts with an undiscounted target of 18. It earns 4 and then 3. What target enters the next step?
+    answer: 11
+    check: 18-4-3
+    tolerance: 0
+    difficulty: 2
+    why: Subtract both rewards already earned. The model still has to act to collect the rest.
+  - id: luck
+    kind: number
+    prompt: One action always pays 6. Another pays 30 with probability 0.1 and zero otherwise. How many points of expected reward do you lose by always choosing the second action?
+    answer: 3
+    check: 6-30*0.1
+    tolerance: 0
+    difficulty: 2
+    why: The second action pays 3 on average. The best recorded reward is a poor guide to the mean.
+  - id: expectile
+    kind: number
+    prompt: Two equally frequent actions have fitted values 0 and 8. What state value minimizes the weighted squared loss with expectile weight 0.75?
+    answer: 6
+    check: 0.75*8
+    tolerance: 0.001
+    difficulty: 2
+    why: The weighted distances balance at 6. The ordinary mean of 4 would use equal weights.
+  - id: terminal
+    kind: number
+    prompt: An episode ends with reward 2. The next episode starts at a state of value 9. What is the final action target in the first episode?
+    answer: 2
+    check: "2"
+    tolerance: 0
+    difficulty: 1
+    why: There is no continuation after a true end. The new episode belongs to a different return.
+  - id: changes-state
+    kind: choice
+    prompt: A scheduler used its last large call on the first task. How should you test a policy that saves it?
+    choices:
+      - Replay both tasks and update the quota after each call
+      - Score both actions against the recorded quota for the second task
+      - Give the second task a new large call under both rules
+    answer: 0
+    difficulty: 3
+    why: Each rule creates its own quota. Using the recorded second state removes the benefit of saving a call.
+  - id: observed-action
+    kind: choice
+    prompt: A fitted value is 40 for an action absent from this state. How does the IQL state fit handle that action?
+    choices:
+      - Add the value once to raise the fitted expectile
+      - Use it as the greedy target on every transition
+      - Fit only the actions observed in that state
+    answer: 2
+    difficulty: 2
+    why: The loss uses recorded state and action pairs. A maximum over all actions could select an unsupported estimate.
+  - id: held-out
+    kind: choice
+    prompt: A candidate wins when its target equals the actual future reward of each test episode. Which change tests a deployable policy?
+    choices:
+      - Use the largest realized reward from each test queue
+      - Fix the initial target on separate data before testing
+      - Replay only queues whose actual return exceeds the target
+    answer: 1
+    difficulty: 3
+    why: The actual outcome is unknown at the first choice. Even a carefully selected future reward leaks information.
+cards:
+  - id: dependency
+    kind: basic
+    front: When does a routing task need a sequence of decisions?
+    back: When an earlier choice changes later information, capacity or rewards.
+  - id: target
+    kind: cloze
+    front: After each action, subtract {{the observed reward}} from the undiscounted target.
+  - id: selection
+    kind: basic
+    front: Why can copying high returns favor a weak action?
+    back: Conditioning on success selects lucky outcomes. The action can have a lower mean on new trials.
+  - id: expectile
+    kind: basic
+    front: What does an upper expectile emphasize in the IQL state fit?
+    back: Positive gaps between fitted action values and the state value for logged actions.
+  - id: quota
+    kind: basic
+    front: Why enforce the action budget outside the learned policy?
+    back: A policy can request an unavailable action even when all demonstrations obeyed the limit.
+interview:
+  - id: route-last-call
+    level: staff
+    prompt: A model copies the highest-scoring service logs. It spends the entire budget early and fails on later tasks. How would you test a replacement?
+    strong:
+      - Records the remaining budget and compares full episodes with matched arrivals.
+      - Tests a fixed rule alongside return conditioning and a value-based method.
+      - Measures mean return on fresh random draws and enforces the spending limit.
+    weak:
+      - Picks the policy with the best single episode.
+    followUps:
+      - What changes if the queue length is hidden?

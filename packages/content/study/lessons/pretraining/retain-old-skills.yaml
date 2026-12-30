@@ -1,0 +1,178 @@
+id: retain-old-skills
+track: pretraining
+title: Keep old skills during continued pretraining
+minutes: 24
+depth: advanced
+summary: Vary replay and the learning rate independently. Track gains and losses by task, then decide which checkpoint to keep.
+requires: [compare-training-examples, pretraining-evaluation]
+outcomes:
+  - Build a comparison that separates replay from a change in the learning rate.
+  - Measure a loss of skill from a fixed baseline and from the best earlier score.
+  - Select a checkpoint under a retention limit and test a recovery plan.
+sections:
+  - title: Reserve old tasks before the update
+    text: |
+      A decoder learned to extract model numbers from invoices. The next run adds repair logs. A log often contains an old number and a replacement. The model must return the replacement on a repair task. On an invoice it must still return the number that the customer bought.
+
+      Keep an invoice test that no update can use for training. Reserve a separate repair test. Split by machine family before generating variants. Keep a development set for checkpoint selection. Use the final tests only after you freeze the decision.
+
+      Score the starting state on both tasks. Suppose it gets 96% on invoices and 42% on repairs. Require at least 94% on invoices. A gain of 30 points on repairs cannot compensate for an invoice score below that limit. Log each skill separately even if a dashboard shows a single mean.
+  - title: Separate the data change from the rate change
+    text: |
+      Replay means mixing old training records into the new stream. Never replay the held-out questions. For a stage of 2 billion tokens, 20% replay uses 400 million old tokens and 1.6 billion repair tokens. Check the actual shares after packing. If the old supply is 100 million tokens, uniform sampling for 400 million draws gives four visits per token on average.
+
+      Start four branches from the same weights and optimizer state. Use either 0% or 20% replay. For each, try a low constant rate and a restart that ramps up and then decays. Match the total number of tokens and updates. Keep a record of the new examples that each branch sees. At fixed total tokens, more replay also means fewer repair tokens.
+
+      | Replay | Rate | Invoice score | Repair score |
+      |---|---|---|---|
+      | 0% | Low | 92 | 68 |
+      | 20% | Low | 95 | 65 |
+      | 0% | Restart | 86 | 78 |
+      | 20% | Restart | 94 | 75 |
+
+      At the low rate, replay improves invoice scores by 3 points. With a restart the gain is 8 points. The extra 5 points measure how the effect of replay changes with the schedule in this trial. A comparison of the first row with the last changes two things. Repeat each pair with new seeds before treating the interaction as stable.
+  - title: Read the path to a checkpoint
+    text: |
+      Save scores at equal token intervals. A final value can hide a temporary loss of an old skill. A team that serves every intermediate checkpoint has a different constraint from one that releases the final model only.
+
+      Plot each task against tokens. Use the same vertical scale and show the acceptance limit. This example draws a small text plot of the 20% restart branch. Each mark covers two percentage points. The numbers give exact scores.
+
+      The invoice score drops below 94 and later returns to 94. Freeze publication during training. If each intermediate model must meet the limit, this branch fails even though its final checkpoint qualifies.
+    code:
+      lang: python
+      text: |
+        rows = [(0, 96, 42), (500, 91, 65), (1000, 93, 72), (2000, 94, 75)]
+        for tokens, old, new in rows:
+            print(tokens, "million tokens")
+            for name, score in (("invoice", old), ("repair", new)):
+                print(name, score, "#" * (score // 2))
+            print("eligible" if old >= 94 else "hold")
+      output: |
+        0 million tokens
+        invoice 96 ################################################
+        repair 42 #####################
+        eligible
+        500 million tokens
+        invoice 91 #############################################
+        repair 65 ################################
+        hold
+        1000 million tokens
+        invoice 93 ##############################################
+        repair 72 ####################################
+        hold
+        2000 million tokens
+        invoice 94 ###############################################
+        repair 75 #####################################
+        eligible
+      caption: The eligibility check applies only to the invoice limit. Compare repair scores among eligible states.
+  - title: Decide when to go back
+    text: |
+      Compare each old task with the starting score. Also compare it with its best earlier score. If the score starts at 88, peaks at 95 and ends at 90, the final model gained 2 points from the start and lost 5 from the peak. Report both. The best of many noisy scores can overstate a loss. Retest the earlier and final states on the same unused examples.
+
+      When the score drops, first rerun the starting state under the current evaluation settings. A new output parser can reject all model numbers with leading zeros. Inspect the stored replies before changing training.
+
+      For an actual failure, restore a state before the decline. Keep the optimizer moments, schedule position, data cursor and random state with the weights. Check the next batch and its loss against the original run. Then change one setting. For example, reduce the peak rate with replay fixed. Record how many GPU-hours the repeat can spend.
+worked:
+  problem: |
+    A team can repeat the final stage on 8 GPUs for 10 hours. The 20% replay runs each need 9 hours. The low rate gives 95 on invoices and 65 on repairs. The restart gives 94 and 75. Choose one run with a minimum invoice score of 94. What changes if the limit rises to 95?
+  steps:
+    - Each repeat costs 72 GPU-hours. Both repeats together need 144, above 80.
+    - With a minimum of 94, both qualify. The restart gives 10 more repair points.
+    - A minimum of 95 removes the restart from the eligible set.
+  answer: Repeat the restart under the first rule and the low rate under the second. The choice assumes a rule on observed scores. A requirement on a lower confidence bound needs uncertainty estimates.
+exercise:
+  prompt: |
+    Old-task scores without and with replay are 90 and 94 at a low rate. With a restart they are 84 and 93. A fifth run used 30% replay and a slower restart. It reached 96. Compute the interaction in the first four runs. How could you test why the fifth won?
+  hint: Take the replay gain separately for each schedule.
+  solution: |
+    Replay gives 4 points at the low rate and 9 with the restart. The difference is 5 points. The fifth run changes both the share and the schedule. Add a 30% run with the original restart and a 20% run with the slower restart. Compare all four restart combinations from matched states. Check the new task too. A run with more old text might retain more by learning less.
+questions:
+  - id: old-budget
+    kind: number
+    prompt: A 6 billion token stage uses 15% replay. How many million new tokens does it consume?
+    answer: 5100
+    unit: million
+    tolerance: 0
+    check: 6000 * (1 - 0.15)
+    difficulty: 2
+    why: The new material takes 85% of the total. The 900 million replay tokens take the remaining share.
+  - id: interaction
+    kind: number
+    prompt: Replay changes the old score from 88 to 92 at one rate and from 80 to 91 at a higher rate. How much larger is the replay gain at the higher rate?
+    answer: 7
+    unit: points
+    tolerance: 0
+    check: (91 - 80) - (92 - 88)
+    difficulty: 2
+    why: Compare the gains of 11 and 4. Comparing 91 with 92 alone compares the rates with replay on.
+  - id: peak
+    kind: number
+    prompt: The old task starts at 83, reaches 91 and ends at 85. How many points did it lose from its best score?
+    answer: 6
+    unit: points
+    tolerance: 0
+    check: 91 - 85
+    difficulty: 2
+    why: Use 91 as the reference. The two-point gain from the start answers a different question.
+  - id: matched
+    kind: choice
+    prompt: What necessarily falls when the replay share rises at a fixed number of tokens from two disjoint sets?
+    choices:
+      - The count of optimizer updates
+      - The count of new tokens
+      - The cost of each update
+    answer: 1
+    difficulty: 1
+    why: New and old tokens sum to a fixed total. The batch size and update count can stay the same.
+  - id: test-drift
+    kind: choice
+    prompt: Scores fall only for invoice numbers with leading zeros after a change to the scoring program. What should you check first?
+    choices:
+      - Score the saved replies with both programs
+      - Raise the replay share for the next training stage
+      - Restore the previous model and run more updates
+    answer: 0
+    difficulty: 3
+    why: Holding replies fixed isolates the scoring change. A new training run would mix measurement and model changes.
+  - id: every-release
+    kind: choice
+    prompt: Each checkpoint sent to a client must reach 90. The scores in order are 94, 88 and 95. The contract permits a skipped delivery. Which plan meets it?
+    choices:
+      - Send all three because their mean exceeds 90
+      - Send the second and third as one delivery
+      - Withhold the second checkpoint
+    answer: 2
+    difficulty: 3
+    why: The requirement applies to each model sent. A later recovery cannot make the second one pass.
+cards:
+  - id: replay
+    kind: basic
+    front: What data belongs in replay?
+    back: Old training examples that the team still has permission to use. Keep held-out tests separate.
+  - id: cross
+    kind: basic
+    front: How many branches compare two replay shares at each of two learning rate schedules?
+    back: Four branches per seed, one for each combination.
+  - id: peak-loss
+    kind: cloze
+    front: Loss from peak equals the {{best earlier score minus the current score}} when higher is better.
+  - id: risk
+    kind: basic
+    front: Why can an average of old and new scores pass while the model fails?
+    back: A gain on new tasks can hide a drop below an old-task minimum.
+  - id: restart
+    kind: basic
+    front: What should agree before a recovery branch changes the learning rate?
+    back: Reproduce the saved state, the next batch and the reference loss within the expected numerical tolerance.
+interview:
+  - id: return-to-general
+    level: staff
+    prompt: A specialist model meets its target but misses invoice fields. You have enough compute for two short runs. What do you change?
+    strong:
+      - Checks the scoring program and measures old and new skills on the same fixed sets.
+      - Changes one factor across matched branches and prices the repeat.
+      - Sets a release limit and states which model will serve while the repeat runs.
+    weak:
+      - Adds old examples and lowers the rate in one run, then attributes all improvement to replay.
+    followUps:
+      - How would you detect a drop that lasts for only one checkpoint?

@@ -1,0 +1,155 @@
+id: check-a-reasoning-gain
+title: Did the model solve more problems?
+area: post-training
+kind: research
+minutes: 45
+summary: A tuned model wins on the first attempt. Test whether it still wins when a verifier chooses a reply and the service pays for every attempt.
+prompt: |
+  A team used reinforcement learning to improve a model that solves parts orders. The service returns the first answer. A second service can sample four answers and return the one a verifier selects.
+
+  Score both models from the same saved problems. Recommend a model for the first service. I will then change the serving rule. Explain which problems need a better generator and which need a better selector. Tell me what would justify a release.
+clarify:
+  - ask: What counts as correct?
+    answer: An independent check compares the final quantity and unit with an approved order. It has no access to the model name or verifier score. The verifier chooses before we run that check.
+  - ask: How do I read the saved results?
+    answer: Each four-digit string gives the results in generation order. A 1 means a correct answer. A 0 means an error. The number after the slash gives the verifier's choice, starting at 1.
+  - ask: What are the base model's results?
+    answer: A 1000/1, B 1000/1, C 0100/2, D 0010/1, E 0001/4, F 0000/1.
+  - ask: What are the tuned model's results?
+    answer: A 1110/1, B 1011/1, C 1100/2, D 1000/2, E 0000/1, F 0000/1.
+  - ask: What is fixed?
+    answer: The models get the same six problems, prompts, decoding settings and limits. Attempts do not see earlier answers. We use the same verifier. It can return only one of the four candidates.
+  - ask: How much does each request cost?
+    answer: Each generated attempt costs 3 credits. The verifier costs 2 credits for one set of four. Independent labels are for evaluation only. The first service has 18 credits for all six requests.
+  - ask: Can we train on these examples?
+    answer: Treat this set as diagnostic data. If you change the model, prompt or verifier after inspecting the failures, reserve new problem families for the release test.
+plan:
+  - phase: Fix the unit
+    minutes: 6
+    aim: Define success on a problem and distinguish the verifier from the independent label.
+    cue: What information does the service have before it returns a reply?
+  - phase: Score the first answer
+    minutes: 9
+    aim: Compare first attempts and coverage on the six matched problems.
+    cue: Can one model win on the first answer and lose on coverage?
+  - phase: Inspect selection
+    minutes: 10
+    aim: Find problems where a correct candidate was available but did not reach the user.
+    cue: Which mistake could you repair without changing an attempt?
+  - phase: Change the budget
+    minutes: 8
+    aim: Choose a system that fits the revised limit and charge all calls.
+    cue: Now you have 84 credits and must use the verifier. Which model wins?
+  - phase: Decide what to test next
+    minutes: 12
+    aim: Identify which comparisons need new items and which need repeated sampling.
+    cue: How would you decide if the apparent loss of coverage is real?
+numbers:
+  - label: Base first attempts correct
+    value: 2
+    unit: problems
+    check: 1 + 1 + 0 + 0 + 0 + 0
+  - label: Tuned first attempts correct
+    value: 4
+    unit: problems
+    check: 1 + 1 + 1 + 1 + 0 + 0
+  - label: Base problems with at least one correct answer
+    value: 5
+    unit: problems
+    check: 1 + 1 + 1 + 1 + 1 + 0
+  - label: Tuned problems with at least one correct answer
+    value: 4
+    unit: problems
+    check: 1 + 1 + 1 + 1 + 0 + 0
+  - label: Correct base selections
+    value: 4
+    unit: problems
+    check: 1 + 1 + 1 + 0 + 1 + 0
+  - label: Correct tuned selections
+    value: 3
+    unit: problems
+    check: 1 + 1 + 1 + 0 + 0 + 0
+  - label: Cost of six first replies
+    value: 18
+    unit: credits
+    check: 6 * 3
+  - label: Cost of six sets of verified replies
+    value: 84
+    unit: credits
+    check: 6 * (4 * 3 + 2)
+walkthrough:
+  - title: Reconstruct each decision
+    text: |
+      I would keep the attempts in generation order. Sorting by verifier score before reading the first attempt would give the wrong baseline. I would keep a record for each prediction with the problem group, attempt ID, prediction, evidence and cost. Store the independent labels and selected position separately.
+
+      | Problem | Base | Pick | Tuned | Pick |
+      |---|---|---|---|---|
+      | A | 1000 | 1 | 1110 | 1 |
+      | B | 1000 | 1 | 1011 | 1 |
+      | C | 0100 | 2 | 1100 | 2 |
+      | D | 0010 | 1 | 1000 | 2 |
+      | E | 0001 | 4 | 0000 | 1 |
+      | F | 0000 | 1 | 0000 | 1 |
+
+      On D the third base attempt passes. The base verifier returns the first. The tuned model gets the first right and the verifier returns the second. Both selections fail for different reasons.
+  - title: Use one vote per problem
+    text: |
+      The first service gets A and B right with the base model. The tuned model also gets C and D right. At 18 credits I would choose the tuned model for this sample.
+
+      Now count a problem once if any attempt passes. The base model covers A through E. The tuned model covers A through D. Multiple correct answers on A do not compensate for losing E under this rule. This is coverage in four recorded attempts. A larger sample could include an answer to E.
+  - title: Price the reply that reaches the user
+    text: |
+      The verified service spends 12 credits on four attempts and 2 on the selection. Six requests use all 84 credits. It cannot consult the independent answer key or try again. The base model returns correct answers for A, B, C and E. The tuned model returns A, B and C. Choose the base model under this rule on this sample.
+
+      The best observed count is four correct replies under either budget. If use of the verifier is optional, the first tuned reply matches the verified base count for 66 fewer credits. The errors fall on different orders. Ask whether a failure on D has the same cost as a failure on E.
+  - title: Decide which part needs work
+    text: |
+      On D, inspect what the verifier rewarded. Give it two valid methods and a correct total with two errors that cancel. Measure rejection of valid alternatives and the first invalid step it identifies. Keep these checks separate from the independent test of the delivered quantity.
+
+      On E the tuned model supplies no correct candidate. Changing the selector cannot fix those four attempts. On F both generators miss. Check both the task and the answer key. Test a larger sample, new wording and a new order of familiar operations separately.
+
+      For release, freeze the two serving rules. Use a fresh sample of order families. Repeat generation with new random seeds on the same prompts. Estimate the paired difference by drawing whole families with both models and all their attempts. Report latency, total cost and successful selections. Six problems can diagnose a fault but cannot support a broad release claim.
+turns:
+  - ask: The second service has 84 credits for six requests. It must return the verifier's choice. Does your decision change?
+    answer: Yes. The cost is 14 credits per problem. The base model returns four correct selections and the tuned model returns three. Both selectors miss an available answer on D. The base model gains E. Without the mandatory selection rule, a first tuned reply would match the base count for less.
+  - ask: The verifier now costs 3 credits per set. The budget stays at 84 and the service still requires four attempts and a selection for every request.
+    answer: Each request needs 15 credits, or 90 for the batch. Neither configuration fits. Ask for 6 more credits, a lower price or permission to change the rule. Dropping the hardest item changes the comparison.
+  - ask: The team proposes 24 independent test items per model because it made 24 attempts. What is wrong with that argument?
+    answer: The four attempts share a problem. Independent random draws conditional on the prompt do not give four new problems. For the estimate over future problems, draw problem groups and keep the two models paired. If several problems share one order template, draw whole templates.
+  - ask: A process check rejects the selected answer on E for a false intermediate claim. The final quantity is correct. Should we change the score?
+    answer: Keep the original final-answer score. Add a separate requirement for valid steps if the service delivers a justification. Rescore both models with the new rule. A correct final quantity alone does not establish that the explanation is valid.
+rubric:
+  - id: score
+    criterion: Separates first success, coverage and selection
+    weight: 0.25
+    weak: Counts every correct attempt as a separate solved problem.
+    senior: Reconstructs all six counts from the ordered attempts.
+    staff: Explains how repeated correct answers can hide a loss of coverage.
+  - id: diagnosis
+    criterion: Identifies a failure that a different selector can repair
+    weight: 0.25
+    weak: Suggests a stronger verifier for every miss.
+    senior: Identifies D for both selectors and the absence of a tuned answer on E.
+    staff: Tests valid alternatives and cancelling errors without changing the original scoring rule.
+  - id: cost
+    criterion: Revises the choice when the budget changes
+    weight: 0.25
+    weak: Charges only for the returned answer.
+    senior: Chooses tuned for 18 credits and base for the mandatory verified service at 84.
+    staff: Finds the cheaper equal-count option when the rule permits it and identifies the affected orders.
+  - id: evidence
+    criterion: Limits the release claim to the available evidence
+    weight: 0.25
+    weak: Treats a missed problem as proof that a model can never solve it.
+    senior: Asks for fresh matched problems and repeats the sampling.
+    staff: Keeps whole problem families together and separates variation across problems from variation across attempts.
+pitfalls:
+  - Letting a verifier read labels available only during evaluation.
+  - Reading a one-based selection as a zero-based index.
+  - Reporting coverage as the accuracy that customers will see.
+lessons: [audit-reasoning-steps, test-new-combinations, agent-evaluation, reasoning-and-test-time-compute, sample-size-and-power]
+followUp:
+  ask: >-
+    Two models answer the same 12 problems. The base model solves 7 on the first try. The tuned model solves 9. In four tries they solve 11 and 10 at least once. A verifier selects 10 correct base answers and 8 correct tuned answers. The service can return the first answer or have the verifier choose from exactly four attempts. Each attempt costs 2 credits per problem. Verification adds 3 credits per problem. Choose a model and serving rule with 11 credits per problem. Repeat with 8 credits.
+  answer: >-
+    With 11 credits, four attempts and verification cost 4 × 2 + 3 = 11. Use the base model with verification for 10 correct answers. With 8 credits, the verifier does not fit. Use the tuned model for 9 first answers. The 11 base successes across four tries require a selector to reach users. Repeat the comparison on new problems.

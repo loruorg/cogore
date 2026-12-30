@@ -25,13 +25,24 @@ export async function saveRound(round: {
   ]);
   await finishStep("case", round.case);
 }
-/** The newest round of each case, by case ID. The keys sort by time. */
-export async function lastRounds(): Promise<Map<string, ScoredRound>> {
+const week = 7 * 24 * 60 * 60 * 1000;
+
+/** A repeat round updates the displayed score without postponing the follow-up. */
+export async function lastRounds() {
   const rows = await (await studyDb()).list(studyOwner(), "round");
-  return new Map(
-    rows.flatMap((row) => {
-      const round = v.safeParse(RoundSchema, row.value);
-      return round.success ? [[round.output.case, round.output] as const] : [];
-    }),
-  );
+  const latest = new Map<string, ScoredRound & { followUpAt: number }>();
+  for (const row of rows) {
+    const round = v.safeParse(RoundSchema, row.value);
+    if (!round.success) continue;
+    const item = round.output;
+    const time = Date.parse(item.at);
+    if (!Number.isFinite(time)) continue;
+    const prior = latest.get(item.case);
+    const newest = prior && Date.parse(prior.at) > time ? prior : item;
+    latest.set(item.case, {
+      ...newest,
+      followUpAt: Math.min(prior?.followUpAt ?? Infinity, time + week),
+    });
+  }
+  return latest;
 }

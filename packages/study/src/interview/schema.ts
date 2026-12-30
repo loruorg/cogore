@@ -63,6 +63,7 @@ export const CaseSchema = v.strictObject({
     4,
     7,
   ),
+  followUp: v.optional(v.strictObject({ ask: text(650), answer: text(750) })),
   pitfalls: list(text(300), 2, 8),
   lessons: list(slug, 2, 12),
 });

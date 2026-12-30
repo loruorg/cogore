@@ -1,0 +1,183 @@
+id: follow-video-events
+track: multimodal
+title: Follow an event through video
+minutes: 19
+depth: advanced
+summary: Change frame order and spacing to test whether a model can tell what happened first and when it happened.
+requires: [images-to-tokens]
+outcomes:
+  - Build two sequences that contain the same frames and require different answers.
+  - Bound the time of an event from the frames that reached the model.
+  - Separate losses during sampling from errors on visible events.
+sections:
+  - title: The same pictures in a different order
+    text: |
+      A camera watches two trays. A dot beside a tray means that its lid is open. A frame can show the left tray open, the right tray open or both closed. The question is which tray opened first.
+
+      | Time in ms | Sequence A | Sequence B |
+      |---|---|---|
+      | 0 | Both closed | Both closed |
+      | 200 | Left open | Right open |
+      | 400 | Both closed | Both closed |
+      | 600 | Right open | Left open |
+      | 800 | Both closed | Both closed |
+
+      Use the same five images in both sequences. Keep the question fixed. The correct answer changes from left to right. A method that pools all frames by their mean before it sees their order gets identical input for both.
+
+      Shuffle the clips before testing. For each clip, request the side and the time of the first open frame. A time of 200 ms is correct in both sequences. It cannot tell you whether the model selected the correct tray.
+  - title: Bound the transition
+    text: |
+      In A the left lid is closed at 0 ms and open at 200 ms. With a single change between those frames, the opening occurred after 0 ms and at or before 200 ms. The first open frame sets an upper bound. It does not locate the start to the nearest millisecond.
+
+      Some cameras vary the gap between frames. Suppose the five frames instead arrive with capture times 0, 120, 340, 720 and 800 ms. The two first open frames are now 600 ms apart. A decoder that assumes a constant 200 ms gap reports 400 ms. Keep capture timestamps through resizing, batching and frame selection. Delivery time includes delays in the queue.
+
+      To compare the actual openings, bound each with its neighboring frames. If intervals overlap, either order may fit. Check whether the question concerns the first visible frame or the physical transition before you score it.
+  - title: A short event can fall in a gap
+    text: |
+      A flash lasts from 210 ms up to but excluding 270 ms. Sample at 0, 100, 200 and 300 ms. The model sees no flash. Move the sampling grid by 50 ms and the frame at 250 ms contains it.
+
+      For periodic point samples with spacing $g$, a flash of duration $d$ has capture probability $\min(1, d/g)$ if its start is uniform within one gap. For the 60 ms flash and a 100 ms gap, the probability is 0.6. A flash locked to a machine cycle can miss every frame. Exposure duration, blur and dropped frames change the calculation.
+    code:
+      lang: python
+      text: |
+        def visible(events, frames):
+            return [any(start <= t < stop for t in frames)
+                    for start, stop in events]
+
+        flashes = [(210, 270), (400, 450), (510, 580)]
+        for phase in (0, 50):
+            frames = range(phase, 700, 100)
+            print(phase, visible(flashes, frames))
+      output: |
+        0 [False, True, False]
+        50 [True, False, True]
+      caption: A sample at 450 ms misses a flash that ends at 450 ms.
+  - title: Keep a record of the frames that survived
+    text: |
+      Label events on the original recording. For each event, save the capture times that reached the encoder. Check those frames for visible evidence. A timestamp inside the labeled interval can still show glare or an obstruction.
+
+      Compare the original, the sampled frames and the model answer. If no selected frame shows a flash, test a new sampling rate. If the evidence survives and the model misses it, inspect the input resolution and temporal encoding. Test a model change on the same frames.
+
+      Count all misses for the user. For diagnosis, report how many events survive sampling and how often the model succeeds on those. Check clips without flashes too. A system can guess an event from a nearby machine movement.
+worked:
+  problem: Of 120 labeled openings, 96 appear in the selected frames. A model identifies 84 of those and cannot identify any of the other 24. Find the sampling loss and the rate of correct answers on visible events. What is the largest gain a perfect reader of the same visible events could give?
+  steps:
+    - Sampling removes 24 of 120 events, or 20%.
+    - The model identifies 84 of 96 visible events, or 87.5%.
+    - A perfect reader of visible events adds 12 answers. Its score goes from 84 of 120 to 96 of 120.
+  answer: The gain is at most 10 percentage points if answers need visible evidence in the selected frames. Recovering more requires a change to the input.
+exercise:
+  prompt: |
+    A door changes from closed at 80 ms to open at 190 ms. A second door changes from closed at 150 ms to open at 260 ms. Each opens once. A model says the first door opened earlier. Can the frames establish that order? Give a new observation that would establish it.
+  hint: Try to place both openings between 150 and 190 ms.
+  solution: |
+    The first door can open at 180 ms and the second at 160 ms. Reversing those times also fits. The two histories give opposite answers.
+
+    If a frame at 200 ms shows the second door still closed, the first opened by 190 ms and the second after 200 ms. This extra frame separates the intervals on a common clock.
+questions:
+  - id: step-time
+    kind: number
+    prompt: A camera samples uniformly at 8 frames per second. How many milliseconds separate consecutive frames?
+    answer: 125
+    unit: ms
+    tolerance: 0
+    check: 1000 / 8
+    difficulty: 1
+    why: One second contains eight time steps of 125 ms. The first through eighth sample span only seven steps.
+  - id: flash
+    kind: number
+    prompt: A 30 ms flash begins at a random point uniformly inside a 120 ms gap. With ideal periodic point samples, what is the probability of capturing it?
+    answer: 0.25
+    tolerance: 0.001
+    check: 30 / 120
+    difficulty: 2
+    why: Only the final 30 ms of the gap let the next sample fall inside the flash. A periodic flash with fixed phase needs a different model.
+  - id: upper-bound
+    kind: choice
+    prompt: A single change takes place between a closed frame at 310 ms and an open frame at 490 ms. Which timing claim follows?
+    choices:
+      - The change occurs exactly at 400 ms
+      - The change occurs exactly at 490 ms
+      - It occurs after 310 ms and by 490 ms
+      - It occurs after the open frame arrives
+    answer: 2
+    difficulty: 2
+    why: The last closed and first open frames bound the time. Their midpoint is an estimate and has no special status without a timing model.
+  - id: same-frames
+    kind: choice
+    prompt: A model names the first open tray. Which control isolates whether its answer depends on frame order?
+    choices:
+      - Swap the two open frames in the same sequence
+      - Film the other tray in a room with better light
+      - Save half the frames and ask the same question
+      - Change the question to ask for the closed tray
+    answer: 0
+    difficulty: 2
+    why: The swap preserves the set of images and changes the true first tray. Removing frames may remove the event entirely.
+  - id: irregular-gap
+    kind: number
+    prompt: Capture times are 0, 120, 350, 370 and 650 ms. What is the largest gap between consecutive samples?
+    answer: 280
+    unit: ms
+    tolerance: 0
+    check: 650 - 370
+    difficulty: 2
+    why: The gaps are 120, 230, 20 and 280 ms. A mean spacing would hide the interval where a long flash can disappear.
+  - id: denominator
+    kind: number
+    prompt: An encoder receives visible evidence for 160 of 200 events. A model identifies 120 of these and none of the others. What percentage of all events does it identify?
+    answer: 60
+    unit: percent
+    tolerance: 0
+    check: 100 * 120 / 200
+    difficulty: 2
+    why: The end-to-end score counts all 200 events. The 75% score on visible events helps locate the loss but omits 40 misses.
+  - id: phase
+    kind: choice
+    prompt: A camera samples every 100 ms. A light flashes for 50 ms every 100 ms. The reader sees no flashes in ten minutes. What would you check first?
+    choices:
+      - Double the number of training clips from this camera
+      - Shift the sampling phase and inspect the raw frames
+      - Run the same selected frames through a larger model
+      - Average the frame features across a longer interval
+    answer: 1
+    difficulty: 3
+    why: The camera may sample the dark half of every cycle. More training or a larger model cannot restore a flash absent from the input.
+cards:
+  - id: reversed
+    kind: basic
+    front: Which paired test isolates the use of frame order?
+    back: Use the same frames in two orders that require different answers to the same question.
+  - id: first-visible
+    kind: basic
+    front: What does the first open frame establish about a door that was previously closed?
+    back: It opened by the capture time of that frame. It could have opened earlier.
+  - id: uniform-capture
+    kind: basic
+    front: What is the chance of capturing a flash of duration d with periodic point samples spaced g apart and uniform phase?
+    back: The smaller of 1 and d divided by g.
+  - id: variable
+    kind: basic
+    front: Which time should a model use when the camera changes frame rate?
+    back: The capture time of each selected frame. The frame index alone loses the variable gaps.
+  - id: missing
+    kind: basic
+    front: How do you separate a sampling miss from a model error?
+    back: Compare the labeled original with the actual frames at the encoder input. Check the answer only after checking visibility.
+  - id: intervals
+    kind: basic
+    front: When do disjoint time intervals establish event order?
+    back: When they bound the two events on the same clock and one interval ends before the other starts.
+interview:
+  - id: flicker
+    level: senior
+    prompt: A line camera misses brief flashes after a software update. The reported frame rate stayed constant. How do you test the cause?
+    strong:
+      - Compares the original signal and the timestamps and images that reached the encoder.
+      - Checks the largest gaps and the phase of sampling against the flash cycle.
+      - Replays both models on the same frames and counts false alarms as well as misses.
+    weak:
+      - Assumes the average frame rate bounds every gap.
+    followUps:
+      - How would a change in exposure affect your diagnosis?
+      - What if fresh frames wait behind old frames in a queue?

@@ -27,6 +27,7 @@ const topics: Readonly<Record<string, string>> = {
   "group-advantage": "GRPO group advantage",
   "kv-pages": "KV cache paging and prefix sharing",
   "kv-sharing": "Grouped-query attention and KV cache",
+  "lamp-timing": "Audio and video alignment with clock error",
   "layout-planner": "Parallel layout for LLM training",
   "load-latency": "LLM serving latency and load",
   "loss-spike": "Loss spikes in LLM training",

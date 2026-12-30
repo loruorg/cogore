@@ -1,0 +1,188 @@
+id: enforce-a-platform-policy
+track: systems
+title: Test a platform policy before enforcement
+minutes: 20
+depth: advanced
+summary: Check a new rule against real release decisions. Set the limits of an exception and test a return to the previous platform version.
+requires: [reconcile-a-workspace]
+outcomes:
+  - Compare a proposed rule with independent decisions and count both kinds of error.
+  - Restrict an exception to one team, revision and period.
+  - Preserve release evidence and required checks during a rollback.
+sections:
+  - title: Decide what the platform must enforce
+    text: |
+      The training platform accepts a job from a portal or a script. Both must check that the team may read the data. The data owner grants the right. The platform checks it before starting the job. A team cannot remove that check by changing a client setting.
+
+      A new rule requires proof that a worker can restore its checkpoint. The training team owns the restore test. The platform verifies the result against the image digest and checkpoint format in the request. An image tag can point to a different build tomorrow. A passing result for that tag alone is too weak.
+
+      The platform can offer a recommended image without forcing every job to use it. A team that needs a different image must pass the same restore test. Require the behavior you need from every team. Keep a particular implementation optional when you can verify the behavior directly.
+  - title: Compare decisions before blocking requests
+    text: |
+      Leave the current protections in force. Run the proposed restore rule in audit mode. It records what it would block without changing the result. Include the policy version, request revision and a reason code. A warning can also tell the caller how to fix the request.
+
+      Pick an independent sample of both allowed and blocked requests. In this example, a second team restores each image in isolation to establish the correct decision.
+
+      | Restore test | Would allow | Would block |
+      |---|---|---|
+      | Passed | 174 | 6 |
+      | Failed | 2 | 18 |
+
+      Six of 180 valid requests would be refused. Two of 20 invalid requests would pass. Reviewing blocked requests alone would miss both unsafe passes. If you need a rate for the whole population from an unequal sample, weight each group by its actual share of traffic.
+
+      Suppose both misses use an older API that omits the image digest. Treat missing proof as pending or refused before enforcement. Test that case through every client. Run a new sample after the repair. Reusing only these two misses proves little about other failures.
+  - title: Give an exception a boundary
+    text: |
+      A team uses an older image that passes the restore test but cannot submit the new proof format. Permit a manual test record for that team and image for one release. The release owner signs off on the record and names the engineer who will update the client.
+
+      Check the exception at admission. Match the team, image digest, checkpoint format and request revision. Require that the current time is strictly before expiry. A request that waited in the queue can lose its exception. Recheck at start if the approval can expire between admission and use.
+
+      A missing right to the data still stops the job. An exception for the proof format changes only the format. Keep a count of exceptions and the minutes reviewers spend on them. A manual route with no reviewer on duty is unavailable.
+    code:
+      lang: python
+      text: |
+        def can_start(scope, now, access, proof, exception):
+            if not access:
+                return False
+            if proof == "verified":
+                return True
+            if proof != "manual" or exception is None:
+                return False
+            permitted, expiry = exception
+            return scope == permitted and now < expiry
+
+        job = ("team-a", "image-2", "format-1", 3)
+        grant = (job, 60)
+        changed = (*job[:-1], 4)
+        for current, minute, access in [(job, 59, True), (job, 60, True),
+                                        (changed, 59, True), (job, 59, False)]:
+            print(can_start(current, minute, access, "manual", grant))
+      output: |
+        True
+        False
+        False
+        False
+      caption: The policy service supplies the verified test result and exception. The caller cannot set these fields.
+  - title: Test the return route
+    text: |
+      Start with a small group. Set a stop rule before the trial. For example, one unauthorized start stops new admissions. The incident lead owns that switch. Keep cancellation and cleanup available.
+
+      A previous controller may be unable to read a new checkpoint format. Replay a request that was already waiting, one that had started and one that was closing. Check who can publish results, whether the previous version reads the current records and whether both versions use the same request key.
+
+      If the old controller cannot finish an open request, keep the new controller for that request under the required checks. Route new requests back only after a separate test. Record the release digest, policy decision, actual restore result and cleanup evidence so another team can repeat the decision.
+worked:
+  problem: An independent test finds 8 unsafe passes in 40 invalid jobs. The rule refuses 12 of 360 valid jobs. Find the miss rate among invalid jobs and the fraction of refused jobs that were valid.
+  steps:
+    - The rule misses 8 of 40 invalid jobs. It refuses the other 32.
+    - The refused group includes 32 invalid and 12 valid jobs.
+    - Divide 12 by 44 to find the share of mistaken refusals among refusals.
+  answer: The miss rate is 20%. About 27.3% of refused jobs were valid. The valid job refusal rate uses a different denominator, 12 of 360.
+exercise:
+  prompt: A team needs 9 manual reviews at 25 minutes each before release. The release owner has 3 hours. Another reviewer can work for 45 minutes. Each job needs one reviewer for the whole 25 minutes. Can the team finish? Propose a safe change.
+  hint: Count whole reviews on each person's calendar.
+  solution: |
+    The first reviewer can complete 7 reviews. The second can complete 1. Together they have 225 minutes, but neither has a free block for the ninth job. Give the second reviewer 5 more minutes or postpone one job. Keep the original checks until a reviewer finishes.
+questions:
+  - id: audit
+    kind: choice
+    prompt: How do you measure the effect of a proposed rule before it starts denying work?
+    choices:
+      - Record its decision alongside the existing checks
+      - Replace the existing checks for one day and count denials
+      - Ask only the clients that the rule would block
+    answer: 0
+    difficulty: 2
+    why: Parallel evaluation leaves the current protections in place. A sample of blocked clients cannot expose unsafe passes.
+  - id: missed
+    kind: number
+    prompt: A restore fails for 24 images. The rule blocks 21 of those. What percentage of the failed images would pass the rule?
+    answer: 12.5
+    unit: "%"
+    tolerance: 0
+    check: "100*(24-21)/24"
+    difficulty: 2
+    why: Three of the 24 failed images pass. Dividing by the whole release population answers a different question.
+  - id: proof
+    kind: choice
+    prompt: A tag now points to a new image. An old restore record names only the tag. What should the platform do?
+    choices:
+      - Accept it if the same team owns the tag
+      - Require proof for the current digest
+      - Check that the earlier job ran to completion
+    answer: 1
+    difficulty: 3
+    why: A completed old job proves nothing about a changed build. The digest identifies the tested image.
+  - id: expire
+    kind: choice
+    prompt: A manual exception expires at minute 30. It must be valid at start. A job enters the queue at minute 20 and can start at minute 30. What happens?
+    choices:
+      - The queue time preserves the exception
+      - It can start if it finishes by minute 31
+      - It needs valid proof or a new exception
+    answer: 2
+    difficulty: 2
+    why: At the expiry boundary the exception is no longer valid. The queue entry cannot extend it.
+  - id: people
+    kind: number
+    prompt: Two reviewers have 70 and 50 minutes. One complete review takes 30 minutes from one person. How many jobs can they review?
+    answer: 3
+    unit: jobs
+    tolerance: 0
+    check: "floor(70/30)+floor(50/30)"
+    difficulty: 2
+    why: Count blocks separately. Combining the calendars would turn two short gaps into a fourth review.
+  - id: scope
+    kind: multi
+    prompt: A manual proof exception covers one team and image. Which changes must still stop a start under that exception?
+    choices:
+      - The data owner withdrew read permission
+      - The client changed from the portal to the API with identical authenticated inputs
+      - The team selected an untested image digest
+      - The operator refreshed the status page
+    answers: [0, 2]
+    difficulty: 3
+    why: The exception cannot restore a lost permission or apply to a different image. The client and display do not change the scope.
+  - id: report
+    kind: choice
+    prompt: An old controller cannot read the new cancellation records. A rollout must stop. What keeps the return safe?
+    choices:
+      - Freeze new admissions and retain a compatible cleanup worker
+      - Send all open requests to the previous controller and observe its logs
+      - Remove the cancellation records before restarting the previous version
+    answer: 0
+    difficulty: 3
+    why: Existing cancellations still require action. An incompatible controller can leave resources behind or start work that was cancelled.
+cards:
+  - id: audit
+    kind: basic
+    front: What changes when a proposed rule runs in audit mode?
+    back: The platform records the proposed decision. Existing checks still decide the request.
+  - id: misses
+    kind: basic
+    front: Which sample exposes missed violations?
+    back: Independently check requests the proposed rule would allow.
+  - id: exception
+    kind: basic
+    front: Which limits belong on a temporary manual proof?
+    back: Bind the team, image, format and revision. Require an owner, a verified result and an expiry.
+  - id: duty
+    kind: basic
+    front: Who owns the restore test and who enforces it?
+    back: The training team supplies the test. The platform checks its evidence for the requested build.
+  - id: rollback
+    kind: basic
+    front: Which work must survive a stop on new admissions?
+    back: Protect active jobs, preserve the right to cancel and finish cleanup.
+interview:
+  - id: old-client
+    level: staff
+    prompt: The new policy would stop one team from shipping. Its old client cannot attach proof. Give the release owner a decision.
+    strong:
+      - Distinguishes a missing format from a failed restore.
+      - Bounds the exception and checks the available review time.
+      - Tests a return with open work and unchanged access checks.
+    weak:
+      - Disables the rule for the whole team without an end condition.
+    followUps:
+      - What happens when the client queues work before the exception expires?
+      - Who can stop all new admissions?

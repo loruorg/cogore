@@ -59,6 +59,34 @@ const lesson = (id: string, requires: string[], kind: "number" | "choice" = "num
   }) satisfies PlacementLesson;
 const chain = [lesson("a", []), lesson("b", ["a"]), lesson("c", ["b"]), lesson("d", ["b"])];
 
+it("resumes the opening checks without repeating answers or testing credited lessons", () => {
+  const setup = {
+    lessons: chain,
+    seed: 2,
+    known: ["a"],
+    seen: ["b/q3"],
+    opening: [
+      { lesson: "a", question: "q2" },
+      { lesson: "gone", question: "q1" },
+      { lesson: "b", question: "gone" },
+      { lesson: "b", question: "q3" },
+      { lesson: "c", question: "q2" },
+    ],
+  };
+  const first = startPlacement(setup);
+  expect(first.next).toEqual({ lesson: "b", question: "q3" });
+  const answer = { lesson: "b", question: "q3", outcome: "wrong" } as const;
+  first.answer(answer);
+  const resumed = startPlacement(setup);
+  resumed.answer(answer);
+  expect(resumed.next).toEqual({ lesson: "c", question: "q2" });
+  expect(resumed.verdicts()).toEqual(first.verdicts());
+  resumed.answer({ lesson: "c", question: "q2", outcome: "unsure" });
+  expect(resumed.asked).toBe(2);
+  expect(resumed.next).not.toBeNull();
+  expect(setup.opening).not.toContainEqual(resumed.next);
+});
+
 describe("the rules of a skip", () => {
   const verdictOf = (test: ReturnType<typeof startPlacement>, id: string) =>
     test.verdicts().find((entry) => entry.id === id);

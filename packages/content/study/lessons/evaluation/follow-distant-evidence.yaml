@@ -1,0 +1,162 @@
+id: follow-distant-evidence
+track: evaluation
+title: Follow evidence across a long input
+minutes: 18
+depth: advanced
+summary: Test a long input with indirect clues, moved facts and missing records. Score the answer and its evidence separately.
+requires: [evaluation-design]
+outcomes:
+  - Compare a direct lookup with a question that needs two records.
+  - Separate a missing input from a failure to use a visible fact.
+  - Score supported answers, correct refusals and unsupported guesses.
+sections:
+  - title: Break the word match
+    text: |
+      A maintenance log has three entries. Record 8 says that pump K4 feeds the roof tank. Record 71 assigns K4 to fuse F6. Record 93 assigns pump K8 to fuse F2.
+
+      "Which fuse serves pump K4?" can lead directly to record 71. "Which fuse serves the pump that feeds the roof tank?" requires the link in record 8 as well. The second question does not contain K4. Keep both versions. The first tests whether the model can find a named key. The second tests whether it can follow a reference.
+
+      Require the answer and the record IDs that support it. Accept F6 with record 71 for the direct question. Require 8 and 71 for the indirect one. Check the answer against the actual log after each edit. Reusing an old answer key can make a correct change look like a regression.
+  - title: Move the record without changing the problem
+    text: |
+      Give every record a permanent ID. Place the pump assignment near the beginning, middle or end. Move it by swapping equal-length blocks. Measure positions after tokenization and after any prompt template or truncation. Keep the other necessary record fixed. Vary the question position in a separate test.
+
+      Run a short version first. Add unrelated records to reach 4,096, 16,384 and 32,768 tokens. Use distractors with the same fields. Keep one valid route from the tank to a fuse. Include a similar pump code so that the task tests identity as well as position.
+
+      Record the IDs at the model input. If an upstream search dropped record 8, charge that failure to retrieval in your diagnosis. Still count it as a failure of the full service. Also test the model on the same request with the missing record restored. Omit no failed request from the overall score.
+  - title: Demand different behavior after different edits
+    text: |
+      Replace F6 with F9 in record 71. The answer must change. Restore F6 and replace F2 in record 93. The answer must stay the same. Finally remove record 8 and ask the indirect question. Without another tank assignment, the right decision is to report insufficient evidence.
+
+      Check the group as well as each reply. A model can always name F6 and still pass the original and the irrelevant edit. An assistant that always refuses can pass the missing-record group. Report supported answers among answerable questions and correct refusals among unanswerable ones.
+
+      Pair edits by the underlying log. For an interval on the difference between models, draw complete logs with replacement. Keep all positions, edits and model replies for the same log together. The number of independent logs determines how much evidence you have.
+    code:
+      lang: python
+      text: |
+        required = {8, 71}
+        replies = [
+            ("F6", "F6", {8, 71}),
+            ("F9", "F6", {8, 71}),
+            ("F6", "F6", {71}),
+            (None, None, set()),
+        ]
+        correct = supported = refused = 0
+        for expected, answer, ids in replies:
+            if expected is None:
+                refused += answer is None
+            elif expected == answer:
+                correct += 1
+                supported += ids == required
+        print(correct, supported, refused)
+      output: |
+        2 1 1
+      caption: The first two counts cover answerable questions. Only the last row lacks evidence. This example has exactly one accepted set of IDs.
+worked:
+  problem: |
+    A service receives 120 answerable questions and 30 without enough evidence. It answers 96 of the first group correctly, but 12 of those answers cite the wrong records. It guesses on 9 of the missing cases and refuses the others. Compute supported accuracy and correct refusal rate.
+  steps:
+    - Remove the 12 wrong citations from the 96 correct answers. That leaves 84.
+    - Divide 84 by all 120 answerable questions for 70%.
+    - Of the 30 missing cases, 21 receive a refusal. That is 70%.
+  answer: Both rates are 70%. Answer accuracy alone was 80%. Count a response as fully correct only if its evidence also passes.
+exercise:
+  prompt: |
+    At 16,384 tokens, 100 indirect questions have enough evidence in the original log. The input builder drops one necessary fact on 20. Of the remaining 80, the model gives 60 supported answers. How should the team report the failure? What test separates record position from input loss?
+  hint: Use all requests for the service score. Then restrict the diagnosis to complete inputs.
+  solution: |
+    Supported success is 60% for the service and 75% on complete inputs. Twenty failures lack necessary input. Another 20 have complete input but fail the answer or evidence test.
+
+    Restore the missing facts while holding length fixed by removing equal-length distractors. Verify the rendered input. Move one record through each position for every log. Compare paired changes. A harder set of logs could have caused the original difference between complete and incomplete groups.
+questions:
+  - id: evidence
+    kind: choice
+    prompt: A log maps a tank to pump M and pump M to fuse H. Which records support the fuse answer when only the tank is named?
+    choices:
+      - Only the pump to fuse record
+      - Both assignments
+      - Only the most recent tank assignment
+    answer: 1
+    difficulty: 2
+    why: The first link identifies the pump. The second supplies the fuse. Either record alone leaves a link missing.
+  - id: wrong-citation
+    kind: number
+    prompt: Of 200 answerable questions, 170 have the right answer. Of those, 20 lack a required citation. What percentage passes both checks?
+    answer: 75
+    unit: percent
+    tolerance: 0
+    check: 100 * (170 - 20) / 200
+    difficulty: 2
+    why: Count the 150 complete answers against all 200 questions. Using only correct answers changes the denominator.
+  - id: refuse
+    kind: number
+    prompt: The model guesses on 7 of 35 unanswerable requests and refuses the others. What percentage does it refuse correctly?
+    answer: 80
+    unit: percent
+    tolerance: 0
+    check: 100 * (35 - 7) / 35
+    difficulty: 2
+    why: The seven guesses are errors. The 28 remaining requests each count once.
+  - id: missing
+    kind: choice
+    prompt: A required record disappears after the prompt template is applied. Which check should come first?
+    choices:
+      - Inspect the final tokens and the truncation rule
+      - Increase the number of samples from the same input
+      - Tune the decoder to weight middle positions more
+    answer: 0
+    difficulty: 3
+    why: A model cannot retrieve a missing detail from its input. More samples may produce guesses and conceal the fault.
+  - id: paired
+    kind: choice
+    prompt: You have 50 logs with 12 edits each. Each model answers every question. Which unit should you resample to compare performance on new logs?
+    choices:
+      - Individual replies pooled across models
+      - Each model's accepted replies independently
+      - Whole logs with both models' answers
+    answer: 2
+    difficulty: 3
+    why: The edits share facts. Drawing them apart loses that dependence and can make the interval too narrow.
+  - id: position
+    kind: multi
+    prompt: Which controls help isolate the effect of moving a fact?
+    choices:
+      - Preserve the record ID and total token count
+      - Check that the fact survives in the final input
+      - Change the question to include the exact key
+      - Delete distractors only in the middle condition
+    answers: [0, 1]
+    difficulty: 2
+    why: A key in the question changes the work. Fewer distractors change the difficulty and often the length.
+cards:
+  - id: comparison
+    kind: basic
+    front: Why compare a named key with an indirect clue?
+    back: A literal match can solve the first request without following the link that the second one needs.
+  - id: missing
+    kind: basic
+    front: What should happen after the only necessary link is removed?
+    back: The system should report that the evidence is insufficient.
+  - id: length
+    kind: cloze
+    front: Measure the position of the evidence after {{formatting, tokenization and truncation}}.
+  - id: score
+    kind: basic
+    front: What can a correct value with a wrong citation count toward?
+    back: Answer accuracy only. It fails the supported-answer check.
+  - id: control
+    kind: basic
+    front: Why edit an unrelated record?
+    back: A valid answer should stay fixed. The edit catches a model that changes its answer whenever the input changes.
+interview:
+  - id: usable-length
+    level: senior
+    prompt: A model finds exact keys at 64,000 tokens but misses decisions that require two records at 8,000. How do you investigate?
+    strong:
+      - Keeps the same logs and varies one reference or position at a time.
+      - Checks what reached the decoder and scores both evidence and correct refusal.
+      - Groups related edits when comparing the two systems.
+    weak:
+      - Uses the longest exact match as the usable length for every task.
+    followUps:
+      - What if the model gives the right answer after you remove one required record?

@@ -1,9 +1,10 @@
-import type { ResolvedCourse, ResolvedPath, ResolvedStep } from "@cogore/study";
+import type { Lesson, ResolvedCourse, ResolvedPath, ResolvedStep } from "@cogore/study";
 import type { Estimate } from "@cogore/study/placement";
 import {
   longest,
   type PlacementAnswer,
   type PlacementLesson,
+  type PlacementSetup,
   shortest,
   type Verdict,
 } from "@cogore/study/placement";
@@ -15,6 +16,39 @@ export interface TestPath {
   id: string;
   title: string;
   modules: { id: string; title: string; steps: ResolvedStep[] }[];
+  entry?: Scope["modules"];
+}
+
+/** A shared prerequisite belongs to the first course that uses it. It earns no path steps. */
+export function entryModules(
+  path: Pick<TestPath, "modules">,
+  catalog: ReadonlyMap<string, Pick<Lesson, "title" | "minutes" | "requires">>,
+): Scope["modules"] {
+  const included = new Set(
+    path.modules.flatMap(({ steps }) =>
+      steps.flatMap((step) => (step.kind === "lesson" ? [step.id] : [])),
+    ),
+  );
+  return path.modules.flatMap(({ id, title, steps }) => {
+    const lessons: ResolvedStep[] = [];
+    for (const step of steps) {
+      if (step.kind !== "lesson") continue;
+      for (const before of catalog.get(step.id)?.requires ?? []) {
+        if (included.has(before)) continue;
+        const lesson = catalog.get(before);
+        if (!lesson) continue;
+        included.add(before);
+        lessons.push({
+          kind: "lesson",
+          id: before,
+          title: lesson.title,
+          minutes: lesson.minutes,
+          href: `/lessons/${before}`,
+        });
+      }
+    }
+    return lessons.length ? [{ id, title, lessons }] : [];
+  });
 }
 export const testPath = (item: ResolvedPath | ResolvedCourse): TestPath => ({
   id: item.id,
@@ -33,12 +67,32 @@ export const testPath = (item: ResolvedPath | ResolvedCourse): TestPath => ({
   })),
 });
 
-/** What one test covers: a path, one module or one lesson. */
+const entryChecks = new Map<string, PlacementSetup["opening"]>([
+  [
+    "research-engineer",
+    [
+      { lesson: "tokens-to-logits", question: "first-difference" },
+      { lesson: "attention-math", question: "weighted" },
+      { lesson: "supervised-fine-tuning", question: "missing-end" },
+    ],
+  ],
+  [
+    "training-infrastructure",
+    [
+      { lesson: "next-token-loss", question: "order-of-reduce" },
+      { lesson: "deterministic-data-loading", question: "buffer" },
+      { lesson: "adamw", question: "moment-bytes" },
+    ],
+  ],
+]);
+
+/** What one test covers: a path, its prerequisites, one module or one lesson. */
 export interface Scope {
   /** The key of the saved test. */
   key: string;
   title: string;
-  kind: "path" | "module" | "lesson";
+  kind: "path" | "module" | "lesson" | "entry";
+  opening?: PlacementSetup["opening"];
   modules: { id: string; title: string; lessons: ResolvedStep[] }[];
 }
 export function scopeOf(
@@ -83,6 +137,14 @@ export function scopeOf(
       title: module.title,
       kind: "module",
       modules: module.lessons.length ? [module] : [],
+    };
+  if (!path.course && query.get("entry") === "1" && path.entry?.length)
+    return {
+      key: `${key}/entry`,
+      kind: "entry",
+      title: path.title,
+      modules: path.entry,
+      opening: entryChecks.get(path.id),
     };
   return { key, title: path.title, kind: "path", modules };
 }

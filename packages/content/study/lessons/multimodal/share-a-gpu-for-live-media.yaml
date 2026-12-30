@@ -1,0 +1,187 @@
+id: share-a-gpu-for-live-media
+track: multimodal
+title: Share a GPU across text, speech and video
+minutes: 21
+depth: advanced
+summary: Set a frame rate and queue limit. Check missed events, text throughput and the delay to the first audible reply on one GPU.
+requires: [latency-and-goodput]
+outcomes:
+  - Convert calls and frames per second into a common GPU time budget.
+  - Compare queue policies on the same recording and count events lost after sampling.
+  - Calculate the 95th percentile of time to first sound and reject a policy that drops replies.
+sections:
+  - title: Allow for all three workloads
+    text: |
+      One GPU serves a text queue, a caller and a camera. In a one-second interval the text requests need 340 ms of GPU time. Speech needs another 220 ms. Each camera frame needs 20 ms. Assume the GPU runs one task at a time and these costs include data movement.
+
+      At 16 frames per second the demand is $340 + 220 + 16(20) = 880$ ms. At 20 frames per second it reaches 960 ms. The arithmetic limit is 22 frames per second. At that rate one longer text request can leave unfinished work for the next second.
+
+      If kernels overlap, measure the occupied time and interference at the target mix. Adding isolated kernel times can give the wrong limit. Even with exact service times, spare time at the end of a second cannot meet a deadline near its start.
+  - title: Bound the work ahead of speech
+    text: |
+      A caller finishes while a long text prompt is still running. The next speech task must wait for the current work to yield. If the maximum text chunk takes 30 ms, the largest remaining time in that chunk is 30 ms. This bounds only that part of the wait.
+
+      Suppose three more video frames can run ahead of speech at 20 ms each. They add up to 60 ms. Reserve the next turn for speech once the current chunk finishes. Give text a minimum service rate and count missed deadlines for the camera. Otherwise a busy caller can stop both streams.
+
+      In a first-in, first-out video queue, every waiting frame can grow old. A queue with room for one waiting frame can replace that frame with the newest arrival. It leaves the running frame alone. Keep a record of replaced frames. A flash visible in only one of them disappears from the model input.
+  - title: Measure the clock that the listener hears
+    text: |
+      Measure from the last sample of a completed caller turn to the first audible reply at the device. Include the time to recognize turn completion and fill the playback buffer. Use one clock or calibrate both clocks.
+
+      Under the nearest-rank rule, sort the delays and select position $\lceil 0.95n \rceil$, starting at 1. With 20 completed turns this selects position 19. The maximum can still be much larger. Report the number of missing replies next to the percentile. One policy below would look fast if its missing reply disappeared from the test.
+
+      In this replay the service must answer all 20 turns. The limit for the 95th percentile is 240 ms. It must finish at least 100 text requests in the test interval and miss at most 1 of 50 flashes. The saved rows give delays in milliseconds, completed text requests and missed flashes. The tests use the same input times.
+    code:
+      lang: python
+      text: |
+        from math import ceil
+
+        trials = [
+            ("8 latest", [170] * 18 + [202, 305], 110, 5),
+            ("16 FIFO", [195] * 18 + [264, 310], 104, 0),
+            ("16 latest", [185] * 18 + [226, 320], 102, 1),
+            ("20 latest", [202] * 18 + [257, 344], 100, 0),
+            ("20 priority", [160] * 18 + [190, None], 104, 1),
+        ]
+        for name, replies, text_count, missed in trials:
+            times = sorted(t for t in replies if t is not None)
+            p95 = times[ceil(0.95 * len(times)) - 1] if times else None
+            passes = (len(times) == 20 and p95 <= 240
+                      and text_count >= 100 and missed <= 1)
+            print(name, len(times), p95, passes)
+      output: |
+        8 latest 20 202 False
+        16 FIFO 20 264 False
+        16 latest 20 226 True
+        20 latest 20 257 False
+        20 priority 19 190 False
+      caption: Latest keeps one waiting frame. FIFO keeps all waiting frames. Priority gives speech the next turn after a running task.
+  - title: Find the stage that lost a flash
+    text: |
+      Assign each flash an interval on the original camera clock. Check which selected frames cover it, which survive the queue and which reach the encoder in time. Keep one row per flash. Dropping 8 frames can cost no events if neighboring frames still show each flash.
+
+      For example, a flash lasts from 260 ms up to 330 ms. At 16 frames per second starting at zero, only the frame at 312.5 ms shows it. If the GPU stays busy through 375 ms, the frame at 375 ms can replace that waiting frame. Sampling saw the event. The queue lost it.
+
+      Repeat the chosen policy on a new recording with bursts of text traffic. Change the phase of the camera relative to the flashes. Twenty replies give a coarse estimate of the tail. Keep the limits fixed and report results by load.
+worked:
+  problem: A service reserves 360 ms per second for text and 240 ms for speech. Video costs 25 ms per frame. Leave at least 100 ms per second unused. What integer frame rate fits? Can it guarantee that every 70 ms flash reaches the encoder?
+  steps:
+    - Video can use 1,000 - 360 - 240 - 100 = 300 ms each second.
+    - At 25 ms per frame, 12 frames per second fit.
+    - The gap at 12 frames per second is about 83.3 ms. A 70 ms flash can fit entirely between two samples.
+  answer: Use at most 12 frames per second under these limits. Even with no queue loss, the camera can miss a flash. A guarantee needs a smaller maximum gap and a check for dropped frames.
+exercise:
+  prompt: |
+    In the saved replay the operator now requires zero missed flashes. The other limits stay. Is any policy acceptable? A proposed change splits text work into shorter chunks and adds 3 ms of overhead per chunk. Check the time budget for 16 frames per second and 25 chunks per second. What else must you measure?
+  hint: Look at the two policies with zero misses. Check the new overhead against the original 880 ms.
+  solution: |
+    The 16 FIFO and 20 latest policies miss no flashes. Both exceed the delay limit. No saved row meets the new contract.
+
+    The extra work is 75 ms per second. Demand at 16 frames per second becomes 955 ms. The remaining 45 ms does not prove a delay bound. Replay with the shorter chunks. Count late or missing replies and missed flashes. Check that text still finishes at least 100 requests in the test interval.
+questions:
+  - id: gpu-time
+    kind: number
+    prompt: Text uses 310 ms of GPU time per second and speech uses 250 ms. What is the total time demand per second with 15 frames at 22 ms each?
+    answer: 890
+    unit: ms
+    tolerance: 0
+    check: 310 + 250 + 15 * 22
+    difficulty: 2
+    why: Video adds 330 ms. The 110 ms left over is spare time, not the demand.
+  - id: frame-limit
+    kind: number
+    prompt: Text and speech need 620 ms per second. Leave 80 ms free. A frame needs 25 ms. What is the maximum whole number of frames per second?
+    answer: 12
+    unit: frames/s
+    tolerance: 0
+    check: (1000 - 620 - 80) / 25
+    difficulty: 2
+    why: The frame budget is 300 ms. Spending the reserve as well would violate the stated limit.
+  - id: nearest-rank
+    kind: number
+    prompt: Which position gives the nearest-rank 95th percentile of 40 sorted delays, starting at position 1?
+    answer: 38
+    tolerance: 0
+    check: 0.95 * 40
+    difficulty: 1
+    why: The product is exactly 38. Subtract one only for a programming language that indexes from zero.
+  - id: queue-wait
+    kind: number
+    prompt: A speech request waits for 12 ms left in a text chunk, then for two video frames of 18 ms each. Nothing else runs first. How long does it wait?
+    answer: 48
+    unit: ms
+    tolerance: 0
+    check: 12 + 2 * 18
+    difficulty: 2
+    why: Include only the remaining text work and the two frames ahead. Speech processing time comes after this wait.
+  - id: lost-reply
+    kind: choice
+    prompt: A release reduces the 95th percentile of delay among completed replies. Four of 100 callers receive no reply. All callers must get one. What should you report?
+    choices:
+      - The release passes because 96 replies arrived
+      - The release passes if the average also falls
+      - The release fails the completion requirement
+      - Remove the four calls from both test groups
+    answer: 2
+    difficulty: 3
+    why: The percentile describes only completed turns. A missing reply violates a separate condition even when it affects fewer than 5% of calls.
+  - id: latest
+    kind: choice
+    prompt: A sampled frame shows a flash. Before encoding, the queue replaces that frame with a newer one. No other frame shows the flash. Which stage lost the event?
+    choices:
+      - The queue that replaced the waiting frame
+      - The camera that selected the original frame
+      - The decoder that received the flash
+      - The device that played the voice reply
+    answer: 0
+    difficulty: 2
+    why: The camera captured the flash but the encoder never received it. Changing the decoder cannot recover the missing frame.
+  - id: slack
+    kind: choice
+    prompt: A GPU is idle for 150 ms at the end of each second. Voice replies near the start of each second arrive late. What should you inspect first?
+    choices:
+      - The number of idle seconds over the full day
+      - The work running and queued at each arrival
+      - The mean length of all completed text replies
+      - The average frame count per recorded minute
+    answer: 1
+    difficulty: 3
+    why: A long task can block speech before the idle interval. A daily mean cannot locate the blocking task.
+cards:
+  - id: shared
+    kind: basic
+    front: Under serial execution, how much GPU time does a stream need per second?
+    back: Multiply the number of tasks per second by the GPU time per task.
+  - id: old-frame
+    kind: basic
+    front: What does a queue with room for only the latest waiting frame risk?
+    back: Replacing the only frame that shows a short event.
+  - id: hear
+    kind: basic
+    front: What interval measures delay to first sound?
+    back: From the caller's last speech sample to the first audible reply at the device.
+  - id: percentile
+    kind: basic
+    front: How do you select the nearest-rank 95th percentile?
+    back: Sort the delays and round 0.95 times the count up to a whole position. Start counting at 1.
+  - id: delay
+    kind: basic
+    front: Why can a service with spare GPU time miss a speech deadline?
+    back: The spare time may arrive after a burst or a long task has already delayed the reply.
+  - id: flash
+    kind: basic
+    front: What records separate camera losses from video queue losses?
+    back: Match each event to sampled capture times and to the frames that reached the encoder.
+interview:
+  - id: queue-budget
+    level: staff
+    prompt: A service shares one GPU across text, speech and a camera. It misses flashes when you give speech priority. How do you choose the next change?
+    strong:
+      - Locates the first missing or late frame for each event and checks whether the camera sampled it.
+      - Replays the same arrivals under different chunk sizes and queue limits.
+      - Checks text completions, missed events, missing replies and delay at the listener.
+    weak:
+      - Picks a queue from average GPU load alone.
+    followUps:
+      - What if a larger text batch raises total throughput but blocks the next speech task?
+      - How would you test a machine that flashes at the same rate as the camera?
