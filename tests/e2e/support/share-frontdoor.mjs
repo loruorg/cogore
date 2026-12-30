@@ -4,6 +4,7 @@
 import { readFile, stat } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { createHandler } from "../../../infra/cloudflare/worker.mjs";
 
 const root = path.resolve(process.env.WEB_DIST_PATH ?? "apps/web/dist");
 const port = Number(process.env.TEST_SHARE_PORT ?? 4345);
@@ -37,6 +38,14 @@ const types = {
   ".txt": "text/plain; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
 };
+// Use the same public response and fallback as the site, without API response headers.
+let starCache;
+const site = createHandler(fetch, {
+  match: () => starCache?.clone(),
+  put: (_key, response) => {
+    starCache = response;
+  },
+});
 const server = http
   .createServer(async (request, response) => {
     try {
@@ -67,10 +76,15 @@ const server = http
         response.end(data);
         return;
       }
-      // The public star count comes from the API's local cache.
-      const stars = url.pathname === "/stars.json" && ["GET", "HEAD"].includes(request.method);
+      if (url.pathname === "/stars.json") {
+        const result = await site.fetch(new Request(url, { method: request.method }), {
+          API_ORIGIN: upstream.origin,
+        });
+        response.writeHead(result.status, Object.fromEntries(result.headers));
+        response.end(Buffer.from(await result.arrayBuffer()));
+        return;
+      }
       if (
-        stars ||
         /^\/u\/[^/]+(?:\/preview\.png)?\/?$/.test(url.pathname) ||
         /^\/(?:[a-z]{2}\/)?(?:s|embed|d)\/[^/]+\/?$/.test(url.pathname) ||
         /^\/(?:en\/|fr\/|de\/|zh\/|ja\/|es\/|pt\/|ko\/|it\/|ru\/|tr\/)?daily(?:\/[1-9][0-9]{0,9})?\/?$/.test(
@@ -78,7 +92,7 @@ const server = http
         )
       ) {
         const upstreamRequest = http.request(
-          new URL(stars ? "/v1/github/stars" : url.pathname + url.search, upstream),
+          new URL(url.pathname + url.search, upstream),
           { method: request.method, headers: { ...request.headers, host: upstream.host } },
           (returned) => {
             response.writeHead(returned.statusCode, returned.headers);

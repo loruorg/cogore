@@ -120,6 +120,8 @@ export async function noticeSourceHashes() {
     "tests/e2e/support/notice-locales.mjs",
     "tests/e2e/support/local-api-build.mjs",
     "tests/e2e/support/share-frontdoor.mjs",
+    "infra/cloudflare/worker.mjs",
+    "infra/cloudflare/pages.mjs",
     "tools/notice-host.test.mjs",
     "tools/notice-browser.test.mjs",
     "tools/notice-locales.test.mjs",

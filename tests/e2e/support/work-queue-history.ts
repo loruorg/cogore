@@ -566,9 +566,12 @@ export async function installProbe(context: BrowserContext) {
           if (shouldHold) {
             event.stopImmediatePropagation();
             held++;
-            pending.push(() =>
-              this.dispatchEvent(new MessageEvent("message", { data: event.data })),
-            );
+            // An account change terminates the worker. Keep the reply and its original
+            // handler alive so WebKit need not dispatch an event on a terminated worker.
+            const reply = new MessageEvent("message", { data: structuredClone(event.data) });
+            const handler = this.onmessage;
+            if (historical && handler) pending.push(() => handler.call(this, reply));
+            else pending.push(() => this.dispatchEvent(reply));
           }
         });
       }
@@ -609,6 +612,7 @@ export const armHistory = (page: Page) =>
 export async function releaseReplies(page: Page) {
   // WebKit can suspend the replay tab while the account dialog is in front.
   await page.bringToFront();
+  await expect(page.locator(".history-record")).toHaveCount(0);
   await page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.release());
 }
 

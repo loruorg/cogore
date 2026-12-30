@@ -93,6 +93,14 @@ test("notice pages use the fixed build origin and close that listener", async (t
   const front = await startNoticeOrigin(f.dist, f.directory, f.origins);
   try {
     assert.equal(front.url, f.origins.primary);
+    const count = await fetch(new URL("/stars.json", front.url));
+    assert.equal(count.status, 200);
+    assert.equal(count.headers.get("cache-control"), "public, max-age=3600");
+    assert.equal(count.headers.get("content-type"), "application/json");
+    assert.deepEqual(await count.json(), { stars: null });
+    const head = await fetch(new URL("/stars.json", front.url), { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
     assert.equal(await (await fetch(`${front.url}/settings`)).text(), "fixed notice settings");
   } finally {
     await front.close();

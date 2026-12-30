@@ -314,14 +314,16 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
   const writes = recordMutations(context),
     before = await stores(page);
   for (const locale of ["en", "fr", "de", "zh", "ja", "es", "pt", "ko", "it", "ru", "tr"]) {
-    await page.goto(f.url(`${locale === "en" ? "" : `/${locale}`}/c/work-queue`));
+    // A fresh tab shares the earned result without racing a worker navigation in the old tab.
+    const tab = await context.newPage();
+    await tab.goto(f.url(`${locale === "en" ? "" : `/${locale}`}/c/work-queue`));
     const w = f.words(locale),
-      history = await openHistory(page, f, info, locale);
+      history = await openHistory(tab, f, info, locale);
     await expect(history.locator("summary").first()).toHaveText(w("history.title"));
-    await installHistory(page, f, locale);
+    await installHistory(tab, f, locale);
     const first = original.stages[0];
     if (!first) throw new Error("The earned stage is absent.");
-    await replay(page, f, info, first.inputHash, 1, locale);
+    await replay(tab, f, info, first.inputHash, 1, locale);
     await expect(
       history.getByRole("button", { name: w("history.next"), exact: true }),
     ).toBeVisible();
@@ -336,7 +338,7 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
     });
     try {
       const staticPage = await noScript.newPage();
-      await staticPage.goto(page.url());
+      await staticPage.goto(tab.url());
       await staticPage.locator(".challenge-history > summary").click();
       await expect(staticPage.locator(".challenge-history")).toContainText(w("history.readOnly"));
       const unavailable = staticPage.locator(".challenge-history noscript p");
@@ -344,6 +346,7 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
       await expect(unavailable).toBeVisible();
     } finally {
       await noScript.close();
+      await tab.close();
     }
   }
   expect(await stores(page)).toEqual(before);
