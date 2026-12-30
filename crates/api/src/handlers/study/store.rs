@@ -21,6 +21,8 @@ pub struct Page {
     pub cursor: Cursor,
     pub items: Vec<(Id, Version)>,
     pub more: bool,
+    /// True when this sync stored a lesson that the account did not have.
+    pub new_lesson: bool,
 }
 
 /// An account with no row has no study data yet.
@@ -114,8 +116,8 @@ pub async fn sync(
         return Err(ApiError::StudyCursor);
     }
     let from = cursor.map_or(0, |cursor| cursor.rev);
-    let mut items = if sent.is_empty() {
-        Vec::new()
+    let (mut items, new_lesson) = if sent.is_empty() {
+        (Vec::new(), false)
     } else {
         merge(&mut tx, user, &mut state, sent, from, now).await?
     };
@@ -145,11 +147,12 @@ pub async fn sync(
         },
         items,
         more,
+        new_lesson,
     })
 }
 
 /// Writes each sent item that wins. Gives the stored version of the others, when the page
-/// after `from` does not have it.
+/// after `from` does not have it, and if a new lesson is one of the items that won.
 async fn merge(
     tx: &mut PgConnection,
     user: Uuid,
@@ -157,7 +160,7 @@ async fn merge(
     sent: BTreeMap<Id, Version>,
     from: i64,
     now: i64,
-) -> Result<Vec<(Id, Version)>, ApiError> {
+) -> Result<(Vec<(Id, Version)>, bool), ApiError> {
     let (kinds, keys): (Vec<&str>, Vec<&str>) = sent
         .keys()
         .map(|(kind, key)| (kind.as_str(), key.as_str()))
@@ -174,6 +177,7 @@ async fn merge(
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let (live, bytes) = (state.live, state.bytes);
     let mut deletes = false;
+    let mut new_lesson = false;
     let mut lost = Vec::new();
     let mut won: Vec<(Id, Version, i64)> = Vec::new();
     for (id, version) in sent {
@@ -198,12 +202,13 @@ async fn merge(
                 state.live += i32::from(version.value.is_some()) - i32::from(was_live);
                 state.bytes += version.bytes - old_bytes;
                 deletes |= version.value.is_none();
+                new_lesson |= id.0 == Kind::Lesson && !was_live && version.value.is_some();
                 won.push((id, version, state.rev));
             }
         }
     }
     if won.is_empty() {
-        return Ok(lost);
+        return Ok((lost, false));
     }
     if (state.live > MAX_LIVE && state.live > live)
         || (state.bytes > MAX_BYTES && state.bytes > bytes)
@@ -259,7 +264,7 @@ async fn merge(
             return Err(ApiError::StudyFull);
         }
     }
-    Ok(lost)
+    Ok((lost, new_lesson))
 }
 
 /// Deletes every item. The state row stays, so an old device cannot bring the data back.

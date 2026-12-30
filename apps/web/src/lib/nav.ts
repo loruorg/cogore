@@ -50,6 +50,7 @@ export const navIds = [
   "challenges",
   "ranks",
   "sandbox",
+  "blog",
   "account",
   "settings",
 ] as const;
@@ -130,6 +131,14 @@ export const navPads: readonly NavPad[] = [
     href: "/interview",
     when: { route: "/interview" },
     place: "bar",
+    column: "study",
+  },
+  {
+    id: "blog",
+    label: "footer.blog",
+    href: "/blog",
+    when: { route: "/blog" },
+    place: "menu",
     column: "study",
   },
   {

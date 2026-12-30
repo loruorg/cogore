@@ -52,6 +52,8 @@ pub struct Config {
     pub discord_client_secret: Option<Secret>,
     pub telegram_bot_token: Option<Secret>,
     pub telegram_webhook_secret: Option<Secret>,
+    /// Signs the product events of the API for Micaforge. Without it the API sends none.
+    pub micaforge_ingest_key: Option<Secret>,
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<Secret>,
     pub webauthn_rp_id: String,
@@ -255,6 +257,7 @@ impl Config {
             discord_client_secret: secret("DISCORD_CLIENT_SECRET"),
             telegram_bot_token: secret("TELEGRAM_BOT_TOKEN"),
             telegram_webhook_secret: secret("TELEGRAM_WEBHOOK_SECRET"),
+            micaforge_ingest_key: secret("MICAFORGE_INGEST_KEY"),
             github_client_id: get("GITHUB_CLIENT_ID"),
             github_client_secret: secret("GITHUB_CLIENT_SECRET"),
             webauthn_rp_id: value("WEBAUTHN_RP_ID", "localhost"),

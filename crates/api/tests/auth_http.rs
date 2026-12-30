@@ -33,6 +33,8 @@ struct Fixture {
     clock: Arc<ManualClock>,
     mail: Arc<Mutex<Vec<String>>>,
     github: Arc<Mutex<Value>>,
+    /// The names of the product events that the API sent.
+    visits: Arc<Mutex<Vec<String>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 type PriorFixture = Box<
@@ -203,7 +205,15 @@ impl Fixture {
         }
         let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_url = format!("http://{}", provider_listener.local_addr().unwrap());
+        let visits = Arc::new(Mutex::new(Vec::new()));
+        let received_visits = visits.clone();
+        let visit = move |Json(body): Json<Value>| async move {
+            let name = body["events"][0]["event_name"].as_str().unwrap();
+            received_visits.lock().await.push(name.to_owned());
+            StatusCode::ACCEPTED
+        };
         let provider_router = Router::new()
+            .route("/visits", post(visit))
             .route("/verify", post(turnstile))
             .route("/authorize", get(authorize))
             .route("/token", post(token))
@@ -297,9 +307,13 @@ impl Fixture {
             config.content_pack_path = Some(content_path);
         }
         let clock = Arc::new(ManualClock::new(1_791_000_000));
-        let state = cogore_api::AppState::connect(config, clock.clone())
+        let mut state = cogore_api::AppState::connect(config, clock.clone())
             .await
             .unwrap();
+        state.visits = Some(
+            cogore_api::http::visits::Visits::to(&format!("{provider_url}/visits"), "fixture-key")
+                .unwrap(),
+        );
         let pool = state.pool.clone().unwrap();
         let saved_state = state.clone();
         let server = tokio::spawn(async move {
@@ -325,6 +339,7 @@ impl Fixture {
             clock,
             mail,
             github,
+            visits,
             tasks: vec![server, smtp, provider],
         }
     }
@@ -3691,6 +3706,8 @@ mod code_practice;
 mod report_triage;
 #[path = "support/study_sync.rs"]
 mod study_sync;
+#[path = "support/visits.rs"]
+mod visits;
 
 #[cfg(feature = "storage-integration-tests")]
 #[path = "support/rooms_http.rs"]

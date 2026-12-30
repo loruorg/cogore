@@ -93,6 +93,7 @@ pub async fn passkey_signup_finish(
     else {
         return Err(Failure::new(ApiError::Internal, &id));
     };
+    state.count_sign_up(&signin, &headers, peer);
     super::auth::sign_in_response_with_codes(&state, &id, signin, Some(recovery_codes)).await
 }
 pub async fn passkey_register_start(
