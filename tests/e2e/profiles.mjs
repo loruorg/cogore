@@ -667,18 +667,19 @@ try {
         }),
         [],
       );
-      // Check a live public document before the owner changes the setting in another tab.
-      await page.bringToFront();
-      await page.goto(profileUrl);
-      await expect(page.locator("#profile-initial")).toBeVisible();
-      await expect(page.getByRole("button", { name: "Share profile", exact: true })).toBeVisible();
-      const settings = await context.newPage();
+      // Keep the public document controlled by the service worker open while
+      // the owner changes the setting. The earlier tab has already gone offline.
+      await expect(cachePage.locator("#profile-initial")).toBeVisible();
+      const settings = await cacheContext.newPage();
       await openSignedInSettings(settings, `${site}/settings`);
       const optedOut = settings.waitForResponse(
         (response) => response.url() === `${api}/v1/me` && response.request().method() === "PATCH",
       );
-      await settings.getByRole("checkbox", { name: "Public profile", exact: true }).uncheck();
+      const privacy = settings.getByRole("checkbox", { name: "Public profile", exact: true });
+      await expect(privacy).toBeChecked();
+      await privacy.click();
       assert.equal((await optedOut).status(), 200);
+      await expect(privacy).not.toBeChecked();
       await expect(settings.getByRole("link", { name: "Public profile", exact: true })).toHaveCount(
         0,
       );
@@ -690,13 +691,16 @@ try {
         0,
       );
       await settings.close();
-      await page.bringToFront();
-      const refreshed = page.waitForResponse(
+      await cachePage.bringToFront();
+      const refreshed = cachePage.waitForResponse(
         (response) => response.url() === profileApi && response.request().method() === "GET",
       );
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await cachePage.evaluate(() => window.dispatchEvent(new Event("online")));
       assert.equal((await refreshed).status(), 404);
-      await expect(page.locator("#profile-initial")).toBeHidden();
+      await expect(cachePage.locator("#profile-initial")).toBeHidden();
+      await expect(
+        cachePage.getByRole("button", { name: "Share profile", exact: true }),
+      ).toHaveCount(0);
       for (const url of [profileUrl, created.ogUrl, `${api}/v1/shares/${created.id}`]) {
         const response = await page.request.get(url);
         assert.equal(response.status(), 404);
