@@ -81,6 +81,9 @@ export const assetsOf = (
       ? namedAssets(text)
       : [];
 
+// Keep install requests within a single origin's HTTP connection limit.
+const ASSET_READS = 6;
+
 /** Every build file of a page, with the files that its scripts and styles load. */
 export async function pageClosure(
   html: string,
@@ -93,14 +96,16 @@ export async function pageClosure(
   let next = namedAssets(html);
   while (next.length) {
     for (const file of next) found.add(file);
-    const texts = await Promise.all(
-      next
-        .filter((file) => /\.(?:js|css)$/u.test(file))
-        .map(async (file) => ({ file, text: (await read(file)) ?? "" })),
-    );
-    next = [
-      ...new Set(texts.flatMap(({ file, text }) => assetsOf(file, text, items, simulator))),
-    ].filter((file) => !found.has(file));
+    const sources = next.filter((file) => /\.(?:js|css)$/u.test(file));
+    const imports = new Set<string>();
+    for (let index = 0; index < sources.length; index += ASSET_READS) {
+      const files = sources.slice(index, index + ASSET_READS);
+      const dependencies = await Promise.all(
+        files.map(async (file) => assetsOf(file, (await read(file)) ?? "", items, simulator)),
+      );
+      for (const file of dependencies.flat()) if (!found.has(file)) imports.add(file);
+    }
+    next = [...imports];
   }
   return [...found];
 }

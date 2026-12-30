@@ -113,6 +113,22 @@ it("follows styles and scripts to the end, and survives a cycle", async () => {
   expect(found.sort()).toEqual(["a.css", "a.js", "b.js", "geist-latin.x.woff2"]);
 });
 
+it("bounds parallel script reads without dropping imports", async () => {
+  const files = Array.from({ length: 18 }, (_, index) => `bundle-${index}.js`);
+  const html = files.map((file) => page("", file)).join("");
+  let peak = 0;
+  let active = 0;
+  const found = await pageClosure(html, "/", async (file) => {
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return file === "shared.js" ? "" : 'import"./shared.js"';
+  });
+  expect(found).toEqual([...files, "shared.js"]);
+  expect(peak).toBeLessThanOrEqual(6);
+  expect(peak).toBeGreaterThan(1);
+});
+
 it("saves a page with its code and its security headers", async () => {
   await savePage("/", { kept: true });
   const saved = await savedPage("/");
