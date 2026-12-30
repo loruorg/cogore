@@ -2,7 +2,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { addBoardPart, boardFileAction, boardParts } from "./support/boards";
 import { playAction } from "./support/c-board";
 import { cacheTile, FIRST_LEVEL, openFirstLevel, solveFirstLevel } from "./support/first-level";
-import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 const goal = (page: Page, name: string) => page.locator(".goals li", { hasText: name });
@@ -104,19 +104,16 @@ test("opened levels and saved boards work with the network off", {
   const origin = await offlineOrigin();
   const level = new URL(FIRST_LEVEL, origin.url).href;
   try {
-    await page.goto(origin.url);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
-    await page.goto(new URL("/sandbox", origin.url).href);
-    await expect(page.getByRole("application", { name: "System board" })).toBeVisible();
-    await waitForSavedPage(page);
+    // Each tab shares the worker. Let Firefox finish activation before the next navigation.
+    const home = await context.newPage();
+    await home.goto(origin.url);
+    await waitForControl(home);
+    await home.close();
+    const sandbox = await context.newPage();
+    await sandbox.goto(new URL("/sandbox", origin.url).href);
+    await expect(sandbox.getByRole("application", { name: "System board" })).toBeVisible();
+    await waitForSavedPage(sandbox);
+    await sandbox.close();
     await openFirstLevel(page, level);
     await waitForSavedPage(page);
     await origin.stop();

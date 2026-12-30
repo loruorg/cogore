@@ -9,6 +9,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, firefox, webkit } from "@playwright/test";
+import { packBuildFlags } from "../../tools/e2e-batches.mjs";
 import { checkE2EOrigins, resolveE2EOrigins } from "../../tools/e2e-origins.mjs";
 import { answerAge } from "./support/age.mjs";
 import { assertLocalApiBuild } from "./support/local-api-build.mjs";
@@ -123,6 +124,7 @@ export async function noticeSourceHashes() {
     "tools/notice-browser.test.mjs",
     "tools/notice-locales.test.mjs",
     "tools/e2e-origins.mjs",
+    "tools/e2e-batches.mjs",
   ];
   for (const crate of await readdir("crates", { withFileTypes: true })) {
     if (!crate.isDirectory()) continue;
@@ -1555,6 +1557,7 @@ export async function runNotices(env = process.env) {
         ...(env.COGORE_TEST_TOOLCHAIN ? [`+${env.COGORE_TEST_TOOLCHAIN}`] : []),
         "build",
         "--locked",
+        ...packBuildFlags,
         "-p",
         "cogore-api",
         "--features",

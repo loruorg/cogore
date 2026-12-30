@@ -26,6 +26,7 @@ import {
   queueWords,
   startQueue,
   testQueue,
+  waitForSavedQueue,
 } from "./support/work-queue";
 import { connectQueueV2, importQueueV2, inspectQueueV2Part } from "./support/work-queue-v2";
 
@@ -567,12 +568,7 @@ test("V2 keeps accepted progress and executes the next native stage after its or
     await importQueueV2(page, queueReference);
     await testQueue(page, true);
     await nextQueueStage(page);
-    await expect
-      // The first install saves this page and the shell.
-      .poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller)), {
-        timeout: 30_000,
-      })
-      .toBe(true);
+    await waitForSavedQueue(page);
     const saved = (await progressRows(page))[0]!.value;
     await origin.stop();
     await expect(fetch(`${origin.url}/c/work-queue`)).rejects.toThrow();

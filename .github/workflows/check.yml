@@ -392,8 +392,31 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  e2e-hosts:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node
+      - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: e2e-hosts
+      - run: node .github/scripts/e2e-hosts.mjs build
+      - run: tar --zstd -cf hosts.tar.zst .local/e2e-hosts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-hosts
+          path: hosts.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   e2e:
-    needs: e2e-build
+    needs: [e2e-build, e2e-hosts]
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -409,8 +432,10 @@ jobs:
           - pages-6
           - pages-7
           - pages-8
+          - renderer
           - mobile-chromium
-          - mobile-webkit
+          - a-mobile-webkit
+          - b-mobile-webkit
           - desktop-chromium
           - desktop-firefox
           - offline-mobile-chromium
@@ -446,15 +471,24 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/node
       - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
-        if: startsWith(matrix.batch, 'notices-') || contains(fromJSON('["routing","reminders","daily","reports","profiles","friends","duel-rewards"]'), matrix.batch)
+        if: matrix.batch == 'routing'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: startsWith(matrix.batch, 'notices-') || contains(fromJSON('["routing","reminders","daily","reports","profiles","friends","duel-rewards"]'), matrix.batch)
+        if: matrix.batch == 'routing'
         with:
           shared-key: e2e-build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: browser
       - run: tar --zstd -xf browser.tar.zst
+      - id: hosts
+        if: startsWith(matrix.batch, 'notices-') || contains(fromJSON('["reminders","daily","reports","profiles","friends","duel-rewards"]'), matrix.batch)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-hosts
+      - if: steps.hosts.outcome == 'success'
+        run: |
+          tar --zstd -xf hosts.tar.zst
+          node .github/scripts/e2e-hosts.mjs verify
       - if: contains(matrix.batch, 'queue-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -462,6 +496,8 @@ jobs:
       - if: contains(matrix.batch, 'queue-')
         run: tar --zstd -xf queue.tar.zst
       - uses: ./.github/actions/playwright
+        with:
+          browser: ${{ endsWith(matrix.batch, '-webkit') && 'webkit' || endsWith(matrix.batch, '-chromium') && 'chromium' || endsWith(matrix.batch, '-firefox') && 'firefox' || '' }}
       - run: pnpm test:e2e:services
       - if: matrix.batch == 'routing'
         run: docker pull caddy:2.11-alpine
@@ -578,7 +614,7 @@ jobs:
   status:
     name: Contribution checks
     if: always() && github.event_name != 'schedule'
-    needs: [changes, lint, study, rust, packs, web, tests, preview, api-fixtures, api-integration, e2e-build, e2e, security, workflows, release-tools]
+    needs: [changes, lint, study, rust, packs, web, tests, preview, api-fixtures, api-integration, e2e-build, e2e-hosts, e2e, security, workflows, release-tools]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

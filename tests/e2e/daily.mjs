@@ -245,8 +245,14 @@ async function expectReport(page, pass) {
     timeout: 30_000,
   });
 }
-async function back(page) {
+async function closeReport(page) {
+  // A pointer press ends the entrance animation. The button must be in its final position.
+  await motionDone(page);
   await page.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(page.locator(".play-report")).toBeHidden();
+}
+async function back(page) {
+  await closeReport(page);
   await page.getByRole("button", { name: "Back to Daily", exact: true }).click();
   await expect(page.locator(".daily-intro")).toBeVisible();
 }
@@ -496,7 +502,7 @@ try {
       console.log(`${name}: metadata, archive, empty ranks and both theme checks passed.`);
       await play(page);
       await submit(page, false);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       await solve(page);
       await page.getByRole("button", { name: "Share", exact: true }).click();
       const shareSheet = page.getByRole("dialog", { name: "Share your system", exact: true });
@@ -564,7 +570,7 @@ try {
       assert.equal(failedRun.levelRef, `daily:${day}`);
       assert.equal((await host.send({ type: "inspect" })).ranked, 0);
       assert.equal((await account(context)).xp, initialAccount.xp);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       // Undo brings the cache back; Run records the passing run.
       await page.getByRole("button", { name: "Undo", exact: true }).click();
       await expect(page.getByText("All goals met. Press Run.", { exact: true })).toBeVisible({
@@ -574,7 +580,7 @@ try {
       await expectReport(page, true);
       await expect.poll(async () => (await host.send({ type: "inspect" })).ranked).toBe(1);
       await expect.poll(async () => (await account(context)).xp).toBe(initialAccount.xp + 100);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       await submit(page, true);
       await expect.poll(async () => (await host.send({ type: "inspect" })).runs.length).toBe(3);
       const checked = await host.send({ type: "inspect" });
@@ -953,7 +959,7 @@ try {
           await streakContext.request.get(`${api}/v1/me/progression`)
         ).json();
         assert.ok(progression.marks.some((mark) => mark.id === "thirty-day-streak"));
-        await streakPage.getByRole("button", { name: "Close report", exact: true }).click();
+        await closeReport(streakPage);
         await submit(streakPage, true);
         assert.equal((await account(streakContext)).xp, 1350);
         await back(streakPage);

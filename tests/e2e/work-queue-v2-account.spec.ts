@@ -8,6 +8,7 @@ import {
   queueStage,
   queueUrl,
   queueWords,
+  readQueueHints,
   startQueue,
   testQueue,
 } from "./support/work-queue";
@@ -42,8 +43,7 @@ test("V2 Challenge-only guest work requires consent, syncs six real stages, and 
   await openQueue(page);
   await startQueue(page);
   await importQueueV2(page, queueReference);
-  for (let tier = 0; tier < 3; tier++)
-    await page.getByRole("button", { name: messages["play.hint"], exact: true }).click();
+  await readQueueHints(page, "s1", 3);
   await testQueue(page, true);
   await nextQueueStage(page);
   const guest = (await progressRows(page))[0];
@@ -352,7 +352,8 @@ test("V2 device-only consent keeps the guest graph and prevents its upload", asy
   await testQueue(page, true);
   await nextQueueStage(page);
   const guest = (await progressRows(page))[0];
-  expect(guest?.value.stages).toHaveLength(1);
+  if (!guest) throw new Error("The real guest stage is missing.");
+  expect(guest.value.stages).toHaveLength(1);
   const traffic = watchQueueSubmissions(context);
   try {
     const signIn = await beginQueueSignIn(page);
@@ -367,14 +368,14 @@ test("V2 device-only consent keeps the guest graph and prevents its upload", asy
     await page.reload();
     await startQueue(page);
     expect(traffic.submissions).toEqual([]);
-    expect((await progressRows(page)).find((row) => row.key === guest!.key)).toEqual(guest);
+    expect((await progressRows(page)).find((row) => row.key === guest.key)).toEqual(guest);
     await signOutQueueAccount(page);
     await openQueue(page);
     await startQueue(page);
     await expect(page.locator(".challenge-stage h2")).toHaveText(
       queueStage(queueWords(), "s2").title,
     );
-    expect((await progressRows(page)).find((row) => row.key === guest!.key)).toEqual(guest);
+    expect((await progressRows(page)).find((row) => row.key === guest.key)).toEqual(guest);
   } finally {
     traffic.dispose();
   }

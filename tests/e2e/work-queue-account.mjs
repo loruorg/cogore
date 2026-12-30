@@ -42,7 +42,7 @@ export function workQueueBatches() {
     },
   ]);
 }
-// A browser report can contain sign-in data. Only print source locations in CI.
+// Only print source locations and fixed error categories. Reports can contain sign-in data.
 export async function reportQueueFailure(cause, reportPath) {
   const locations = new Set();
   function collect(stack) {
@@ -64,6 +64,11 @@ export async function reportQueueFailure(cause, reportPath) {
               console.error("Queue case", result.status, "after", result.duration, "ms");
             }
             for (const error of result.errors ?? []) {
+              const kind =
+                /NS_BINDING_ABORTED|NS_ERROR_[A-Z_]+|intercepts pointer events|waiting for locator|element is not enabled|TimeoutError|Target closed|ERR_ABORTED|strict mode violation|Execution context was destroyed/u.exec(
+                  error.message ?? "",
+                );
+              if (kind) console.error("Queue browser failure", kind[0]);
               collect(error.stack);
               collect(error.message);
               if (error.location) collect(`${error.location.file}:${error.location.line}`);
@@ -267,7 +272,7 @@ import normal from ${JSON.stringify(path.resolve("playwright.config.ts"))};
 export default defineConfig({ ...normal, testDir: ${JSON.stringify(path.resolve("tests/e2e"))},
   testMatch: ${JSON.stringify(testFile)}, testIgnore: [], webServer: undefined, workers: 1, retries: 0,
   reporter: [["list"], ["json", { outputFile: ${JSON.stringify(reportPath)} }]],
-  outputDir: ${JSON.stringify(path.join(directory, "output"))}, use: { ...normal.use, baseURL: ${JSON.stringify(activeSite)} }
+  outputDir: ${JSON.stringify(path.join(directory, "output"))}, use: { ...normal.use, actionTimeout: 30000, baseURL: ${JSON.stringify(activeSite)} }
 });\n`,
         { flag: "wx" },
       );

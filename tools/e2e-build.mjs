@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { packBuildFlags } from "./e2e-batches.mjs";
 import { e2eOriginEnvironment, probeE2EOrigins, resolveE2EOrigins } from "./e2e-origins.mjs";
 import { prepareQueueInputs } from "./e2e-queue-inputs.mjs";
 import { prepareV1Wasm } from "./e2e-v1-module.mjs";
@@ -81,10 +82,7 @@ export async function buildEndToEnd({
       ...toolchain,
       "build",
       "--locked",
-      "--config",
-      "profile.dev.package.cogore-content.opt-level=2",
-      "--config",
-      "profile.dev.package.cogore-sim.opt-level=2",
+      ...packBuildFlags,
       "-p",
       "cogore-api",
       "--bin",

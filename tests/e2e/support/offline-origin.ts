@@ -4,6 +4,22 @@ import { extname, resolve, sep } from "node:path";
 
 import { expect, type Page } from "@playwright/test";
 
+export async function waitForControl(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.getRegistration();
+          return (
+            registration?.active?.state === "activated" &&
+            Boolean(navigator.serviceWorker.controller)
+          );
+        }),
+      { timeout: 30_000, message: "The active service worker must control the open page." },
+    )
+    .toBe(true);
+}
+
 /** The worker stores the HTML before its code. A saved page needs both. */
 export async function waitForSavedPage(page: Page) {
   await expect

@@ -57,21 +57,23 @@ export function newestPage(
 const isComplete = (page: Response | undefined): page is Response =>
   page?.headers.has(COMPLETE) === true;
 
-/** Save one immutable build file. False: this build has no such file. */
-async function saveAsset(file: string): Promise<boolean> {
-  const url = ASSET_FOLDER + file;
+/** Save each build file once. Read imports from the same response that we save. */
+async function saveAssets(html: string, path: string) {
   const cache = await caches.open(RUNTIME_CACHE.assets);
-  if (await cache.match(url, { ignoreVary: true })) return true;
-  const response = await fetch(url, later);
-  if (response.status === 404) return false;
-  if (!response.ok) throw new Error(`Could not save ${url}: ${response.status}`);
-  await cache.put(url, response);
-  return true;
-}
-async function readAsset(file: string): Promise<string | undefined> {
-  if (!(await saveAsset(file))) return undefined;
-  const cache = await caches.open(RUNTIME_CACHE.assets);
-  return (await cache.match(ASSET_FOLDER + file, { ignoreVary: true }))?.text();
+  const saved = new Set<string>();
+  const save = async (file: string, read = false) => {
+    const url = ASSET_FOLDER + file;
+    saved.add(file);
+    const existing = await cache.match(url, { ignoreVary: true });
+    if (existing) return read ? existing.text() : undefined;
+    const response = await fetch(url, later);
+    if (response.status === 404) return undefined;
+    if (!response.ok) throw new Error(`Could not save ${url}: ${response.status}`);
+    await cache.put(url, read ? response.clone() : response);
+    return read ? response.text() : undefined;
+  };
+  const files = await pageClosure(html, path, (file) => save(file, true));
+  for (const file of files) if (!saved.has(file)) await save(file);
 }
 /** Save the page with its files. `response` is a copy of the answer that the visitor gets. */
 export async function savePage(
@@ -100,7 +102,7 @@ export async function savePage(
   // replaces a complete one only when its own files are saved.
   if (!before) await put(false);
   if (!isComplete(before) || (await before.clone().text()) !== html || options.kept)
-    for (const file of await pageClosure(html, path, readAsset)) await saveAsset(file);
+    await saveAssets(html, path);
   await put(true);
   return html;
 }

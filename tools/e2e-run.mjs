@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { projects, proofs, queueSuites, selectBrowserBatch } from "./e2e-batches.mjs";
+import { accountBatches, proofs, queueSuites, selectBrowserBatch } from "./e2e-batches.mjs";
 import { queueRunEnvironment } from "./e2e-queue-inputs.mjs";
 import {
   queueGatePreflight,
@@ -50,11 +50,17 @@ for (const file of fixedOriginSpecs)
   if (!files.includes(file)) throw new Error(`Missing offline test: ${file}`);
 for (const file of [...accountSpecs, ...workQueueAccountSpecs, ...specializedQueueSpecs])
   if (!files.includes(file)) throw new Error(`Missing account test: ${file}`);
+// Software WebGL must have the CPU to itself when we measure frame intervals.
+const renderer = ["b2-governor.spec.ts", "b2-traffic.spec.ts", "b3-span-timing.spec.ts"];
+for (const file of renderer)
+  if (!files.includes(file)) throw new Error(`Missing renderer test: ${file}`);
 const batches = [
+  { id: "renderer", files: renderer, workers: 1 },
   {
-    id: "board-and-offline",
+    id: "pages",
     files: files.filter(
       (file) =>
+        !renderer.includes(file) &&
         !accountSpecs.includes(file) &&
         !workQueueAccountSpecs.includes(file) &&
         file !== "work-queue.spec.ts" &&
@@ -63,13 +69,7 @@ const batches = [
     ),
     project: undefined,
   },
-  ...accountSpecs.flatMap((file) =>
-    projects.map((project) => ({
-      id: `${file.replace(".spec.ts", "")}-${project}`,
-      files: [file],
-      project,
-    })),
-  ),
+  ...accountBatches(accountSpecs),
 ];
 const reports = path.resolve(".local/e2e-blob");
 await rm(reports, { recursive: true, force: true });
@@ -134,7 +134,7 @@ if (!group) {
 }
 let failed = false;
 for (const batch of batches) {
-  if (group && group !== (batch.project ?? "pages")) continue;
+  if (group && group !== (batch.group ?? batch.id)) continue;
   if (!batch.files.length) continue;
   if (options.includes("--accounts-only") && !batch.project) continue;
   console.log(`Browser batch: ${batch.id}`);
@@ -143,6 +143,7 @@ for (const batch of batches) {
       "test",
       ...(config ? [config] : []),
       ...(shard ? [shard] : []),
+      ...(batch.workers ? [`--workers=${batch.workers}`] : []),
       ...batch.files.map((file) => `tests/e2e/${file}`),
       ...(batch.project ? [`--project=${batch.project}`] : ["--grep-invert=@fixed-origin"]),
       group ? "--reporter=list" : "--reporter=list,blob",
@@ -210,8 +211,9 @@ for (const batch of proofs) {
     ),
     [batch.profile]: profile,
     [batch.output]: path.resolve(`test-results/${batch.name}`),
-    ...(batch.name === "duel-rewards" ? { DUEL_REWARD_BINARY: undefined } : {}),
-    ...(batch.name === "notices" ? { NOTICES_BINARY: undefined, NOTICES_GROUP: "" } : {}),
+    ...(!group && batch.name === "duel-rewards" ? { DUEL_REWARD_BINARY: undefined } : {}),
+    ...(!group && batch.name === "notices" ? { NOTICES_BINARY: undefined } : {}),
+    ...(batch.name === "notices" ? { NOTICES_GROUP: "" } : {}),
   });
   if (code !== 0) {
     console.error(`The ${batch.label} browser gate failed.`);

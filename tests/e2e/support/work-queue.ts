@@ -13,6 +13,8 @@ import type {
   ChallengeText,
 } from "../../../packages/schema/src/index";
 
+import { waitForControl, waitForSavedPage } from "./offline-origin";
+
 const contentDirectory = process.env.COGORE_WORK_QUEUE_CONTENT_DIR;
 export const queueContent = (path: string) =>
   JSON.parse(
@@ -42,6 +44,22 @@ export function queueHint(words: ChallengeText, id: string, tier: 1 | 2 | 3) {
   const hint = queueStage(words, id).hints[tier - 1];
   if (!hint) throw new Error(`The queue stage ${id} has no hint ${tier}.`);
   return hint;
+}
+export async function readQueueHints(page: Page, stage: string, count: 2 | 3) {
+  const button = page.getByRole("button", { name: queueMessages()["play.hint"], exact: true });
+  for (const tier of [1, 2, 3] as const) {
+    await expect(button).toBeEnabled();
+    // Returning from the board can put the brief under a sticky toolbar.
+    await button.evaluate((element) =>
+      element.scrollIntoView({ block: "center", behavior: "instant" }),
+    );
+    await button.click();
+    await expect(page.locator(".challenge-hint-text")).toHaveText(
+      queueHint(queueWords(), stage, tier),
+    );
+    if (tier === count) break;
+  }
+  if (count === 3) await expect(button).toBeDisabled();
 }
 export const queueFirstHint = (words: ChallengeText, id: string) => queueHint(words, id, 1);
 export const queueReference = queueContent("challenges/work-queue.ref.json") as BoardSnapshot;
@@ -336,6 +354,11 @@ export async function corruptDraftHint(page: Page, progress: ChallengeProgress) 
     },
     { name, update },
   );
+}
+
+export async function waitForSavedQueue(page: Page) {
+  await waitForControl(page);
+  await waitForSavedPage(page);
 }
 
 /** Stop the actual origin for offline proof. The normal runner uses apps/web/dist. */

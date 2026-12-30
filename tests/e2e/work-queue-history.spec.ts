@@ -50,6 +50,15 @@ test.afterEach(async () => {
   if (process.env.WORK_QUEUE_HISTORY_METADATA) await control(historyFixture(), "origin-connect");
 });
 
+async function expectEmptyHistory(page: Page, f: Fixture) {
+  // An empty list before the owner check finishes says nothing about the saved rows.
+  const details = page.locator(".challenge-history");
+  await expect(details.locator(".history-actions > button").first()).toBeEnabled();
+  await details.locator("summary").click();
+  await expect(details.getByText(f.words()("history.empty"), { exact: true })).toBeVisible();
+  await expect(details.locator(".history-attempts > li")).toHaveCount(0);
+}
+
 async function toV2(page: Page, f: Fixture) {
   await control(f, "switch-v2");
   // Both builds can have the same history registry. Wait for the new worker
@@ -176,13 +185,11 @@ test("V1 account history keeps its owner and server evidence after V2 replay and
   expect(serverAfter.current).toBe(false);
   await signOut(page, f);
   await page.goto(f.url());
-  await page.locator(".challenge-history > summary").click();
-  await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+  await expectEmptyHistory(page, f);
   const other = await signIn(page, f);
   expect(other).not.toBe(owner);
   await page.goto(f.url());
-  await page.locator(".challenge-history > summary").click();
-  await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+  await expectEmptyHistory(page, f);
   expect(savedProgress(await stores(page), owner, f.archive.identity)).toEqual(original);
 });
 
@@ -215,8 +222,7 @@ test("V1 history drops a real delayed reply when another tab changes the account
     await expect(page.locator(".history-record")).toHaveCount(0);
     expect(savedProgress(await stores(peer), owner, f.archive.identity)).toEqual(original);
     await page.reload();
-    await page.locator(".challenge-history > summary").click();
-    await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+    await expectEmptyHistory(page, f);
   } finally {
     await peer.close();
   }

@@ -1,3 +1,11 @@
+// Each isolated API process loads and checks the entire pack before it serves requests.
+export const packBuildFlags = [
+  "--config",
+  "profile.dev.package.cogore-content.opt-level=2",
+  "--config",
+  "profile.dev.package.cogore-sim.opt-level=2",
+];
+
 export const projects = ["mobile-chromium", "mobile-webkit", "desktop-chromium", "desktop-firefox"];
 export const proofs = [
   { name: "reminders", label: "reminder", profile: "REMINDER_PROFILE", output: "REMINDER_OUTPUT" },
@@ -22,12 +30,31 @@ export function queueProject(args) {
   return project;
 }
 
+// Each file starts an isolated backend. Distribute the slower phone cases over two runners.
+const accountGroups = (project) =>
+  project === "mobile-webkit" ? ["a-mobile-webkit", "b-mobile-webkit"] : [project];
+
+export function accountBatches(files) {
+  return files.flatMap((file, index) =>
+    projects.map((project) => {
+      const groups = accountGroups(project);
+      return {
+        id: `${file.replace(".spec.ts", "")}-${project}`,
+        files: [file],
+        project,
+        group: groups[index % groups.length],
+      };
+    }),
+  );
+}
+
 export const browserBatches = [
   "pages",
+  "renderer",
   ...projects.map((project) => `offline-${project}`),
   "routing",
   ...queueSuites.flatMap((suite) => projects.map((project) => `${suite}-${project}`)),
-  ...projects,
+  ...projects.flatMap(accountGroups),
   ...proofs.flatMap(({ name }) =>
     name === "notices" ? projects.map((project) => `notices-${project}`) : [name],
   ),

@@ -356,7 +356,6 @@ struct Host {
     site: String,
     api: String,
     manifest: String,
-    inputs: Value,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 async fn serve(
@@ -370,7 +369,6 @@ async fn serve(
         site,
         api,
         manifest,
-        inputs,
         mut shutdown,
     } = host;
     let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -415,6 +413,12 @@ async fn serve(
         cogore_api::AppState::connect(config.clone(), clock.clone()),
     )
     .await??;
+    let inputs = native_inputs(
+        state
+            .content
+            .as_deref()
+            .ok_or("The content pack is required")?,
+    )?;
     let pool = state
         .pool
         .clone()
@@ -565,8 +569,6 @@ async fn main() -> Result<(), Error> {
     let shutdown = Shutdown::new()?;
     let manifest =
         std::env::var("TEST_CONTENT_MANIFEST").map_err(|_| "TEST_CONTENT_MANIFEST is required")?;
-    let pack = cogore_api::content::load(std::path::Path::new(&manifest))?;
-    let inputs = native_inputs(&pack)?;
     let site = std::env::var("TEST_SITE_URL").map_err(|_| "TEST_SITE_URL is required")?;
     let api = std::env::var("TEST_API_URL").unwrap_or_else(|_| "http://localhost:8081".into());
     local_url(&site, "http")?;
@@ -604,7 +606,6 @@ async fn main() -> Result<(), Error> {
                 site,
                 api,
                 manifest,
-                inputs,
                 shutdown: shutdown.receiver.clone(),
             },
         )

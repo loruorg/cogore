@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { browserBatches, projects, queueProject, selectBrowserBatch } from "../../tools/e2e-batches.mjs";
+import {
+  accountBatches,
+  browserBatches,
+  projects,
+  queueProject,
+  selectBrowserBatch,
+} from "../../tools/e2e-batches.mjs";
 import { triage } from "./triage.mjs";
 
 const workflow = (name) =>
@@ -126,13 +136,23 @@ test("each browser batch runs once and all page shards use the same build", () =
     ...Array.from({ length: count }, (_, index) => `pages-${index + 1}`),
   ];
   assert.deepEqual(jobs.sort(), expected.sort());
+  const files = ["auth.spec.ts", "share.spec.ts", "boards-auth.spec.ts"];
+  const accounts = accountBatches(files);
   for (const project of projects) {
+    const cases = accounts.filter((item) => item.project === project);
+    assert.deepEqual(
+      cases.flatMap((item) => item.files),
+      files,
+    );
+    for (const item of cases) assert.ok(jobs.includes(item.group));
     assert.equal(queueProject([`--project=${project}`]), project);
     for (const suite of ["queue", "work-queue-v2", "work-queue-history"])
       assert.ok(jobs.includes(`${suite}-${project}`));
   }
   assert.throws(() => queueProject(["--project=unknown"]));
-  const archive = workflow("check").split("tar --zstd -cf browser.tar.zst")[1].split("\n      -")[0];
+  const archive = workflow("check")
+    .split("tar --zstd -cf browser.tar.zst")[1]
+    .split("\n      -")[0];
   assert.ok(archive.includes(".local/bundle-sizes.json"));
   for (let index = 1; index <= count; index++) {
     const shard = `--shard=${index}/${count}`;
@@ -145,4 +165,32 @@ test("each browser batch runs once and all page shards use the same build", () =
   }
   assert.throws(() => selectBrowserBatch(["--batch=pages", "--accounts-only"]));
   assert.throws(() => selectBrowserBatch(["--batch=unknown"]));
+});
+
+test("browser servers use the exact binaries from the build", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "cogore-hosts-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const folder = join(cwd, ".local/e2e-hosts");
+  mkdirSync(folder, { recursive: true });
+  const hashes = {};
+  for (const name of ["report", "reminder", "daily", "duel_rewards", "notice"]) {
+    writeFileSync(join(folder, `${name}_e2e`), name);
+    hashes[name] = createHash("sha256").update(name).digest("hex");
+  }
+  writeFileSync(join(folder, "hashes.json"), JSON.stringify(hashes));
+  const file = join(cwd, "output");
+  const verify = () =>
+    spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./e2e-hosts.mjs", import.meta.url)), "verify"],
+      { cwd, env: { GITHUB_ENV: file } },
+    );
+  assert.equal(verify().status, 0);
+  const values = readFileSync(file, "utf8");
+  for (const name of Object.keys(hashes))
+    assert.ok(values.includes(`=.local/e2e-hosts/${name}_e2e\n`));
+  assert.ok(values.includes("NOTICES_SOURCE_PROOF=.local/e2e-hosts/notice.json"));
+  writeFileSync(join(folder, "notice_e2e"), "different");
+  assert.equal(verify().status, 1);
+  assert.equal(readFileSync(file, "utf8"), values);
 });

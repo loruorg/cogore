@@ -15,6 +15,7 @@ import {
   queueStage,
   queueUrl,
   queueWords,
+  readQueueHints,
   startQueue,
   testQueue,
 } from "./support/work-queue";
@@ -52,8 +53,7 @@ test("Challenge-only guest work requires consent, syncs six real stages, and res
   await openQueue(page);
   await startQueue(page);
   await changeQueue(page, queueProps(queueReference));
-  for (let tier = 0; tier < 3; tier++)
-    await page.getByRole("button", { name: messages["play.hint"], exact: true }).click();
+  await readQueueHints(page, "s1", 3);
   await testQueue(page, true);
   await nextQueueStage(page);
   const guest = (await progressRows(page))[0];
@@ -175,8 +175,7 @@ test("An in-progress guest queue draft keeps its board and hint tier after accou
       if (ordinal === 2) await passQueueStages(page, 1);
       const draftProps = { ...queueProps(queueReference), capacityJobs: 64 };
       await changeQueue(page, draftProps);
-      for (let tier = 0; tier < 2; tier++)
-        await page.getByRole("button", { name: messages["play.hint"], exact: true }).click();
+      await readQueueHints(page, `s${ordinal}`, 2);
       await expect(
         page.getByText(queueHint(queueWords(), `s${ordinal}`, 2), { exact: true }),
       ).toBeVisible();
@@ -241,8 +240,7 @@ test("Keep this device only blocks upload of the existing guest attempt after si
   await passQueueStages(page, 1);
   const draftProps = { ...queueProps(queueReference), capacityJobs: 64 };
   await changeQueue(page, draftProps);
-  for (let tier = 0; tier < 2; tier++)
-    await page.getByRole("button", { name: messages["play.hint"], exact: true }).click();
+  await readQueueHints(page, "s2", 2);
   const guestDraft = await exportQueueBoard(page);
   const guest = (await progressRows(page))[0];
   if (!guest) throw new Error("The real guest stage is missing.");

@@ -14,6 +14,7 @@ const commands = {
   tests: "pnpm build && pnpm challenges:check && pnpm typecheck && pnpm test",
   "api-fixtures": "Run the content build commands in check.yml under api-fixtures",
   "api-integration": "See the failed cargo command and service settings in check.yml",
+  "e2e-hosts": "node .github/scripts/e2e-hosts.mjs build",
   "e2e-build": "pnpm test:e2e:services && node tools/e2e-build.mjs",
   e2e: "pnpm test:e2e:services && pnpm test:e2e",
   workflows: "actionlint && zizmor --offline --min-severity medium .github",
@@ -24,6 +25,7 @@ const commands = {
 };
 const skip = new Set();
 if (!manual) {
+  skip.add("e2e-hosts");
   skip.add("e2e-build");
   skip.add("e2e");
 }

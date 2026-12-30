@@ -125,6 +125,19 @@ it("saves a page with its code and its security headers", async () => {
   ]);
 });
 
+it("checks each build file once per page on install and refresh", async () => {
+  site.set("/", `${page("home")}<link href="/_astro/theme.css">`);
+  site.set("/_astro/theme.css", 'url("/_astro/font.woff2")');
+  site.set("/_astro/font.woff2", "font");
+  const match = vi.spyOn(store(RUNTIME_CACHE.assets), "match");
+  for (const attempt of [1, 2]) {
+    await savePage("/", { kept: true });
+    expect(match).toHaveBeenCalledTimes(attempt * 5);
+    expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
+  }
+  expect(asked.filter((path) => path.startsWith("/_astro/"))).toHaveLength(5);
+});
+
 it("keeps the old page when a file of the new one fails", async () => {
   await savePage("/", { kept: true });
   site.set("/", page("next", "next.js")).set("/_astro/next.js", "down");
