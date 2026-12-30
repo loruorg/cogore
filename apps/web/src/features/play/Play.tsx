@@ -592,7 +592,14 @@ function PlaySession({
       const result = await sim.api.run(options());
       if (!active.current) return;
       // The player can reload as soon as the verdict appears.
-      await save();
+      const storageFailed = () => {
+        if (active.current) setError(t("play.queueFailed"));
+      };
+      try {
+        await save();
+      } catch {
+        storageFailed();
+      }
       if (!active.current) return;
       const before = await localDB()
         .then((db) => db.get("progress", levelRef))
@@ -603,7 +610,7 @@ function PlaySession({
       setBest(personalBest(before, result.report));
       setSolveSeconds(Math.max(0, (Date.now() - startedAt.current) / 1000));
       const hash = result.hash.join(":");
-      await recordProgress(levelRef, result.report, hash);
+      await recordProgress(levelRef, result.report, hash).catch(storageFailed);
       const body: ApiTypes["RunRequest"] = {
         levelRef,
         board: currentBoard.current,
@@ -617,7 +624,7 @@ function PlaySession({
       };
       // A guest can leave the report at once to sign in and claim the win.
       if (accountsEnabled && !signedIn && !daily && result.report.pass)
-        await keepGuestRun(hash, body).catch(() => setError(t("play.queueFailed")));
+        await keepGuestRun(hash, body).catch(storageFailed);
       if (!active.current) return;
       setOutput(result);
       setReportOpen(true);

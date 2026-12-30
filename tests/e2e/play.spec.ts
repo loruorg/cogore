@@ -51,6 +51,35 @@ test("Estimate grades the answer, shows the calculation, and saves the result on
   ).toBeVisible();
 });
 
+test("A full database still lets the player read the scored report", async ({ page }) => {
+  await openLevel(page, "signal-05");
+  await fillNumber(estimate(page), "3");
+  const blocked = await page.evaluateHandle(() => {
+    const writes: string[] = [];
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      const [names, mode] = args;
+      const board = this.name.startsWith("cogore:board:level:signal-05");
+      const progress =
+        this.name === "cogore-local" && Array.isArray(names) && names.includes("progress");
+      const target = board ? "board" : progress ? "progress" : null;
+      if (mode === "readwrite" && target && !writes.includes(target)) {
+        writes.push(target);
+        throw new DOMException("Device storage full", "QuotaExceededError");
+      }
+      return transaction.apply(this, args);
+    };
+    return writes;
+  });
+  const report = await submit(page, true);
+  await expectReportStars(report, 3);
+  expect(await blocked.jsonValue()).toEqual(expect.arrayContaining(["board", "progress"]));
+  await closeReport(page);
+  await expect(page.locator(".play-status[data-error=true]")).toHaveText(
+    "The run could not be queued. Run the test again to sync it.",
+  );
+});
+
 test("Order supports a keyboard swap and step moves and applies the hint cost", async ({
   page,
 }) => {
