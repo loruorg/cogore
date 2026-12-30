@@ -65,6 +65,9 @@ export function pageUrl(value: string): string {
     throw new Error("SEO: use an absolute page path without a query, fragment or final slash.");
   return site + value;
 }
+/** The Markdown copy of a page. */
+export const markdownUrl = (path: string): string =>
+  `${pageUrl(path === "/" ? "/index" : path)}.md`;
 /** A search result shows about 60 characters of a title, with the site name. */
 const TITLE_LIMIT = 60;
 /** The first title that fits a search result with " | Cogore". The last one is the fallback. */
@@ -185,6 +188,8 @@ export function metadata(input: SeoProps) {
     ogLocale: language.og,
     canonical: input.mode === "not-found" ? undefined : canonical,
     robots: `${input.indexPolicy}, follow`,
+    // Each page that search engines may list has a Markdown copy (markdown-pages.mjs).
+    markdown: input.indexPolicy === "index" ? markdownUrl(input.canonicalPath) : undefined,
     alternates,
     defaultUrl: input.alternates?.en ? pageUrl(input.alternates.en) : undefined,
     image,

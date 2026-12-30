@@ -95,7 +95,7 @@ function expectedPolicy(route) {
   )
     return "noindex";
   if (
-    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|tools|glossary|numbers|about|open-source|privacy|terms|press)(?:\/|$)/.test(
+    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|tools|glossary|numbers|about|pricing|open-source|privacy|terms|press)(?:\/|$)/.test(
       route,
     ) ||
     route === "/"
@@ -362,7 +362,8 @@ export function checkSeo(pages) {
           !schemaTypes.has(data["@type"]) &&
           !(blogPage && blogTypes.has(data["@type"])) &&
           !(guidePage && guideTypes.has(data["@type"])) &&
-          !(toolPage && toolTypes.has(data["@type"]))
+          !(toolPage && toolTypes.has(data["@type"])) &&
+          !((learnPage || vsPage) && data["@type"] === "FAQPage")
         )
           error("Structured data uses an unsupported page type.");
       } catch {

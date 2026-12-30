@@ -168,6 +168,6 @@ export function indexStructuredData(input: {
 export function guideLlmsLines(guides: readonly Pick<Guide, "slug" | "data">[]): string[] {
   return sortGuides(guides).map(
     (guide) =>
-      `- [${plainText(guide.data.title)}](${site + guidePath(guide.slug)}): ${plainText(guide.data.description)}`,
+      `- [${plainText(guide.data.title)}](${site + guidePath(guide.slug)}.md): ${plainText(guide.data.description)}`,
   );
 }

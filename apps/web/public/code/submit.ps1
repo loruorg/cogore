@@ -1,19 +1,22 @@
 # Cogore code practice: send the source files of this folder for review.
-# Usage: & ([scriptblock]::Create((irm https://cogore.com/code/submit.ps1))) SESSION_ID UPLOAD_TOKEN [API_BASE]
+# Usage: & ([scriptblock]::Create((irm https://cogore.com/code/submit.ps1))) SESSION_ID UPLOAD_TOKEN [API_BASE] [-Yes] [-Notes TEXT]
+# -Yes sends the files with no question, for a coding agent or a script with no console.
 # Works in PowerShell 5.1 and 7. Keep this file ASCII: 5.1 can read a download as Latin-1.
 # The script never calls exit when it runs as a script block, so the window stays open.
 # $LASTEXITCODE is 0 after a successful upload and 1 after a failure.
 param(
   [string]$SessionId,
   [string]$UploadToken,
-  [string]$ApiBase = 'https://api.cogore.com'
+  [string]$ApiBase = 'https://api.cogore.com',
+  [switch]$Yes,
+  [string]$Notes = ''
 )
 
 $CogoreFileMax = 102400
 $CogoreTotalMax = 204800
 $CogoreBodyMax = 300000
 $CogoreNotesMax = 2000
-$CogoreUsage = 'Usage: & ([scriptblock]::Create((irm https://cogore.com/code/submit.ps1))) SESSION_ID UPLOAD_TOKEN [API_BASE]'
+$CogoreUsage = 'Usage: & ([scriptblock]::Create((irm https://cogore.com/code/submit.ps1))) SESSION_ID UPLOAD_TOKEN [API_BASE] [-Yes] [-Notes TEXT]'
 
 $CogoreExts = @{}
 foreach ($e in ('c h cc cpp cxx hpp hh hxx cs fs fsi fsx vb java kt kts scala sc groovy gradle go rs py pyi rb php swift m mm js mjs cjs jsx ts mts cts tsx vue svelte dart lua pl pm r jl ex exs erl hrl clj cljs cljc edn ml mli hs elm zig nim sol sh bash zsh fish ps1 psm1 bat cmd md markdown txt rst adoc json jsonc json5 yaml yml toml xml sql proto graphql gql html htm css scss sass less cmake' -split ' ')) { $CogoreExts[$e] = $true }
@@ -82,7 +85,8 @@ function Get-CogoreField($Reply, [string]$Name) {
 
 function Read-CogoreLine([string]$Prompt) {
   Write-Host -NoNewline $Prompt
-  $line = Read-Host
+  # A PowerShell with no console refuses the question.
+  try { $line = Read-Host } catch { $line = $null }
   if ($null -eq $line) { '' } else { [string]$line }
 }
 
@@ -169,12 +173,18 @@ function Invoke-CogoreSubmit {
   $noun = if ($files.Count -eq 1) { 'file' } else { 'files' }
   Write-Host ('Total: {0} {1}, {2}' -f $files.Count, $noun, (Format-CogoreKb $total))
 
-  $answer = Read-CogoreLine 'Send these files to Cogore for AI review? [y/N] '
-  if ($answer -notmatch '^(y|yes)$') {
-    Write-Host 'Nothing was sent.'
-    return 1
+  if (-not $Yes) {
+    $answer = Read-CogoreLine 'Send these files to Cogore for AI review? [y/N] '
+    if ($answer -notmatch '^(y|yes)$') {
+      Write-Host 'Nothing was sent.'
+      if (-not $answer -and [Console]::IsInputRedirected) {
+        Write-Host 'No console can answer. If the owner of the files agrees, run the command again with -Yes at the end.'
+      }
+      return 1
+    }
   }
-  $notes = Read-CogoreLine 'Notes for the reviewer (optional): '
+  $notes = $Notes
+  if (-not $Yes -and -not $notes) { $notes = Read-CogoreLine 'Notes for the reviewer (optional): ' }
   # The server counts characters as code points: a surrogate pair is one character.
   $points = 0
   for ($i = 0; $i -lt $notes.Length; $i++) {

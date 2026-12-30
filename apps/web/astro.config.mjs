@@ -16,6 +16,7 @@ import {
   verifyPublishedHistory,
 } from "../../tools/work-queue-history-verify.mjs";
 import { clientMessages } from "./client-messages.mjs";
+import { markdownPages } from "./markdown-pages.mjs";
 import { optionalRoutes } from "./optional-routes.mjs";
 import { precachePlan, runtimeAssetList } from "./pwa-precache.mjs";
 import { siteMarkdown } from "./site-markdown.mjs";
@@ -239,6 +240,7 @@ export default defineConfig({
     },
     react(),
     cspHashes(),
+    markdownPages(),
     bundleSizes({ recordFile: process.env.COGORE_BUNDLE_SIZE_RECORD }),
     AstroPWA({
       outDir: webOutput,

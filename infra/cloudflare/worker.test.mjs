@@ -24,9 +24,10 @@ test("the Worker locales are the product locales", () => {
   assert.deepEqual(LOCALES, JSON.parse(`[${list}]`));
 });
 
-test("wrangler.jsonc sends exactly the API pages to the Worker", () => {
+test("wrangler.jsonc sends every address but the page files to the Worker", () => {
   const config = wrangler();
   assert.deepEqual(config.assets.run_worker_first, workerFirstPatterns());
+  assert.equal(workerFirstPatterns()[0], "/*");
   assert.equal(config.assets.html_handling, "drop-trailing-slash");
   assert.equal(config.assets.not_found_handling, "404-page");
   assert.equal(config.assets.binding, "ASSETS");
