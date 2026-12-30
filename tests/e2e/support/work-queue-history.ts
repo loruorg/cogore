@@ -421,22 +421,28 @@ export async function replaceWorker(
   });
   // Firefox can report a state change before registration.waiting is set.
   // Both builds can share a registry. Check which worker took control before reloading.
-  const replacement = await page.waitForFunction(
-    async () => (await navigator.serviceWorker.getRegistration())?.waiting,
-    undefined,
-    { polling: 100, timeout: 30_000 },
-  );
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state,
+        ),
+      { timeout: 30_000 },
+    )
+    .toBe("installed");
+  const replacement = await page.evaluateHandle(async () => {
+    const worker = (await navigator.serviceWorker.ready).waiting;
+    if (!worker) throw new Error("Missing installed update.");
+    worker.postMessage({ type: "ACTIVATE_UPDATE" });
+    return worker;
+  });
   try {
-    await replacement.evaluate((worker) => {
-      if (worker?.state !== "installed") throw new Error("Missing installed update.");
-      worker.postMessage({ type: "ACTIVATE_UPDATE" });
-    });
     await expect
       .poll(
         () =>
           replacement.evaluate(
             (worker) =>
-              worker?.state === "activated" && worker === navigator.serviceWorker.controller,
+              worker.state === "activated" && worker === navigator.serviceWorker.controller,
           ),
         { timeout: 30_000 },
       )
