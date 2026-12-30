@@ -44,7 +44,7 @@ Select **Share** on a lab, then **Embed**. Paste the code into any page that all
 ></iframe>
 ```
 
-To show a system design board, use [a public share](/guides/embed-a-system-design).
+[How to embed a lab](/guides/embed-a-lab) has the steps for WordPress. To show a system design board, use [a public share](/guides/embed-a-system-design).
 
 ## 4. Give homework
 

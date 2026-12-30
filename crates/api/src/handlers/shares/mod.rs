@@ -386,12 +386,29 @@ pub async fn oembed(
     Extension(id): Extension<RequestId>,
     ApiQuery(query): ApiQuery<OembedQuery>,
 ) -> Result<Json<Oembed>, Failure> {
-    let (share, width, height) = embed_query(&state.config.public_site_url, &query)
+    let not_found = || Failure::new(ApiError::NotFound, &id);
+    let target = embed_target(&state.config.public_site_url, &query)
         .map_err(|message| invalid(message, &id))?;
-    let result = read::load(&state, &share, None, &id).await?;
-    if !result.public {
-        return Err(Failure::new(ApiError::NotFound, &id));
-    }
+    let (title, path, size) = match target {
+        EmbedTarget::Share(share) => {
+            let result = read::load(&state, &share, None, &id).await?;
+            if !result.public {
+                return Err(not_found());
+            }
+            (result.title, format!("/embed/{share}"), board_size(&query))
+        }
+        EmbedTarget::Lab { lab, settings } => {
+            let catalog = cogore_common::discord::catalog();
+            let page = catalog.labs.iter().find(|page| page.id == lab);
+            let heights = catalog.lab_heights.get(&lab);
+            let (Some(page), Some(heights)) = (page, heights) else {
+                return Err(not_found());
+            };
+            let path = format!("/embed/labs/{lab}{settings}");
+            (page.title.clone(), path, lab_size(&query, *heights))
+        }
+    };
+    let (width, height) = size.map_err(|message| invalid(message, &id))?;
     let site = state.config.public_site_url.trim_end_matches('/');
     let escape = |value: &str| {
         value
@@ -404,30 +421,38 @@ pub async fn oembed(
     Ok(Json(Oembed {
         kind: OembedKind::Rich,
         version: "1.0".into(),
-        title: result.title.clone(),
         author_name: "Cogore".into(),
         provider_name: "Cogore".into(),
         provider_url: site.into(),
         html: format!(
-            "<iframe src=\"{}/embed/{}\" title=\"{}\" width=\"{}\" height=\"{}\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
+            "<iframe src=\"{}{}\" title=\"{}\" width=\"{}\" height=\"{}\" loading=\"lazy\" allow=\"fullscreen\"></iframe>",
             escape(site),
-            share,
-            escape(&result.title),
+            escape(&path),
+            escape(&title),
             width,
             height
         ),
+        title,
         width,
         height,
     }))
 }
-fn embed_query(site: &str, query: &OembedQuery) -> Result<(String, u32, u32), &'static str> {
+#[derive(Debug, PartialEq)]
+enum EmbedTarget {
+    Share(String),
+    /// `settings` is the fragment of a shared lab link, with its `#`, or empty.
+    Lab {
+        lab: String,
+        settings: String,
+    },
+}
+fn embed_target(site: &str, query: &OembedQuery) -> Result<EmbedTarget, &'static str> {
     let site = reqwest::Url::parse(site).map_err(|_| "Invalid site URL.")?;
     let url = reqwest::Url::parse(&query.url).map_err(|_| "Invalid share URL.")?;
     if url.origin() != site.origin()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
-        || url.fragment().is_some()
         || query
             .format
             .as_deref()
@@ -441,6 +466,15 @@ fn embed_query(site: &str, query: &OembedQuery) -> Result<(String, u32, u32), &'
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
+    if let ["labs", lab] | ["embed", "labs", lab] = segments[..] {
+        return Ok(EmbedTarget::Lab {
+            lab: lab.into(),
+            settings: lab_settings(url.fragment())?,
+        });
+    }
+    if url.fragment().is_some() {
+        return Err("Invalid share URL or format.");
+    }
     if segments.len() == 3
         && serde_json::from_value::<cogore_content::Locale>(json!(segments[0])).is_ok()
     {
@@ -453,19 +487,50 @@ fn embed_query(site: &str, query: &OembedQuery) -> Result<(String, u32, u32), &'
     {
         return Err("Invalid share path.");
     }
+    Ok(EmbedTarget::Share(segments[1].into()))
+}
+/// The settings of a shared lab, in the link format of `features/labs/kit/state.ts`.
+fn lab_settings(fragment: Option<&str>) -> Result<String, &'static str> {
+    let Some(fragment) = fragment else {
+        return Ok(String::new());
+    };
+    let code = fragment
+        .strip_prefix("v1:")
+        .ok_or("Invalid lab settings.")?;
+    if fragment.len() >= 2048
+        || !code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err("Invalid lab settings.");
+    }
+    Ok(format!("#{fragment}"))
+}
+fn board_size(query: &OembedQuery) -> Result<(u32, u32), &'static str> {
     let width = query.maxwidth.unwrap_or(960).min(1920);
     let height = query.maxheight.unwrap_or(540).min(1080);
     let unit = (width / 16).min(height / 9);
     if unit < 20 {
         return Err("The embed is at least 320 by 180 pixels.");
     }
-    Ok((segments[1].into(), unit * 16, unit * 9))
+    Ok((unit * 16, unit * 9))
+}
+/// A lab page is at most 768 pixels wide. Its goal and its link need 136 pixels of height.
+fn lab_size(query: &OembedQuery, [phone, wide]: [u32; 2]) -> Result<(u32, u32), &'static str> {
+    let width = query.maxwidth.unwrap_or(768).min(768);
+    let full = 136 + if width < 640 { phone } else { wide };
+    let height = query.maxheight.unwrap_or(full).min(full);
+    if width < 320 || height < 180 {
+        return Err("The embed is at least 320 by 180 pixels.");
+    }
+    Ok((width, height))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn oembed_bounds_and_origin() {
+        let site = "https://cogore.com";
         let mut q = OembedQuery {
             url: "https://cogore.com/ja/s/Abc123456789".into(),
             maxwidth: Some(500),
@@ -473,21 +538,59 @@ mod tests {
             format: None,
         };
         assert_eq!(
-            embed_query("https://cogore.com", &q).unwrap(),
-            ("Abc123456789".into(), 496, 279)
+            embed_target(site, &q).unwrap(),
+            EmbedTarget::Share("Abc123456789".into())
         );
+        assert_eq!(board_size(&q).unwrap(), (496, 279));
         q.maxwidth = Some(319);
-        assert!(embed_query("https://cogore.com", &q).is_err());
-        q.maxwidth = None;
+        assert!(board_size(&q).is_err());
         for url in [
             "https://evil.test/s/Abc123456789",
             "https://user@cogore.com/s/Abc123456789",
             "https://cogore.com/s/Abc123456789?t=x",
+            "https://cogore.com/s/Abc123456789#x",
             "https://cogore.com/no/s/Abc123456789",
         ] {
             q.url = url.into();
-            assert!(embed_query("https://cogore.com", &q).is_err());
+            assert!(embed_target(site, &q).is_err());
         }
+    }
+    #[test]
+    fn oembed_labs_keep_their_settings() {
+        let site = "https://cogore.com";
+        let mut q = OembedQuery {
+            url: "https://cogore.com/labs/kv-pages#v1:W10".into(),
+            maxwidth: None,
+            maxheight: None,
+            format: Some("json".into()),
+        };
+        let shared = EmbedTarget::Lab {
+            lab: "kv-pages".into(),
+            settings: "#v1:W10".into(),
+        };
+        assert_eq!(embed_target(site, &q).unwrap(), shared);
+        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (768, 536));
+        q.maxwidth = Some(390);
+        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (390, 736));
+        q.maxheight = Some(500);
+        assert_eq!(lab_size(&q, [600, 400]).unwrap(), (390, 500));
+        q.maxheight = Some(100);
+        assert!(lab_size(&q, [600, 400]).is_err());
+        for url in [
+            "https://cogore.com/labs/kv-pages#\"onload=x",
+            "https://cogore.com/labs/kv-pages#main",
+            "https://cogore.com/labs/kv-pages?x=1",
+        ] {
+            q.url = url.into();
+            assert!(embed_target(site, &q).is_err());
+        }
+        let catalog = cogore_common::discord::catalog();
+        assert!(
+            catalog
+                .labs
+                .iter()
+                .all(|lab| catalog.lab_heights.contains_key(&lab.id))
+        );
     }
 }
 

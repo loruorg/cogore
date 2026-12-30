@@ -1965,7 +1965,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Authorization: public share only. Accept configured site share/embed URLs, optional locale prefix, format=json, and 16:9 bounds. Private shares return 404. */
+        /** @description Authorization: public share or lab only. Accept configured site share, lab and embed URLs, optional locale prefix for shares, format=json, and size bounds. Private shares return 404. */
         get: operations["oembed"];
         put?: never;
         post?: never;

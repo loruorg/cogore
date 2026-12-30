@@ -524,7 +524,7 @@ pub async fn share(Extension(id): Extension<RequestId>) -> Response {
 #[utoipa::path(
     get, path = "/v1/oembed",
     tag = "game",
-    description = "Authorization: public share only. Accept configured site share/embed URLs, optional locale prefix, format=json, and 16:9 bounds. Private shares return 404.",
+    description = "Authorization: public share or lab only. Accept configured site share, lab and embed URLs, optional locale prefix for shares, format=json, and size bounds. Private shares return 404.",
     params(("url" = String, Query), ("maxwidth" = Option<u32>, Query), ("maxheight" = Option<u32>, Query), ("format" = Option<String>, Query)),
     responses((status = 200, description = "Share response", body = Oembed), (status = 503, description = "Service or safe fallback is not ready; retry after the response header", body = Problem, content_type = "application/problem+json"), (status = 404, description = "Not found or private", body = Problem), (status = 400, description = "Invalid request", body = Problem), (status = 401, description = "Sign in required", body = Problem), (status = 403, description = "Access denied", body = Problem), (status = 429, description = "Rate limit", body = Problem))
 )]
