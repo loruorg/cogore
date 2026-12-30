@@ -12,10 +12,11 @@ const LOCALE = /^\/(?:en|fr|de|zh|ja|es|pt|ko|it|ru|tr)(?=\/)/;
 
 /** One form for a word and its plural: "caches" and "cache", "batches" and "batch". */
 const single = (word) =>
-  (word.length < 4 || !/[a-z]s$/.test(word) || /(?:ss|us|is)$/.test(word)
+  word.length < 4
     ? word
-    : word.slice(0, -1)
-  ).replace(/(ch|sh|x)e$/, "$1");
+    : (/[a-z]s$/.test(word) && !/(?:ss|us|is)$/.test(word) ? word.slice(0, -1) : word)
+        .replace(/ie$/, "y")
+        .replace(/e$/, "");
 
 /** The words of an address or a name: "/Lessons/GPU_Costs.html" is lesson, gpu, cost. */
 export function wordsOf(text) {
@@ -96,32 +97,41 @@ function distance(a, b, max) {
   return row[b.length];
 }
 
-/** A misspelled word becomes the closest word that a page uses. */
+/** The words that pages use for a word: itself, or the closest ones when it is misspelled. */
 function spelled(words, word) {
-  if (Object.hasOwn(words, word) || word.length < 4) return word;
-  let best = word;
-  let least = (word.length < 7 ? 1 : 2) + 1;
+  if (Object.hasOwn(words, word)) return [word];
+  if (word.length < 3) return [];
+  let best = [];
+  let least = word.length < 7 ? 1 : 2;
   for (const known in words) {
-    if (known[0] !== word[0]) continue;
-    const changes = distance(word, known, least - 1);
-    if (changes < least) [best, least] = [known, changes];
+    if (known[0] !== word[0] || known.length < 3) continue;
+    const changes = distance(word, known, least);
+    if (changes > least) continue;
+    if (changes < least) best = [];
+    least = changes;
+    best.push(known);
   }
-  return best;
+  return best.slice(0, 5);
 }
 
 /** The pages that share words with the address, the closest first. */
 export function similarPages(index, pathname, limit = 10) {
   const { words } = index;
   const asked = [...new Set(wordsOf(pathname.slice(0, 200).replace(LOCALE, "")).slice(0, 12))];
-  const wanted = [...new Set(asked.map((word) => spelled(words, word)))].filter((word) =>
-    Object.hasOwn(words, word),
-  );
-  const total = wanted.reduce((sum, word) => sum + words[word][0], 0);
   const hits = new Map();
-  for (const word of wanted) {
-    const [weight, address, title] = words[word];
-    for (const page of address) hits.set(page, (hits.get(page) ?? 0) + weight);
-    for (const page of title) hits.set(page, (hits.get(page) ?? 0) + weight * 0.7);
+  let total = 0;
+  for (const word of asked) {
+    const known = spelled(words, word);
+    if (!known.length) continue;
+    // Each spelling counts the same, so the other words of the address decide.
+    const weight = Math.min(...known.map((name) => words[name][0]));
+    total += weight;
+    const own = new Map();
+    for (const name of known) {
+      for (const page of words[name][2]) if (!own.has(page)) own.set(page, weight * 0.7);
+      for (const page of words[name][1]) own.set(page, weight);
+    }
+    for (const [page, hit] of own) hits.set(page, (hits.get(page) ?? 0) + hit);
   }
   const size = (page) => index.pages[page][0].length;
   return (

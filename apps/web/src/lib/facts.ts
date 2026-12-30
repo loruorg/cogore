@@ -43,14 +43,13 @@ export function facts(counts: SiteCounts): readonly Fact[] {
     {
       id: "lesson",
       question: "What is in a lesson?",
-      answer:
-        "A worked problem with real numbers, an exercise with its solution, a quiz and review cards. The review brings each card back before you are likely to forget it.",
+      answer: `A worked problem with real numbers, an exercise with its solution, a quiz and review cards. Lessons and levels are in English. The interface is in ${counts.languages} languages.`,
     },
     {
       id: "skip",
       question: "Can I skip what I know?",
       answer:
-        "Yes. Each path and each course has a test. It marks the lessons that you can prove you know, and you start at the first one that is left.",
+        "Yes. Each path and each course has a test. It marks the lessons that you can prove you know, and you start at the first one that is left. The review checks later that you still know the rest.",
     },
     {
       id: "game",
@@ -69,11 +68,6 @@ export function facts(counts: SiteCounts): readonly Fact[] {
       question: "Does it work on a phone and offline?",
       answer:
         "Yes. It runs in the browser on phones and computers. Pages that you opened also work offline, and you can save a whole path.",
-    },
-    {
-      id: "languages",
-      question: "Which languages does it have?",
-      answer: `Lessons and levels are in English. The interface is in ${counts.languages} languages.`,
     },
     {
       id: "source",

@@ -16,6 +16,7 @@ const pages = [
   page("/learn/cache-aside", "Cache-aside"),
   page("/l/signal-01", "Overloaded database"),
   page("/courses/ml-math", "ML math"),
+  page("/courses/cases", "Test cases"),
   page("/sandbox", "Sandbox", "Build a board.", false),
 ];
 const index = pageIndex(pages);
@@ -60,7 +61,7 @@ function site({ agents = [] } = {}) {
 
 test("an address gives the words of its subject", () => {
   assert.deepEqual(wordsOf("/Lessons/GPU_Costs.html"), ["lesson", "gpu", "cost"]);
-  assert.deepEqual(wordsOf("/caches/batches"), wordsOf("/cache/batch"));
+  assert.deepEqual(wordsOf("/caches/batches/queries"), wordsOf("/cache/batch/query"));
   assert.deepEqual(wordsOf("/about.html.md"), ["about"]);
   assert.deepEqual(wordsOf("/what-is/the-cache-aside.md"), wordsOf("/cache-aside"));
   assert.deepEqual(wordsOf("/loss/status-analysis"), ["loss", "status", "analysis"]);

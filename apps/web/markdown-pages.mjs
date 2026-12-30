@@ -444,10 +444,11 @@ const document = (parts) =>
     )
     .join("");
 
+const headingOf = (html) =>
+  words(parse(/<h1[\s>].*?<\/h1>/s.exec(html)?.[0] ?? "")) ||
+  decode(/<title>([^<]*)/.exec(html)?.[1] ?? "");
 const metaOf = (html, name) =>
   decode(new RegExp(`<meta name="${name}" content="([^"]*)"`).exec(html)?.[1] ?? "");
-export const titleOf = (html) =>
-  decode(/<title>([^<]*)/.exec(html)?.[1] ?? "").replace(/ \| Cogore$/, "");
 
 /**
  * @param {string} html a built page
@@ -464,7 +465,9 @@ export function markdownOf(html, page, copies = new Set()) {
   if (h1 < 0) throw new Error(`${page}: the page has no H1.`);
   const [title] = parts.splice(h1, 1);
   const text = (rows) => `${document([title, SITE + page, ...rows])}\n`;
-  const full = text(parts);
+  // A page that is only a live tool says what it is.
+  if (parts.join("").length < 400) parts.unshift(metaOf(html, "description"));
+  const full = text(parts.filter(Boolean));
   if (Buffer.byteLength(full) <= LIMIT) return full;
   // A long list keeps the links. Each page has its own description.
   return text(parts.map((part) => part.replace(/^(- \[.*?\]\(\S*?\)):.*$/gm, "$1")));
@@ -495,17 +498,21 @@ const TOOLS = new Set([
 ]);
 
 /** The map is a live board, so its copy is the list of all levels. */
-function levelList(pages) {
+function levelList(html, pages) {
   const levels = pages.filter(({ page }) => page.startsWith("/l/"));
   if (!levels.length) throw new Error("/map: the build has no level pages.");
-  return `\n## All ${levels.length} levels\n\nEach level page has the goals and the limits.\n\n${levels
-    .map(({ page, html }) => {
-      const meta = /<ul class="level-meta">(.*?)<\/ul>/s.exec(html)?.[1] ?? "";
-      const chips = [...meta.matchAll(/<li[^>]*>([^<]*)/g)].map(([, text]) => decode(text));
-      const title = decode(/<h1[^>]*>([^<]*)/.exec(html)?.[1] ?? page);
-      return entry(title, SITE + copyPath(page), chips);
-    })
-    .join("\n")}\n`;
+  const rows = levels.map(({ page, html }) => {
+    const meta = /<ul class="level-meta">(.*?)<\/ul>/s.exec(html)?.[1] ?? "";
+    const chips = [...meta.matchAll(/<li[^>]*>([^<]*)/g)].map(([, text]) => decode(text));
+    return entry(headingOf(html), SITE + copyPath(page), chips);
+  });
+  return `${document([
+    `# ${headingOf(html)}`,
+    `${SITE}/map`,
+    metaOf(html, "description"),
+    `The game has ${levels.length} levels. The page of a level has its goals and limits.`,
+    rows.join("\n"),
+  ])}\n`;
 }
 
 /** The API fills the title of these pages for each request. */
@@ -526,7 +533,7 @@ export async function writeMarkdown(root) {
   const failures = [];
   for (const { page, html, copy } of pages) {
     if (!copy) continue;
-    const text = markdownOf(html, page, copies) + (page === "/map" ? levelList(pages) : "");
+    const text = page === "/map" ? levelList(html, pages) : markdownOf(html, page, copies);
     const size = Buffer.byteLength(text);
     if (size > LIMIT) failures.push(`${page}: ${size} bytes`);
     const file = path.join(root, copyPath(page));
@@ -538,7 +545,7 @@ export async function writeMarkdown(root) {
   const index = pageIndex(
     pages.map(({ page, html, copy }) => ({
       path: page,
-      ...(SHELLS[page] ?? { title: titleOf(html), line: metaOf(html, "description") }),
+      ...(SHELLS[page] ?? { title: headingOf(html), line: metaOf(html, "description") }),
       copy,
     })),
   );
