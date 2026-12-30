@@ -606,8 +606,11 @@ export const armFinal = (page: Page, seed: string) =>
   );
 export const armHistory = (page: Page) =>
   page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.armHistory());
-export const releaseReplies = (page: Page) =>
-  page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.release());
+export async function releaseReplies(page: Page) {
+  // WebKit can suspend the replay tab while the account dialog is in front.
+  await page.bringToFront();
+  await page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.release());
+}
 
 export function recordMutations(context: BrowserContext) {
   const requests: string[] = [];

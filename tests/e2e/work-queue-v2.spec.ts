@@ -518,13 +518,15 @@ test("V2 event replay shows complete receipt and closure fields without moving l
 });
 
 test("V2 source-scoped palette, ports and state work in all locales and both house themes", async ({
-  page,
+  context,
 }, info) => {
   test.setTimeout(240_000);
   for (const locale of locales)
     for (const theme of houseThemes) {
       const prefix = locale === "en" ? "" : `/${locale}`,
         text = queueMessages(locale);
+      // Each layout needs a fresh document. An active worker can cancel a same-URL reload.
+      const page = await context.newPage();
       await openQueue(page, `${prefix}/c/work-queue`, locale);
       await page.evaluate((id) => {
         document.documentElement.dataset.theme = id;
@@ -560,6 +562,7 @@ test("V2 source-scoped palette, ports and state work in all locales and both hou
           path: info.outputPath(`queue-v2-${theme.id}.png`),
           fullPage: true,
         });
+      await page.close();
     }
 });
 

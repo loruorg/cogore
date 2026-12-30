@@ -225,7 +225,9 @@ test("V1 history drops a real delayed reply when another tab changes the account
     await releaseReplies(page);
     await expect(page.locator(".history-replay")).toHaveCount(0);
     await expect(page.locator(".history-record")).toHaveCount(0);
+    await peer.bringToFront();
     expect(savedProgress(await stores(peer), owner, f.archive.identity)).toEqual(original);
+    await page.bringToFront();
     await page.reload();
     await expectEmptyHistory(page, f);
   } finally {
@@ -379,6 +381,7 @@ test("V1 guest history stops while real sign-in consent is held", async ({
     await releaseReplies(page);
     await expect(page.locator(".history-replay")).toHaveCount(0);
     await expect(page.locator(".history-record")).toHaveCount(0);
+    await peer.bringToFront();
     expect(savedProgress(await stores(peer), null, f.archive.identity)).toEqual(original);
     await expect(choice).toBeVisible();
     await choice.getByRole("button", { name: "Keep this device only", exact: true }).click();
