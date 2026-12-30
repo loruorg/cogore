@@ -92,6 +92,10 @@ async function visibleProblems(page: Page) {
 
 test("home uses the shared site header: the wordmark and the nav strip", async ({ page }) => {
   await page.goto("/");
+  const stars = await page.request.get("/stars.json");
+  expect(stars.status()).toBe(200);
+  const { stars: count } = await stars.json();
+  expect(count === null || (Number.isSafeInteger(count) && count >= 0)).toBe(true);
   const header = page.locator(".site-header");
   await expect(header.getByRole("link", { name: "Cogore home" })).toBeVisible();
   const strip = header.locator(".site-strip");

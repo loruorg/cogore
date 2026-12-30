@@ -67,7 +67,10 @@ const server = http
         response.end(data);
         return;
       }
+      // The public star count comes from the API's local cache.
+      const stars = url.pathname === "/stars.json" && ["GET", "HEAD"].includes(request.method);
       if (
+        stars ||
         /^\/u\/[^/]+(?:\/preview\.png)?\/?$/.test(url.pathname) ||
         /^\/(?:[a-z]{2}\/)?(?:s|embed|d)\/[^/]+\/?$/.test(url.pathname) ||
         /^\/(?:en\/|fr\/|de\/|zh\/|ja\/|es\/|pt\/|ko\/|it\/|ru\/|tr\/)?daily(?:\/[1-9][0-9]{0,9})?\/?$/.test(
@@ -75,7 +78,7 @@ const server = http
         )
       ) {
         const upstreamRequest = http.request(
-          new URL(url.pathname + url.search, upstream),
+          new URL(stars ? "/v1/github/stars" : url.pathname + url.search, upstream),
           { method: request.method, headers: { ...request.headers, host: upstream.host } },
           (returned) => {
             response.writeHead(returned.statusCode, returned.headers);

@@ -56,13 +56,15 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
   try {
     await page.goto(origin.url);
     await waitForControl(page);
-    // Open each document in a new tab. The saved copy belongs to the whole origin.
+    // Visit the pages in one tab and use their saved copies in another.
+    const tab = await page.context().newPage();
     for (const route of ["/settings", "/map", "/play/signal-01"]) {
-      const tab = await page.context().newPage();
-      await tab.goto(origin.url + route);
+      const response = await tab.goto(origin.url + route);
+      expect(response?.fromServiceWorker()).toBe(true);
+      await waitForControl(tab);
       await waitForSavedPage(tab);
-      await tab.close();
     }
+    await tab.close();
     const cached = await page.evaluate(async () => {
       const urls: string[] = [];
       for (const name of await caches.keys()) {

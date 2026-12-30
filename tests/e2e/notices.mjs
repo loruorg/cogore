@@ -1689,12 +1689,9 @@ export async function runNotices(env = process.env) {
                 if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url()).hostname))
                   remote.push(request.url());
               });
-              await context.route("**/*", (route) =>
-                ["localhost", "127.0.0.1", "[::1]"].includes(
-                  new URL(route.request().url()).hostname,
-                )
-                  ? route.continue()
-                  : route.abort("blockedbyclient"),
+              await context.route(
+                (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+                (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
               return context.newPage();
@@ -1721,12 +1718,9 @@ export async function runNotices(env = process.env) {
                 if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url()).hostname))
                   remote.push(request.url());
               });
-              await context.route("**/*", (route) =>
-                ["localhost", "127.0.0.1", "[::1]"].includes(
-                  new URL(route.request().url()).hostname,
-                )
-                  ? route.continue()
-                  : route.abort("blockedbyclient"),
+              await context.route(
+                (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+                (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
               const page = await context.newPage();
