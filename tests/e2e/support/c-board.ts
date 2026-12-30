@@ -272,13 +272,10 @@ export async function playIdle(page: Page) {
 /** Close an open report and wait until the play page is idle with no report. */
 export async function closeOpenReport(page: Page) {
   const report = page.locator(".play-report");
-  for (let attempt = 0; attempt < 4; attempt++) {
-    await playIdle(page);
-    if (!(await report.isVisible())) return;
-    await report.getByRole("button", { name: "Close report", exact: true }).click();
-    await expect(report).toHaveCount(0);
-    await page.waitForTimeout(150);
-  }
+  await playIdle(page);
+  if (!(await report.isVisible())) return;
+  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(report).toHaveCount(0);
   await playIdle(page);
 }
 

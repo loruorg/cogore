@@ -50,8 +50,13 @@ for (const file of fixedOriginSpecs)
   if (!files.includes(file)) throw new Error(`Missing offline test: ${file}`);
 for (const file of [...accountSpecs, ...workQueueAccountSpecs, ...specializedQueueSpecs])
   if (!files.includes(file)) throw new Error(`Missing account test: ${file}`);
-// Software WebGL must have the CPU to itself when we measure frame intervals.
-const renderer = ["b2-governor.spec.ts", "b2-traffic.spec.ts", "b3-span-timing.spec.ts"];
+// Concurrent software draws distort frame intervals and stall the WebKit board editor.
+const renderer = [
+  "b2-governor.spec.ts",
+  "b2-traffic.spec.ts",
+  "b3-span-timing.spec.ts",
+  "core-levels.spec.ts",
+];
 for (const file of renderer)
   if (!files.includes(file)) throw new Error(`Missing renderer test: ${file}`);
 const batches = [

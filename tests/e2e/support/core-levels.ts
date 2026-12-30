@@ -112,5 +112,7 @@ export async function submitCoreLevel(page: Page, pass: boolean) {
 }
 
 export async function closeCoreReport(page: Page) {
-  await page.getByRole("button", { name: "Close report", exact: true }).click();
+  const report = page.locator(".play-report");
+  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(report).toHaveCount(0);
 }
