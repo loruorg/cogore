@@ -45,7 +45,8 @@ GitHub-hosted runners, and the images are public. The server does not build.
 1. `images` calls `release-image.yml`. Two jobs run in parallel: `site` makes the release build
    of the site and runs the release check; `programs` builds the API and the worker and runs
    the share card font proof. The job `image` puts both into `ghcr.io/loruorg/cogore`, with
-   SBOM and provenance. A newer push stops the build of an older commit.
+   SBOM and provenance. A running build always finishes. Of the pushes that wait, only the
+   newest one is built.
 2. `postgres` calls `postgres-image.yml`. It builds and tests
    `ghcr.io/loruorg/cogore-postgres` only when `infra/postgres` changed. The tag names the
    content of the folder.
