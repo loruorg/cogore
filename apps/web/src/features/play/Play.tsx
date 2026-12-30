@@ -78,7 +78,7 @@ import { partGlyph } from "./part-glyphs";
 import { applyBoard, editCount, pathPartDetail } from "./path-build";
 import { portraitBoard, portraitQuery } from "./portrait";
 import { type PersonalBest, personalBest, Report, resultLine } from "./Report";
-import { runFeedback, watchHeat } from "./run-feedback";
+import { listenToRun, runFeedback } from "./run-feedback";
 import { PlayShell, PlayTitle } from "./Shell";
 import { coachCause, hasSituation, Situation } from "./Situation";
 import { authoredShareDraft } from "./share-draft";
@@ -365,7 +365,7 @@ function PlaySession({
   const [wave, setWave] = useState(() => Number(roots(model.doc).meta.get("waveIndex") ?? 0));
   const busyRef = useRef(false),
     prepared = useRef(false),
-    heat = useRef<ReturnType<typeof watchHeat> | null>(null),
+    heat = useRef<ReturnType<typeof listenToRun> | null>(null),
     active = useRef(false),
     edited = useRef(false),
     startedAt = useRef(Date.now());
@@ -571,7 +571,7 @@ function PlaySession({
     if (prepared.current) return;
     currentBoard.current = inputBoard();
     await sim.api.setBoard(currentBoard.current);
-    heat.current = watchHeat();
+    heat.current = listenToRun();
     prepared.current = true;
   };
   const submit = () =>

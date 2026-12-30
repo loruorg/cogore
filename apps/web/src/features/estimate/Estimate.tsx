@@ -7,7 +7,7 @@ import {
   shiftDay,
   utcDay,
 } from "@cogore/study/estimate";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { msUntilNextDaily } from "../../lib/daily-number";
 import { feedback } from "../../lib/feedback";
 import { useMessages } from "../../lib/i18n";
@@ -19,10 +19,9 @@ import { Attempts, Result } from "./Result";
 interface Props {
   initialDay: string;
   lessons: Record<string, string>;
-  children: ReactNode;
 }
 
-export default function Estimate({ initialDay, lessons, children }: Props) {
+export default function Estimate({ initialDay, lessons }: Props) {
   const { t } = useMessages();
   const [dates, setDates] = useState({ day: initialDay, today: initialDay });
   const { day, today } = dates;
@@ -108,7 +107,6 @@ export default function Estimate({ initialDay, lessons, children }: Props) {
     <>
       <header className="est-head">
         <h1>{t("nav.estimate")}</h1>
-        {children}
         {round ? (
           <button type="button" className="btn btn-text" onClick={() => changeRound()}>
             {t("estimate.original")}

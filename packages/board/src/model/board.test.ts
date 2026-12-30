@@ -44,7 +44,7 @@ describe("board commands", () => {
     model.destroy();
   });
 
-  it("reports only completed local acts, never history or loading", () => {
+  it("reports completed local acts, history as history, and never loading", () => {
     const events: string[] = [];
     const model = new BoardModel(createDocument(), catalog, undefined, (action) =>
       events.push(action),
@@ -58,7 +58,7 @@ describe("board commands", () => {
     model.undo();
     model.splice(cache.id, link, { x: 208, y: 0 });
     model.importFile(exportDocument(model.doc));
-    expect(events).toEqual(["land", "land", "connect", "cut", "land"]);
+    expect(events).toEqual(["land", "land", "connect", "cut", "undo", "undo", "land"]);
     model.destroy();
   });
 

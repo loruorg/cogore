@@ -1,4 +1,4 @@
-import { feedback } from "../../lib/feedback";
+import { copyText } from "../../lib/clipboard";
 import { faults, lessonOf } from "./incidents";
 import { bestLoss, day, duration, frame, play, type Run, windowMinutes } from "./model";
 import { saveCard } from "./plot";
@@ -77,11 +77,10 @@ export function shareControls(root: HTMLElement, t: Text, getRun: () => Run) {
   const copy = root.querySelector<HTMLTextAreaElement>("[data-copy]");
   if (!copy || !message) return;
   root.querySelector("[data-share]")?.addEventListener("click", async () => {
-    feedback("tap");
     const run = getRun();
     const text = `${summary(t, run)}\n${location.origin}/run?r=${encode(run)}`;
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       message.textContent = t("run.copied");
       copy.hidden = true;
     } catch {
@@ -92,7 +91,6 @@ export function shareControls(root: HTMLElement, t: Text, getRun: () => Run) {
     }
   });
   root.querySelector("[data-png]")?.addEventListener("click", () => {
-    feedback("tap");
     message.textContent = saveCard(getRun(), t) ? "" : t("run.failed");
   });
 }

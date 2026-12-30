@@ -1,3 +1,4 @@
+import { copyText } from "../../../lib/clipboard";
 import type { LabEnv } from "../lab";
 import { snapshots } from "./state";
 
@@ -135,7 +136,7 @@ export function share(stage: HTMLElement, env: LabEnv, id: string) {
     iframe.style.border = "0";
     const text = frame ? iframe.outerHTML : url;
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       note.textContent = (frame ? note.dataset.embedCopied : note.dataset.copied) ?? "";
       confirmation = window.setTimeout(clear, 2500);
     } catch {

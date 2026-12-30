@@ -1,3 +1,4 @@
+import { copyText } from "../../lib/clipboard";
 import type { Translate } from "../../lib/i18n-core";
 import { encode, par, type RecordRun, scoreText } from "./game";
 
@@ -18,7 +19,7 @@ export async function share(run: RecordRun, t: Translate) {
     }
   }
   try {
-    await navigator.clipboard.writeText(`${text} ${url}`);
+    await copyText(`${text} ${url}`);
     return t("train.copied");
   } catch {
     return t("train.copyError");

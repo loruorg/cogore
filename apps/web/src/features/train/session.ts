@@ -1,4 +1,5 @@
 import { feedback } from "../../lib/feedback";
+import { flowSound } from "../../lib/flow-sound";
 import type { Translate } from "../../lib/i18n-core";
 import {
   type Command,
@@ -101,6 +102,7 @@ export function session(root: HTMLElement, t: Translate, hooks: Controls) {
       matchMedia("(prefers-reduced-motion: reduce)").matches ||
       document.documentElement.dataset.reducedMotion === "true";
     let last = -1;
+    const flow = flowSound();
     mode = "running";
     feedback("run");
     hooks.begin?.();
@@ -153,6 +155,9 @@ export function session(root: HTMLElement, t: Translate, hooks: Controls) {
       if (tick.step === steps) main.disabled = true;
       if (tick.points.length || reduce) draw(root, curve, previous);
       value.textContent = Number.isFinite(tick.loss) ? scoreText(tick.loss) : "∞";
+      const first = curve[0]?.[1] ?? tick.loss;
+      if (mode === "running" && data.kind === "progress")
+        flow(Number.isFinite(tick.loss) ? (tick.loss - par) / Math.max(0.01, first - par) : 1);
       if (lastLine !== tick.sample.text) {
         lastLine = tick.sample.text;
         show(tick.sample);

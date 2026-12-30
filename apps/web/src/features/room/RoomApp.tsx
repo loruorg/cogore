@@ -6,6 +6,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { Icon } from "../../components/Icon";
 import { Sheet } from "../../components/Sheet";
 import { type ApiTypes, api, mutation } from "../../lib/api";
+import { copyText } from "../../lib/clipboard";
+import { feedback } from "../../lib/feedback";
 import { type Translate, useMessages } from "../../lib/i18n";
 import { metricValue } from "../../lib/metrics";
 import { loadPlayer, usePlayer } from "../../state/player";
@@ -220,8 +222,7 @@ function InviteSheet({ roomId, close, t }: { roomId: string; close: () => void; 
               type="button"
               className="btn btn-primary"
               onClick={() =>
-                void navigator.clipboard
-                  .writeText(link)
+                void copyText(link)
                   .then(() => setNote("room.invite.copied"))
                   .catch(() => setNote("room.invite.copyFailed"))
               }
@@ -355,10 +356,12 @@ function RoomView({ id, me, t, locale }: { id: string; me: string; t: Translate;
           setDriver(event.data.user_id ?? null);
           break;
         case "chat":
+          if (event.data.userId !== me) feedback("message");
           setChat((old) => mergeChat(old, [event.data]));
           break;
         case "member_joined":
         case "member_role_changed":
+          if (event.type === "member_joined" && event.data.userId !== me) feedback("join");
           setRoom((old) =>
             old
               ? {
@@ -372,6 +375,7 @@ function RoomView({ id, me, t, locale }: { id: string; me: string; t: Translate;
           );
           break;
         case "member_left":
+          if (event.data.user_id !== me) feedback("leave");
           if (event.data.user_id === me) setLeft(true);
           setRoom((old) =>
             old
@@ -404,7 +408,7 @@ function RoomView({ id, me, t, locale }: { id: string; me: string; t: Translate;
       if (!pack) return null;
       const levelId = roots(doc).meta.get("levelId");
       const level = typeof levelId === "string" ? pack.levels[levelId]?.spec : undefined;
-      return new BoardModel(doc, catalogOf(pack), level);
+      return new BoardModel(doc, catalogOf(pack), level, feedback);
     },
     onRoomEvent,
   });

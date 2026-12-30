@@ -1,6 +1,7 @@
 import { amount, type Draw, drillById, gradeAnswer, num, readAnswer } from "@cogore/study/drill";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { feedback } from "../../lib/feedback";
 import type { Translate } from "../../lib/i18n";
 import { keepRound, readRound } from "../practice/round";
 import { Clock } from "./Clock";
@@ -97,13 +98,16 @@ function Ask({
     if (done) return onNext();
     setUnreadable(value === undefined);
     if (value === undefined) {
+      feedback("deny");
       field.current?.focus();
       return;
     }
     if (gradeAnswer(value, draw) === "right") end(attempted ? "second" : "right");
     else {
+      const next = missOf(value, draw);
+      feedback(next.kind === "close" ? "near" : "wrong");
       setAttempted(true);
-      setMiss(missOf(value, draw));
+      setMiss(next);
       field.current?.select();
     }
   };
@@ -281,11 +285,17 @@ export function Round({
         t={t}
         onDone={(outcome, ms) => {
           const result = { question, outcome, ms };
+          const missed = results.findLastIndex((item) => item.outcome !== "right");
+          if (outcome === "right") feedback("right", { combo: results.length - missed });
+          else feedback(outcome === "second" ? "right" : "open");
           setResults((all) => [...all, result]);
           onAnswer(result);
         }}
         onNext={() => {
-          if (last) return onEnd(results);
+          if (last) {
+            feedback(results.every((item) => item.outcome === "right") ? "perfect" : "finish");
+            return onEnd(results);
+          }
           setIndex(index + 1);
           show();
         }}

@@ -2,6 +2,7 @@ import { spokenIsGood } from "@cogore/study/interview";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { feedback } from "../../lib/feedback";
 import { useMessages } from "../../lib/i18n";
 import { recordAnswer } from "../../state/study";
 import { keepRound, readRound } from "../practice/round";
@@ -180,6 +181,7 @@ function Question({
             onClick={() => {
               recorder.stop();
               voice.stop();
+              feedback("flip");
               setOpen(true);
             }}
           >
@@ -334,6 +336,7 @@ export default function SpokenApp({
           voice={voice}
           last={last}
           onNext={(answer) => {
+            feedback(last ? "finish" : answer.good ? "right" : "near");
             void recordAnswer({
               lesson: question.lesson,
               question: question.id,

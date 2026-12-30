@@ -153,10 +153,14 @@ export function QuestionForm({
     setOutcome(value);
     onAnswer(value);
   };
+  const ask = (text: string) => {
+    feedback("deny");
+    setProblem(text);
+  };
   const check = (given: Given) => {
     const verdict = grade(key, given);
     if (verdict === "unread") {
-      setProblem(t(q.kind === "gap" ? "practice.gapFirst" : "placement.numberFirst"));
+      ask(t(q.kind === "gap" ? "practice.gapFirst" : "placement.numberFirst"));
       form.current?.querySelector<HTMLInputElement>("input[type=text]")?.focus();
       return;
     }
@@ -168,15 +172,15 @@ export function QuestionForm({
     if (busy) return;
     if (done) return onNext();
     if (q.kind === "recall") {
-      if (turned) return setProblem(t("practice.rate"));
-      feedback("pick");
+      if (turned) return ask(t("practice.rate"));
+      feedback("flip");
       setTurned(true);
       return;
     }
     if (q.kind === "match" && (picked.length !== q.pairs.length || picked.includes(-1)))
-      return setProblem(t("practice.pairAll"));
+      return ask(t("practice.pairAll"));
     if (options.length && picked.length < (order ? options.length : 1))
-      return setProblem(t(order ? "placement.orderAll" : "placement.pickFirst"));
+      return ask(t(order ? "placement.orderAll" : "placement.pickFirst"));
     check(q.kind === "number" || q.kind === "gap" ? typed : picked);
   };
   useEffect(() => {

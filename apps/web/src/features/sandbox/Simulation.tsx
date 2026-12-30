@@ -9,7 +9,7 @@ import { className, clock, metricName, metricValue, targetText } from "../../lib
 import { partTitle } from "../../lib/part-text";
 import { occludedBottom, occludedRight } from "../board/Board";
 import { frameMetrics } from "../play/frames";
-import { runFeedback, watchHeat } from "../play/run-feedback";
+import { listenToRun, runFeedback } from "../play/run-feedback";
 import { parseSettings, sandboxLevel, savedSettings } from "./settings";
 import { SandboxSettingsPanel } from "./TrafficSettings";
 
@@ -99,7 +99,7 @@ export function SandboxSimulation({
   const seconds = useRef(0.1),
     totalTicks = useRef(600),
     prepared = useRef(false),
-    heat = useRef<ReturnType<typeof watchHeat> | null>(null),
+    heat = useRef<ReturnType<typeof listenToRun> | null>(null),
     pending = useRef(false),
     generation = useRef(0);
   const settingsButton = useRef<HTMLButtonElement>(null);
@@ -266,7 +266,7 @@ export function SandboxSimulation({
     const level = sandboxLevel(settings, current.current);
     await sim.api.load(level, prices, current.current.catalogVersion);
     await sim.api.setBoard(current.current);
-    heat.current = watchHeat();
+    heat.current = listenToRun();
     prepared.current = true;
   };
   const options = { sandbox: true, timeline: true, visual: false };

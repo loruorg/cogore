@@ -1,5 +1,6 @@
 import { ExchangeError, writeText } from "@cogore/study/exchange";
 import { useState } from "react";
+import { copyText } from "../../../lib/clipboard";
 import { download } from "../download";
 import type { PanelProps } from "../ManagePanel";
 import { send } from "./connect";
@@ -54,7 +55,7 @@ export function ExportCards({ data, t }: PanelProps) {
         download("cogore.apkg", reply.file, "application/octet-stream");
       } else {
         const text = writeText(notes, format);
-        if (copy) await navigator.clipboard.writeText(text);
+        if (copy) await copyText(text);
         else download(`cogore-cards.${ext[format]}`, text, mime[format]);
       }
       setMessage(

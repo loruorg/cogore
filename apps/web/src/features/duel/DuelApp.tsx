@@ -4,9 +4,11 @@ import type { CorePack, LevelText } from "@cogore/schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { type ApiTypes, api, mutation } from "../../lib/api";
+import { feedback } from "../../lib/feedback";
 import { type Translate, useMessages } from "../../lib/i18n";
 import { metricName } from "../../lib/metrics";
-import { loadPlayer, usePlayer } from "../../state/player";
+import type { SoundName } from "../../lib/sound";
+import { getPlayer, loadPlayer, usePlayer } from "../../state/player";
 import { AccountControl } from "../auth/AccountControl";
 import { useCountUp } from "../map/useCountUp";
 import { TraceAvatar } from "../ranks/avatar";
@@ -49,6 +51,14 @@ const outcomeKeys: Record<ReturnType<typeof outcomeOf>, MessageKey> = {
   cancelled: "duel.history.cancelled",
   pending: "duel.history.open",
 };
+
+const resultSound = {
+  won: "win",
+  lost: "lose",
+  draw: "near",
+  cancelled: "leave",
+  pending: "done",
+} as const satisfies Record<Outcome, SoundName>;
 
 function useOnline() {
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -124,6 +134,10 @@ function StatusBar({
   const now = useNow(true);
   const { mine, other } = sides(duel, me);
   const left = secondsLeft(duel.endsAt, offset, now);
+  const ending = left !== null && left > 0 && left <= 10 ? left : 0;
+  useEffect(() => {
+    if (ending) feedback("tick");
+  }, [ending]);
   const late = left !== null && left <= 30;
   // The time bar: the share of the build time that is left. Duels last 4 minutes.
   const start = duel.startedAt ? Date.parse(duel.startedAt) : Number.NaN;
@@ -453,11 +467,14 @@ export default function DuelApp() {
         );
         break;
       case "matched":
+        // The player can wait in another tab.
+        feedback("match", { background: true });
         setSubmitted(false);
         setMeters({});
         setStage({ kind: "match", duel: event.data });
         break;
       case "started":
+        feedback("go", { background: true });
         setStage((old) =>
           old.kind === "match" && old.duel.id === event.data.duel_id
             ? {
@@ -474,6 +491,7 @@ export default function DuelApp() {
         setStage((old) => ({ kind: "judging", duel: old.kind === "match" ? old.duel : null }));
         break;
       case "finished":
+        feedback(resultSound[outcomeOf(event.data, getPlayer()?.id ?? "")]);
         setQuery(event.data.id);
         setStage({ kind: "result", id: event.data.id, duel: event.data });
         break;

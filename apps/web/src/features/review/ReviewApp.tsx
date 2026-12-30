@@ -15,6 +15,7 @@ import {
 import type { ReactNode } from "react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { feedback } from "../../lib/feedback";
 import { useMessages } from "../../lib/i18n";
 import { studyOwner } from "../../state/study";
 import { claimGuestStudy, hasGuestStudy } from "../../state/study-data";
@@ -54,6 +55,8 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
   const [full, setFull] = useState(false);
   const [more, setMore] = useState(0);
   const busy = useRef(false);
+  /** Cards that the learner knew in a row: the sound climbs with them. */
+  const known = useRef(0);
   const answer = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLElement>(null);
 
@@ -111,9 +114,15 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
     setKey(nextCard(next, now));
     setOpen(false);
   };
+  const flip = () => {
+    feedback("flip");
+    setOpen(true);
+  };
   const rate = async (grade: Grade) => {
     if (!data || !item || !session || !open || busy.current) return;
     busy.current = true;
+    known.current = grade < 3 ? 0 : known.current + 1;
+    feedback(grade === 1 ? "near" : "right", { combo: known.current });
     setSaveFailed(false);
     try {
       const now = Date.now();
@@ -132,6 +141,7 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
         setReopened(lesson ?? null);
       }
       go(next, now);
+      if (!nextCard(next, now)) feedback("finish");
     } catch {
       setSaveFailed(true);
     } finally {
@@ -144,6 +154,8 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
     busy.current = true;
     setSaveFailed(false);
     try {
+      feedback("undo");
+      known.current = 0;
       await undoRating(last.undo);
       const back = data.items.find((entry) => entry.key === last.undo.key);
       if (back) back.schedule = last.schedule;
@@ -178,7 +190,7 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
         // Space on another control presses that control.
         if (target.closest("a, button") && !target.closest(".review-show")) return;
         event.preventDefault();
-        setOpen(true);
+        flip();
       } else if (open && ["1", "2", "3", "4"].includes(event.key)) {
         event.preventDefault();
         void rate(Number(event.key) as Grade);
@@ -326,11 +338,7 @@ export default function ReviewApp({ children }: { children?: ReactNode }) {
                 ))}
               </fieldset>
             ) : (
-              <button
-                className="btn btn-primary btn-lg review-show"
-                type="button"
-                onClick={() => setOpen(true)}
-              >
+              <button className="btn btn-primary btn-lg review-show" type="button" onClick={flip}>
                 {t("review.show")}
               </button>
             )}

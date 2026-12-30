@@ -255,6 +255,7 @@ export function attachPointers(
     const dx = state.last.x - state.start.x,
       dy = state.last.y - state.start.y;
     if (!state.moved && Math.hypot(dx, dy) < (state.type === "touch" ? 8 : 3)) return;
+    if (!state.moved && !space && (state.port || state.node)) model.gesture("lift");
     state.moved = true;
     clearLongPress();
     if (state.port && !space) {
@@ -323,6 +324,7 @@ export function attachPointers(
         else if (!selection.has(state.tapNode)) model.select([...selection, state.tapNode]);
       } else if (state.node) model.select([...state.moving]);
       else model.select(state.trace ? [state.trace] : []);
+      if (tapped || state.trace) model.gesture("pick");
       actions.tap?.(
         tapped ? { node: tapped } : state.trace ? { link: state.trace } : null,
         state.last,
