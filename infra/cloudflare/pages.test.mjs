@@ -101,7 +101,8 @@ test("a page answers with its copy when the client asks for Markdown", async () 
   const get = site();
   const html = await get("/lessons/kv-cache-memory", { accept: HTML });
   assert.equal(await html.text(), "<h1>KV cache memory</h1>");
-  assert.equal(html.headers.get("vary"), "accept");
+  // The service worker could not find a saved page with another Accept header.
+  assert.equal(html.headers.get("vary"), null);
   assert.equal(html.headers.get("etag"), '"1"');
   for (const [path, headers] of [
     ["/lessons/kv-cache-memory", { accept: "text/markdown" }],

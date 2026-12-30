@@ -206,11 +206,11 @@ async function sitePage(request, url, env) {
   }
   const response = await env.ASSETS.fetch(request);
   if (response.status === 404) return missingPage(request, url, response, () => lookup(env));
-  if (!found(response)) return response;
-  if (page.endsWith(".md"))
+  if (found(response) && page.endsWith(".md"))
     return markdown(response, page.replace(/(?:^\/index)?\.md$/, "") || "/");
-  // The same address can answer with Markdown, so a shared cache must keep both.
-  return page.includes(".") ? response : withHeaders(response, { vary: "accept" });
+  // A page gets no `Vary: accept`: the caches of the service worker obey it and would lose the
+  // offline pages. Each cache asks again for a page (max-age=0), and the copy has its own ETag.
+  return response;
 }
 
 export function createHandler(fetcher = (...args) => fetch(...args), cache) {
