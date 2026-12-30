@@ -698,10 +698,10 @@ async fn share_html_has_safe_metadata_without_solution_bytes_for_crawlers_and_ow
         .unwrap();
     assert_eq!(embed.status(), 200);
     assert!(
-        embed.headers()["content-security-policy"]
+        !embed.headers()["content-security-policy"]
             .to_str()
             .unwrap()
-            .contains("frame-ancestors *")
+            .contains("frame-ancestors")
     );
     let document = format!("http://localhost:4321/embed/{sid}");
     assert_share_head(

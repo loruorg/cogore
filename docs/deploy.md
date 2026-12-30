@@ -135,7 +135,7 @@ last link of the two programs (thin LTO, one codegen unit) needs about 7 GB of m
 - `assets.directory`: the release build. The deploy gives `--assets <dir>`.
 - `html_handling: drop-trailing-slash`. Astro uses `build.format: "file"` and
   `trailingSlash: "never"`, so `/map` serves `map.html`, and `/map/` and `/map.html`
-  redirect to `/map`.
+  redirect to `/map`. The Worker makes the 307 of the asset layer a 308.
 - `not_found_handling: 404-page`. A missing path gets `404.html` with status 404.
 - `run_worker_first`: every address, except the files that pages load (`/_astro/*`, `/packs/*`,
   `/icons/*`, `/og/*` and a few more). `worker.test.mjs` keeps the list equal to `worker.mjs`.
