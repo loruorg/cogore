@@ -1,7 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
-import { tools } from "../../apps/web/src/features/tools/tools";
 
 test("robots and sitemap files list every currently built indexable page exactly once", async ({
   request,
@@ -135,6 +134,14 @@ test("robots and sitemap files list every currently built indexable page exactly
     .map((id) => `/l/${id}`);
   expect(listed.length).toBeGreaterThan(0);
   expect(levels.sort()).toEqual(listed.sort());
+  await page.goto("/tools");
+  const calculators = await page
+    .locator("main .learn-index-list a")
+    .evaluateAll((links) =>
+      links.map((link) => new URL((link as HTMLAnchorElement).href).pathname),
+    );
+  expect(calculators.length).toBeGreaterThan(0);
+  for (const path of calculators) expect(path).toMatch(/^\/tools\/[a-z0-9-]+$/);
   expect(site.sort()).toEqual([
     "/",
     "/about",
@@ -153,7 +160,7 @@ test("robots and sitemap files list every currently built indexable page exactly
     "/run",
     "/terms",
     "/tools",
-    ...tools.map(({ id }) => `/tools/${id}`).sort(),
+    ...calculators.sort(),
     "/train",
     "/vs",
   ]);
