@@ -17,13 +17,14 @@ pub const NEWS_CHANNEL: &str = "1587582097768321034";
 pub const DAILY_ROLE: &str = "1587582017971818649";
 
 /// The role of each learning path.
-const PATH_ROLES: [(&str, &str); 8] = [
+const PATH_ROLES: [(&str, &str); 9] = [
     ("pretraining", "1587581955862560784"),
     ("training-infrastructure", "1587581962552615023"),
     ("inference", "1587581970131714111"),
     ("rl-engineer", "1587581977131749541"),
     ("research-engineer", "1587581984010407996"),
     ("applied-ai", "1587581989932769282"),
+    ("ml-engineer", "1587650141022593045"),
     ("backend-engineer", "1587581997390237818"),
     ("senior-engineer", "1587582003866238978"),
 ];

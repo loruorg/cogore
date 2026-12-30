@@ -15,6 +15,7 @@ const paths = [
   ["rl-engineer", "Reinforcement learning"],
   ["research-engineer", "Research"],
   ["applied-ai", "Applied AI"],
+  ["ml-engineer", "ML engineer"],
   ["backend-engineer", "Backend"],
   ["senior-engineer", "Senior engineer"],
 ] as const;

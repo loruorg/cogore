@@ -10,8 +10,8 @@ Say it KOGOR, with the stress on the first O: KOG-or (`docs/name.md`).
 
 ## What is in it
 
-- 8 learning paths and 28 courses. Take a skip test or start with the first lesson. A course counts in every path that uses it.
-- 319 lessons with worked examples, tested code and a quiz. Each numeric answer shows the calculation.
+- 9 learning paths and 30 courses. Take a skip test or start with the first lesson. A course counts in every path that uses it.
+- 325 lessons with worked examples, tested code and a quiz. Each numeric answer shows the calculation.
 - 62 labs you can share or embed. Handle failures during pretraining, follow a ring all-reduce, inspect a KV cache or see how a policy learns to trick a grader.
 - [Keep the run alive](https://cogore.com/run): diagnose failures from their symptoms over 14 days on call for 1,024 simulated GPUs.
 - A daily estimate, 34 number drills, spaced review, coding workshops with checks, and 22 interview cases with a clock and a rubric.
