@@ -130,7 +130,9 @@ test("each browser batch runs once and all page shards use the same build", () =
   const job = workflow("check").split("\n  e2e:\n")[1].split("\n  security:\n")[0];
   const count = Number(job.match(/--shard="[^"]+\/(\d+)"/)?.[1]);
   assert.ok(count > 0);
-  const jobs = [...job.matchAll(/^          - ([a-z0-9-]+)$/gm)].map((match) => match[1]);
+  const groups = [...job.matchAll(/^          - ([a-z0-9 -]+)$/gm)].map((match) => match[1].split(" "));
+  assert.ok(groups.length > 0 && groups.length <= 14);
+  const jobs = groups.flat();
   const expected = [
     ...browserBatches.filter((name) => name !== "pages"),
     ...Array.from({ length: count }, (_, index) => `pages-${index + 1}`),

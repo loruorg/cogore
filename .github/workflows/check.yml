@@ -189,7 +189,7 @@ jobs:
       - run: pnpm route:check
       - uses: ./.github/actions/playwright
         with:
-          browser: chromium
+          browser: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 'chromium' || '' }}
       - run: pnpm test:smoke
 
   tests:
@@ -421,51 +421,23 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      # Put the longest batches in the first group of runners.
-      max-parallel: 20
+      # Each runner installs browsers once. Its batches take turns on the same service ports.
       matrix:
         batch:
-          - pages-4
-          - notices-mobile-webkit
-          - work-queue-v2-mobile-webkit
-          - pages-8
-          - notices-desktop-chromium
-          - queue-mobile-webkit
-          - a-mobile-webkit
-          - mobile-chromium
-          - notices-desktop-firefox
-          - work-queue-history-mobile-chromium
-          - renderer
-          - desktop-firefox
-          - b-mobile-webkit
-          - notices-mobile-chromium
-          - pages-3
-          - work-queue-history-mobile-webkit
-          - offline-mobile-webkit
-          - desktop-chromium
-          - pages-2
-          - daily
-          - pages-6
-          - queue-desktop-firefox
-          - work-queue-v2-desktop-firefox
-          - queue-desktop-chromium
-          - queue-mobile-chromium
-          - work-queue-v2-desktop-chromium
-          - work-queue-history-desktop-firefox
-          - work-queue-v2-mobile-chromium
-          - work-queue-history-desktop-chromium
-          - offline-mobile-chromium
-          - offline-desktop-firefox
-          - friends
-          - offline-desktop-chromium
-          - pages-5
-          - pages-7
-          - pages-1
-          - profiles
-          - reminders
-          - reports
-          - routing
-          - duel-rewards
+          - pages-4 reminders reports
+          - notices-mobile-webkit profiles duel-rewards
+          - work-queue-v2-mobile-webkit offline-desktop-firefox pages-5
+          - work-queue-history-mobile-webkit pages-8
+          - queue-mobile-webkit work-queue-v2-desktop-chromium friends
+          - renderer work-queue-history-mobile-chromium pages-1
+          - desktop-firefox work-queue-v2-mobile-chromium routing
+          - daily queue-mobile-chromium pages-7
+          - offline-mobile-webkit work-queue-history-desktop-chromium offline-mobile-chromium
+          - pages-3 queue-desktop-chromium work-queue-v2-desktop-firefox
+          - notices-desktop-firefox work-queue-history-desktop-firefox offline-desktop-chromium
+          - desktop-chromium pages-6 queue-desktop-firefox
+          - b-mobile-webkit notices-desktop-chromium pages-2
+          - a-mobile-webkit mobile-chromium notices-mobile-chromium
     steps:
       - name: Reserve the local test ports before downloads
         run: |
@@ -476,9 +448,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/node
       - uses: dtolnay/rust-toolchain@fb523f40495206854c36b250850817ae0f83e3d1 # 1.99.0
-        if: matrix.batch == 'routing'
+        if: contains(matrix.batch, 'routing')
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.batch == 'routing'
+        if: contains(matrix.batch, 'routing')
         with:
           shared-key: e2e-build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -486,7 +458,11 @@ jobs:
           name: browser
       - run: tar --zstd -xf browser.tar.zst
       - id: hosts
-        if: startsWith(matrix.batch, 'notices-') || contains(fromJSON('["reminders","daily","reports","profiles","friends","duel-rewards"]'), matrix.batch)
+        if: >-
+          contains(matrix.batch, 'notices-') || contains(matrix.batch, 'reports') ||
+          contains(matrix.batch, 'daily') || contains(matrix.batch, 'friends') ||
+          contains(matrix.batch, 'profiles') || contains(matrix.batch, 'reminders') ||
+          contains(matrix.batch, 'duel-rewards')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: browser-hosts
@@ -501,10 +477,8 @@ jobs:
       - if: contains(matrix.batch, 'queue-')
         run: tar --zstd -xf queue.tar.zst
       - uses: ./.github/actions/playwright
-        with:
-          browser: ${{ endsWith(matrix.batch, '-webkit') && 'webkit' || endsWith(matrix.batch, '-chromium') && 'chromium' || endsWith(matrix.batch, '-firefox') && 'firefox' || '' }}
       - run: pnpm test:e2e:services
-      - if: matrix.batch == 'routing'
+      - if: contains(matrix.batch, 'routing')
         run: docker pull caddy:2.11-alpine
       - name: Run browser batch
         env:
@@ -512,12 +486,24 @@ jobs:
           TEST_POSTGRES_CONTAINER: cogore-e2e-postgres-1
           TEST_REDIS_CONTAINER: cogore-e2e-redis-1
         run: |
-          case "$BATCH" in
-            pages-*) args=(--batch=pages --shard="${BATCH#pages-}/8") ;;
-            *) args=("--batch=$BATCH") ;;
-          esac
-          npm_execpath="$(command -v pnpm)" node tools/e2e-run.mjs "${args[@]}"
-      - if: always() && startsWith(matrix.batch, 'pages-')
+          export npm_execpath
+          npm_execpath="$(command -v pnpm)"
+          read -ra batches <<< "$BATCH"
+          result=0
+          for batch in "${batches[@]}"; do
+            case "$batch" in
+              pages-*) args=(--batch=pages --shard="${batch#pages-}/8") ;;
+              *) args=("--batch=$batch") ;;
+            esac
+            echo "::group::$batch"
+            if ! node tools/e2e-run.mjs "${args[@]}"; then
+              echo "::error::Browser batch $batch failed"
+              result=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$result"
+      - if: always() && contains(matrix.batch, 'pages-')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: layout-${{ matrix.batch }}
@@ -527,7 +513,7 @@ jobs:
             test-results/**/play-light.png
           if-no-files-found: ignore
           retention-days: 1
-      - if: matrix.batch == 'routing'
+      - if: contains(matrix.batch, 'routing')
         run: |
           pnpm --filter @cogore/sim test:worker
           node crates/render/tests/browser.mjs

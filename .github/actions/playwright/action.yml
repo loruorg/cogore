@@ -13,14 +13,33 @@ runs:
         path: ~/.cache/ms-playwright
         key: browsers-${{ runner.os }}-${{ inputs.browser || 'all' }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: browsers-${{ runner.os }}-all-${{ hashFiles('pnpm-lock.yaml') }}
+    - id: image
+      shell: bash
+      run: echo "id=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+    - id: packages
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/playwright-debs
+        key: playwright-debs-${{ steps.image.outputs.id }}-${{ inputs.browser || 'all' }}-${{ hashFiles('pnpm-lock.yaml') }}
     - shell: bash
       env:
+        PACKAGES: ${{ steps.packages.outputs.cache-hit }}
         BROWSER: ${{ inputs.browser }}
         HIT: ${{ steps.browsers.outputs.cache-hit }}
       run: |
         browsers=()
         if [[ -n "$BROWSER" ]]; then browsers+=("$BROWSER"); fi
+        # The Ubuntu mirror can take longer to serve fonts than a whole browser batch.
+        # Let APT select the required versions and fetch anything absent from the cache.
+        packages="$HOME/.cache/playwright-debs"
+        mkdir -p "$packages"
+        if [[ "$PACKAGES" == true ]]; then
+          find "$packages" -type f -name '*.deb' -exec sudo install -m 644 -t /var/cache/apt/archives {} +
+        fi
         pnpm exec playwright install-deps "${browsers[@]}"
+        if [[ "$PACKAGES" != true ]]; then
+          find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -exec cp -t "$packages" {} +
+        fi
         if [[ "$HIT" != true ]]; then
           # A download can stall after it starts. Retry the missing binaries only.
           timeout --kill-after=10s 3m pnpm exec playwright install "${browsers[@]}" ||
