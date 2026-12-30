@@ -156,35 +156,32 @@ test("Tune changes a worker pool while the topology stays fixed", async ({ page 
   await submit(page, false);
 });
 
-test("Fix changes a trace protocol and Tune changes its connection pool", async ({ page }) => {
-  for (const [id, link] of [
-    ["wire-04", "users-assets"],
-    ["wire-12", "users-api"],
-  ] as const) {
-    await openLevel(page, id);
-    await submit(page, false);
-    await closeReport(page);
-    const trace = await selectOnBoard(page, { trace: link });
-    if (id === "wire-04")
-      await trace.getByRole("combobox", { name: "Protocol", exact: true }).selectOption("http2");
-    else {
-      await expect(
-        trace.getByRole("spinbutton", { name: "Bandwidth", exact: true }),
-      ).toBeDisabled();
-      await expect(
-        trace.getByRole("checkbox", { name: "Automatic bandwidth", exact: true }),
-      ).toBeDisabled();
-      await setSetting(page, "maxConnections", 6);
-      await setSetting(page, "idleTimeoutMs", 60000);
-    }
-    await closeSettings(page);
-    if (id === "wire-12") {
-      await selectOnBoard(page, { part: "api" });
-      await setSetting(page, "compressionLevel", 4);
-      await closeSettings(page);
-    }
-    await submit(page, true);
-  }
+test("Fix changes a trace protocol", async ({ page }) => {
+  await openLevel(page, "wire-04");
+  await submit(page, false);
+  await closeReport(page);
+  const trace = await selectOnBoard(page, { trace: "users-assets" });
+  await trace.getByRole("combobox", { name: "Protocol", exact: true }).selectOption("http2");
+  await closeSettings(page);
+  await submit(page, true);
+});
+
+test("Tune changes the connection pool and compression level", async ({ page }) => {
+  await openLevel(page, "wire-12");
+  await submit(page, false);
+  await closeReport(page);
+  const trace = await selectOnBoard(page, { trace: "users-api" });
+  await expect(trace.getByRole("spinbutton", { name: "Bandwidth", exact: true })).toBeDisabled();
+  await expect(
+    trace.getByRole("checkbox", { name: "Automatic bandwidth", exact: true }),
+  ).toBeDisabled();
+  await setSetting(page, "maxConnections", 6);
+  await setSetting(page, "idleTimeoutMs", 60000);
+  await closeSettings(page);
+  await selectOnBoard(page, { part: "api" });
+  await setSetting(page, "compressionLevel", 4);
+  await closeSettings(page);
+  await submit(page, true);
 });
 
 test("Build inserts a cache into a trace and saves the solved board", async ({ page }) => {

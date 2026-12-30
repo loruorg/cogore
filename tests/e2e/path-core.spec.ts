@@ -33,9 +33,13 @@ for (const id of ["metal-01", "light-01"] as const) {
       await checkPathResult(page, stars > 0, stars);
     }
     await page.reload();
-    await expect(
-      page.getByRole("spinbutton", { name: estimateLabel(level.estimate.unit), exact: true }),
-    ).toHaveValue(String(level.estimate.answer));
+    // The static field has the initial value until the simulator restores the answer.
+    const estimate = page.getByRole("spinbutton", {
+      name: estimateLabel(level.estimate.unit),
+      exact: true,
+    });
+    await expect(estimate).toBeEnabled({ timeout: 30_000 });
+    await expect(estimate).toHaveValue(String(level.estimate.answer));
     await checkPathResult(page, true, 3);
     await page.close();
     expect(errors).toEqual([]);
@@ -57,9 +61,11 @@ test("Fabric simulates each selected design and preserves the correct choice aft
   }
   await page.reload();
   // The stored answer must select the same card and native control after a reload.
+  const tensor = page.getByRole("radio", { name: words.options.tensor, exact: true });
+  await expect(tensor).toBeEnabled({ timeout: 30_000 });
   const selected = page.locator('.pz-option[data-selected="true"]');
   await expect(selected.getByRole("radio")).toHaveValue("tensor");
-  await expect(page.getByRole("radio", { name: words.options.tensor, exact: true })).toBeChecked();
+  await expect(tensor).toBeChecked();
   await checkPathResult(page, true);
   await page.close();
   expect(errors).toEqual([]);

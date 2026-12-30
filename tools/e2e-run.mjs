@@ -59,15 +59,20 @@ const renderer = [
   "core-levels.spec.ts",
   "quorum-tune.spec.ts",
 ];
-for (const file of renderer)
-  if (!files.includes(file)) throw new Error(`Missing renderer test: ${file}`);
-const batches = [
+const serial = [
   { id: "renderer", files: renderer, workers: 1 },
+  { id: "play-levels", files: ["play.spec.ts", "path-core.spec.ts"], workers: 1 },
+];
+const serialFiles = serial.flatMap((batch) => batch.files);
+for (const file of serialFiles)
+  if (!files.includes(file)) throw new Error(`Missing browser test: ${file}`);
+const batches = [
+  ...serial,
   {
     id: "pages",
     files: files.filter(
       (file) =>
-        !renderer.includes(file) &&
+        !serialFiles.includes(file) &&
         !accountSpecs.includes(file) &&
         !workQueueAccountSpecs.includes(file) &&
         file !== "work-queue.spec.ts" &&

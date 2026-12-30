@@ -60,6 +60,7 @@ export function accountBatches(files) {
 export const browserBatches = [
   "pages",
   "renderer",
+  "play-levels",
   ...projects.map((project) => `offline-${project}`),
   "routing",
   ...queueSuites.flatMap((suite) => projects.map((project) => `${suite}-${project}`)),
