@@ -8,7 +8,7 @@ import type { SiteCounts } from "./site-counts";
 export interface Fact {
   id: string;
   question: string;
-  /** Plain text. A link stands as [text](/path). */
+  /** Plain text. A link stands as [text](/path), and code as `code`. */
   answer: string;
 }
 
@@ -96,7 +96,7 @@ export const uploadFacts: readonly Fact[] = [
     id: "upload-agent",
     question: "Can my coding agent run the upload?",
     answer:
-      "Yes. Copy the command from the practice page into your agent. With no terminal, the command lists the files and sends nothing. When you agree, the agent runs it again with --yes at the end (Windows: -Yes). It can add a note for the reviewer with --notes TEXT (Windows: -Notes TEXT).",
+      "Yes. Copy the command from the practice page into your agent. With no terminal, the command lists the files and sends nothing. When you agree, the agent runs it again with `--yes` at the end (Windows: `-Yes`). It can add a note for the reviewer with `--notes TEXT` (Windows: `-Notes TEXT`).",
   },
   {
     id: "upload-limit",
@@ -112,14 +112,16 @@ export const keyFacts = (counts: SiteCounts): readonly Fact[] => facts(counts).s
 export interface AnswerPart {
   text: string;
   href?: string;
+  code?: true;
 }
-/** The texts and links of an answer. */
+/** The texts, links and code of an answer. */
 export function answerParts(answer: string): AnswerPart[] {
-  return [...answer.matchAll(/\[([^\]]+)\]\(([^)]+)\)|[^[]+/gu)].map(([all, text, href]) =>
-    text && href ? { text, href } : { text: all },
+  return [...answer.matchAll(/\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|[^[`]+/gu)].map(
+    ([all, text, href, code]): AnswerPart =>
+      text && href ? { text, href } : code ? { text: code, code: true } : { text: all },
   );
 }
-/** The answer with no links, for structured data. */
+/** The answer with no links and no marks, for structured data. */
 export const answerText = (answer: string): string =>
   answerParts(answer)
     .map(({ text }) => text)

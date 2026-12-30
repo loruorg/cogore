@@ -35,6 +35,11 @@ describe("the facts of the site", () => {
       { text: " now." },
     ]);
     expect(answerText("Open [a path](/paths) now.")).toBe("Open a path now.");
+    expect(answerParts("Add `--yes`.")).toEqual([
+      { text: "Add " },
+      { text: "--yes", code: true },
+      { text: "." },
+    ]);
   });
   it("links only to content that exists", () => {
     const sources: Record<string, string> = {
