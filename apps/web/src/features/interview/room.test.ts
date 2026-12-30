@@ -1,8 +1,8 @@
 import { startClock } from "@cogore/study/interview";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { dayScores, scheduleFor, storeDay } from "./day";
 import { currentLine, readDraft, saveDraft } from "./draft";
 import { interviewText } from "./questions";
+import { dayScores, scheduleFor, storeDay } from "./schedule";
 
 beforeEach(() => {
   const values = new Map<string, string>();

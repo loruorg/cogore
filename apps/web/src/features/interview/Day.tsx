@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { Translate } from "../../lib/i18n";
 import type { DayCase } from "./data";
-import { dayHref, dayScores, storeDay } from "./day";
 import { Figure } from "./Stage";
+import { dayHref, dayScores, storeDay } from "./schedule";
 
 export function DayResult({ day, scores, t }: { day: DayCase[]; scores: number[]; t: Translate }) {
   const points = Math.round((scores.reduce((a, b) => a + b, 0) * 100) / scores.length);

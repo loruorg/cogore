@@ -1,11 +1,14 @@
-import { privacyUpdated, termsUpdated } from "../../components/legal/contact";
 import { publishedChallengeRoutes } from "../challenge-seo-build";
+import { legalUpdated } from "../legal";
 import { readLevelMap } from "../map-content";
 import type { RouteSource } from "../routes-shared";
 import pages from "../site-pages.json";
 
 /** The site pages with a dated text. The others have no `lastmod`. */
-const dated: Record<string, string> = { "/privacy": privacyUpdated, "/terms": termsUpdated };
+const dated: Record<string, string> = {
+  "/privacy": legalUpdated("privacy"),
+  "/terms": legalUpdated("terms"),
+};
 
 // Add a route only when its page and approved language content are published.
 export const routes: RouteSource = () => {

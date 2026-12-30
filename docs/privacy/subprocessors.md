@@ -2,7 +2,7 @@
 
 From the code and configuration on 2026-12-28. Names in `[BRACKETS]` are placeholders: the
 operator fills them in and signs a data processing agreement (DPA) before launch. Update this file
-and the privacy page before a new vendor gets personal data.
+before a new vendor gets personal data. The privacy page names kinds of companies only.
 
 | Vendor | Service | Personal data | Where set in code | Location | Transfer tool | DPA |
 |---|---|---|---|---|---|---|

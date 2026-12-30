@@ -53,7 +53,6 @@ The report is signed with the Worker secret `MICAFORGE_INGEST_KEY`. Set it witho
 
 ## Rules
 
-- Change this page, the privacy page (all locales), its date and `subprocessors.md` in the same
-  commit as a change of the settings above.
+- Change this page and `subprocessors.md` in the same commit as a change of the settings above.
 - The Content-Security-Policy names `https://api.micaforge.com` in `apps/web/public/_headers` and
   in the API pages (`daily_html.rs`, `profile_html.rs`, `shares/html.rs`), but not for embeds.

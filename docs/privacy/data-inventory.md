@@ -7,8 +7,9 @@ This file lists every place where Cogore keeps personal data. Keep it true to th
   never exported) or `internal` (server state with no meaning for the person).
 - The test `every_database_column_has_one_privacy_decision` in `crates/api/tests/privacy_http.rs`
   reads `information_schema` after all migrations. It fails when a column has no rule.
-- A new personal field or a new processor needs: a rule in `privacy.rs`, a row here, a retention
-  rule in `retention.md`, and a change to the privacy page (`/privacy`).
+- A new personal field or a new processor needs: a rule in `privacy.rs`, a row here and a retention
+  rule in `retention.md`. Check that the privacy page (`/privacy`) is still true. It names kinds of
+  data and of companies, no periods of single tables and no vendors.
 
 Legend:
 - Basis: **C** contract, GDPR Art. 6(1)(b). **LI** legitimate interest, 6(1)(f). **Co** consent,

@@ -1,7 +1,8 @@
 # Retention
 
 Each personal data kind has one fixed period. A job enforces it. Change a period in the code and
-in this file in the same change, and update the privacy page (`/privacy`).
+in this file in the same change. The privacy page (`/privacy`) promises 90 days after an account is
+deleted, except for records for security, legal claims or the law.
 
 Jobs:
 - `privacy.retention` (`crates/worker/src/jobs/privacy_retention.rs`): queued once per hour by the

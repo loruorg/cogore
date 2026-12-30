@@ -4,7 +4,6 @@ import { feedback } from "../../lib/feedback";
 import { useMessages } from "../../lib/i18n";
 import { quietOn } from "../../lib/quiet";
 import type { CaseData } from "./data";
-import { dayScores, storeDay } from "./day";
 import { currentLine, type Draft, readDraft, saveDraft } from "./draft";
 import { Live } from "./Live";
 import { useRecorder } from "./Recorder";
@@ -12,6 +11,7 @@ import { saveRound } from "./results";
 import { Score } from "./Score";
 import { Scorecard } from "./Scorecard";
 import { VoiceSwitch } from "./Stage";
+import { dayScores, storeDay } from "./schedule";
 import { useClips, useVoice } from "./voice";
 
 const fresh = (phases: number): Draft => ({

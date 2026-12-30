@@ -5,12 +5,12 @@ import type { Translate } from "../../lib/i18n";
 import { Computation } from "../study/lesson/Computation";
 import { DayResult } from "./Day";
 import type { CaseData, Link } from "./data";
-import { dayHref } from "./day";
 import type { Draft } from "./draft";
 import { InlineHtml } from "./Html";
 import { Line } from "./Line";
 import { sumValue } from "./ScratchPad";
 import { clockText, Replay, VoiceSwitch } from "./Stage";
+import { dayHref } from "./schedule";
 import type { Voice } from "./voice";
 
 const minutes = (ms: number) => Math.round(ms / 60_000);

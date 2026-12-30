@@ -96,54 +96,32 @@ test("read pages and the shell are complete with JavaScript off", async ({ brows
   }
 });
 
-test("the privacy page holds every required section with JavaScript off", async ({
-  browser,
-  baseURL,
-}) => {
+test("the legal pages are complete with JavaScript off", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("A local test base URL is required.");
   const context = await browser.newContext({ baseURL, javaScriptEnabled: false });
   try {
     const page = await context.newPage();
-    await page.goto("/privacy");
-    const headings = await page.locator(".read-body h2").allTextContents();
-    for (const heading of [
-      "In short",
-      "Who is responsible",
-      "What we collect and why",
-      "Who receives data",
-      "International transfers",
-      "How long we keep data",
-      "Cookies and storage on your device",
-      "Your rights",
-      "Do you have to give data?",
-      "California notice",
-      "Children",
-      "Security",
-      "Changes to this policy",
-    ])
-      expect(headings, heading).toContain(heading);
     const main = page.locator("main");
-    await expect(main).toContainText("We do not sell or share personal information.");
-    await expect(main).toContainText("Global Privacy Control");
-    await expect(main).toContainText("Guests get no cookies.");
-    await expect(main).toContainText("standard contractual clauses");
-    await expect(main).toContainText("complain to a data protection authority");
-    await expect(main).toContainText("not directed to children under 13");
-    await expect(main).toContainText("16 or older");
-    await expect(main).toContainText(
-      "We do not use sensitive personal information to infer characteristics",
-    );
-    await expect(main).toContainText(/Last updated: \d{4}-\d{2}-\d{2}/);
-    // Every contents link leads to a heading on the page.
-    for (const href of await page
-      .locator(".read-toc a")
-      .evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? "")))
-      await expect(page.locator(href)).toHaveCount(1);
-    await page.goto("/terms");
-    await expect(page.locator("main")).toContainText("You must be 16 or older to make an account.");
-    await expect(
-      page.locator("main").getByRole("link", { name: "privacy policy" }),
-    ).toHaveAttribute("href", "/privacy");
+    for (const [route, texts] of [
+      [
+        "/privacy",
+        [
+          "Internet Technology Services LLC",
+          "contact@cogore.com",
+          "Our legal grounds",
+          "We do not sell your data",
+          "standard contractual clauses",
+          "data protection authority",
+          "16 or older",
+          "children under 13",
+        ],
+      ],
+      ["/terms", ["Internet Technology Services LLC", "without a warranty", "100 US dollars"]],
+    ] as const) {
+      await page.goto(route);
+      await expect(main).toContainText(/Last updated: \d{4}-\d{2}-\d{2}/);
+      for (const text of texts) await expect(main).toContainText(text);
+    }
   } finally {
     await context.close();
   }
