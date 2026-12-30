@@ -37,11 +37,13 @@ import {
   syncQueueAccount,
   waitQueueSynced,
   watchQueueSubmissions,
+  withoutQueueServiceWorker,
 } from "./support/work-queue-account";
 
 // Failure tests pass requests to the real API and can lose their real replies.
 // The separate stopped-origin guest test covers the PWA path.
 test.use({ serviceWorkers: "block" });
+test.beforeEach(async ({ context }) => withoutQueueServiceWorker(context));
 const messages = queueMessages();
 
 test("Challenge-only guest work requires consent, syncs six real stages, and restores on a new device", async ({

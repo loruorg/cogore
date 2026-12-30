@@ -28,10 +28,12 @@ import {
   signOutQueueAccount,
   waitQueueSynced,
   watchQueueSubmissions,
+  withoutQueueServiceWorker,
 } from "./support/work-queue-account";
 import { importQueueV2, passAccountQueueV2Stages } from "./support/work-queue-v2";
 
 test.use({ serviceWorkers: "block" });
+test.beforeEach(async ({ context }) => withoutQueueServiceWorker(context));
 const messages = queueMessages();
 
 test("V2 Challenge-only guest work requires consent, syncs six real stages, and restores on a new device", async ({

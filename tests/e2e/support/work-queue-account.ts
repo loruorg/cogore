@@ -285,6 +285,14 @@ export function queueAccountEvidence(rows: Awaited<ReturnType<typeof queueAccoun
   };
 }
 
+// Playwright blocks registration for these request interception tests. Expose the
+// browser's unsupported state so registration cannot raise a false failure behind a modal.
+export async function withoutQueueServiceWorker(context: BrowserContext) {
+  await context.addInitScript(() => {
+    Reflect.deleteProperty(Object.getPrototypeOf(navigator), "serviceWorker");
+  });
+}
+
 export async function newQueueAccountDevice(
   browser: Browser,
   info: TestInfo,
@@ -307,7 +315,9 @@ export async function newQueueAccountDevice(
     const value = info.project.use[key];
     if (value !== undefined) Object.assign(options, { [key]: value });
   }
-  return browser.newContext(options);
+  const device = await browser.newContext(options);
+  await withoutQueueServiceWorker(device);
+  return device;
 }
 
 export interface QueueSubmission {

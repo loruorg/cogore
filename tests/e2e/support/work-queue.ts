@@ -14,7 +14,6 @@ import type {
 } from "../../../packages/schema/src/index";
 
 import { waitForControl, waitForSavedPage } from "./offline-origin";
-import { closeServiceNotice } from "./service-notice";
 
 const contentDirectory = process.env.COGORE_WORK_QUEUE_CONTENT_DIR;
 export const queueContent = (path: string) =>
@@ -47,8 +46,6 @@ export function queueHint(words: ChallengeText, id: string, tier: 1 | 2 | 3) {
   return hint;
 }
 export async function readQueueHints(page: Page, stage: string, count: 2 | 3) {
-  // The account tests block service workers to intercept submissions.
-  await closeServiceNotice(page);
   const button = page.getByRole("button", { name: queueMessages()["play.hint"], exact: true });
   for (const tier of [1, 2, 3] as const) {
     await expect(button).toBeEnabled();
