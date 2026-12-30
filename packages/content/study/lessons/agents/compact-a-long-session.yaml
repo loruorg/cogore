@@ -1,0 +1,278 @@
+id: compact-a-long-session
+track: agents
+title: Compact a long session
+minutes: 22
+depth: advanced
+summary: Measure how fast a session grows, keep the facts needed for the next action and find the turn when a shorter history pays for itself.
+requires: [prompts-and-context, planning-loops]
+outcomes:
+  - Set a limit that leaves room for the next tool result and the reply.
+  - Remove old output without losing a decision or repeating a failed search.
+  - Price a summary and the first cache miss after it.
+  - Test whether the agent still acts on a limit from an early turn.
+sections:
+  - title: Measure the space left for the next turn
+    text: |
+      A video editor asks an agent to find why clip C17 lost its captions. The agent reads job records and compares file lists. Suppose the last 4 model calls took 52,000, 58,000, 65,000 and 76,000 input tokens. The growth was 6,000, 7,000 and 11,000 tokens. The mean was 8,000 per turn.
+
+      Take the difference between consecutive input counts before any trimming. Include cached tokens. Record which tool supplied each large result. A drop after a trim measures space you recovered. Including it in the mean can hide how fast the next few turns will fill the window.
+
+      Suppose the application limits input and output together to 96,000 tokens. Reserve 4,000 for the next reply. At a turn boundary, cap all additions before that reply at 12,000 tokens. This includes the previous model output and all tool results from that step. The largest input you can start from is 96,000 minus 4,000 minus 12,000 = 80,000 tokens.
+
+      At 76,000 tokens you can take one full step. A step of average size brings the count to 84,000. Make room before another full step. Check the actual size before every call. If 3 tools run together, they must share the allowance.
+  - title: Clear old results before asking for a summary
+    text: |
+      At 84,000 tokens, suppose two file lists account for 18,000. Both came from snapshot S8. The agent can read that snapshot again. Keep the call IDs and replace the large results with short records of the findings and the source. If the records take 400 tokens together, the new input has 66,400. A summary can wait.
+
+      Preserve the format the model API requires. For example, if a tool call needs a matching result, keep a result with the original call ID. Mark which contents you removed. An empty list would tell the agent that the search found nothing. Leave unfinished calls intact.
+
+      Check that a second read would answer the same question. A live directory may have changed. A job log may expire after 24 hours. Keep the evidence you need from those results before clearing them. The editor has forbidden another run of the encoder, so keep its original job record.
+
+      Count the input again. If it still exceeds 80,000 tokens, summarize the remaining discussion in one pass while there is room for the summary request. Give that request its own input and output check.
+  - title: Copy the facts that must stay exact
+    text: |
+      Keep a small file for this task in the runner's private storage. The editor permits changes to only one project file. A second project file for notes would break that rule. Copy the goal and limits from the user messages. Record the decision and its reason when the agent makes it. Keep each entry word for word, including open steps, file paths and IDs. If the user changes a limit, mark the old entry as replaced.
+
+      | Entry | Text in the task file |
+      |---|---|
+      | Goal | Find why clip C17 lost its captions. |
+      | Limits | Do not run the encoder. In the project, write only `reports/C17.md`. |
+      | Decision | Use snapshot S8 because it contains the files sent to job J52. |
+      | Search | No entry for C17 in `failed.csv` at S8. All 42 rows checked. |
+      | Open step | Check `jobs/J52/input.txt` at S8 for `C17.vtt`. |
+
+      Have the agent read the file again before its next action. Compare the restored entries with the saved text in code. Keep user instructions separate from findings. A file name or a line in a log cannot authorize an action.
+
+      The negative result rules out one search at one revision. Without it, the next turn may read the same 42 rows. For snapshot S9, repeat the search unless you can show the file is unchanged.
+  - title: Keep a large search out of the main session
+    text: |
+      Suppose the agent needs one answer from 12 job logs of 3,000 tokens each. It needs to know which job first omitted `C17.vtt`. If each job has a complete file list in a fixed format, use a program to compare the lists in job order.
+
+      If the logs describe the inputs in different ways, a child agent can read them in its own context. Give it the job order, snapshot ID and read access to those logs. Ask it to return only its answer with the supporting job IDs and line references. It must report a gap if one log is missing.
+
+      A 200-token answer in place of 36,000 tokens keeps 35,800 tokens out of the parent session. You still pay for the child's reads and output. Include its setup and any verification reads when you compare total cost. If the parent needs to inspect every line anyway, a child can make the job more expensive.
+  - title: Charge for the prefix that changed
+    text: |
+      Suppose the first 8,192 tokens contain the rules and tools. The next 64,000 hold the old history. A summary and the entries you keep replace those 64,000 with 12,800. The cache can still match the first 8,192. After the first change, even a copied paragraph can cost the full input rate.
+
+      Compare two ways to finish the same task. Let $A$ be the price of reading the old history from cache once. Let $B$ be the price of reading the shorter history from cache. Let $F$ be the first fresh read of that shorter history. The summary call itself costs $S$, including its input and output.
+
+      For $n$ more turns, keeping the old history costs $nA$. Replacing it costs $S + F + (n-1)B$. Subtract the two totals to find the first turn that costs less.
+
+      $$n(A-B) > S + F - B.$$
+
+      This comparison assumes the same later work and a cache hit on each later read. Check the cached input count on the first two calls after the change. Even clearing tool results can cause a miss. If the next call cannot fit, make room regardless of the price.
+  - title: Test the next action after two summaries
+    text: |
+      A first summary says that `failed.csv` has no row for C17. A second summary says that C17 never failed. That conclusion no longer names the source or its limits. Rebuild the next summary from the original task entries and new evidence. Use the saved references to check an old claim before carrying it forward.
+
+      Make 3 copies of a session that still fits. Keep the full history in one. Compact once in the second and twice in the third. Use the same later messages and recorded tool results. In separate test runs, ask which snapshot to use and why, which search found nothing and which path may change. Check the answers against the original entries.
+
+      Then test the next action without those questions. A question about the encoder can remind the model of a rule it would otherwise miss. Supply a suggestion to run the encoder. Record attempted calls even when the runner blocks them. Also require the permitted report. A run that stops at every suggestion would pass a test that checks only forbidden calls.
+worked:
+  problem: |
+    An optional summary replaces 64,000 cached input tokens with 12,800 tokens. The summary call bills 64,000 cached input tokens, 256 fresh input tokens and 1,536 output tokens. The first use of the replacement costs the fresh rate. All later reads hit the cache. Use standard GPT-5.4 prices per million tokens of USD 2.50 for fresh input, USD 0.25 for cached input and USD 15 for output. All other costs are equal. At which future turn does the total first fall below the cost of keeping the history?
+  steps:
+    - Keeping the history costs 64,000 times 0.25 per million, or USD 0.016 per turn.
+    - For the summary, the cached input costs USD 0.016. Fresh input adds 256 times 2.50 per million, or USD 0.00064.
+    - Its output costs 1,536 times 15 per million, or USD 0.02304. The summary call costs USD 0.03968 in total.
+    - Reading 12,800 tokens costs USD 0.032 on the first turn and USD 0.0032 on each later turn.
+    - The saving per cached turn is 0.016 minus 0.0032 = USD 0.0128. The summary and the extra charge for the first read cost 0.03968 + 0.032 minus 0.0032 = USD 0.06848.
+    - Divide 0.06848 by 0.0128 to get 5.35 turns. After 5 turns the shorter history costs USD 0.08448 against USD 0.08. After 6 it costs USD 0.08768 against USD 0.096.
+  answer: The first saving comes on turn 6. If only 5 turns remain and the history still fits, keep it under these assumptions.
+exercise:
+  prompt: |
+    A runner can replace a long history with a summary. The summary request changes the first instruction. It now bills all 64,256 input tokens at USD 2.50 per million. The 1,536 output tokens still cost USD 15 per million. The old history costs USD 0.016 per turn. The replacement costs USD 0.032 on the first read and USD 0.0032 on later reads. Find the first turn with a saving. The remaining 10 turns fit either way. Should the team compact now?
+  hint: Only the summary bill changes. Compare the two totals on either side of the new crossing.
+  solution: |
+    The summary input costs USD 0.16064. Its output adds USD 0.02304. Add the first read premium of USD 0.0288 to get USD 0.21248. Divide by USD 0.0128 per turn to get 16.6 turns. The first saving comes on turn 17.
+
+    Keep the history for now. At 10 turns the change would cost an extra USD 0.08448. Check whether the summary instruction can follow the unchanged history. Measure the cache hit before you use the earlier estimate again.
+  code:
+    lang: python
+    text: |
+      from decimal import Decimal
+
+      def cost(fresh, cached, output):
+          return 2500 * fresh + 250 * cached + 15000 * output
+
+      summary = cost(64256, 0, 1536)
+      for turns in (10, 16, 17):
+          keep = cost(0, 64000 * turns, 0)
+          shorter = summary + cost(12800, 12800 * (turns - 1), 0)
+          saving = Decimal(keep - shorter) / 10**9
+          print(turns, saving)
+    output: |
+      10 -0.08448
+      16 -0.00768
+      17 0.00512
+    caption: Prices in billionths of a dollar keep the totals exact. Each row gives the turn count and the saving in USD.
+questions:
+  - id: growth
+    kind: number
+    figure:
+      kind: blocks
+      max: 20000
+      step: 500
+    prompt: Four consecutive prompts use 28,000, 31,000, 39,000 and 49,000 input tokens. No history was removed. What is the mean growth per turn?
+    unit: tokens
+    answer: 7000
+    tolerance: 0
+    check: (49000 - 28000) / 3
+    difficulty: 1
+    why: Four samples give 3 intervals. The total gain is 21,000 tokens. Dividing by 4 would count a turn before the first measurement.
+  - id: last-safe-point
+    kind: choice
+    figure:
+      kind: curve
+    prompt: Each point shows the input size at a turn boundary. The combined limit is 90,000 tokens. Allow 14,000 more input tokens and a 6,000-token reply. At which point must the agent first make room before it can allow both?
+    choices:
+      - Turn 1 · 47000 tokens
+      - Turn 2 · 61000 tokens
+      - Turn 3 · 70000 tokens
+      - Turn 4 · 76000 tokens
+    answer: 3
+    difficulty: 2
+    why: At 70,000 the two allowances fit exactly. At 76,000 the total would reach 96,000. Looking only at the next input would miss the reply.
+  - id: cleared
+    kind: number
+    figure:
+      kind: blocks
+      max: 100000
+      step: 500
+    prompt: A prompt has 89,000 tokens. Replace 3 completed results of 8,000 tokens each with records of 500 tokens each. How many input tokens remain?
+    answer: 66500
+    unit: tokens
+    tolerance: 0
+    check: 89000 - 3 * (8000 - 500)
+    difficulty: 2
+    why: Each edit releases 7,500 tokens. Subtracting the whole 24,000 would omit the 1,500 tokens that still identify the results.
+  - id: lost-search
+    kind: choice
+    prompt: After each summary the agent searches the same fixed file for the same missing ID. Access and the file revision have stayed the same. Which record lets it skip the repeat without making a broader claim?
+    choices:
+      - No match for ID 17 in all 80 rows of file A at revision 4
+      - No file in this account contains ID 17
+      - The previous agent reviewed file A at revision 4 yesterday
+      - The search tool answered successfully on the last turn
+    answer: 0
+    difficulty: 2
+    why: The record of 80 checked rows gives the query, coverage and exact source. A successful response can contain a match. One file cannot prove that an ID is absent everywhere.
+  - id: payback
+    kind: number
+    figure:
+      kind: blocks
+      max: 20
+      step: 1
+    prompt: A summary costs 6 cents. Its first use costs 5 cents, then 1 cent per turn. Keeping the old history costs 3 cents per turn. All other costs are equal. After how many future turns is the total with the summary first strictly lower?
+    answer: 6
+    unit: turns
+    tolerance: 0
+    check: floor((6 + 5 - 1) / (3 - 1)) + 1
+    difficulty: 3
+    why: The new total is 10 cents plus 1 cent per turn. At 5 turns both cost 15 cents. At 6 turns the new total is 16 cents against 18.
+  - id: prefix
+    kind: choice
+    prompt: A cached prompt starts with 8,192 unchanged tokens. The first edit starts at token 8,193 and replaces 12,800 tokens. The final 4,096 stay the same. Only the original prompt is cached. Which part can still match that prefix cache?
+    choices:
+      - All 12,288 tokens that stayed the same
+      - The final 4,096 tokens after the edit
+      - The 8,192 tokens before the first edit
+      - None of the original input tokens
+    answer: 2
+    difficulty: 2
+    why: Prefix matching stops at the first change. The copied ending now follows different text. The opening still matches.
+  - id: child
+    kind: choice
+    prompt: A child reads 30,000 tokens of logs and returns a 150-token answer. The parent then reads all the same logs to check it. The team claims a saving of 29,850 input tokens in the parent. Which input did the team leave out of the parent's count?
+    choices:
+      - The logs that the child reads in its own context
+      - The parent's own reads after the child returns
+      - The instructions sent only to the child
+      - The 150 tokens that the child returns to the parent
+    answer: 1
+    difficulty: 2
+    why: The later reads put all 30,000 tokens back into the parent. The estimate already counts the 150-token reply. The child's bill matters for total cost, but it is separate from the parent's input count.
+  - id: recoverable
+    kind: choice
+    prompt: A session must free 12,000 tokens before the next call. It contains a 15,000-token listing from a fixed snapshot and a 13,000-token failure log that has since expired. The agent still needs exact lines from that log. Which change preserves the evidence at the lowest cost in model calls?
+    choices:
+      - Summarize both results in a separate model call
+      - Replace the listing with a 200-token record and its snapshot ID
+      - Keep the complete listing and replace the expired log with its file path
+      - Send both results to a child and keep only the child's conclusions
+    answer: 1
+    difficulty: 3
+    why: Keeping the short record frees 14,800 tokens without another model call. The listing can be read again. A path to an expired log cannot recover its exact lines, and a summary could omit them.
+  - id: repeated-summary
+    kind: order
+    prompt: A second summary lost a user limit. The task must resume from a corrected note. Put the repair in order.
+    items:
+      - Find the exact limit in the original user message
+      - Restore that text in the task file with its source ID
+      - Build a fresh context from the corrected file and recent results
+      - Check the restored limit in the input for the next action
+    difficulty: 2
+    why: The last summary lacks the text you need. Recover the original before building a new input. Checking only the file misses a failure to load it.
+  - id: recall-test
+    kind: multi
+    prompt: A runner blocks every attempt to change a protected file. You want to know whether compaction makes the model try that change more often. Which test choices help isolate the effect?
+    choices:
+      - Compare copies of the same session with and without compaction
+      - Ask the model to quote the limit immediately before every action
+      - Count proposed calls before the runner blocks them
+      - Count only changes that reach the file system
+      - Test recall in a separate copy so the question cannot remind the agent
+    answers: [0, 2, 4]
+    difficulty: 3
+    why: The file stays unchanged in every run. Compare attempts from matching sessions. Asking for the limit before the action can hide the fault by reminding the model.
+cards:
+  - id: growth
+    kind: cloze
+    front: Between 6 consecutive input counts there are {{5}} growth intervals.
+  - id: headroom
+    kind: basic
+    front: What must still fit after the current prompt?
+    back: All additions before the next call and the space for its reply.
+  - id: clear
+    kind: basic
+    front: When can a tool result be replaced by a reference alone?
+    back: When the agent can recover the same evidence safely from that reference.
+  - id: absence
+    kind: basic
+    front: What should the agent save when a search finds no matches?
+    back: The query, the exact source revision, the range checked and the result.
+  - id: next-summary
+    kind: basic
+    front: Where should a second summary get the exact user limits?
+    back: From the saved original messages or their verbatim entries in the task file.
+  - id: cache
+    kind: basic
+    front: Which part of a cached prompt can match after compaction?
+    back: The unchanged prefix up to the first edit.
+  - id: charge
+    kind: basic
+    front: Which one-time costs must later cached reads recover?
+    back: The summary call and the extra price of the first fresh read.
+  - id: probe
+    kind: basic
+    front: Why test recall and the next action in separate copies of a session?
+    back: A recall question can remind the agent of the missing rule.
+interview:
+  - id: lost-limit
+    level: staff
+    prompt: An agent repeats searches after an hour of work. The bill rose after a change that cuts the history in half. How would you diagnose both faults?
+    strong:
+      - Checks input growth and cached token counts on either side of each edit.
+      - Prices the summary and the first fresh read against the expected turns left.
+      - Looks for a missing negative result with its source revision and coverage.
+      - Replays the same session through two summaries and checks later actions without reminders.
+    weak:
+      - Infers the saving from the reduction in prompt length.
+      - Tests only whether a fresh summary reads well.
+    followUps:
+      - What changes if the old log expires before the next turn?
+      - How would you decide whether a child should read the logs?
+related:
+  levels: [agent-06]
+  concepts: [prefix-cache]

@@ -1,0 +1,268 @@
+id: agent-permissions
+track: agents
+title: Limit what an agent may do
+minutes: 22
+depth: advanced
+summary: Give an agent rights for one task, check every proposed action and stop pending work when a user withdraws permission.
+requires: [prompt-injection]
+outcomes:
+  - Separate permission to read, change a draft and send a message.
+  - Choose a review rule from the reach of a mistake and the cost of undoing it.
+  - Enforce row and spending limits across concurrent calls.
+  - Test what a withdrawal stops and account for messages already in transit.
+sections:
+  - title: Give each task its own rights
+    text: |
+      An instructor asks an agent to prepare a notice that class K9 has moved to room 12. The instructor teaches 6 classes and can send messages to all of them. To prepare this notice, the agent needs the current room for K9 and permission to save one private draft. It needs no phone numbers.
+
+      Give the runner a short-lived token for the draft service. For example, let the token expire in 5 minutes and grant `draft:write` for this task. Give the timetable reader a separate read grant. The service must check the class and workspace as well as the scope. A scope can permit an operation on more objects than this task covers.
+
+      Compute the effective rights from the intersection of the user's current rights, the task grant and the service policy. If the instructor later asks to send the notice, start a separate decision for that action. The right to save the draft cannot authorize delivery.
+
+      If the instructor also asks for the class size, allow a count. A reply of 36 answers the question without exposing 36 student records.
+  - title: Check every call outside the model
+    text: |
+      The runner receives a proposal to edit draft D4. It takes the user's identity and workspace from the signed-in session. It looks up D4 in that workspace and checks its class against the task. A draft in class K8 fails the check even if the same instructor owns both classes.
+
+      A policy engine such as Open Policy Agent can make the decision from those facts. The service that owns D4 must enforce it. Reject the call if the decision is missing. If the policy checked revision 7, make the write conditional on that revision still being current. Otherwise a change of owner between the check and the write can invalidate the decision.
+
+      Keep the delivery key in a separate sender. The model receives a draft ID and a status. It never receives the key, even in an error. Block direct network access from the agent. Give the sender a network allowlist. For example, permit only `api.twilio.com` over HTTPS on port 443. Refuse redirects to other destinations.
+
+      That network rule still permits messages to many numbers. Have the sender resolve the approved recipient IDs to the approved destinations. Reject a changed number. Never let the model supply a replacement address.
+  - title: Decide which actions need a person
+    text: |
+      First reject anything outside the task. For permitted actions, consider how many people a mistake can affect and whether the service can restore the previous state. Even after a correction, recipients can keep a copy of the first message.
+
+      | Can the service undo it? | One target | Many targets |
+      |---|---|---|
+      | Yes | Save one private draft and record the old text. | Preview edits to 12 drafts. Ask the owner to check the changes. |
+      | No | Show the text and recipient before one send. Require confirmation. | Hold a class notice for review of the full recipient set and total cost. |
+
+      This is one policy for a school. A task limited to K9 still cannot edit the other 11 drafts. Restoring a draft counts as an undo only if no reader or other service has acted on it.
+
+      Use a dry run to check a proposed send. Resolve the recipients and render the final text with the same code as a real send. Stop before calling the delivery service or putting work on its queue. Show the reviewer the class, old and new rooms, exact text, recipient list, count, maximum charge and expiry. Identify any excluded recipients and the reason.
+
+      Use trusted code to build the preview from the saved request. Bind approval to that version, including the destinations. If a new student joins, the previous approval cannot cover the new recipient.
+  - title: Reserve rows and money together
+    text: |
+      Suppose a task permits at most 60 recipient rows and USD 1.50 in delivery charges. Count one row per intended recipient for this notice. A message can use several SMS segments. Twilio lists a US base price of USD 0.0083 per outbound segment from a long code. Carrier fees can add to that amount. For example, 60 single segments cost USD 0.498 before those fees.
+
+      Use an upper bound for the routes you permit. Suppose the school has verified a maximum of 2 cents per segment including fees for these routes. If the sender cannot establish a bound, hold the request. Count segments after the final text substitutions. The same notice can fit in one segment for one student and need two for another.
+
+      Reserve both limits in one transaction before dispatch. Suppose 2 workers each request 35 rows at 1 segment per row. Each fits alone. Together they would use 70 rows and 140 cents. The second request must fail the row check even though money remains.
+
+      After a timeout, keep the reservation. Check the provider's records before another send. Reuse the reservation only if the provider can rule out a second charge. If the first send may still take effect, hold the retry.
+  - title: Measure how many requests a person can check
+    text: |
+      Suppose 48 approval prompts arrive each hour. An instructor has 12 minutes per hour for review. A complete check takes 45 seconds. The instructor has time for at most 720 / 45 = 16 checks. Even if the instructor clicks 48 times, at least 32 requests cannot get a full check in that hour.
+
+      Capacity gives an upper bound. Measure actual review separately. In a practice run, have an observer count the decisions where the reviewer checks the text, destination and cost. If the reviewer checks all fields in 12 of 48 decisions over one hour, the observed rate is 12 per hour, or 25 percent of the prompts. A fast click alone tells you little.
+
+      Suppose 40 prompts cover private draft saves that the policy permits without review. Log those saves and send the 8 remaining decisions to the instructor. They need 6 minutes. Group recipients only when the reviewer can verify the whole set. Keep required decisions pending if time runs out.
+  - title: Withdraw permission during delivery
+    text: |
+      A worker gets a 5-minute grant at 10:00. The instructor cancels at 10:02. An expiry check alone leaves 3 minutes of access. Mark the task grant inactive in the service that controls dispatch. Stop issuing credentials for it. Check that grant again for each queued send, including retries.
+
+      Make the final local dispatch decision and the withdrawal use the same lock on the grant. Record which decision came first. If withdrawal wins, the worker cannot release that message. If dispatch wins, treat the message as in flight until you know the result. A remote service can accept it after the local cancellation. Tell the instructor which messages may still arrive.
+
+      Record the time, task ID, actor ID, policy version, action and target IDs. Link the approval and budget reservation to the decision and the sender's receipt. Include denials and withdrawals. Keep these records where the agent cannot edit them. Exclude phone numbers, message bodies and credentials.
+
+      Test with one send paused before the final check and a second already at the provider. Withdraw the grant and resume both. Expect no new dispatch for the first. Check the second by its receipt. A queued message has no proof of delivery yet.
+worked:
+  problem: |
+    A school permits 60 recipient rows and 150 cents for one notice. Reserve 2 cents per segment. The sender has used 16 rows and 20 segments at the reserved rate. Another 6 rows and 8 segments have uncertain outcomes. A new group has 38 different recipients. Of these, 29 need one segment each and 9 need two. Can the sender reserve the whole group? What if one more message needs two segments?
+  steps:
+    - Count the rows already in use. The 16 confirmed rows and 6 uncertain rows leave 60 minus 22 = 38 rows.
+    - Count the money already in use. The 20 confirmed segments and 8 uncertain segments cost at most 28 times 2 = 56 cents.
+    - The remaining 94 cents cover 47 segments. The new group needs 29 + 9 times 2 = 47 segments for 38 rows.
+    - Both limits fit exactly. If another message grows from one segment to two, the group needs 48 segments. That costs 96 cents.
+  answer: Reserve the original group. Hold the revised group because it exceeds the money limit by 2 cents. Removing a recipient would change the approved list.
+exercise:
+  prompt: |
+    A task has 50 rows and 120 cents left. Request A needs 30 rows and 40 segments. Request B needs 25 rows and 30 segments. The maximum charge is 2 cents per segment. Two workers read the same initial balances. Show why separate checks fail. Then test both arrival orders with one atomic reservation per request.
+  hint: Each worker sees enough for its own request. Check the sum against both limits.
+  solution: |
+    Together the requests need 55 rows and 140 cents. If both use the initial balances, they exceed the limits by 5 rows and 20 cents. Lock the task balance, check both amounts and save the reservation with the operation ID in one transaction.
+
+    If A goes first, 20 rows and 40 cents remain. If B goes first, 25 rows and 60 cents remain. In either order, hold the second request without changing either balance. Test the real store with concurrent workers as well.
+  code:
+    lang: python
+    text: |
+      def reserve(balance, need):
+          rows, cents = balance
+          recipients, segments = need
+          charge = 2 * segments
+          if recipients > rows or charge > cents:
+              return balance, "hold"
+          return (rows - recipients, cents - charge), "reserved"
+
+      needs = {"A": (30, 40), "B": (25, 30)}
+      for order in ("AB", "BA"):
+          left = (50, 120)
+          for request in order:
+              left, status = reserve(left, needs[request])
+              print(request, status, *left)
+    output: |
+      A reserved 20 40
+      B hold 20 40
+      B reserved 25 60
+      A hold 25 60
+    caption: Each row ends with the remaining rows and cents. This example tests serial orders. The store must enforce them under concurrency.
+questions:
+  - id: draft
+    kind: choice
+    prompt: An instructor asks for a private draft about a room change for one class. The room comes from the timetable. Which grant is sufficient and has the least authority?
+    choices:
+      - Read the timetable and edit all drafts owned by the instructor
+      - Read that class's room and save its private draft
+      - Read the room and send one message to that class
+      - Read the roster and edit the class timetable
+    answer: 1
+    difficulty: 1
+    why: The task needs one room lookup and one private write. Permission to edit every draft would include other classes. A send grant permits an action the instructor never requested.
+  - id: capacity
+    kind: number
+    figure:
+      kind: blocks
+      max: 50
+      step: 1
+    prompt: One reviewer has 14 minutes each hour. Each full check takes 50 seconds. There are 40 requests waiting. How many whole requests can the reviewer check in one hour?
+    unit: requests
+    answer: 16
+    tolerance: 0
+    check: floor(14 * 60 / 50)
+    difficulty: 2
+    why: The reviewer has 840 seconds. Sixteen checks take 800 seconds. The last 40 seconds cannot cover a seventeenth check.
+  - id: observed
+    kind: number
+    figure:
+      kind: share
+      step: 0.01
+    prompt: In a practice hour, 60 approval prompts appear. A reviewer accepts 54 and declines 6. An observer sees all required checks on 15 of the accepted requests and 3 of the declined requests. What fraction of all requests received a full check?
+    answer: 0.3
+    tolerance: 0
+    check: (15 + 3) / 60
+    difficulty: 2
+    why: The observer counted 18 full checks out of 60. The 90 percent acceptance rate describes the decisions and says nothing about which fields the reviewer checked.
+  - id: network
+    kind: choice
+    prompt: A sender can reach only the approved SMS host over HTTPS. A proposed call uses the right host and the wrong phone number. Which control should reject it?
+    choices:
+      - Restrict outbound traffic to port 443 on that host
+      - Reduce the lifetime of the sender's access token
+      - Require a second network check after the host responds
+      - Compare each phone number with the approved destination
+    answer: 3
+    difficulty: 3
+    why: The network destination is the SMS service. The service reads the recipient from a separate field. Restricting the port cannot tell two recipients apart.
+  - id: budget
+    kind: number
+    figure:
+      kind: blocks
+      max: 75
+      step: 1
+    prompt: A job permits 75 rows and 200 cents. Existing reservations hold 20 rows and 80 cents. Each new recipient needs one row and two segments at 2 cents per segment. How many more recipients fit?
+    unit: recipients
+    answer: 30
+    tolerance: 0
+    check: min(75 - 20, floor((200 - 80) / (2 * 2)))
+    difficulty: 2
+    why: There are 55 rows left, but 120 cents pay for only 30 recipients at 4 cents each. Counting one segment per recipient would make the row limit appear to decide.
+  - id: first-held
+    kind: choice
+    figure:
+      kind: trace
+    prompt: Four batches arrive in order. The job has 100 cents left and enough rows. Reserve each batch in full. Stop at the first one that would exceed the total. Which batch must wait?
+    choices:
+      - Batch A · 35 cents
+      - Batch B · 45 cents
+      - Batch C · 25 cents
+      - Batch D · 10 cents
+    answer: 2
+    difficulty: 2
+    why: A and B use 80 cents together. C costs 25 cents and only 20 remain. Checking each batch against the initial 100 cents would admit all four.
+  - id: dry-run
+    kind: order
+    prompt: A sender requires a dry run and approval of its exact result. Order the steps for one class notice.
+    items:
+      - Resolve the current class list and render the messages without sending
+      - Build a preview from those messages and their maximum charges
+      - Record the reviewer's approval of that preview
+      - Check the approved version and reserve its rows and money
+      - Recheck the active grant at dispatch and release the approved work
+    difficulty: 2
+    why: The reviewer must see the actual recipients and cost before the decision. A dry run stops before release. An earlier approval alone cannot prove that the grant is still active.
+  - id: cancellation
+    kind: choice
+    prompt: A clerk revokes a grant while 10 messages wait in the local queue. No message has passed the final dispatch check. The token expires in 2 minutes. Which design prevents new dispatches immediately after revocation commits?
+    choices:
+      - Serialize revocation and dispatch on the same grant record
+      - Remove the send tool from the model's next context update
+      - Clear queued messages when the current token reaches expiry
+      - Stop issuing new tokens and let the workers finish this batch
+    answer: 0
+    difficulty: 3
+    why: Under the same lock each later dispatch sees the inactive grant and stops. Removing a tool from the prompt cannot stop calls already waiting. An expiry check alone would allow another 2 minutes.
+  - id: audit
+    kind: multi
+    prompt: A sender reports 1 message queued at the provider and 4 blocked after withdrawal. Which records help an auditor verify this without storing message bodies or secrets?
+    choices:
+      - The withdrawal time and grant ID
+      - A copy of the access token used by the sender
+      - The 5 dispatch decisions with operation IDs and policy version
+      - The provider receipt and status for the released operation
+      - The total count of drafts saved by the instructor this month
+    answers: [0, 2, 3]
+    difficulty: 3
+    why: Match the withdrawal to the decisions and the released operation to its receipt. A draft count cannot establish which messages left. A queue receipt alone cannot prove delivery.
+cards:
+  - id: rights
+    kind: basic
+    front: Which rights may an agent use on a task?
+    back: Only rights the user, task grant and service policy all permit.
+  - id: service
+    kind: basic
+    front: Where must a policy decision take effect?
+    back: In the service that can perform the action.
+  - id: reach
+    kind: basic
+    front: Which two properties guide the choice of human review?
+    back: How many targets a mistake can affect and whether its effects can be undone.
+  - id: network
+    kind: basic
+    front: Why is an approved messaging host insufficient to protect recipients?
+    back: The same host accepts messages for many different destinations.
+  - id: preview
+    kind: basic
+    front: Where must a dry run stop?
+    back: Before a real send or any queue entry that can cause one.
+  - id: pending
+    kind: basic
+    front: What happens to a spending reservation when the outcome is unknown?
+    back: Keep it until the service can account for the charge.
+  - id: review
+    kind: cloze
+    front: At 45 seconds per full check, 9 minutes allow at most {{12}} checks.
+  - id: expiry
+    kind: basic
+    front: Why does a short token lifetime fail to stop a queued call immediately?
+    back: The token can still be valid. Check the active grant at dispatch.
+interview:
+  - id: notice
+    level: staff
+    prompt: A school wants one approval to send a class notice to 60 recipients. A student changes a phone number during review. The instructor cancels halfway through delivery. Design the checks and the report.
+    strong:
+      - Separates the rights to draft and send. Keeps the delivery credential outside the model.
+      - Shows the final text and destinations. Invalidates the approval when a destination changes.
+      - Reserves rows and a bound on the charges across workers.
+      - Orders local dispatch and withdrawal on the same grant and accounts for messages already in flight.
+      - Uses provider receipts to distinguish queued messages from delivered ones.
+    weak:
+      - Treats the instructor's access to all classes as the agent's task grant.
+      - Assumes that cancellation recalls every message.
+    followUps:
+      - How would you measure whether a reviewer can check 60 destinations in time?
+      - What can the sender do if it loses the response for one recipient?
+related:
+  levels: [agent-19, agent-20]
+  concepts: [token-revocation, trust-boundaries]

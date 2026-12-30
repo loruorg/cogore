@@ -1,0 +1,265 @@
+id: trace-an-agent-run
+track: agents
+title: Trace an agent run
+minutes: 21
+depth: advanced
+summary: Follow a wrong result through several agents, account for time and cost, and replay the step that lost the evidence.
+requires: [agent-orchestration-patterns]
+outcomes:
+  - Link a tool attempt to the agent and the decision that caused it.
+  - Find the first error in a trace and distinguish a loop from a retry.
+  - Split elapsed time across parallel calls and compute the cost per verified task.
+  - Keep enough evidence for a replay without distorting the failure rate.
+sections:
+  - title: Give each attempt a place in the trace
+    text: |
+      A stock report says 20 units. The stock register says 24 for the same part at the same time. Two agents counted stock at different depots. One tool timed out. You need to know which numbers reached the agent that wrote the report.
+
+      A trace follows one run. A span records the start and end of one operation in that run. The root span covers the run. Each worker has a child span under the root. Put a span for each model or tool call under the agent that made it. Keep the task ID across runs if you start the report again.
+
+      With OpenTelemetry, pass the trace ID and the current span ID to each worker in the request or queue message. The worker uses the same trace ID. Its parent ID points to the span that sent the work. A worker that starts a new trace with no link looks like a separate request.
+
+      Suppose call W3 reads the west depot. The runner tries twice. Give each attempt a new span ID under W3 and record its attempt number and result. W3 can succeed even when attempt 1 times out. A single status cannot show how much time or money the first attempt cost.
+  - title: Find the first wrong value
+    text: |
+      Record the tool version and only the arguments you need. For this report keep a depot code, a stock revision and a page number. Replace private IDs with labels valid for one run. Omit free text, credentials and raw replies before the spans leave the worker. Check automatic error reports for the same data.
+
+      Each worker must read all pages at revision 52. The tool returns a flag called `more`. A formatter converts the reply into the short record that the model sees. Record the flag on both sides.
+
+      | Span | Parent | Evidence |
+      |---|---|---|
+      | East worker E | Run | 12 units, complete |
+      | Stock call W3 | W | Page 1 |
+      | Attempt 1 | W3 | Timeout |
+      | Attempt 2 | W3 | 8 units, more true |
+      | Format result | W | W3, 8 units, more false |
+      | West worker W | Run | 8 units, complete |
+      | Report model | Run | 12 + 8 = 20 |
+
+      The register has 4 more units on page 2. The retry recovered the correct first page after the timeout. The formatter changed the flag to false, so the worker stopped one page early. Changing the model that added 12 and 8 would leave the fault in place.
+
+      In another trace, the model asks for page 1 after each successful read. Group calls by worker, tool, arguments and stock revision. Three different call IDs with the same page and no change in the running count suggest a loop. If all three attempts belong to W3, the runner retried twice. Check the page numbers too. Different pages can each contain 8 units.
+  - title: Account for time on the critical path
+    text: |
+      Take these example times from the coordinator's clock. A report waits 200 ms in a queue. Planning takes 300 ms. Both workers start at 500 ms. East finishes in 900 ms. West spends 300 ms on a failed read, waits 300 ms and takes 700 ms on the retry. The report needs both results. The final model call takes 500 ms and a tool checks the total in 200 ms. Ignore other work.
+
+      East finishes at 1,400 ms and West at 1,800 ms. Follow West through the point where the results join. The queue and retry delay account for 500 ms. Model calls take 800 ms. Tools take $300 + 700 + 200 = 1{,}200$ ms. The user waits 2,500 ms.
+
+      East worked during the retry delay. Of the 500 ms of waiting on the critical path, only 200 ms passed with no work in progress. Count each interval on that path once. Adding the parent spans would count their children again.
+
+      A change that cuts 600 ms from West saves only 400 ms for the user. East now finishes last. You still pay for both workers.
+    code:
+      lang: python
+      text: |
+        def elapsed(east, west):
+            queue, plan, report, check = 200, 300, 500, 200
+            return queue + plan + max(east, sum(west)) + report + check
+
+        before = elapsed(900, [300, 300, 700])
+        after = elapsed(900, [300, 300, 100])
+        print(before, after, before - after)
+      output: |
+        2500 2100 400
+  - title: Reconcile the charges
+    text: |
+      On each model span, record the model version that answered, the prompt version and the reason generation stopped. Keep the input count, the part read from cache and the billed output count. Save the applicable prices and the charge. A model can stop to request a tool. The run ends later with a separate reason such as a failed stock check.
+
+      For example, the standard GPT-5.4 mini rates per million tokens are USD 0.75 for fresh input, USD 0.075 for cached input and USD 4.50 for output. Take a call with 12,000 input tokens, including 8,000 cached reads, and 400 output tokens. Assume no extra cache fee.
+
+      Fresh input costs USD 0.003 for 4,000 tokens. Cached reads cost USD 0.0006 and output costs USD 0.0018. The call costs USD 0.0054. Charging all 12,000 at the fresh rate and then adding the cache charge would count 8,000 tokens twice.
+
+      Assign each charge to one attempt. If the provider sends no usage after a timeout, mark the charge unknown and reconcile it with the bill. Sum the charges for all runs, including failures. Divide by the number of distinct tasks that passed the final check. With zero passes, report the spend and zero completions.
+  - title: Count every outcome before you sample
+    text: |
+      Suppose 100 of 10,000 reports fail. Keep a short record of the outcome, duration and cost for every run. Keep the full set of sanitized spans for all failures and a random 2 percent of successes. Expect $100 + 0.02 \times 9900 = 298$ detailed traces. About a third of these show failures. The actual rate is 1 percent.
+
+      This is tail sampling. Decide after the final check. Send spans of one trace to the same collector and allow time for late spans. If the collector discards a trace after 30 s and the check fails at 45 s, the first steps can be gone. Measure missing spans and buffer use. Restrict access and set a deletion date.
+
+      Set alarms from the complete counts. For example, the usual failure rate is 1 percent. Alert after two consecutive 10-minute periods above 3 percent with at least 500 reports in each. Compare prompt versions on the same task type. Track the rate of runs with retries too. It can rise while every report still passes.
+  - title: Replay the first bad step
+    text: |
+      Test the formatter alone first. Feed it a saved, sanitized tool reply with 8 units and `more` set to true. Require the same flag in the model input. An ordinary span may lack fields that the formatter reads. Keep approved replay data separately or build a test reply with those fields.
+
+      To test the whole run, replace live tools with recorded answers. Match each worker's calls in order. Check the tool name, version, arguments and attempt number. Return the timeout on attempt 1 and page 1 on attempt 2. Block live writes. Supply the recorded clock and initial state when the code uses them.
+
+      After the repair, the model can ask for page 2. The original run never read it. Stop at this new call and report the gap. To test the final count, supply page 2 from revision 52 in a separate test. Returning the next reply in time order could give West the answer for East.
+
+      A fresh model call can choose a different action even with the same prompt. A different completion order can also change the context. Compare the first different call and its inputs before you draw a conclusion from the final total.
+worked:
+  problem: |
+    A service gets 1,000 requests for distinct reports. On the first run 920 pass. The service retries the other 80 once and 60 more pass. Across all runs it pays for 8 million input tokens, including 6 million cached reads, and 300,000 output tokens. Rates per million are USD 0.75 fresh, USD 0.075 cached and USD 4.50 output. Tools cost USD 1.60 in total. A second version spends USD 4.41 on the same requests and delivers 840 correct reports. Which costs less per correct report?
+  steps:
+    - The first version makes 1,080 runs. It delivers 920 + 60 = 980 correct reports.
+    - Subtract the 6 million cached reads from the 8 million inputs. The 2 million fresh tokens cost USD 1.50.
+    - The cached reads cost 6 times USD 0.075, or USD 0.45. Output costs 0.3 times USD 4.50, or USD 1.35.
+    - Add the tools. The bill is USD 1.50 + 0.45 + 1.35 + 1.60 = USD 4.90.
+    - Divide USD 4.90 by 980 to get USD 0.005 per correct report. The second version costs USD 4.41 / 840 = USD 0.00525.
+  answer: The first version delivers 140 more correct reports. The second spends 10 percent less in total but costs 5 percent more per correct report.
+exercise:
+  prompt: |
+    A tool returns page 1 with a link to page 2. The formatter passes that link to the model. The next three attempt spans all say "page 1". The model team suspects a loop. Which evidence would separate a retry, a model error and an error in the tool client? Design one replay that isolates the client.
+  hint: Compare the page the model chose with the page the client sent. Keep the real link out of the trace.
+  solution: |
+    Look for the logical call ID above each attempt. One call with three attempts can be a client retry. Three new model calls that request page 1 after a successful read of the same revision show a loop if no work advanced.
+
+    Give each distinct page link a local label. Record the label in the model's proposed arguments and again in the outgoing request. If the model chose page 2 and the client sent page 1, inspect how the client builds the request.
+
+    Replay the saved model action with test links and a fake transport. Require the outgoing request to name page 2. A replay that replaces the whole client with a stored reply skips the code you need to test.
+questions:
+  - id: parent
+    kind: choice
+    prompt: A coordinator sends requests to two agents. Each makes one tool call. You need to tell which agent caused a retry. Where should the retry span go?
+    choices:
+      - Under the root with the time of the retry as its only link
+      - Under the original tool call within its worker
+      - Under the worker that most recently returned a result
+      - Under the final model call that reports the failure
+    answer: 1
+    difficulty: 2
+    why: Both attempts belong to one tool call. Its parent identifies the worker. Overlapping workers can return in either order, so time alone cannot assign a retry.
+  - id: split-time
+    kind: number
+    prompt: A run queues for 2 s. A model plans for 3 s. Two agents then start together. One reads for 8 s. The other reads for 4 s, waits 3 s and retries for 5 s. A final model call needs both answers and takes 2 s. How many seconds elapse?
+    figure:
+      kind: blocks
+      max: 30
+      step: 1
+    answer: 19
+    unit: s
+    check: 2 + 3 + max(8, 4 + 3 + 5) + 2
+    tolerance: 0
+    difficulty: 2
+    why: The longer branch takes 12 s. Add 7 s for work outside the two branches. Adding the other 8 s would count time inside the same interval twice.
+  - id: shorten
+    kind: choice
+    prompt: A plan runs first. Reads A and B start together after the plan. The summary waits for both. You can halve one duration. Which change saves the most elapsed time?
+    figure:
+      kind: trace
+    choices:
+      - Plan · 4 s
+      - Read A · 12 s
+      - Read B · 11 s
+      - Summary · 6 s
+    answer: 3
+    difficulty: 3
+    why: A shorter summary saves 3 s. Halving A saves only 1 s because B still takes 11 s. Halving the plan saves 2 s.
+  - id: boundary
+    kind: choice
+    prompt: The client accepts minutes and must convert them to seconds. A model requests 60 minutes. The client sends 60 seconds and the tool returns a 1-minute slot. The final reply says 1 minute. Where does the first error appear?
+    choices:
+      - In the conversion before the tool call
+      - In the tool that returned a 1-minute slot
+      - In the final reply that describes the slot
+    answer: 0
+    difficulty: 2
+    why: The client had to send 3,600 seconds. The tool honored the value it received. Changing the final message cannot repair the reservation.
+  - id: charge
+    kind: number
+    prompt: The total bill is 540 cents for 100 tasks. On the first run 75 tasks pass. All others run once more and 15 more pass. What is the cost in cents per verified task?
+    figure:
+      kind: blocks
+      max: 20
+      step: 1
+    answer: 6
+    unit: cents
+    check: 540 / (75 + 15)
+    tolerance: 0
+    difficulty: 2
+    why: The service delivers 90 verified results. Dividing by 125 gives the cost per run and credits 35 failed runs as completed work.
+  - id: sample
+    kind: number
+    prompt: A collector keeps all 40 failed runs and exactly 5 percent of the 1,600 successful runs. What percentage of retained traces show a failure?
+    figure:
+      kind: share
+      step: 0.1
+    answer: 33.3
+    unit: percent
+    check: 100 * 40 / (40 + 0.05 * 1600)
+    tolerance: 0.002
+    difficulty: 2
+    why: The sample contains 40 failures and 80 successes. The failure rate for all runs uses 1,640 as the denominator and is only 2.44 percent.
+  - id: alarm
+    kind: choice
+    prompt: Each point covers 1,000 new runs in a 10-minute period. An alarm needs two consecutive periods strictly above 3 percent failures. No earlier period qualified. When does it first fire?
+    figure:
+      kind: curve
+    choices:
+      - Period 1 · 4 %
+      - Period 2 · 3 %
+      - Period 3 · 5 %
+      - Period 4 · 4 %
+      - Period 5 · 2 %
+    answer: 3
+    difficulty: 2
+    why: Period 2 equals the threshold and breaks the sequence. Period 4 ends the first pair above it. A single peak in period 3 is insufficient.
+  - id: replay-gap
+    kind: choice
+    prompt: Two workers read different depots. During replay the second worker requests an unrecorded depot. The next recorded reply is for the first worker. How do you keep the replay limited to recorded data?
+    choices:
+      - Supply the next reply in the original time order
+      - Stop and record the unmatched call
+      - Read the missing depot from the live service
+      - Reuse the second worker's last good reply
+    answer: 1
+    difficulty: 3
+    why: The new call has no recorded result. Time order can attach another depot's answer to it. A live read also changes the state used for comparison.
+  - id: loop
+    kind: multi
+    prompt: A worker reads the same stock revision three times. Which observations together support a diagnosis of a model loop? Select all that apply.
+    choices:
+      - Three separate model decisions request the same page
+      - One logical call has three attempts after network errors
+      - Each successful reply leaves the next page and running total unchanged
+      - Three distinct pages contain equal numbers of units
+    answers: [0, 2]
+    difficulty: 3
+    why: Repeated decisions with no progress indicate a loop. The runner can make three attempts without a second model decision. Equal counts can come from different pages.
+cards:
+  - id: worker
+    kind: basic
+    front: How does a remote worker attach its span to the sender's span?
+    back: Use the same trace ID and set the parent ID to the sender's span ID.
+  - id: retry
+    kind: basic
+    front: Which IDs distinguish a retry from a new tool decision?
+    back: Attempts of one call share a logical call ID. Each attempt gets a separate span ID.
+  - id: first-fault
+    kind: basic
+    front: A tool returns the right value but the model uses a wrong one. Which boundary do you inspect?
+    back: Compare the raw result with the fields the formatter passed to the model.
+  - id: parallel
+    kind: basic
+    front: Two reads start together and the next step needs both. How much time do they add?
+    back: The longer duration, including delays on that branch.
+  - id: cached
+    kind: cloze
+    front: When input includes cached reads and there is no separate write fee, fresh tokens equal {{total input minus cached reads}}.
+  - id: cost
+    kind: basic
+    front: Which costs belong in the price per verified task?
+    back: Count each charge once across all attempts, including failed runs. Divide by the number of distinct verified tasks.
+  - id: alarms
+    kind: basic
+    front: Why count outcomes before tail sampling?
+    back: The collector can keep failures more often than successes. Their share in storage then exceeds their share in traffic.
+  - id: replay
+    kind: basic
+    front: What should a recorded replay do at the first call with no matching reply?
+    back: Stop and identify the new call. A reply for a different request would hide the change.
+interview:
+  - id: missing-spans
+    level: staff
+    prompt: After a release the bill rises 40 percent. Most saved traces show a timeout. The task success rate looks flat. How do you check both claims and locate the cause?
+    strong:
+      - Reconciles charges per attempt with the provider bill and counts distinct verified tasks.
+      - Checks the rate of timeouts across all runs before using the saved traces.
+      - Follows a call from the coordinator to each worker and separates retries from new model decisions.
+      - Compares the first changed request or reply across versions and tests the suspected step in isolation.
+    weak:
+      - Treats the stored traces as a random sample.
+      - Adds worker durations to the duration of the parent.
+    followUps:
+      - Which fields would you keep if tool replies contained private text?
+      - What would a replay prove if the new model called a different tool?
+related:
+  concepts: [agent-orchestration, retries, tool-timeouts]

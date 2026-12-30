@@ -1,4 +1,5 @@
 import type { Camera } from "../model/board";
+import { CanvasGround } from "./canvas-ground";
 import { CanvasShadows } from "./canvas-shadow";
 import { boardColor } from "./color";
 import { breatheAlpha, MARCH_DASH, MARCH_GAP } from "./motion";
@@ -6,7 +7,7 @@ import type { NodeStateView } from "./node-state";
 import { type PaintPalette, paintPalette, resolvePaint, rgbCss, roundedBox } from "./paint-state";
 import type { RenderQuality } from "./quality";
 import { type BoardColors, type Primitive, textWidth } from "./scene";
-import { boardTones, DOT_STEP, dotStrength } from "./tones";
+import { boardTones, dotStrength } from "./tones";
 import type { Traffic } from "./traffic";
 import { drawCanvasTraffic } from "./traffic-canvas";
 
@@ -40,7 +41,8 @@ export function canvasRenderer(canvas: HTMLCanvasElement, lasting = false): Boar
     height = 0;
   let theme: BoardColors | undefined;
   let palette: PaintPalette | undefined;
-  const shadows = new CanvasShadows();
+  const shadows = new CanvasShadows(),
+    ground = new CanvasGround();
   const parsed = new Map<string, readonly number[]>();
   const read = (css: string) => {
     let rgb = parsed.get(css);
@@ -74,22 +76,9 @@ export function canvasRenderer(canvas: HTMLCanvasElement, lasting = false): Boar
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, width, height);
       const strength = colors ? dotStrength(camera.zoom) : 0;
-      if (colors && strength > 0) {
-        // Faint ground dots, the same grid as the GPU pass.
-        const step = DOT_STEP * camera.zoom;
-        ctx.globalAlpha = strength;
-        ctx.fillStyle = boardTones(colors).grid;
-        const left = camera.x - Math.ceil(camera.x / step) * step,
-          top = camera.y - Math.ceil(camera.y / step) * step;
-        ctx.beginPath();
-        for (let x = left; x <= width + step; x += step)
-          for (let y = top; y <= height + step; y += step) {
-            ctx.moveTo(x + 0.85, y);
-            ctx.arc(x, y, 0.85, 0, Math.PI * 2);
-          }
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      }
+      // Faint ground dots, the same grid as the GPU pass.
+      if (colors && strength > 0)
+        ground.draw(ctx, camera, width, height, dpr, boardTones(colors).grid, strength);
       ctx.translate(camera.x, camera.y);
       ctx.scale(camera.zoom, camera.zoom);
       ctx.lineJoin = "round";

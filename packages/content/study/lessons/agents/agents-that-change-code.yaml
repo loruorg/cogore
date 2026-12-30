@@ -1,0 +1,256 @@
+id: agents-that-change-code
+track: agents
+title: Agents that change code
+minutes: 22
+depth: core
+summary: Find the code that caused a failure, test a small change against the original requirement and measure how many fixes stay in use.
+requires: [planning-loops]
+outcomes:
+  - Check a search result against the code that runs in the current checkout.
+  - Price a patch and its tests, and reject an edit based on an old file.
+  - Detect a weaker test and a conflict between changes in different files.
+  - Set a review budget and count the fixes that survive a merge.
+sections:
+  - title: Follow one wrong value through the code
+    text: |
+      A customer sets a reminder for the start of a 09:00 class. It arrives at 08:45. The request contains `lead_minutes = 0`. The service must use 15 minutes only when the customer gives no value.
+
+      Give the agent a failing example and a checkout at a known commit. If you know a field name, search for that spelling first. From the project root, `git grep -n -F lead_minutes -- app tests` looks in tracked files under two directories. It can see local edits there. It misses a new file that Git does not track.
+
+      A semantic index can find related code when the report says "early alert" and the program says "reminder". A symbol index can lead from a call to its definition. Check which commit the index covers. If it covers commit A and the task starts at B, search the changed files on disk too.
+
+      Suppose 9 files mention the field. Read the request parser and follow its output to the queue. The parser returns 0. The queue record already says 08:45. A display change cannot repair that record. Read the function that sets the queue time, its callers and the tests for an absent value before you edit.
+  - title: Keep the edit tied to the file you read
+    text: |
+      The Python function uses `minutes or 15`. Both 0 and `None` select 15. The parser gives `None` for an absent value. A patch can change one expression to `15 if minutes is None else minutes`.
+
+      Suppose the file costs 8,000 output tokens to write again. A patch with the old and new lines and enough context costs 200. At the standard GPT-5.4 mini output rate of USD 4.50 per million tokens, these cost USD 0.036 and USD 0.0009. The saving is USD 0.0351 with identical input. Include extra reads if the patch fails. For a new file there are no old lines to match.
+
+      Send the edit tool the file revision from the read. Under one lock that all writers use, compare the current revision, require one match for the old block and apply the change. Reject a stale revision or an ambiguous match. A successful `git apply --check` tells you the patch fits at that moment. A second writer can still change the file before the write.
+
+      Suppose another edit moved the default into a setting. Read the file again and preserve the setting. Applying the old replacement by line number could put 15 back into a service that now uses 10.
+  - title: Check that the test still detects the fault
+    text: |
+      Run the failing case on the base commit. Check that it fails because the queue time is wrong. A missing package can also make the command fail. Keep the command, the case ID and the expected result outside the agent's working directory.
+
+      Test three inputs. Zero must give 09:00. An absent value must give 08:45. Five minutes must give 08:55. The agent could change the first check to "no later than 09:00". That check passes on the broken code. Run each proposed regression test against the old code as well as the patch.
+
+      Give the agent the first failing case with its actual and expected values. Suppose a focused run takes 6 s and the full suite takes 240 s. Three focused runs and one full run take 258 s. Three full runs take 720 s. The difference is 462 s, or 7.7 minutes. At an example runner price of USD 0.01 per minute, this saves USD 0.077. Include the model turns that read the failures in the total cost.
+
+      Have an independent runner apply the proposed source changes to a clean copy. Run the protected checks there. Compare the case IDs and skip list with the required set. Replacing one failing case with one passing case leaves the count unchanged.
+    code:
+      lang: python
+      text: |
+        def original(minutes):
+            return minutes or 15
+
+        def patched(minutes):
+            return 15 if minutes is None else minutes
+
+        start = 9 * 60
+        cases = [(0, 540), (None, 525), (5, 535)]
+        for lead in (original, patched):
+            times = [start - lead(value) for value, _ in cases]
+            exact = all(time == expected for time, (_, expected) in zip(times, cases))
+            print(lead.__name__, times, exact, times[0] <= start)
+      output: |
+        original [525, 525, 535] False True
+        patched [540, 525, 535] True True
+      caption: Times are minutes after midnight. The last column shows the weaker check for zero.
+  - title: Keep parallel tasks apart until you test them together
+    text: |
+      Give each task its own Git worktree and branch. Each worktree has its own files and staging area. Worktrees share Git objects and branch references. Two tests can also write to the same database. Give each task a separate database and output directory.
+
+      Run untrusted builds in a disposable sandbox for each task. A worktree gives no protection from a test that reads the host's files. A plain container still shares the host kernel. Keep release keys and the host's control socket outside the sandbox. Let a separate service publish a reviewed change.
+
+      For example, prepare the exact dependencies from a reviewed lock file. For Python, use a local set of wheels and require hashes for every package. Run the tests without external network access. If one wheel is missing, report the package and version. Fetch it in the controlled build step after review.
+
+      Agree on the meaning of 0 before you split the work. Suppose one agent fixes zero in the queue. A second agent changes a worker in another file to treat 0 as "reminders off". Git can merge both changes without a conflict. A test of the queue alone still passes. On the combined revision, advance a test clock from 08:44 to 09:00. Require no early reminder and one delivery at 09:00. If the target branch moves, check the new combination before merge.
+  - title: Fit the change into a review
+    text: |
+      Start from the time a reviewer has. Suppose a reviewer has 20 minutes, needs 5 to reproduce the fault and can check 6 lines of application code per minute on similar changes. That leaves 90 changed lines. A 240-line cleanup needs another review. A one-line change to access checks can need the whole 20 minutes. Use the estimate to divide work by risk.
+
+      Compare the exact candidate with its base. Inspect new files as well as edits. Exclude local logs and scan the proposed files for secrets. If a credential left the sandbox, revoke it and check where it went. For 2,000 lines of generated output, review the input and generator version. Generate the files again in a clean build and compare the bytes if the generator is deterministic.
+
+      The description must let a reviewer reproduce the failure. Give the input, the first wrong value and the change that corrects it. Name the test command, the revision it ran on and the result before and after. State which paths you could not test. A report about the queue alone leaves delivery open.
+  - title: Count fixes that stay in use
+    text: |
+      Define success before the trial. For example, give each assigned task 7 days to reach a merge. Count it once if the fix stays in use for 30 days after merge without a reversal or a repair of the same fault. Wait 37 days from assignment before you compare whole groups.
+
+      Suppose 80 of 100 assigned tasks reach a merge in time. Reviewers reverse 6 changes and have to repair 4 others. The service delivers 70 lasting fixes per 100 assignments. The survival rate among merged fixes is 70 / 80 = 87.5 percent. That rate alone hides 20 tasks.
+
+      Link follow-up changes to the original fault. A later rename can remove every line of the patch and keep the correct behavior. Check the regression test and the reason for the change. Compare similar tasks and record review minutes per lasting fix. A team can merge more patches and still finish fewer tasks per hour.
+worked:
+  problem: |
+    Three edits need one model call each. Each call uses 4,000 fresh input tokens and 200 output tokens. Rates per million are USD 0.75 input and USD 4.50 output. The first two edits fail the same case. The third passes all checks. A focused test catches both failures in 12 s per run. The full suite takes 300 s per run. The runner costs USD 0.02 per minute, billed by the second. Compare three full runs with a focused test after each edit and one final full run. The runner budget is 6 minutes. Exclude setup.
+  steps:
+    - Three calls use 12,000 input tokens and 600 output tokens.
+    - Input costs 12,000 times USD 0.75 per million, or USD 0.009. Output costs 600 times USD 4.50 per million, or USD 0.0027.
+    - Three full runs take 900 s, or 15 minutes. The runner costs USD 0.30. The total is USD 0.3117.
+    - Three focused runs take 36 s. Add 300 s for the final suite to get 336 s, or 5.6 minutes.
+    - The runner now costs 5.6 times USD 0.02, or USD 0.112. Add the same USD 0.0117 for the model.
+  answer: The focused tests and the final suite cost USD 0.1237 and leave 24 s of runner time. This saves USD 0.188. If the focused test misses either fault, the agent can spend the budget on a failed full run.
+exercise:
+  prompt: |
+    An agent changes a date parser and adds a test for 29 February 2028. The suite reports 210 passes before and after the change. The patch includes a new snapshot and 600 generated lines. The branch that will receive the patch now uses a different parser. What must a reviewer establish before accepting the change?
+  hint: A new test and the same number of passes can hide a lost case. Check which parser the application calls.
+  solution: |
+    Compare the test IDs, skips and selection rules. Run the new case on the current target branch. If it already passes, check whether the reported fault still exists there. Otherwise record the failure and require the same case to pass on the combined revision. Keep the check that rejects 29 February 2027.
+
+    Follow the public entry point to the active parser. Test through that entry point. Compare the expected date with the requirement before you accept a new snapshot. Rebuild the generated files from the reviewed source and check the result. Scan all proposed files for secrets. Return the patch if it changes only a parser the application no longer calls.
+questions:
+  - id: find-path
+    kind: choice
+    prompt: A code index points to a parser at revision 40. Your checkout at 43 includes a new untracked parser. The request has a known field name. What can establish which parser handles it now?
+    choices:
+      - Read the indexed definition and its callers at revision 40
+      - Use the first test file that mentions the field in its name
+      - Trace the current call and inspect local files too
+      - Search only tracked files for the name of the old parser
+    answer: 2
+    difficulty: 2
+    why: A current call shows the active path. A search of tracked files alone misses the new file. The old index may still point to a definition that no caller uses.
+  - id: edit-price
+    kind: number
+    prompt: A model writes a 6,400-token file or a 400-token patch. Input is identical. Output costs USD 4.50 per million tokens. How many US cents does the patch save?
+    figure:
+      kind: blocks
+      max: 5
+      step: 0.1
+    answer: 2.7
+    unit: cents
+    check: (6400 - 400) * 4.5 * 100 / 1000000
+    tolerance: 0.001
+    difficulty: 2
+    why: The difference is 6,000 output tokens, or USD 0.027. Convert dollars to cents. Using the whole file size ignores the cost of the patch.
+  - id: stale
+    kind: order
+    prompt: Your edit lost a race with a change to the default value. The tool requires an exact revision. Order the recovery steps.
+    items:
+      - Read the current file and its revision
+      - Prepare a new patch that preserves the changed default
+      - Apply the patch only if the revision still matches under the write lock
+      - Check the resulting code with zero and with an absent value
+    difficulty: 2
+    why: The new default determines the replacement. A revision check before taking the lock leaves another interval in which a writer could replace the file.
+  - id: lost-check
+    kind: choice
+    prompt: A defect causes a reminder to arrive 15 minutes early when the user selected zero. Which result shows that the new test detects this defect and the patch removes it?
+    choices:
+      - It fails on the old time and passes on the required time after the edit
+      - It checks that the reminder arrives by the start time on both revisions
+      - It passes after the edit and the total number of passing tests increases
+    answer: 0
+    difficulty: 2
+    why: The failure must show the wrong time. A test that also accepts early delivery passes on both versions. An increase in the pass count alone cannot prove that the test detects the defect.
+  - id: runner-budget
+    kind: number
+    prompt: You have 480 s of runner time. Reserve 300 s for one full suite and 36 s for setup. Each focused test takes 18 s. How many focused tests fit?
+    figure:
+      kind: blocks
+      max: 26
+      step: 1
+    answer: 8
+    unit: tests
+    check: floor((480 - 300 - 36) / 18)
+    tolerance: 0
+    difficulty: 2
+    why: The remaining 144 s allow 8 tests. Ten tests would use the time reserved for setup.
+  - id: scope
+    kind: choice
+    prompt: Each candidate fixes the same bug. You have 25 minutes to review one. Setup takes 5 minutes. You can check 4 lines per minute. Candidate B also needs 6 minutes to verify a generated file. Which is the largest change you can check in full?
+    figure:
+      kind: trace
+    choices:
+      - Candidate A · 52 lines
+      - Candidate B · 76 lines
+      - Candidate C · 68 lines
+      - Candidate D · 84 lines
+    answer: 2
+    difficulty: 3
+    why: C takes 5 + 17 = 22 minutes. B takes 5 + 19 + 6 = 30 minutes. D takes 26. A fits but has fewer lines than C.
+  - id: joint-run
+    kind: choice
+    prompt: Two agents change separate files. One changes the unit stored in a queue. The other reads that field to set a timer. Both branches pass. Which check directly tests the risk at merge?
+    choices:
+      - Compare the file lists for overlap before accepting the changes
+      - Run both branch suites again in separate worktrees with clean caches
+      - Check the type of the field in the producer and consumer independently
+      - Time one delivery through the combined build
+    answer: 3
+    difficulty: 3
+    why: One run through both sides checks the unit the timer actually receives. Both can use the same integer type while one counts seconds and the other counts minutes.
+  - id: isolation
+    kind: multi
+    prompt: Four agents run tests in separate Git worktrees on one host. Which risks remain without other controls? Select all that apply.
+    choices:
+      - A test can read a host credential available to its process
+      - Two tasks can change records in one shared test database
+      - Staging a file in one worktree stages it in all four
+      - Two builds can choose different versions of an unpinned dependency
+    answers: [0, 1, 3]
+    difficulty: 3
+    why: Worktrees separate the files and staging areas. They do not restrict process access, select a database or fix package versions.
+  - id: lasting
+    kind: number
+    prompt: All 200 assigned tasks have had the full follow-up period. Each of 150 tasks received one fix on time. The team reversed 9 fixes and repaired 5 others within 30 days. What percentage of assigned tasks kept a fix without repair?
+    figure:
+      kind: share
+      step: 1
+    answer: 68
+    unit: percent
+    check: 100 * (150 - 9 - 5) / 200
+    tolerance: 0
+    difficulty: 2
+    why: Count 136 lasting fixes over 200 assignments. Dividing by 150 would measure survival only among the fixes that reached a merge.
+cards:
+  - id: search
+    kind: basic
+    front: What must you check before relying on a code index for an edit?
+    back: Compare its revision with the checkout. Verify the caller and definition in the current files.
+  - id: cost
+    kind: basic
+    front: How do you estimate the output cost saved by a patch?
+    back: Multiply the difference in output tokens by the output price per token.
+  - id: stale
+    kind: basic
+    front: When must an edit tool check the file revision?
+    back: Under the same lock as the write, with all writers using that lock, or in one conditional write.
+  - id: regression
+    kind: basic
+    front: Which result should a new regression test give on the broken revision?
+    back: It must fail for the reported defect. A setup error gives no evidence about the fix.
+  - id: skips
+    kind: basic
+    front: How can one required test disappear while the pass count stays fixed?
+    back: Another passing test can take its place. Compare case IDs and skips.
+  - id: worktree
+    kind: basic
+    front: Why can two tests in separate worktrees corrupt each other's data?
+    back: The processes can still use the same database or output directory.
+  - id: merge
+    kind: basic
+    front: What can catch a change of units between two files that Git merges cleanly?
+    back: Run a test through both components on the combined revision.
+  - id: window
+    kind: basic
+    front: Why exclude recent assignments from a 30-day fix survival comparison?
+    back: Their fixes have had less time to fail. Compare groups with the same time to merge and the full follow-up period.
+interview:
+  - id: green-tests
+    level: staff
+    prompt: The team merges twice as many agent patches as last month. Review hours and repairs have both increased. How would you decide whether to expand the program?
+    strong:
+      - Counts distinct assigned tasks with fixes still in use after an equal follow-up period.
+      - Compares similar tasks and includes repair time, review hours and the cost of failed attempts.
+      - Checks the original failing case and the protected test IDs on the exact merged code.
+      - Separates mechanical output from the changes that need a person's judgment.
+    weak:
+      - Uses the number of merged patches as the measure of output.
+      - Accepts a passing suite without checking which tests ran.
+    followUps:
+      - How would you count one fix delivered in four patches?
+      - What do you do when two passing branches fail together?
+related:
+  levels: [agent-18]
+  concepts: [sandboxed-code-execution]

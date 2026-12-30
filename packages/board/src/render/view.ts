@@ -60,6 +60,12 @@ export type BoardDisplay = Pick<
 /** Board text from measured rates changes at most this often. */
 const LIVE_MS = 500;
 
+/**
+ * Without fast WebGL, the browser can draw on the processor. It accepts frames faster than it
+ * draws them, and the queue then freezes the whole window. So the canvas draws every second one.
+ */
+const SLOW_FRAME_MS = 30;
+
 /** A reduced board draws end states only. Nothing shimmers. */
 const still = (quality: RenderQuality): RenderQuality => ({
   density: 1,
@@ -103,6 +109,8 @@ export function boardView(
     nextReduced = 0;
   let reducedPrimitives: Primitive[] = [];
   let destroyed = false,
+    slow = false,
+    drawnAt = -Infinity,
     frame = 0,
     routeRevision = 0;
   // Measured rates and loads as board text. Rebuilt at most twice a second.
@@ -294,6 +302,7 @@ export function boardView(
     pendingWorker = undefined;
     activeWorker = undefined;
     pending?.destroy();
+    slow = true;
     if (host.dataset.renderer !== "canvas")
       replaceRenderer(canvasRenderer(document.createElement("canvas"), true), "canvas");
     // A pause that waited for the worker ends with the next frame.
@@ -511,6 +520,8 @@ export function boardView(
     if (destroyed || frame || document.hidden) return;
     frame = requestAnimationFrame((wall) => {
       frame = 0;
+      if (slow && wall - drawnAt < SLOW_FRAME_MS) return requestDraw();
+      drawnAt = wall;
       drawNow();
       // The worker reports its own cost when it presents. The input thread measures here.
       if (!activeWorker && !reduced && quality.frame(wall, mainCost)) {

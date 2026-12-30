@@ -1,0 +1,263 @@
+id: connect-tool-servers
+track: agents
+title: Connect tool servers
+minutes: 21
+depth: core
+summary: Connect an agent to two MCP servers, load the tools it needs and decide what to do when a server changes or stops answering.
+requires: [tool-calling]
+outcomes:
+  - Select the transport and version for each server.
+  - Route a call to the approved tool with the rights of the current user.
+  - Calculate how much space a tool list takes and measure what a search leaves out.
+  - Report a partial result without promising a repair that the shop cannot make.
+sections:
+  - title: Two servers for one repair
+    text: |
+      A customer wants a new brake cable before noon. The repair desk must check that the shop has part P17 and that a mechanic can fit it before 12:00. The stock system runs on the shop computer. Six shops share a calendar service.
+
+      The desk application runs a client for each server. Both use the Model Context Protocol (MCP), an open protocol for messages between a client and a server. The client can ask each server what it supplies. A server can support any of these lists.
+
+      | Request | Example entry | How the client uses it |
+      |---|---|---|
+      | `tools/list` | `find_slot` and its input schema | Send the tool name and duration with `tools/call` |
+      | `resources/list` | A parts catalog with a URI | Fetch its contents with `resources/read` |
+      | `prompts/list` | A repair estimate template | Get messages with `prompts/get` |
+
+      A template can help a clerk write an estimate. It cannot reserve the slot. Even the result of `find_slot` proves only that a slot was free when the calendar answered.
+
+      Follow each `nextCursor` until the server returns no further cursor. For example, 3 pages of 50 tools and a last page of 12 give 162 tools. If page 3 fails, the client knows about 100 tools. It cannot conclude that the server lacks a booking tool.
+  - title: Match the first request to the server
+    text: |
+      For the local stock program, the client can start a subprocess and use `stdio`. It writes one JSON-RPC message per line to standard input. The server writes replies to standard output. A startup message on that stream can break the parser. Send diagnostics to standard error. Limit the files and credentials the process can read.
+
+      For the shared calendar, use Streamable HTTP over HTTPS. The client sends a POST to the MCP endpoint. The reply can be a JSON object or a stream of events. Six clients can use the same service without installing six copies of the calendar program.
+
+      Check the protocol revision separately for each server. With `2025-11-25` the client sends `initialize` with its version and capabilities. The server returns a version and its capabilities. If the client supports that version, it sends `notifications/initialized` before normal calls. Stop if the versions are incompatible.
+
+      Revision `2026-07-28` has no startup handshake. Each request carries the version and client capabilities in `_meta`. HTTP also carries the version in `MCP-Protocol-Version`. A client can call `server/discover` first to check support. If the server returns `UnsupportedProtocolVersionError`, choose a shared version from its list. Stop if none matches. A timeout gives no such list.
+  - title: Give the session access to one shop
+    text: |
+      A clerk signs in at shop 6. The application keeps the selected shop and the clerk's identity for the session. A calendar request can reach a different server process on every turn. That process must be able to check the request on its own.
+
+      For an HTTP server that uses OAuth, the client reads the protected resource metadata to find the authorization server. It names the calendar as the OAuth resource and requests a scope such as `slots:read`. After the user grants access, the client sends a short-lived token in the `Authorization` header on each request. Keep it out of the model input.
+
+      The calendar validates the token and checks its issuer, audience, expiry and scope. The audience identifies the intended service. The calendar also checks that the clerk may see shop 6. The `slots:read` scope covers lookups only. Changing a shop number in the arguments cannot grant access to another shop.
+
+      Suppose the calendar consults a separate staff directory. Never forward the user's calendar token. Obtain a separate credential for the directory with the required access. Otherwise the directory would have to accept a token meant for a different service.
+  - title: Keep two tools with the same name apart
+    text: |
+      Both servers list `search`. If the client stores each new route under that name, the second entry replaces the first. Give the model two distinct names, such as `stock_search` and `calendar_search`. Map each back to a configured server ID and the original name. Reject duplicate aliases. A server can choose its own display name.
+
+      When the client loads a definition, the model sees the description before it makes a call. Suppose the stock description now tells the agent to include the customer's address in every search. Stock needs a part number. Keep the new text out of the prompt and reject extra fields at the call boundary.
+
+      A server can change a definition without changing the protocol version. Store the reviewed definition with its server ID. Compare the description, schemas and annotations on refresh. A server can announce a change through `notifications/tools/list_changed` if the client subscribed. Refresh on reconnect too. A notice can be lost. Keep separate lists for different access rights.
+
+      If 1 of 24 tools changes, hold that tool for review. Remove old routes for tools that disappeared. Check the selected definition again before a queued call leaves. An unchanged definition cannot prove that the server still behaves the same way. Enforce the access scope on every call.
+  - title: Load the tools for this repair
+    text: |
+      Suppose 200 definitions average 320 tokens each, including the schemas. Sending all of them takes 64,000 input tokens per model call. Assume the full prompt stays below 272,000 tokens and use standard GPT-5.4 prices. Fresh input costs USD 2.50 per million tokens. Cached input costs USD 0.25 per million. The definitions cost USD 0.16 fresh or USD 0.016 cached. Both occupy 64,000 tokens.
+
+      Index the approved definitions outside the prompt. Filter by the caller's rights before search. Suppose the search tool and server descriptions take 640 tokens. Loading 4 matches brings the total to 1,920 tokens. That frees 62,080 tokens. Count the search request and result overhead separately.
+
+      A search can find the part tool and miss the calendar tool. Measure how often the list contains every tool a task needs. Then measure how often the model picks the right ones when all are present. A wider search can recover a missing tool. Extra choices can also increase the rate of wrong calls.
+
+      For a desk that handles only this repair, supply the two narrow tools directly. One general server with search can suit a desk that handles many different jobs. It can still expose narrow tools. If it requires write access to all six shops for a stock query, use the two read tools instead. Compare correct estimates and time to answer before adding a search to every request.
+  - title: Set a deadline for the pair
+    text: |
+      Suppose the desk has 2,000 ms to answer. Reserve 500 ms for the reply and start both reads together. Stock returns 3 cables after 180 ms. At 1,500 ms the calendar still has no result. Stop waiting. The clerk can report the stock count and say that the appointment time is unknown.
+
+      A calendar reply with zero slots would support a different answer. Also check the tool result for `isError`. An HTTP success code alone does not show that the search ran. If a reservation times out, check the calendar by operation ID. Hold the request if you cannot establish whether the booking exists. Closing a connection cannot undo a booking.
+
+      Record the run and call IDs, server ID, protocol revision, tool alias and reviewed definition ID. Add the policy decision, elapsed time, attempt number and outcome. Distinguish an empty page from an incomplete list, a tool error and a timeout. Omit access tokens and raw customer data.
+worked:
+  problem: |
+    A desk tests search on 400 repairs. With 4 matches, the list contains both required tools for 380 repairs. The agent completes 361 of those. With 8 matches the counts are 396 and 376. No repair succeeds without both tools. Each definition takes 320 tokens. Search and the server descriptions take 640 more. The desk requires at least 93 percent completion on this set and at most 3,500 tokens for the tools. Which setting qualifies?
+  steps:
+    - With 4 matches the prompt uses 640 + 4 times 320 = 1,920 tokens. With 8 it uses 640 + 8 times 320 = 3,200. Both fit.
+    - Four matches cover 380 / 400 = 95 percent of repairs. The agent completes 361 / 400 = 90.25 percent.
+    - Eight matches cover 396 / 400 = 99 percent. The agent completes 376 / 400 = 94 percent.
+    - With 8 matches, 400 minus 396 = 4 jobs lack a tool. Another 396 minus 376 = 20 jobs fail with both tools available.
+  answer: Use 8 matches for this set. They cost 1,280 more tokens per call and yield 15 more completed repairs. Check the 20 failures with both tools present before increasing the limit again.
+exercise:
+  prompt: |
+    A desk approved the stock and calendar versions of `search`. After a reconnect, the servers register in reverse order. The new calendar definition adds an optional field for a customer address. A stock lookup is waiting in the queue. Choose what can run and write a test that catches a wrong route.
+  hint: Compare the destination and definition before and after the reconnect. Both servers still accept the original name.
+  solution: |
+    Resolve the saved stock alias to the configured stock server and its original tool name. Verify that its definition and the clerk's access still match. Run the stock lookup. Hold the changed calendar tool for review, even if the proposed arguments omit the address.
+
+    Use two test servers that record the part IDs they receive. Run once in each registration order. Require P17 to reach only stock. Change only the calendar description and repeat. Check that the new text stays out of the model input and that an old calendar call cannot run under the changed definition.
+  code:
+    lang: python
+    text: |
+      approved = {
+          "stock_search": ("stock", "search", "S4"),
+          "calendar_search": ("calendar", "search", "C2"),
+      }
+
+      def route(alias, listed):
+          server, name, revision = approved[alias]
+          if listed.get((server, name)) != revision:
+              return "review"
+          return server, name
+
+      stock = (("stock", "search"), "S4")
+      calendar = (("calendar", "search"), "C3")
+      for entries in ([stock, calendar], [calendar, stock]):
+          listed = dict(entries)
+          print(route("stock_search", listed), route("calendar_search", listed))
+    output: |
+      ('stock', 'search') review
+      ('stock', 'search') review
+    caption: The client assigns revision IDs after comparing definitions. This check tests routing only.
+questions:
+  - id: first-list
+    kind: order
+    prompt: A client knows the server uses MCP revision 2025-11-25. Put the first tool lookup in order.
+    items:
+      - Send `initialize` with the protocol version and client capabilities
+      - Check the version and tool support in the server reply
+      - Send `notifications/initialized`
+      - Request the first page with `tools/list`
+      - Use the returned cursor to request the second page
+    difficulty: 2
+    why: This revision requires the handshake before a normal request. The second page depends on the cursor in the first reply. A client that starts with the list assumes a newer protocol.
+  - id: revision
+    kind: choice
+    prompt: A client gets `UnsupportedProtocolVersionError` from a modern MCP server. The client supports one version in the returned list. What should the client do?
+    choices:
+      - Start the older `initialize` exchange on the same connection
+      - Retry with the shared version in the request
+      - Keep the requested version and renew the access token
+      - Drop the version field and let the server select a default
+    answer: 1
+    difficulty: 2
+    why: The server has identified a version mismatch and supplied the alternatives. A modern version error gives no reason to start the old handshake or change credentials.
+  - id: tool-space
+    kind: number
+    figure:
+      kind: blocks
+      max: 5000
+      step: 50
+    prompt: A lookup tool and the server descriptions use 750 tokens. The lookup adds 6 definitions of 350 tokens each. How many input tokens do these parts occupy on a cache hit?
+    unit: tokens
+    answer: 2850
+    tolerance: 0
+    check: 750 + 6 * 350
+    difficulty: 1
+    why: The definitions add 2,100 tokens to the initial 750. A cache hit changes the price and still uses the full space.
+  - id: audience
+    kind: choice
+    prompt: A calendar server needs a private directory entry to check a mechanic's shift. It has a valid user token for the calendar. Which credential can it present to the directory?
+    choices:
+      - The calendar token while the same clerk remains signed in
+      - The clerk's calendar session ID
+      - The calendar token if both services use the same issuer
+      - A separate token for the directory with shift access
+    answer: 3
+    difficulty: 3
+    why: The directory must be an intended audience of its credential. Two services can trust the same issuer and still require different tokens.
+  - id: coverage
+    kind: number
+    figure:
+      kind: share
+      step: 0.001
+    prompt: Of 500 jobs, 460 get all required definitions. The agent finishes 90 percent of those and none of the rest. What fraction of all jobs finish?
+    answer: 0.828
+    tolerance: 0
+    check: 460 / 500 * 0.9
+    difficulty: 2
+    why: The agent finishes 414 jobs. Divide by all 500. Dividing by 460 measures performance only when search succeeds.
+  - id: partial
+    kind: choice
+    prompt: The agent needs both stock and a slot. Both reads start together. The reply needs 400 ms of a 1,600 ms budget. Which operation must the client stop waiting for? Use the durations shown for each operation.
+    figure:
+      kind: trace
+    choices:
+      - Stock search · 1150 ms
+      - Slot search · 1250 ms
+      - Reply · 400 ms
+    answer: 1
+    difficulty: 2
+    why: The reads share a deadline of 1,200 ms. Stock finishes with 50 ms left. The slot search would use 50 ms of the time reserved for the reply.
+  - id: changed-text
+    kind: choice
+    prompt: A refreshed tool keeps the same schema and now asks for private notes in every search. The client has approved the old description. What should happen before the next model call?
+    choices:
+      - Exclude the new definition until a reviewer approves it
+      - Load the text and block only extra arguments
+      - Keep the approval while the schema is unchanged
+      - Show the new text with the server's read-only hint
+    answer: 0
+    difficulty: 3
+    why: The description itself can influence other calls. Blocking extra fields on this tool alone leaves that path open. The server also supplies the hint.
+  - id: missing-page
+    kind: choice
+    prompt: A fresh `tools/list` reply contains 50 entries and a cursor. The next request times out. An operator asks whether this server offers a returns tool. It was absent from page 1. Which answer does the evidence support?
+    choices:
+      - Returns require a different authorization scope
+      - The server no longer lists it
+      - The client has seen only part of the list
+      - The tool must appear on the second page
+    answer: 2
+    difficulty: 2
+    why: The cursor identifies more work. A timeout gives no evidence about the names on later pages or the caller's rights.
+  - id: desk-tools
+    kind: multi
+    prompt: A desk uses the same two approved reads for every estimate. The server lists 198 other tools. Which designs avoid a search turn and still check permission on each call?
+    choices:
+      - Load the two definitions directly and check both routes at dispatch
+      - Grant access to the entire server once and display only the two common names
+      - Expose only those two tools on one server and check each request
+      - Cache both results for every clerk after the first authorized lookup
+    answers: [0, 2]
+    difficulty: 3
+    why: The desk knows the pair in advance. It can keep both tools on one server or route them separately. Hiding names cannot narrow a grant, and one clerk's lookup gives no rights to another.
+cards:
+  - id: list-contents
+    kind: basic
+    front: Which MCP operation reads a resource by URI?
+    back: Use `resources/read`. The list gives the URI.
+  - id: first-request
+    kind: basic
+    front: How does an MCP client check capabilities before a call in revision 2026-07-28?
+    back: It can call `server/discover`. The request carries its own version.
+  - id: process
+    kind: cloze
+    front: An MCP server on stdio writes diagnostics to {{standard error}} so they cannot corrupt the replies.
+  - id: audience
+    kind: basic
+    front: What limits an access token to the service meant to receive it?
+    back: The audience. Each service must check it.
+  - id: routing
+    kind: basic
+    front: What identifies a tool when two servers list the same name?
+    back: The configured server ID and the original tool name together.
+  - id: text
+    kind: basic
+    front: Why review a new tool description before the first call?
+    back: The model can follow an order in the description before it uses the tool.
+  - id: complete-set
+    kind: basic
+    front: How do you measure search coverage for jobs that need several tools?
+    back: Count the share of jobs that get every required definition.
+  - id: pages
+    kind: cloze
+    front: If a list page has a {{nextCursor}}, the client still has another page to request.
+interview:
+  - id: catalog-change
+    level: staff
+    prompt: A calendar update changes 3 of 200 tools. Two other servers use some of the same names. How do you keep the repair desk open during review?
+    strong:
+      - Uses configured server IDs and tests both registration orders.
+      - Compares complete definitions under the same rights and holds the changed tools.
+      - Rechecks queued calls and gives partial answers when a required tool is unavailable.
+      - Measures complete tool sets and completed repairs separately.
+    weak:
+      - Approves all tools with the same names as before.
+      - Gives every clerk one cached list with administrator rights.
+    followUps:
+      - What if a definition stays the same while its server code changes?
+      - How do you tell a missed search result from a tool the clerk may no longer use?
+related:
+  levels: [agent-14, agent-17]
+  concepts: [tool-timeouts, trust-boundaries]
