@@ -378,6 +378,8 @@ export function startHero(root: HTMLElement, stage: HTMLElement): HeroHandle | n
       toneMapped: false,
     });
   const heatMat = sprite(glowTex);
+  // The halo stands in the middle of the chip. A depth test cuts it with a hard line.
+  heatMat.depthTest = false;
   const ringMat = new MeshBasicMaterial({
     map: ringTex,
     transparent: true,
