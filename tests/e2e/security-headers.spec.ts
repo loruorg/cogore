@@ -225,7 +225,7 @@ test("the built headers are strict and hash every inline script", async () => {
   // Embeds may sit in any page; every other route refuses frames.
   const embed = snapshot("/embed/abc");
   expect(embed["cross-origin-resource-policy"]).toBe("cross-origin");
-  expect(directives(embed["content-security-policy"] ?? "")["frame-ancestors"]).toEqual(["*"]);
+  expect(embed["content-security-policy"]).not.toContain("frame-ancestors");
   expect(embed["content-security-policy"]).not.toContain("'unsafe-eval'");
   expect(embed["content-security-policy"]?.split("default-src")).toHaveLength(2);
   // The test server answers with these headers too.
