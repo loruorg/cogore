@@ -48,17 +48,21 @@ for (const load of ["main", "worker"] as const)
         stats.slow = Boolean(value);
         channel.publish({ ...stats });
       });
+      // Clear runs once per frame, even when fewer pulses are visible at lower quality.
+      const clear = WebGL2RenderingContext.prototype.clear;
+      WebGL2RenderingContext.prototype.clear = function (mask) {
+        if (stats.slow) {
+          const end = performance.now() + 45;
+          while (performance.now() < end) {
+            /* Controlled renderer work. */
+          }
+        }
+        clear.call(this, mask);
+      };
       const draw = WebGL2RenderingContext.prototype.drawArraysInstanced;
       WebGL2RenderingContext.prototype.drawArraysInstanced = function (...args) {
         const program = this.getParameter(this.CURRENT_PROGRAM) as WebGLProgram | null;
         if (program && this.getUniformLocation(program, "clock")) {
-          // Charge one pulse pass per frame. Delaying every draw can look like an idle gap.
-          if (stats.slow) {
-            const end = performance.now() + 45;
-            while (performance.now() < end) {
-              /* Controlled renderer work. */
-            }
-          }
           stats.instances = args[3];
           stats.draws++;
         }

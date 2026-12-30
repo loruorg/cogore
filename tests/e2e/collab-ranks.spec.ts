@@ -162,6 +162,12 @@ for (const colorScheme of ["dark", "light"] as const) {
         "data-theme",
         colorScheme === "dark" ? "oxblood" : "white-mask",
       );
+      // The table rows enter in order after a tab change.
+      await table.evaluate((node) =>
+        Promise.all(node.getAnimations({ subtree: true }).map((motion) => motion.finished)).then(
+          () => true,
+        ),
+      );
       const analysis = await new AxeBuilder({ page }).analyze();
       expect(
         analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),

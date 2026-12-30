@@ -148,6 +148,9 @@ test("play.coach-hint: a failed report shows the coach and Show me selects the p
   const calls = await mock(context, new URL(baseURL ?? "").origin, { signedIn: true });
   await openLevel(page, "wire-04");
   const report = await scoredRun(page, false);
+  await report.evaluate((node) =>
+    Promise.all(node.getAnimations().map((motion) => motion.finished)).then(() => true),
+  );
   const coach = report.getByRole("region", { name: "Coach", exact: true });
   await expect(coach).toContainText(coachHint);
   const hints = calls.filter((call) => call.path === "/v1/hints");
@@ -176,6 +179,9 @@ test("a guest asks the coach, passes the bot check, and gets the hint", async ({
   const calls = await mock(context, new URL(baseURL ?? "").origin, { signedIn: false });
   await openLevel(page, "wire-04");
   const report = await scoredRun(page, false);
+  await report.evaluate((node) =>
+    Promise.all(node.getAnimations().map((motion) => motion.finished)).then(() => true),
+  );
   expect(calls.filter((call) => call.path === "/v1/hints")).toHaveLength(0);
   await report.getByRole("button", { name: "Ask the coach", exact: true }).click();
   await expect(report.getByRole("region", { name: "Coach", exact: true })).toContainText(coachHint);

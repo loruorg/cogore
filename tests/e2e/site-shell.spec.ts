@@ -167,15 +167,19 @@ test("read pages never scroll sideways from 320 px and keep touch targets", asyn
       hasTouch: width < 1024,
       isMobile: width < 1024 && browserName !== "firefox",
     });
-    const page = await context.newPage();
     for (const route of readPages) {
+      const page = await context.newPage();
       await page.goto(route);
+      await page.evaluate(() => document.fonts.ready);
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         `${route} at ${width}`,
       ).toBe(true);
       // Touch targets apply to a coarse pointer; a mouse may use the compact rows.
-      if (!(await page.evaluate(() => matchMedia("(pointer: coarse)").matches))) continue;
+      if (!(await page.evaluate(() => matchMedia("(pointer: coarse)").matches))) {
+        await page.close();
+        continue;
+      }
       const small = await page
         .locator(".site-header a, .site-header button, .site-footer a, .read-link, .read-toc a")
         .evaluateAll((items) =>
@@ -185,6 +189,7 @@ test("read pages never scroll sideways from 320 px and keep touch targets", asyn
             .map((item) => item.textContent?.trim()),
         );
       expect(small, `${route} at ${width}`).toEqual([]);
+      await page.close();
     }
     await context.close();
   }

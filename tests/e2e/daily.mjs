@@ -457,13 +457,10 @@ try {
       await expect(
         page.getByRole("navigation", { name: "Past boards" }).getByRole("link"),
       ).toHaveCount(36);
-      await page.getByRole("button", { name: "Friends", exact: true }).click();
-      await expect(page.getByText("Sign in to see friends.", { exact: true })).toBeVisible();
-      await page.getByRole("button", { name: "My country", exact: true }).click();
       await expect(
-        page.getByText("Add a country in Settings to use this filter.", { exact: true }),
+        page.getByText("No one has ranked yet. Be the first.", { exact: true }),
       ).toBeVisible();
-      await page.getByRole("button", { name: "Global", exact: true }).click();
+      await expect(page.locator(".daily-filters")).toHaveCount(0);
       for (const theme of ["oxblood", "white-mask"]) {
         await page.emulateMedia({ colorScheme: theme === "oxblood" ? "dark" : "light" });
         await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
@@ -496,7 +493,7 @@ try {
         );
         await page.screenshot({ path: path.join(output, `${name}-${theme}.png`), fullPage: true });
       }
-      console.log(`${name}: metadata, archive, filters and both theme checks passed.`);
+      console.log(`${name}: metadata, archive, empty ranks and both theme checks passed.`);
       await play(page);
       await submit(page, false);
       await page.getByRole("button", { name: "Close report", exact: true }).click();
@@ -706,6 +703,18 @@ try {
         const strangerPage = await stranger.newPage();
         await strangerPage.goto(`${site}/daily/${day}`);
         await expect(strangerPage.locator(".daily-intro h1")).toBeVisible();
+        // The leaderboard shows its filters after the first public ranked pass.
+        await expect(strangerPage.locator(".daily-table tbody tr")).toHaveCount(1);
+        await strangerPage.getByRole("button", { name: "Friends", exact: true }).click();
+        await expect(
+          strangerPage.getByText("Sign in to see friends.", { exact: true }),
+        ).toBeVisible();
+        await strangerPage.getByRole("button", { name: "My country", exact: true }).click();
+        await expect(
+          strangerPage.getByText("Add a country in Settings to use this filter.", { exact: true }),
+        ).toBeVisible();
+        await strangerPage.getByRole("button", { name: "Global", exact: true }).click();
+        await expect(strangerPage.locator(".daily-table tbody tr")).toHaveCount(1);
         const denied = await stranger.request.get(`${api}/v1/me/daily/${day}`);
         assert.equal(denied.status(), 401);
         await signIn(strangerPage, host, false);
