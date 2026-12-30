@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Choose the draft length",
   goal: "Tap the fastest draft length for the selected load.",
   track: "inference",
-  height: [580, 557],
+  height: [584, 561],
 };

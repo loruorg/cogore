@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Watch a lucky action get stronger",
   goal: "Draw samples until the better action exceeds 90% with the baseline.",
   track: "rl",
-  height: [590, 580],
+  height: [530, 546],
 };

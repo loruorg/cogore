@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Keep four GPUs busy",
   goal: "Choose the fewest racks that keep all four GPUs busy.",
   track: "environments",
-  height: [620, 512],
+  height: [627, 503],
 };

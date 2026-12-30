@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Transfer a learning rate",
   goal: "Make every width change the output by 0.256.",
   track: "pretraining",
-  height: [540, 430],
+  height: [570, 478],
 };

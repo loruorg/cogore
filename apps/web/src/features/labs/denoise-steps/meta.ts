@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Turn noise into a ring",
   goal: "Set guidance and denoise until 90% of the points reach the ring.",
   track: "multimodal",
-  height: [607, 615],
+  height: [655, 652],
 };

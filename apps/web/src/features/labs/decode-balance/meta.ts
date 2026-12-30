@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Balance a decode step",
   goal: "Swap two slots to get every GPU below 6.20 ms.",
   track: "inference",
-  height: [529, 506],
+  height: [533, 510],
 };

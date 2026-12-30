@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Keep the run on budget",
   goal: "Resolve six alerts for under 1,000 GPU hours.",
   track: "pretraining",
-  height: [640, 600],
+  height: [609, 596],
 };

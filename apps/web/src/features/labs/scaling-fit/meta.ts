@@ -5,5 +5,5 @@ export const meta: LabMeta = {
   title: "Predict the next run",
   goal: "Predict loss at 1,024× compute within 0.05 nats.",
   track: "pretraining",
-  height: [417, 405],
+  height: [426, 409],
 };

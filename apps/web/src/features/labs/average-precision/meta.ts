@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Score the detections",
   goal: "Set the score limit to find four people with at most one false alarm.",
   track: "vision",
-  height: [687, 443],
+  height: [703, 448],
 };

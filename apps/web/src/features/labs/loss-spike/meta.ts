@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Stop a loss spike",
   goal: "Repair the fault to get a gradient norm below 0.05 at step 12.",
   track: "pretraining",
-  height: [616, 580],
+  height: [666, 683],
 };

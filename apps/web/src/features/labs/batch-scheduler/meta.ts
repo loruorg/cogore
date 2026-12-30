@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Fill the empty slots",
   goal: "Set job A to 10 tokens and keep continuous slots over 85% busy.",
   track: "inference",
-  height: [496, 464],
+  height: [457, 462],
 };

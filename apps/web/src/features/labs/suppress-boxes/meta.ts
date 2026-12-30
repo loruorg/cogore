@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Keep the right boxes",
   goal: "Keep one box per person and one for the forklift.",
   track: "vision",
-  height: [644, 601],
+  height: [664, 605],
 };

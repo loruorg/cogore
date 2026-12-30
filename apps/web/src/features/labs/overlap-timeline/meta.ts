@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Hide the CPU work",
   goal: "Remove GPU gaps and discard the token after stop.",
   track: "inference",
-  height: [589, 467],
+  height: [609, 483],
 };

@@ -4,5 +4,5 @@ export const meta: LabMeta = {
   title: "Fork the KV cache",
   goal: "Add a token to each reply and share the prefix in four pages without a copy.",
   track: "inference",
-  height: [632, 592],
+  height: [605, 558],
 };

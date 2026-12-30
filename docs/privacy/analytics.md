@@ -61,8 +61,9 @@ without the setting `MICAFORGE_INGEST_KEY`. It does not try again after a failur
 Crawlers and AI agents do not run scripts. `infra/cloudflare/worker.mjs` reports their requests
 when the user agent names a program. It never reports a person's request. It sends the time, user
 agent, method, path (ids removed), status, duration and IP address of the crawler. The Worker
-sees only the pages that the API fills (`/daily`, `/u/*`, `/s/*`, `/d/*`, `/embed/*`, `/room/*`),
-so the count has no static pages.
+sees every address: the pages, the blog, the Markdown copies, `robots.txt`, `llms.txt` and the
+addresses with no page (status 404). It does not see the files that a page loads (scripts, fonts,
+images, packs), and it does not report `/embed/labs/*`.
 
 The report is signed with the Worker secret `MICAFORGE_INGEST_KEY`. The API has the same key in the
 Environment tab of Dokploy. Set the Worker secret without showing it:

@@ -1,6 +1,8 @@
 # Cogore
 
-Learn to pretrain, tune, evaluate and serve language models and design the systems that run them. Use [cogore.com](https://cogore.com) for free in your browser without an account.
+Learn to pretrain, tune, evaluate and serve language models and design the systems that run them. Use [cogore.com](https://cogore.com) in your browser without an account.
+
+Cogore is free. It has no paid plan, no trial that ends and no ads, and it never asks for a card. You test what you read. Each lab calculates its result from your inputs, and a simulator runs traffic through the systems that you design.
 
 ![A small model trains in the browser. A bird speaks its text: noise at first, words after half a minute.](docs/images/train.gif)
 
@@ -17,7 +19,7 @@ Say it KOGOR, with the stress on the first O: KOG-or (`docs/name.md`).
 - A daily estimate, 34 number drills, spaced review, 21 coding workshops with checks, and 27 interview cases with a clock and a rubric.
 - 306 board levels in 18 worlds, each checked by the simulator before it ships.
 
-An account is optional and syncs your progress. Lessons, cases and levels are in English, and the interface is in 11 languages.
+A free account syncs your progress. Lessons, cases and levels are in English, and the interface is in 11 languages.
 
 Found a mistake? [Report it](https://github.com/loruorg/cogore/issues/new/choose). Each lesson links to its source file.
 
