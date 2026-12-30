@@ -78,15 +78,19 @@ test("tap two steps to compare them", async ({ page }) => {
     expect(Math.round((await button.boundingBox())?.height ?? 0)).toBeGreaterThanOrEqual(44);
 });
 
-test("read pages never scroll sideways, from 320 px up", async ({ page }) => {
-  for (const width of [320, 390, 768, 1024, 1440]) {
-    await page.setViewportSize({ width, height: 900 });
-    for (const path of ["/numbers", "/l/signal-01", "/l/cache-05", "/l/light-07"]) {
-      await page.goto(path);
+test("read pages never scroll sideways, from 320 px up", async ({ context }) => {
+  for (const path of ["/numbers", "/l/signal-01", "/l/cache-05", "/l/light-07"]) {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 320, height: 900 });
+    await page.goto(path);
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
         `${path} at ${width}`,
       ).toBeLessThanOrEqual(0);
     }
+    await page.close();
   }
 });

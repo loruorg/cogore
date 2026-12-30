@@ -96,9 +96,6 @@ test("the play screen is noindex with its own canonical, and the level page is i
 });
 
 test("player results load only near the screen and draw three histograms", async ({ page }) => {
-  await page.goto("/l/signal-01");
-  const section = page.locator("[data-level-stats]");
-  test.skip((await section.count()) === 0, "Player results need the accounts build.");
   let requests = 0;
   await page.route("**/v1/levels/signal-01/histograms", async (route) => {
     requests++;
@@ -121,8 +118,9 @@ test("player results load only near the screen and draw three histograms", async
       },
     });
   });
-  // Load the page again with the route in place, scrolled to the top.
   await page.goto("/l/signal-01");
+  const section = page.locator("[data-level-stats]");
+  test.skip((await section.count()) === 0, "Player results need the accounts build.");
   const below = await section.evaluate(
     (element) => element.getBoundingClientRect().top > innerHeight + 200,
   );

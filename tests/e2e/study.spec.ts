@@ -63,11 +63,22 @@ test("the lesson index finds by word and depth and keeps the filter in the addre
   await page.goto("/lessons");
   const shown = page.locator("[data-lesson-row]:visible");
   const all = await shown.count();
-  await page.getByRole("searchbox", { name: "Find a lesson" }).fill("next tok");
-  await expect(page.locator('[data-lesson-row="next-token-loss"]')).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Find a lesson" });
+  const depth = page.locator('[data-filter] select[name="depth"]');
+  const lesson = page.locator('[data-lesson-row="next-token-loss"]');
+  await search.fill("next tok");
+  await expect(lesson).toBeVisible();
   expect(await shown.count()).toBeLessThan(all);
+  await depth.selectOption("core");
+  await expect(page).toHaveURL("/lessons?word=next+tok&depth=core");
+  await expect(lesson).toBeVisible();
+  const count = await shown.count();
   await page.reload();
-  expect(await shown.count()).toBeLessThan(all);
+  await expect(search).toHaveValue("next tok");
+  await expect(depth).toHaveValue("core");
+  await expect(lesson).toBeVisible();
+  await expect(shown).toHaveCount(count);
+  expect(count).toBeLessThan(all);
 });
 
 test("old bookmarks open the course and keep the selected lesson test", async ({ page }) => {
