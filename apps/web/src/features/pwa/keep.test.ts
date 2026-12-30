@@ -7,6 +7,7 @@ import {
   laterSteps,
   levelsAhead,
   linkedPages,
+  newestPage,
   pathSaved,
   savedPage,
   savePage,
@@ -116,6 +117,26 @@ it("keeps the old page when a file of the new one fails", async () => {
   site.set("/_astro/next.js", "3");
   await savePage("/");
   expect(await (await savedPage("/"))?.text()).toContain("next");
+});
+
+it("shows a new version at once and the saved copy only without an answer", async () => {
+  vi.useFakeTimers();
+  const text = async (page: Promise<Response>) => (await page).text();
+  const saved = () => new Response("old");
+  const answer = (body: string, status = 200) => Promise.resolve(new Response(body, { status }));
+  expect(await text(newestPage(answer("new"), saved(), false))).toBe("new");
+  expect(await text(newestPage(answer("gone", 404), saved(), false))).toBe("gone");
+  expect(await text(newestPage(answer("down", 503), saved(), false))).toBe("old");
+  expect(await text(newestPage(Promise.reject(new Error("offline")), saved(), false))).toBe("old");
+  const slow = () =>
+    new Promise<Response>((resolve) => setTimeout(() => resolve(new Response("new")), 5000));
+  const [visit, refresh] = [
+    text(newestPage(slow(), saved(), false)),
+    text(newestPage(slow(), saved(), true)),
+  ];
+  await vi.advanceTimersByTimeAsync(5000);
+  expect([await visit, await refresh]).toEqual(["old", "new"]);
+  vi.useRealTimers();
 });
 
 it("never saves an error page or a live page", async () => {

@@ -222,7 +222,7 @@ account id after deletion.
 | IndexedDB | `cogore:board:<id>` | one board document each | until the board is deleted or cleared |
 | IndexedDB | `cogore-sim-keyframes-v1` | replay cache | until cleared |
 | localStorage | `mf-opt-out` | the visit statistics script reads it; Cogore never writes it | not written |
-| Cache Storage | `cogore-public-api`, `cogore-daily-*`, `cogore-read-pages`, `cogore-images`, `cogore-queue-history-v1` and app caches | public files and API answers | until replaced or cleared |
+| Cache Storage | `cogore-public-api`, `cogore-daily-*`, `cogore-opened-pages`, `cogore-images`, `cogore-queue-history-v1` and app caches | public files and API answers | until replaced or cleared |
 
 No analytics, ad or third-party tracking data is written. The Global Privacy Control and Do Not
 Track signals are read and never stored; each one turns the visit statistics off.

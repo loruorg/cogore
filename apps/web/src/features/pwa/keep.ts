@@ -31,6 +31,29 @@ export async function savedPage(path: string): Promise<Response | undefined> {
   }
   return undefined;
 }
+/** How long a page waits for the network when a copy is saved. A refresh asks for the new page. */
+const PAGE_WAIT_MS = 3000;
+const REFRESH_WAIT_MS = 15_000;
+
+/**
+ * The page from the network, so one load shows a new version. The saved copy answers only when
+ * there is no connection, the server fails or the line is too slow.
+ */
+export function newestPage(
+  network: Promise<Response>,
+  saved: Response,
+  refresh: boolean,
+): Promise<Response> {
+  return Promise.race([
+    network.then(
+      (response) => (response.status >= 500 ? saved : response),
+      () => saved,
+    ),
+    new Promise<Response>((resolve) =>
+      setTimeout(() => resolve(saved), refresh ? REFRESH_WAIT_MS : PAGE_WAIT_MS),
+    ),
+  ]);
+}
 const isComplete = (page: Response | undefined): page is Response =>
   page?.headers.has(COMPLETE) === true;
 

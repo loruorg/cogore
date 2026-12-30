@@ -74,7 +74,7 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
     const cached = await page.evaluate(async () => {
       const urls: string[] = [];
       for (const name of await caches.keys()) {
-        if (!["cogore-kept-pages", "cogore-pages", "cogore-read-pages"].includes(name)) continue;
+        if (!["cogore-kept-pages", "cogore-pages", "cogore-opened-pages"].includes(name)) continue;
         const cache = await caches.open(name);
         urls.push(...(await cache.keys()).map((request) => new URL(request.url).pathname));
       }

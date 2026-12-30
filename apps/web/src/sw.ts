@@ -2,13 +2,19 @@
 import { clientsClaim, setCacheNameDetails } from "workbox-core";
 import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
 import { registerRoute, setCatchHandler } from "workbox-routing";
-import { CacheFirst, NetworkFirst, NetworkOnly, StaleWhileRevalidate } from "workbox-strategies";
+import { CacheFirst, NetworkFirst, NetworkOnly } from "workbox-strategies";
 import {
   historyRegistry,
   historyResponse,
   installHistoryMessages,
 } from "./features/challenges/history/sw";
-import { checkSavedPages, savedPage, saveOpenPage, savePage } from "./features/pwa/keep";
+import {
+  checkSavedPages,
+  newestPage,
+  savedPage,
+  saveOpenPage,
+  savePage,
+} from "./features/pwa/keep";
 import { flushOutbox } from "./state/outbox-upload";
 import {
   isBuildAsset,
@@ -16,6 +22,7 @@ import {
   isPathFile,
   isStudyFile,
   LEGACY_PATH_CACHE,
+  LEGACY_READ_CACHE,
   OFFLINE_PAGE,
   oldEntries,
   PAGE_LIMIT,
@@ -118,10 +125,10 @@ registerRoute(
   ({ url }) => url.origin === self.location.origin && isContentFile(url.pathname),
   new CacheFirst({ cacheName: RUNTIME_CACHE.content }),
 );
-// The saved copy answers at once, so review and the skip tests work with no connection.
+// New questions and lessons show on the next load. The saved copy answers with no connection.
 registerRoute(
   ({ url }) => url.origin === self.location.origin && isStudyFile(url.pathname),
-  new StaleWhileRevalidate({ cacheName: RUNTIME_CACHE.study }),
+  new NetworkFirst({ cacheName: RUNTIME_CACHE.study, networkTimeoutSeconds: 3 }),
 );
 // Hashed build files that are not precached: the ext and labs WASM and other locale
 // messages load on first use.
@@ -188,7 +195,7 @@ registerRoute(
 );
 registerRoute(
   ({ request, url }) => request.destination === "image" && url.origin === self.location.origin,
-  new CacheFirst({ cacheName: "cogore-images" }),
+  new NetworkFirst({ cacheName: "cogore-images", networkTimeoutSeconds: 3 }),
 );
 /**
  * The install saves the open page and the home page with their code, and nothing else. The
@@ -206,7 +213,13 @@ async function saveOpenPages(): Promise<void> {
   await Promise.all(SHELL_PAGES.map((path) => savePage(path, { kept: true })));
 }
 self.addEventListener("install", (event) => {
-  event.waitUntil(saveOpenPages());
+  event.waitUntil(
+    (async () => {
+      // An older worker shows saved pages before new ones. Do not wait for its tabs to close.
+      if (await caches.has(LEGACY_READ_CACHE)) await self.skipWaiting();
+      await saveOpenPages();
+    })(),
+  );
 });
 
 const limits: Readonly<Record<string, number>> = {
@@ -227,8 +240,6 @@ const isPage = (response: Response) =>
 /** A page with no saved copy, opened with no connection. */
 const offlinePage = async () => (await savedPage(OFFLINE_PAGE)) ?? Response.error();
 
-/** How long a level or another app page waits for the network when a copy is saved. */
-const PAGE_WAIT_MS = 3000;
 registerRoute(
   ({ request, url }) =>
     request.mode === "navigate" &&
@@ -252,11 +263,7 @@ registerRoute(
     );
     const saved = await savedPage(path);
     if (!saved) return network.catch(offlinePage);
-    if (name === RUNTIME_CACHE.read) return saved;
-    return Promise.race([
-      network.catch(() => saved),
-      new Promise<Response>((resolve) => setTimeout(() => resolve(saved), PAGE_WAIT_MS)),
-    ]);
+    return newestPage(network, saved, request.cache !== "default");
   },
 );
 
@@ -278,7 +285,7 @@ setCatchHandler(async ({ request, url }) =>
 async function pruneRuntimeCaches() {
   if (typeof __COGORE_RUNTIME_ASSETS__ === "undefined") return;
   for (const name of await caches.keys())
-    if (name.startsWith(LEGACY_PATH_CACHE)) await caches.delete(name);
+    if (name === LEGACY_READ_CACHE || name.startsWith(LEGACY_PATH_CACHE)) await caches.delete(name);
   // A page that an older worker saved can miss its code. The offline page is better.
   const { needed, broken } = await checkSavedPages();
   for (const name of [RUNTIME_CACHE.read, RUNTIME_CACHE.pages]) {

@@ -7,17 +7,19 @@ export const RUNTIME_CACHE = Object.freeze({
   /** App pages that are not precached: Path play pages, challenge pages, code
    * practice, review and skip tests. */
   pages: "cogore-pages",
-  /** Read pages: stale-while-revalidate. */
-  read: "cogore-read-pages",
+  /** Read pages that the visitor opened. */
+  read: "cogore-opened-pages",
   /** Hashed build files that are not precached: ext and labs WASM, other locales. */
   assets: "cogore-assets",
   /** Content pack files that are not precached: other locale packs. */
   content: "cogore-content",
-  /** Questions, cards, paths, interview questions and workshop files: stale-while-revalidate. */
+  /** Questions, cards, paths, interview questions and workshop files. */
   study: "cogore-study",
   /** Path packs and shared Path modules. The Path loader writes this cache. */
   path: "cogore-path-v1",
 });
+/** The read pages of workers that showed the saved copy before the new one. */
+export const LEGACY_READ_CACHE = "cogore-read-pages";
 /** Older Path caches had one cache for each Path build. */
 export const LEGACY_PATH_CACHE = "cogore-private-path-v1-";
 /** The page that answers with no connection for a page that is not saved. */

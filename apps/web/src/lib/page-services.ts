@@ -1,5 +1,6 @@
 // Capture install/update events before the optional React controls load.
 import "../state/pwa-events";
+import "./stale-build";
 import { requestAutomaticUpload } from "../state/outbox-service";
 import { deferredService } from "./deferred-service";
 import { accountsEnabled } from "./features";
