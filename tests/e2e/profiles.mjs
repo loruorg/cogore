@@ -461,7 +461,9 @@ try {
           })
           .click();
         assert.equal((await saved).status(), 200);
+        await expect(page.locator(".settings-status")).toHaveText("Settings saved and synced.");
         await page.reload();
+        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
         const profileLink = page.getByRole("link", { name: "Public profile", exact: true });
         await expect(profileLink).toHaveAttribute("href", `/u/${a.user.handle}`);
         assert.ok((await profileLink.boundingBox()).height >= 44);
