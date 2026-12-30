@@ -1725,10 +1725,10 @@ export async function runNotices(env = process.env) {
                 (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
-              const page = await context.newPage();
+              let page = await context.newPage();
               // LAND-08: a guest with no signed-in marker sends no GET /v1/me.
               const guestMe = [];
-              page.on("request", (request) => {
+              context.on("request", (request) => {
                 if (request.url() === `${api}/v1/me` && request.method() === "GET")
                   guestMe.push(request.url());
               });
@@ -1744,22 +1744,22 @@ export async function runNotices(env = process.env) {
                     { timeout: 15_000 },
                   )
                   .toBeGreaterThan(0);
-                // ready can resolve before clients.claim() finishes. A reload during
-                // the change of controller can abort the navigation in Firefox.
+                // Firefox can cancel a reload of the tab that installed the worker.
+                // A new tab must start under the same worker without another install.
                 await page.waitForFunction(async () => {
                   const worker = (await navigator.serviceWorker.getRegistration())?.active;
                   return (
                     worker?.state === "activated" && worker === navigator.serviceWorker.controller
                   );
                 });
-                await page.reload();
+                const installer = page;
+                page = await context.newPage();
+                await page.goto(`${front.url}/settings`);
                 await page.waitForLoadState("networkidle");
-                await expect
-                  .poll(
-                    () => page.evaluate(() => navigator.serviceWorker.controller?.scriptURL ?? ""),
-                    { timeout: 10_000 },
-                  )
-                  .toContain("/sw.js");
+                expect(
+                  await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL),
+                ).toBe(`${front.url}/sw.js`);
+                await installer.close();
                 evidence.serviceWorkerControlled = true;
               }
               await expect(

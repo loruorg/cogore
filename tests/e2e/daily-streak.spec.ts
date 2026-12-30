@@ -150,6 +150,11 @@ async function mock(
   origin: string,
   account?: { streak: Streak; ranked?: boolean },
 ) {
+  // A blocked registration looks like a failed install. Model an unsupported browser
+  // so that the offline warning cannot cover the mocked Daily.
+  await context.addInitScript(() => {
+    Reflect.deleteProperty(Object.getPrototypeOf(navigator), "serviceWorker");
+  });
   await context.route(`${cdn}/**`, (route) => {
     const file = new URL(route.request().url()).pathname.split("/").pop() ?? "";
     const body = file.endsWith(".svg")
@@ -451,7 +456,11 @@ test("the Daily fits phones with 44 px targets and one filled button", async ({
         colorScheme === "dark" ? "oxblood" : "white-mask",
       );
       await page.locator(".daily-about a").scrollIntoViewIfNeeded();
-      await page.screenshot({ path: info.outputPath(`daily-${width}-${colorScheme}.png`) });
+      await expect(page.locator("[data-service-notice]")).toBeHidden();
+      await page.screenshot({
+        scale: "css",
+        path: info.outputPath(`daily-${width}-${colorScheme}.png`),
+      });
     }
   }
 });
