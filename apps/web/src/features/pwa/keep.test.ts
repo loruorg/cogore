@@ -75,6 +75,22 @@ it("reads the files of a built script and leaves out what only some pages need",
   expect(scriptAssets(code, new Set(["beam"]))).not.toContain("live.a.js");
 });
 
+it("saves simulator loaders on opened levels and leaves the WASM to the worker", async () => {
+  const files: Record<string, string> = {
+    "worker.js": 'import("./path-play-builds.a.js");import("./cogore_sim_ext_wasm-b.js")',
+    "cogore_sim_ext_wasm-b.js": 'new URL("/_astro/cogore_sim_ext_wasm_bg-a.wasm",import.meta.url)',
+  };
+  const assets = (path: string) =>
+    pageClosure('<script src="/_astro/worker.js"></script>', path, async (file) => files[file]);
+  expect(await assets("/")).toEqual(["worker.js"]);
+  for (const path of ["/play/light-01", "/fr/c/work-queue"])
+    expect((await assets(path)).sort()).toEqual([
+      "cogore_sim_ext_wasm-b.js",
+      "path-play-builds.a.js",
+      "worker.js",
+    ]);
+});
+
 it("includes the labs inside a page", () => {
   expect([...pageItems("/lessons/adamw", '<div data-lab="loss-curve"></div>')]).toEqual([
     "adamw",

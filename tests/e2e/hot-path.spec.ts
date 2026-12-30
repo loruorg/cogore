@@ -2,7 +2,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { addBoardPart, boardFileAction, boardParts } from "./support/boards";
 import { playAction } from "./support/c-board";
 import { cacheTile, FIRST_LEVEL, openFirstLevel, solveFirstLevel } from "./support/first-level";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 const goal = (page: Page, name: string) => page.locator(".goals li", { hasText: name });
@@ -98,7 +98,7 @@ test("Canvas fallback can play the same level when WebGL is unavailable", async 
   ).toBe(true);
 });
 
-test("a cached first visit can play and open saved boards with the network off", {
+test("opened levels and saved boards work with the network off", {
   tag: "@fixed-origin",
 }, async ({ page, context, browserName }) => {
   const origin = await offlineOrigin();
@@ -114,7 +114,11 @@ test("a cached first visit can play and open saved boards with the network off",
           }),
         );
     });
+    await page.goto(new URL("/sandbox", origin.url).href);
+    await expect(page.getByRole("application", { name: "System board" })).toBeVisible();
+    await waitForSavedPage(page);
     await openFirstLevel(page, level);
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     // Playwright #42775: WebKit offline emulation blocks service worker responses.

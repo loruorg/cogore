@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
 
 test("static page URLs load without redirects and final slashes keep the query", async ({
   context,
@@ -65,17 +65,12 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
         );
       }
     });
-    // Each page that is opened is saved with its code.
+    // Open each document in a new tab. The saved copy belongs to the whole origin.
     for (const route of ["/settings", "/map", "/play/signal-01"]) {
-      await page.goto(origin.url + route, { waitUntil: "networkidle" });
-      await expect
-        .poll(() =>
-          page.evaluate(async () => {
-            const saved = await caches.match(location.pathname, { ignoreVary: true });
-            return saved?.headers.has("x-cogore-complete") ?? false;
-          }),
-        )
-        .toBe(true);
+      const tab = await page.context().newPage();
+      await tab.goto(origin.url + route);
+      await waitForSavedPage(tab);
+      await tab.close();
     }
     const cached = await page.evaluate(async () => {
       const urls: string[] = [];

@@ -2,6 +2,22 @@ import { readFile, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, resolve, sep } from "node:path";
 
+import { expect, type Page } from "@playwright/test";
+
+/** The worker stores the HTML before its code. A saved page needs both. */
+export async function waitForSavedPage(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const saved = await caches.match(location.pathname, { ignoreVary: true });
+          return saved?.headers.has("x-cogore-complete") ?? false;
+        }),
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+}
+
 /** A separate real origin can be stopped without affecting parallel browser tests. */
 export async function offlineOrigin(origin = process.env.TEST_OFFLINE_SITE_URL) {
   const requested = origin ? new URL(origin) : undefined;

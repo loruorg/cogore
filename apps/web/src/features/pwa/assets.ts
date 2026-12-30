@@ -41,7 +41,16 @@ export function pageItems(path: string, html: string): ReadonlySet<string> {
  * The build files that a built script loads, now or later. A map from item files to scripts
  * (one per lab) gives only the entries of `items`.
  */
-export function scriptAssets(code: string, items: ReadonlySet<string>): string[] {
+export function scriptAssets(
+  code: string,
+  items: ReadonlySet<string>,
+  simulator = false,
+): string[] {
+  // A simulator worker can start before the service worker takes control. Its own cache
+  // keeps the WASM bytes, but import() needs the JavaScript loaders on a cold restart.
+  const keep = (name: string) =>
+    savedInAdvance(name) ||
+    (simulator && /^(?:path-play-builds|cogore_sim_(?:ext|labs)_wasm)[.-].+\.js$/u.test(name));
   const found = new Set<string>();
   const list = /m\.f=\[([^\]]*)\]/u.exec(code)?.[1] ?? "";
   const bundle = [...list.matchAll(/["'`]([^"'`]+)["'`]/gu)].map(
@@ -51,17 +60,26 @@ export function scriptAssets(code: string, items: ReadonlySet<string>): string[]
   for (const [, name = ""] of code.matchAll(URL_IMPORT)) found.add(name);
   for (const [, key, name = "", needs] of code.matchAll(LAZY_IMPORT)) {
     if (key && !key.split("/").some((part) => items.has(part))) continue;
-    if (!savedInAdvance(name)) continue;
+    if (!keep(name)) continue;
     found.add(name);
     for (const index of needs?.split(",") ?? []) if (index) found.add(bundle[Number(index)] ?? "");
   }
   found.delete("");
-  return [...found].filter(savedInAdvance);
+  return [...found].filter(keep);
 }
 
 /** The build files that one built file needs. */
-export const assetsOf = (file: string, text: string, items: ReadonlySet<string>): string[] =>
-  file.endsWith(".js") ? scriptAssets(text, items) : file.endsWith(".css") ? namedAssets(text) : [];
+export const assetsOf = (
+  file: string,
+  text: string,
+  items: ReadonlySet<string>,
+  simulator = false,
+): string[] =>
+  file.endsWith(".js")
+    ? scriptAssets(text, items, simulator)
+    : file.endsWith(".css")
+      ? namedAssets(text)
+      : [];
 
 /** Every build file of a page, with the files that its scripts and styles load. */
 export async function pageClosure(
@@ -70,6 +88,7 @@ export async function pageClosure(
   read: (file: string) => Promise<string | undefined>,
 ): Promise<string[]> {
   const items = pageItems(path, html);
+  const simulator = /^\/(?:[a-z]{2}\/)?(?:play|c)\//u.test(path);
   const found = new Set<string>();
   let next = namedAssets(html);
   while (next.length) {
@@ -79,9 +98,9 @@ export async function pageClosure(
         .filter((file) => /\.(?:js|css)$/u.test(file))
         .map(async (file) => ({ file, text: (await read(file)) ?? "" })),
     );
-    next = [...new Set(texts.flatMap(({ file, text }) => assetsOf(file, text, items)))].filter(
-      (file) => !found.has(file),
-    );
+    next = [
+      ...new Set(texts.flatMap(({ file, text }) => assetsOf(file, text, items, simulator))),
+    ].filter((file) => !found.has(file));
   }
   return [...found];
 }

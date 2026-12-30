@@ -10,7 +10,7 @@ import {
 } from "./support/c-board";
 import { fillNumber } from "./support/fields";
 import { cacheTile } from "./support/first-level";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 async function openLevel(page: Page, id: string) {
@@ -278,7 +278,7 @@ test("The map finds levels by concept and opens a selected level", async ({ page
   await expect(page.getByRole("radio", { name: "Three small servers", exact: true })).toBeVisible();
 });
 
-test("A first visit caches the map and an unvisited level for offline play", {
+test("An opened level and the map work offline and an unsaved level explains how to connect", {
   tag: "@fixed-origin",
 }, async ({ page, context, browserName }) => {
   const origin = await offlineOrigin();
@@ -332,9 +332,17 @@ test("A first visit caches the map and an unvisited level for offline play", {
           }),
         );
     });
+    await page.goto(`${origin.url}/map`);
+    await waitForSavedPage(page);
+    await page.goto(`${origin.url}/play/signal-05`);
+    await expect(estimate(page)).toBeVisible();
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     if (browserName !== "webkit") await context.setOffline(true);
+    const missing = await page.goto(`${origin.url}/play/light-07`);
+    expect(missing?.fromServiceWorker()).toBe(true);
+    await expect(page.getByRole("heading", { name: "Connect to continue." })).toBeVisible();
     const response = await page.goto(`${origin.url}/play/signal-05`);
     expect(response?.fromServiceWorker()).toBe(true);
     await fillNumber(estimate(page), "3");

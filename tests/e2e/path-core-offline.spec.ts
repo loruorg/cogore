@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForSavedPage } from "./support/offline-origin";
 import {
   checkPathResult,
   openPathCore,
@@ -87,9 +87,7 @@ for (const id of PATH_IDS) {
       expect(expected.report.stars).toBe(3);
       await waitForControl(page);
       // The worker saves the page that installed it.
-      await expect
-        .poll(() => page.evaluate(async () => Boolean(await caches.match(location.href))))
-        .toBe(true);
+      await waitForSavedPage(page);
       await origin.stop();
       await packs?.stop();
       await expect(fetch(origin.url)).rejects.toThrow();
@@ -193,10 +191,13 @@ for (const id of PATH_IDS) {
       page.on("pageerror", (error) => errors.push(error.message));
       // Path packs load on first use: the first visit installs the worker, then the level
       // is played once online.
-      await page.goto("/");
-      await waitForControl(page);
+      const start = await context.newPage();
+      await start.goto("/");
+      await waitForControl(start);
+      await start.close();
       await openPathCore(page, id);
       await playWrongThenRight(page, id);
+      await waitForSavedPage(page);
       await origin.stop();
       await packs?.stop();
       await expect(fetch(origin.url)).rejects.toThrow();

@@ -1,6 +1,6 @@
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 import { closeCoreReport, submitCoreLevel } from "./core-levels";
-import { offlineOrigin } from "./offline-origin";
+import { offlineOrigin, waitForSavedPage } from "./offline-origin";
 
 export async function checkCoreOffline(
   context: BrowserContext,
@@ -27,6 +27,7 @@ export async function checkCoreOffline(
           }),
         );
     });
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     if (browserName !== "webkit") await context.setOffline(true);
