@@ -1,26 +1,35 @@
+import { copyPath, lookup, missingPage, wantsMarkdown } from "./pages.mjs";
+
 /**
  * Cogore site Worker. Cloudflare serves the built site as static assets.
- * The API fills a few HTML pages (shares, embeds, daily, profiles, daily numbers), so
- * this Worker forwards those paths and caches the star count. Every /room/{id} address
- * serves the one room page file. `run_worker_first` in wrangler.jsonc sends exactly
- * these paths here; all other paths never run this code.
+ * - The API fills a few HTML pages (shares, embeds, daily, profiles, daily numbers), so
+ *   this Worker forwards those paths and caches the star count. Every /room/{id} address
+ *   serves the one room page file.
+ * - A client that asks for Markdown gets the .md copy of a page. An address with no page gets
+ *   the closest real pages (pages.mjs).
+ * - A request of a crawler or an AI agent is counted.
+ * `run_worker_first` in wrangler.jsonc sends every address here, except the files that pages load.
  *
  * With no API_ORIGIN, or "off" (a static-only release, PUBLIC_ACCOUNTS=off), every path is an asset.
  */
 
 export const LOCALES = Object.freeze(["en", "fr", "de", "zh", "ja", "es", "pt", "ko", "it", "ru", "tr"]);
 
+/** The files that pages load. They never run the Worker. */
+const FILES = [
+  "/_astro/*",
+  "/packs/*",
+  "/history/*",
+  "/icons/*",
+  "/og/*",
+  "/licenses/*",
+  "/icon.svg",
+  "/manifest.webmanifest",
+  "/sw.js",
+];
+
 /** The `run_worker_first` patterns. worker.test.mjs keeps wrangler.jsonc equal to this list. */
-export function workerFirstPatterns() {
-  const shared = ["/daily", "/daily/*", "/s/*", "/embed/*", "/d/*"];
-  return [
-    "/u/*",
-    "/room/*",
-    "/stars.json",
-    ...shared,
-    ...LOCALES.flatMap((locale) => shared.map((pattern) => `/${locale}${pattern}`)),
-  ];
-}
+export const workerFirstPatterns = () => ["/*", ...FILES.map((file) => `!${file}`)];
 
 const LOCALE = `(?:/(?:${LOCALES.join("|")}))?`;
 const SEGMENT = "[^/]+";
@@ -173,6 +182,37 @@ async function repositoryStars(request, origin, fetcher, cache) {
   return new Response(request.method === "HEAD" ? null : JSON.stringify({ stars }), { headers });
 }
 
+function withHeaders(response, headers) {
+  const next = new Response(response.body, response);
+  for (const [name, value] of Object.entries(headers)) next.headers.set(name, value);
+  return next;
+}
+
+const found = (response) => response.ok || response.status === 304;
+
+/** A file of the site, the Markdown copy of a page, or the closest pages for a wrong address. */
+async function sitePage(request, url, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return env.ASSETS.fetch(request);
+  const markdown = (response, page) =>
+    withHeaders(response, {
+      "content-type": "text/markdown; charset=utf-8",
+      link: `<${new URL(page, url).href}>; rel="canonical"`,
+      vary: "accept",
+    });
+  const page = url.pathname.replace(/\/+$/, "") || "/";
+  if (!page.includes(".") && wantsMarkdown(request.headers.get("accept"))) {
+    const copy = await env.ASSETS.fetch(new Request(new URL(copyPath(page), url), request));
+    if (found(copy)) return markdown(copy, page);
+  }
+  const response = await env.ASSETS.fetch(request);
+  if (response.status === 404) return missingPage(request, url, response, () => lookup(env));
+  if (!found(response)) return response;
+  if (page.endsWith(".md"))
+    return markdown(response, page.replace(/(?:^\/index)?\.md$/, "") || "/");
+  // The same address can answer with Markdown, so a shared cache must keep both.
+  return page.includes(".") ? response : withHeaders(response, { vary: "accept" });
+}
+
 export function createHandler(fetcher = (...args) => fetch(...args), cache) {
   const pages = {
     async fetch(request, env) {
@@ -198,7 +238,7 @@ export function createHandler(fetcher = (...args) => fetch(...args), cache) {
         }
         if (isApiPage(url.pathname)) return forward(request, url, origin, fetcher);
       }
-      return env.ASSETS.fetch(request);
+      return sitePage(request, url, env);
     },
   };
   return {

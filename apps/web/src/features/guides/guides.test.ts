@@ -64,7 +64,7 @@ describe("guides", () => {
     const [page] = indexStructuredData({ guides: all, name: "Guides", description: "All." });
     expect(page).toMatchObject({ "@type": "CollectionPage", url: "https://cogore.com/guides" });
     expect(guideLlmsLines(all)[0]).toMatch(
-      /^- \[How to b-task\]\(https:\/\/cogore\.com\/guides\/b-task\)/,
+      /^- \[How to b-task\]\(https:\/\/cogore\.com\/guides\/b-task\.md\)/,
     );
   });
 });

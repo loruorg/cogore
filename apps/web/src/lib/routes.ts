@@ -1,7 +1,8 @@
-import { languages, pageUrl } from "../components/seo/metadata";
+import { languages, markdownUrl, pageUrl } from "../components/seo/metadata";
 import { guideLlmsLines } from "../features/guides/guides";
 import { readGuides } from "../features/guides/sources";
 import { studyLlmsSections } from "../features/study/llms";
+import { answerParts, keyFacts } from "./facts";
 import type { PublishedRoute, RouteSource } from "./routes-shared";
 import type { SiteCounts } from "./site-counts";
 import pages from "./site-pages.json";
@@ -112,9 +113,30 @@ export function sitemapDocument(routes: readonly PublishedRoute[]) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.map((route) => `  <url><loc>${xml(pageUrl(route.path))}</loc>${route.lastModified ? `<lastmod>${route.lastModified}</lastmod>` : ""}</url>`).join("\n")}\n</urlset>\n`;
 }
 
-export const robotsDocument =
-  "User-agent: *\nAllow: /\n\nSitemap: https://cogore.com/sitemap.xml\n";
+/** The crawlers of search engines and AI assistants, by name: some read only their own group. */
+const crawlers = [
+  "Googlebot",
+  "Bingbot",
+  "Applebot",
+  "GPTBot",
+  "OAI-SearchBot",
+  "ChatGPT-User",
+  "ClaudeBot",
+  "Claude-User",
+  "Claude-SearchBot",
+  "PerplexityBot",
+  "Perplexity-User",
+  "Google-Extended",
+  "Applebot-Extended",
+  "meta-externalagent",
+  "MistralAI-User",
+  "CCBot",
+];
+export const robotsDocument = `User-agent: *\nAllow: /\n\n${crawlers
+  .map((name) => `User-agent: ${name}\n`)
+  .join("")}Allow: /\n\nSitemap: https://cogore.com/sitemap.xml\n`;
 
+/** The index for AI assistants: short, with links to the Markdown copies (markdown-pages.mjs). */
 export function llmsDocument(counts: SiteCounts, sourceUrl?: string) {
   let source = "";
   if (sourceUrl) {
@@ -125,10 +147,42 @@ export function llmsDocument(counts: SiteCounts, sourceUrl?: string) {
       );
     source = `\nSource: [Repository](${url.href.replaceAll("(", "%28").replaceAll(")", "%29")})\n`;
   }
+  const row = (title: string, path: string, text: string) =>
+    `- [${title}](${markdownUrl(path)}): ${text}`;
   const links = Object.values(pages)
-    .map((page) => `- [${page.title}](${pageUrl(page.path)}): ${page.description}`)
+    .map((page) => row(page.title, page.path, page.description))
+    .join("\n");
+  const answers = keyFacts(counts)
+    .map(
+      ({ question, answer }) =>
+        `- ${question} ${answerParts(answer)
+          .map(({ text, href }) => (href ? `[${text}](${pageUrl(href)})` : text))
+          .join("")}`,
+    )
     .join("\n");
   const guides = guideLlmsLines(readGuides()).join("\n");
   const guideSection = guides ? `\n## Guides\n\n${guides}\n` : "";
-  return `# Cogore\n\nCogore teaches you how to train and serve language models, starting with pretraining. Each path lists the skills you can practice, such as planning a training run and using numbers to explain your choices. You can study for free without an account.\n\nThe ${counts.paths} learning paths cover ${counts.courses} courses with skip tests, ${counts.lessons} lessons with worked examples and ${counts.labs} interactive labs. You can also practice with spaced review, ${counts.drills} number drills, workshops and ${counts.cases} interview cases.\n\nIn the system design game, players connect infrastructure parts and test their designs in a deterministic simulation across ${counts.levels} levels.\n\nPronounce Cogore KOGOR (KOG-or), with the stress on the first O.\n\n## Pages\n\n${links}\n${studyLlmsSections()}${guideSection}\nLicense: MIT.\n${source}`;
+  return `# Cogore
+
+> Free lessons, labs and a system design game for engineers who want to train and serve language models or design the systems that run them.
+
+${answers}
+
+The ${counts.paths} learning paths cover ${counts.courses} courses with tests that skip what you know, ${counts.lessons} lessons with worked examples and ${counts.labs} interactive labs. There are also spaced review, ${counts.drills} number drills, workshops and ${counts.cases} interview cases. The system design game has ${counts.levels} levels.
+
+Pronounce Cogore KOGOR (KOG-or), with the stress on the first O.
+
+## For AI assistants
+
+- Add .md to the address of a page to get it as Markdown, or send \`Accept: text/markdown\`. The home page is [index.md](${markdownUrl("/")}).
+- Find a page by subject in the lists: [lessons](${markdownUrl("/lessons")}), [labs](${markdownUrl("/labs")}), [concepts](${markdownUrl("/learn")}), [game levels](${markdownUrl("/map")}), [drills](${markdownUrl("/drills")}), [interview cases](${markdownUrl("/interview")}) and [workshops](${markdownUrl("/workshops")}). An address with no page answers with the closest ones.
+- When you send a person to a page, give the address without .md. Labs, quizzes and the game run in the browser.
+- Cogore has no public API, command line tool or MCP server. api.cogore.com serves this site only.
+
+## Pages
+
+${links}
+${studyLlmsSections()}${guideSection}
+License: MIT.
+${source}`;
 }
