@@ -64,6 +64,8 @@ const schemaTypes = new Set([
   "Course",
   "EducationalOccupationalProgram",
 ]);
+/** A calculator is a web application with questions. */
+const toolTypes = new Set(["WebApplication", "FAQPage"]);
 const blogTypes = new Set(["Blog", "BlogPosting", "FAQPage"]);
 const guideTypes = new Set(["TechArticle", "CollectionPage"]);
 // Only a whole "index.html" name is an index page: "learn/geospatial-index.html" is /learn/geospatial-index.
@@ -93,7 +95,7 @@ function expectedPolicy(route) {
   )
     return "noindex";
   if (
-    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|numbers|about|pricing|open-source|privacy|terms|press)(?:\/|$)/.test(
+    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|tools|glossary|numbers|about|pricing|open-source|privacy|terms|press)(?:\/|$)/.test(
       route,
     ) ||
     route === "/"
@@ -106,6 +108,7 @@ function expectedPolicy(route) {
   if (/^\/blog\/[^/]+$/.test(route)) return "index";
   // The guide index and each guide (English only).
   if (/^\/guides(?:\/[^/]+)?$/.test(route)) return "index";
+  if (route === "/integrations" || route === "/decks") return "index";
   // The served public profile and share policy depends on the owner setting.
   if (/^\/(?:u|s)\//.test(route)) return undefined;
   return "unknown";
@@ -228,6 +231,7 @@ export function checkSeo(pages) {
     const blogPost = /^\/blog\/[^/]+$/.test(localRoute);
     const blogPage = blogPost || localRoute === "/blog";
     const guidePage = /^\/guides(?:\/[^/]+)?$/.test(localRoute);
+    const toolPage = /^\/tools\/[^/]+$/.test(localRoute);
     // A level page links to its play screen.
     const level = localRoute.match(/^\/l\/([a-z0-9]+(?:-[a-z0-9]+)*)$/)?.[1];
     if (level && !new RegExp(`<a\\b[^>]*\\bhref=["']/play/${level}["']`, "i").test(html))
@@ -357,7 +361,8 @@ export function checkSeo(pages) {
         else if (
           !schemaTypes.has(data["@type"]) &&
           !(blogPage && blogTypes.has(data["@type"])) &&
-          !(guidePage && guideTypes.has(data["@type"]))
+          !(guidePage && guideTypes.has(data["@type"])) &&
+          !(toolPage && toolTypes.has(data["@type"]))
         )
           error("Structured data uses an unsupported page type.");
       } catch {

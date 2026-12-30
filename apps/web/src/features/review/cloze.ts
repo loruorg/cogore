@@ -8,7 +8,10 @@ const inMath = (source: string, at: number) =>
   (source.slice(0, at).replaceAll("\\$", "").match(/\$/gu)?.length ?? 0) % 2 === 1;
 
 /** One review card for each hidden part: the other parts show, so each one asks one thing. */
-export function cardTexts(lesson: string, card: Card): CardText[] {
+export function cardTexts(
+  lesson: string,
+  card: Card,
+): (CardText & Required<Pick<CardText, "source">>)[] {
   const note = `${lesson}/${card.id}`;
   if (card.kind === "basic")
     return [

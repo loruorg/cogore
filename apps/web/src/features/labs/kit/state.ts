@@ -118,7 +118,8 @@ export function bind<T extends unknown[]>(
 ) {
   const id = stage.dataset.lab ?? "";
   const state = stage.closest("[data-lab-page],[data-lab-embed]")
-    ? decode(id, fields, location.hash)
+    ? // WordPress adds its own code to the address of a frame.
+      decode(id, fields, location.hash.replace(/#\?secret=\w+$/u, ""))
     : undefined;
   if (state !== undefined) restore(state);
   snapshots.set(stage, {

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readGuides } from "../features/guides/sources";
 import { keyFacts } from "./facts";
+import { tools } from "../features/tools/tools";
 import {
   llmsDocument,
   type PublishedRoute,
@@ -76,6 +77,7 @@ describe("published crawl routes", () => {
           "/code",
           "/courses",
           "/estimate",
+          "/glossary",
           "/labs",
           "/lessons",
           "/map",
@@ -86,7 +88,10 @@ describe("published crawl routes", () => {
           "/privacy",
           "/run",
           "/terms",
+          "/tools",
+          ...tools.map(({ id }) => `/tools/${id}`).sort(),
           "/train",
+          "/vs",
         ],
       },
       // The skip tests (/paths/{id}/test) and /review are noindex and stay out.
