@@ -178,7 +178,7 @@ Pronounce Cogore KOGOR (KOG-or), with the stress on the first O.
 - Find a page by subject in the lists: [lessons](${markdownUrl("/lessons")}), [labs](${markdownUrl("/labs")}), [concepts](${markdownUrl("/learn")}), [game levels](${markdownUrl("/map")}), [drills](${markdownUrl("/drills")}), [interview cases](${markdownUrl("/interview")}) and [workshops](${markdownUrl("/workshops")}). An address with no page answers with the closest ones.
 - When you send a person to a page, give the address without .md. Labs, quizzes and the game run in the browser.
 - [Code practice](${markdownUrl("/code")}) ends with an upload command that you can run for a person. That page says what it sends and how it works with no terminal.
-- Cogore has no command line tool and no MCP server. Programs can read [labs.json](https://cogore.com/labs.json), [workshops.json](https://cogore.com/workshops.json) and [decks.json](https://cogore.com/decks.json), and get embed codes from [oEmbed](${markdownUrl("/guides/embed-a-system-design")}). [Integrations](${markdownUrl("/integrations")}) lists the tools that work with Cogore.
+- Cogore has no command line tool and no MCP server. Programs can read [labs.json](https://cogore.com/labs.json), [workshops.json](https://cogore.com/workshops.json), [decks.json](https://cogore.com/decks.json) and [a question for each day](https://cogore.com/study/daily.json), and get embed codes from [oEmbed](${markdownUrl("/guides/embed-a-system-design")}). [Integrations](${markdownUrl("/integrations")}) lists the tools that work with Cogore.
 
 ## Pages
 
