@@ -238,7 +238,9 @@ export interface RenderFrame {
   /** Per-object state values. Sent only when they changed. */
   states?: NodeStateView;
 }
-export type RendererRequest = { type: "init"; canvas: OffscreenCanvas } | RenderFrame;
+export type RendererRequest =
+  | { type: "init"; canvas: OffscreenCanvas; measure: boolean }
+  | RenderFrame;
 export type RendererReply =
   | { type: "ready" }
   | {

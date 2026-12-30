@@ -34,6 +34,7 @@ import {
 import { createPortal } from "react-dom";
 import defaultPrices from "../../../../../packages/content/prices/2026-10.json";
 import { Icon } from "../../components/Icon";
+import { boardRenderer as rendererChoice } from "../../lib/features";
 import { useMessages } from "../../lib/i18n";
 import { partInfo } from "../../lib/part-text";
 import "./board.css";
@@ -650,7 +651,7 @@ export function BoardControls({
   useEffect(() => {
     const element = host.current;
     if (!element) return;
-    const view = boardView(element, model, false, undefined, undefined, {
+    const view = boardView(element, model, rendererChoice, undefined, undefined, {
       ...partTextRef.current,
       ...boardTextRef.current,
     });

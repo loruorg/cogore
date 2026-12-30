@@ -5,6 +5,7 @@ import { createSimulator, type SimulatorClient } from "@cogore/sim";
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { type ApiTypes, api, result } from "../../lib/api";
+import { boardRenderer } from "../../lib/features";
 import { type Translate, useMessages } from "../../lib/i18n";
 import { metricValue } from "../../lib/metrics";
 import { createSavedBoard } from "../../state/boards";
@@ -126,7 +127,7 @@ function ShareContent({
         new Map(Object.values(core.catalog.parts).map((part) => [part.id, part])),
       );
       model.editingEnabled.value = false;
-      const view = boardView(host.current, model),
+      const view = boardView(host.current, model, boardRenderer),
         sim = createSimulator();
       const fit = () => {
         if (host.current)

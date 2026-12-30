@@ -68,16 +68,19 @@ const still = (quality: RenderQuality): RenderQuality => ({
   streamThreshold: 1,
 });
 
+/** `auto` measures WebGL and falls back to the 2D canvas. `webgl` skips the measurement. */
+export type RendererChoice = "auto" | "webgl" | "canvas";
+
 export function boardView(
   host: HTMLElement,
   model: BoardModel,
-  preferCanvas = false,
+  choice: RendererChoice = "auto",
   initialMetrics?: ReadonlyMap<string, PartGauge>,
   onFirstLiveFrame?: () => void,
   labels?: BoardDisplay,
 ) {
   const useWorker =
-    !preferCanvas &&
+    choice !== "canvas" &&
     typeof OffscreenCanvas !== "undefined" &&
     typeof HTMLCanvasElement.prototype.transferControlToOffscreen === "function";
   let renderer: BoardRenderer<HTMLCanvasElement | SVGSVGElement> = useWorker
@@ -292,7 +295,9 @@ export function boardView(
     activeWorker = undefined;
     pending?.destroy();
     if (host.dataset.renderer !== "canvas")
-      replaceRenderer(canvasRenderer(document.createElement("canvas")), "canvas");
+      replaceRenderer(canvasRenderer(document.createElement("canvas"), true), "canvas");
+    // A pause that waited for the worker ends with the next frame.
+    requestDraw();
   };
   const contextLost = (event: Event) => {
     event.preventDefault();
@@ -695,7 +700,7 @@ export function boardView(
     void import("./worker-renderer")
       .then((module) => {
         if (destroyed) return;
-        const next = module.startWorkerRenderer();
+        const next = module.startWorkerRenderer(choice === "auto");
         pendingWorker = next;
         next.setVisible(!document.hidden);
         next.resize(host.clientWidth, host.clientHeight, renderDpr);
@@ -743,9 +748,9 @@ export function boardView(
       .catch(() => {
         if (!destroyed) fallback();
       });
-  else if (!preferCanvas)
+  else if (choice !== "canvas")
     void import("./webgl")
-      .then((module) => module.webglRenderer())
+      .then((module) => module.measuredWebgl(choice === "auto"))
       .then((next) => {
         if (destroyed) {
           next.destroy();

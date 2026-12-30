@@ -341,13 +341,16 @@ export class WorkerRenderer implements BoardRenderer {
   }
 }
 
-export function startWorkerRenderer(): WorkerRenderer {
+/** With `measure`, a browser that draws WebGL on the processor fails the start. */
+export function startWorkerRenderer(measure: boolean): WorkerRenderer {
   const canvas = document.createElement("canvas");
   const surface = canvas.transferControlToOffscreen();
   const port = new Worker(new URL("./render-worker.ts", import.meta.url), { type: "module" });
   const renderer = new WorkerRenderer(canvas, port);
   try {
-    port.postMessage({ type: "init", canvas: surface } satisfies RendererRequest, [surface]);
+    port.postMessage({ type: "init", canvas: surface, measure } satisfies RendererRequest, [
+      surface,
+    ]);
     return renderer;
   } catch (error) {
     void renderer.ready.catch(() => {});

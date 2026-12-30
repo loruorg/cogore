@@ -1,3 +1,4 @@
+import { fastGraphics } from "@cogore/board/graphics-speed";
 import { hardwareContext } from "../pace";
 
 /**
@@ -23,14 +24,20 @@ function saveData() {
   return connection?.saveData === true;
 }
 
-function hasHardwareWebGL() {
+async function hasHardwareWebGL() {
+  const context = hardwareContext(document.createElement("canvas"));
+  if (!context) return false;
   try {
-    const context = hardwareContext(document.createElement("canvas"));
-    context?.getExtension("WEBGL_lose_context")?.loseContext();
-    return Boolean(context);
-  } catch {
-    return false;
+    return await fastGraphics(context);
+  } finally {
+    context.getExtension("WEBGL_lose_context")?.loseContext();
   }
+}
+
+/** A hidden page has slow timers, so a measurement there is wrong. */
+function whenVisible(run: () => void) {
+  if (!document.hidden) return run();
+  document.addEventListener("visibilitychange", () => whenVisible(run), { once: true });
 }
 
 function afterFirstPaint(run: () => void) {
@@ -86,12 +93,13 @@ export function bootHero3d(root: HTMLElement) {
   if (reducedMotion() || saveData()) return;
   const stage = root.querySelector<HTMLElement>("[data-hero-stage]");
   if (!stage) return;
-  afterFirstPaint(() => {
-    if (reducedMotion() || !hasHardwareWebGL()) return;
+  const boot = async () => {
+    if (reducedMotion() || !(await hasHardwareWebGL().catch(() => false))) return;
     start(root, stage);
     // A page restored from the back-forward cache starts a new scene.
     addEventListener("pageshow", (event: PageTransitionEvent) => {
       if (event.persisted && !reducedMotion()) start(root, stage);
     });
-  });
+  };
+  afterFirstPaint(() => whenVisible(() => void boot()));
 }

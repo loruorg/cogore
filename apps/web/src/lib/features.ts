@@ -6,6 +6,12 @@ export const accountsEnabled = import.meta.env.PUBLIC_ACCOUNTS === "on";
 /** Challenge pages ship only when their content is ready. */
 export const challengesEnabled = import.meta.env.PUBLIC_CHALLENGES === "on";
 
+/**
+ * The browser tests draw WebGL on the processor and check the WebGL board, so their build
+ * skips the speed measurement.
+ */
+export const boardRenderer = import.meta.env.PUBLIC_AUTH_TEST_MODE === "true" ? "webgl" : "auto";
+
 interface BuildMark {
   /** `2026.10.11` */
   date: string | null;

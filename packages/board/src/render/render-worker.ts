@@ -1,6 +1,7 @@
 import type { BoardRenderer } from "./canvas";
+import { fastGraphics } from "./graphics-speed";
 import type { NodeStateView } from "./node-state";
-import { webglRenderer } from "./webgl";
+import { WEBGL_OPTIONS, webglRenderer } from "./webgl";
 import {
   type RendererReply,
   type RendererRequest,
@@ -31,6 +32,12 @@ const failure = (error: unknown, buffer?: ArrayBuffer) => {
     ...(buffer ? { buffer } : {}),
   });
 };
+
+async function start(canvas: OffscreenCanvas, measure: boolean) {
+  const gl = canvas.getContext("webgl2", WEBGL_OPTIONS);
+  if (measure && gl && !(await fastGraphics(gl))) throw new Error("WebGL is too slow here.");
+  return webglRenderer(canvas);
+}
 
 /** Check completion off the input thread before the first visible swap. */
 async function completeFirstImage(canvas: OffscreenCanvas) {
@@ -66,7 +73,7 @@ scope.onmessage = (event) => {
       event.preventDefault();
       failure(new Error("The board context was lost."));
     });
-    void webglRenderer(message.canvas)
+    void start(message.canvas, message.measure)
       .then((next) => {
         renderer = next;
         drawing = false;

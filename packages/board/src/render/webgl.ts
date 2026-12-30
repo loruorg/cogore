@@ -5,33 +5,42 @@ import { glProgram } from "./gl-program";
 import { DrawingBuffer } from "./gl-resize";
 import { SceneBuffer } from "./gl-scene";
 import { sceneFragment, sceneVertex } from "./gl-shaders";
+import { fastGraphics } from "./graphics-speed";
 import { STATE_TEXELS, STATE_WIDTH } from "./node-state";
 import type { Primitive } from "./scene";
 import { sceneGeneration } from "./scene-cache";
 import { boardTones } from "./tones";
 import { trafficGl } from "./traffic-gl";
 
+export const WEBGL_OPTIONS: WebGLContextAttributes = {
+  alpha: false,
+  // Shape edges use shader coverage; multisampling duplicates the raster work.
+  antialias: false,
+  depth: false,
+  stencil: false,
+  premultipliedAlpha: true,
+  powerPreference: "high-performance",
+};
+
+/** The WebGL renderer, or an error when `measure` finds that WebGL is slow here. */
+export async function measuredWebgl(measure: boolean): Promise<BoardRenderer> {
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2", WEBGL_OPTIONS);
+  if (measure && gl && !(await fastGraphics(gl))) throw new Error("WebGL is too slow here.");
+  return webglRenderer(canvas);
+}
+
 /** One retained scene draw and one pulse draw. The grid removes cells outside the camera. */
-export function webglRenderer(): Promise<BoardRenderer>;
 export function webglRenderer<Surface extends HTMLCanvasElement | OffscreenCanvas>(
   canvas: Surface,
 ): Promise<BoardRenderer<Surface>>;
 export async function webglRenderer(
-  canvas: HTMLCanvasElement | OffscreenCanvas = document.createElement("canvas"),
+  canvas: HTMLCanvasElement | OffscreenCanvas,
 ): Promise<BoardRenderer<HTMLCanvasElement | OffscreenCanvas>> {
-  const options: WebGLContextAttributes = {
-    alpha: false,
-    // Shape edges use shader coverage; multisampling duplicates the raster work.
-    antialias: false,
-    depth: false,
-    stencil: false,
-    premultipliedAlpha: true,
-    powerPreference: "high-performance",
-  };
   const gl =
     typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas
-      ? canvas.getContext("webgl2", options)
-      : (canvas as HTMLCanvasElement).getContext("webgl2", options);
+      ? canvas.getContext("webgl2", WEBGL_OPTIONS)
+      : (canvas as HTMLCanvasElement).getContext("webgl2", WEBGL_OPTIONS);
   if (!gl) throw new Error("WebGL2 is not available.");
   const program = await glProgram(gl, sceneVertex, sceneFragment);
   const vao = gl.createVertexArray(),

@@ -1,10 +1,11 @@
 import type { Camera } from "../model/board";
+import { CanvasShadows } from "./canvas-shadow";
 import { boardColor } from "./color";
 import { breatheAlpha, MARCH_DASH, MARCH_GAP } from "./motion";
 import type { NodeStateView } from "./node-state";
 import { type PaintPalette, paintPalette, resolvePaint, rgbCss, roundedBox } from "./paint-state";
 import type { RenderQuality } from "./quality";
-import type { BoardColors, Primitive } from "./scene";
+import { type BoardColors, type Primitive, textWidth } from "./scene";
 import { boardTones, DOT_STEP, dotStrength } from "./tones";
 import type { Traffic } from "./traffic";
 import { drawCanvasTraffic } from "./traffic-canvas";
@@ -27,15 +28,19 @@ export interface BoardRenderer<Surface = HTMLCanvasElement> {
   destroy(): void;
 }
 
-export function canvasRenderer(canvas: HTMLCanvasElement): BoardRenderer {
-  // This fallback uses a CPU surface. Its first draw must not wait for GPU setup.
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+/**
+ * The first picture uses a CPU surface, because it must not wait for GPU setup. A canvas that
+ * stays (`lasting`) lets the browser use its graphics hardware.
+ */
+export function canvasRenderer(canvas: HTMLCanvasElement, lasting = false): BoardRenderer {
+  const ctx = canvas.getContext("2d", { willReadFrequently: !lasting });
   if (!ctx) throw new Error("Canvas is not available.");
   let dpr = 1,
     width = 0,
     height = 0;
   let theme: BoardColors | undefined;
   let palette: PaintPalette | undefined;
+  const shadows = new CanvasShadows();
   const parsed = new Map<string, readonly number[]>();
   const read = (css: string) => {
     let rgb = parsed.get(css);
@@ -106,18 +111,27 @@ export function canvasRenderer(canvas: HTMLCanvasElement): BoardRenderer {
           ctx.textAlign = item.align ?? "left";
           ctx.fillStyle = color;
           ctx.font = `${item.weight ?? 400} ${item.size}px system-ui, sans-serif`;
-          ctx.fillText(item.text, item.point.x, item.point.y);
+          // Some system fonts are wider at small sizes than the size that the layout measures.
+          const room = textWidth(item.text, item.size, item.weight ?? 400);
+          ctx.fillText(item.text, item.point.x, item.point.y, room);
           continue;
         }
         ctx.beginPath();
         const box = roundedBox(item);
+        if (box && item.fill && item.blur) {
+          const fill = paint.fill ? rgbCss(paint.fill) : item.fill;
+          shadows.draw(ctx, box, fill, item.blur, dpr * camera.zoom);
+          continue;
+        }
+        // `roundRect` closes its own path. A second close draws a dot at the corner.
         if (box) ctx.roundRect(box.x, box.y, box.w, box.h, box.r);
-        else
+        else {
           (paint.points ?? item.points).forEach((point, index) => {
             if (index) ctx.lineTo(point.x, point.y);
             else ctx.moveTo(point.x, point.y);
           });
-        if (item.closed) ctx.closePath();
+          if (item.closed) ctx.closePath();
+        }
         if (item.fill) {
           ctx.fillStyle = paint.fill ? rgbCss(paint.fill) : item.fill;
           if (item.blur) {
