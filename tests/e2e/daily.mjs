@@ -703,6 +703,9 @@ try {
       await expect(page.getByRole("status").filter({ hasText: "Country saved." })).toBeVisible();
       assert.equal((await (await context.request.get(`${api}/v1/me`)).json()).country, null);
       await page.reload();
+      // The empty country field can appear before the reloaded account finishes loading.
+      await expect(ranks).toBeChecked();
+      await expect(page.locator("#notifications fieldset")).toHaveAttribute("aria-busy", "false");
       await expect(country).toHaveValue("");
       await page.goto(`${site}/daily/${day}`);
       await expect(page.locator(".daily-intro h1")).toBeVisible();

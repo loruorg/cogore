@@ -364,8 +364,6 @@ test("An opened level and the map work offline and an unsaved level explains how
     await fillNumber(estimate(page), "3");
     await submit(page, true);
     await closeReport(page);
-    // The hash link scrolls to the saved row, away from the map controls.
-    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.getByRole("link", { name: "Back to levels", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Levels", exact: true })).toBeVisible();
     // Each level has one anchored row. With all levels open, every row is a link.
@@ -375,7 +373,12 @@ test("An opened level and the map work offline and an unsaved level explains how
     await expect(
       page.locator('[data-level="signal-05"]').getByRole("img", { name: "3 of 3 stars" }),
     ).toBeVisible();
-    await page.getByRole("button", { name: "Open all levels", exact: true }).click();
+    // The hash link scrolls to the saved row. Keyboard activation follows focus
+    // while the button moves. The map tests also open all levels by pointer.
+    const openAll = page.getByRole("button", { name: "Open all levels", exact: true });
+    await openAll.focus();
+    await expect(openAll).toBeFocused();
+    await openAll.press("Enter");
     await expect(page.locator(".map-open-all")).toHaveAttribute("aria-pressed", "true");
     const rows = page.locator("a.map-row-body");
     await expect(rows).toHaveCount(expectedRoutes.length);
