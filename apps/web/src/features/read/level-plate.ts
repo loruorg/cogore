@@ -25,6 +25,8 @@ function hostsText(hosts: readonly FixedHost[]): string {
  */
 export function plateRows(level: BuiltLevel, t: Translate): PlateRow[] {
   const { spec } = level;
+  // An Estimate or Order level asks for an answer. The goals of its board do not count.
+  if (spec.estimate !== null || spec.orderPuzzle !== null) return [];
   const rows: PlateRow[] = [];
   const classes = spec.traffic.classes.length;
   for (const target of spec.targets) {
@@ -58,8 +60,8 @@ export function plateRows(level: BuiltLevel, t: Translate): PlateRow[] {
       }),
     });
   }
-  // Answer levels (Choose, Estimate, Order) and Tune levels add no parts.
-  const answer = spec.choose !== null || spec.estimate !== null || spec.orderPuzzle !== null;
+  // Choose and Tune levels add no parts.
+  const answer = spec.choose !== null;
   const allowed = spec.type === "tune" || answer ? [] : limits.allowedParts;
   if (allowed.length > 0) {
     rows.push({
