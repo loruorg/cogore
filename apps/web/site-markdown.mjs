@@ -16,7 +16,7 @@ import { webpSize } from "./webp-size.mjs";
 /** The size of a WebP file in `public/`, so that the browser reserves its space. */
 function localImageSize(src) {
   if (typeof src !== "string") return undefined;
-  const path = /^(?:https:\/\/cogore\.com)?(\/blog\/[\w/-]+\.webp)$/.exec(src)?.[1];
+  const path = /^(?:https:\/\/cogore\.com)?(\/(?:blog|guides)\/[\w/-]+\.webp)$/.exec(src)?.[1];
   if (!path) return undefined;
   try {
     return webpSize(readFileSync(new URL(`./public${path}`, import.meta.url)));

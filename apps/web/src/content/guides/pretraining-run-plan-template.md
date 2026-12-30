@@ -14,6 +14,8 @@ cta:
 
 A pretraining run spends most of its budget in one job, so write the plan before the reservation starts. This template covers the money, the model, the speed and the point at which you stop.
 
+![The run game: 1,016 active GPUs, the loss without faults over 14 days, and the choices for checkpoint interval, spare nodes and peak learning rate.](/guides/keep-the-run-alive.webp)
+
 [Download the template as Markdown](/templates/pretraining-run-plan.md). The same text is below.
 
 ```markdown

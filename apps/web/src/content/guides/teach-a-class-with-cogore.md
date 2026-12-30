@@ -29,6 +29,8 @@ A lesson has worked examples, a quiz and review cards. A lab shows one idea that
 
 Open a lab on the projector and ask the class to predict the result before you change an input. Each lab states a goal and marks it when you reach it. The settings stay in the address, so you can prepare a state at home and open the link in class.
 
+![The ring all-reduce lab: four ranks pass a buffer of 64 KiB around a ring, and a curve compares the ring with a tree.](/guides/ring-all-reduce-lab.webp)
+
 ## 3. Put a lab in your course page
 
 Select **Share** on a lab, then **Embed**. Paste the code into any page that allows an `iframe`:
