@@ -23,6 +23,7 @@ address is `contact@cogore.com`.
 | Part | Host | Source |
 |---|---|---|
 | Site `cogore.com` | Cloudflare Workers static assets | `infra/cloudflare/wrangler.jsonc`, `infra/cloudflare/worker.mjs` |
+| `www.cogore.com` | a proxied DNS record and a Cloudflare redirect rule ("www to root", 301) | the zone, not in this repository |
 | API `api.cogore.com`, worker, backup | Dokploy Compose service `cogore` | `infra/compose/docker-compose.dokploy.yml` |
 | Postgres 18, Redis 8 | Dokploy database services in the Dokploy project `Cogore` | official images |
 | Objects `cdn.cogore.com` | Cloudflare R2 (`cogore-public`, `cogore-private`) | API settings `R2_*` |
