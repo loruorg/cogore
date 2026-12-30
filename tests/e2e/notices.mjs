@@ -274,6 +274,21 @@ async function refresh(page) {
   await button.click();
   await settled(page);
 }
+async function checkNoticeWorker(page, site) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const worker = (await navigator.serviceWorker.getRegistration())?.active;
+          return worker?.state === "activated" && worker === navigator.serviceWorker.controller
+            ? worker.scriptURL
+            : null;
+        }),
+      { timeout: 30_000 },
+    )
+    .toBe(`${site}/sw.js`);
+}
+
 async function signin(
   page,
   host,
@@ -1725,7 +1740,7 @@ export async function runNotices(env = process.env) {
                 (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
-              let page = await context.newPage();
+              const page = await context.newPage();
               // LAND-08: a guest with no signed-in marker sends no GET /v1/me.
               const guestMe = [];
               context.on("request", (request) => {
@@ -1734,39 +1749,20 @@ export async function runNotices(env = process.env) {
               });
               await page.goto(`${front.url}/settings`);
               await page.waitForLoadState("networkidle");
-              if (evidence.serviceWorkerMode === "allow") {
-                await expect
-                  .poll(
-                    () =>
-                      page.evaluate(
-                        async () => (await navigator.serviceWorker.getRegistrations()).length,
-                      ),
-                    { timeout: 15_000 },
-                  )
-                  .toBeGreaterThan(0);
-                // Firefox can cancel a reload of the tab that installed the worker.
-                // A new tab must start under the same worker without another install.
-                await page.waitForFunction(async () => {
-                  const worker = (await navigator.serviceWorker.getRegistration())?.active;
-                  return (
-                    worker?.state === "activated" && worker === navigator.serviceWorker.controller
-                  );
-                });
-                const installer = page;
-                page = await context.newPage();
-                await page.goto(`${front.url}/settings`);
-                await page.waitForLoadState("networkidle");
-                expect(
-                  await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL),
-                ).toBe(`${front.url}/sw.js`);
-                await installer.close();
-                evidence.serviceWorkerControlled = true;
-              }
+              // clients.claim() takes over the guest page. Keep that client through
+              // sign-in so a new navigation cannot bypass its worker.
+              const controlled = evidence.serviceWorkerMode === "allow";
+              if (controlled) await checkNoticeWorker(page, front.url);
               await expect(
                 page.getByRole("region", { name: "Your notices", exact: true }),
               ).toHaveCount(0);
               assert.deepEqual(guestMe, []);
-              return { page, user: await signin(page, host, front.url, suffix) };
+              const user = await signin(page, host, front.url, suffix);
+              if (controlled) {
+                await checkNoticeWorker(page, front.url);
+                evidence.serviceWorkerControlled = true;
+              }
+              return { page, user };
             },
           };
           await runGroup(group, h);
