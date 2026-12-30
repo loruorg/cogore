@@ -20,7 +20,7 @@ export async function waitForControl(page: Page) {
     .toBe(true);
 }
 
-/** The worker stores the HTML before its code. A saved page needs both. */
+/** The worker marks a page complete only after it saves the code and the HTML. */
 export async function waitForSavedPage(page: Page) {
   await expect
     .poll(

@@ -4,6 +4,15 @@ export const packBuildFlags = [
   "profile.dev.package.cogore-content.opt-level=2",
   "--config",
   "profile.dev.package.cogore-sim.opt-level=2",
+  // Check the bytes of every shared module and parse all locale packs on each start.
+  "--config",
+  "profile.dev.package.sha2.opt-level=3",
+  "--config",
+  "profile.dev.package.serde_json.opt-level=2",
+  "--config",
+  "profile.dev.package.cogore-common.opt-level=1",
+  "--config",
+  "profile.dev.package.cogore-api.opt-level=1",
 ];
 
 export const projects = ["mobile-chromium", "mobile-webkit", "desktop-chromium", "desktop-firefox"];
