@@ -22,6 +22,7 @@ import {
 import {
   beginQueueSignIn,
   chooseQueueConsent,
+  holdQueueReply,
   holdQueueWorkerReplies,
   newQueueAccountDevice,
   passAccountQueueStages,
@@ -558,7 +559,6 @@ test("Two tabs accept one stage and one final, and an old final reply cannot rep
   await testQueue(page, true);
   const peer = await context.newPage();
   const release = queueGate();
-  let finalAccepted = "";
   try {
     await openQueue(peer);
     await startQueue(peer);
@@ -578,20 +578,13 @@ test("Two tabs accept one stage and one final, and an old final reply cannot rep
     await waitQueueSynced(page, 6);
     await peer.reload();
     await startQueue(peer);
-    await context.route(queueApiUrl("/v1/runs"), async (route) => {
-      const request = queueSubmission(route.request());
-      if (!request?.body.levelRef.endsWith(":burn-in")) return route.continue();
-      const response = await route.fetch();
-      expect(response.status()).toBe(201);
-      finalAccepted = ((await response.json()) as { id: string }).id;
-      await release.promise;
-      await route.fulfill({ response });
-    });
+    const reply = await holdQueueReply(context, release.promise, "final");
     await Promise.all([
       page.getByRole("button", { name: messages["challenge.burnIn"], exact: true }).click(),
       peer.getByRole("button", { name: messages["challenge.burnIn"], exact: true }).click(),
     ]);
-    await expect.poll(() => finalAccepted).not.toBe("");
+    const { id: finalAccepted } = (await (await reply.accepted).json()) as { id: string };
+    expect(finalAccepted).toMatch(/\S/);
     const finalRows = await queueAccountRows(page);
     expect(finalRows.accountAttempts[0]?.progress.burnIn?.result?.report.pass).toBe(true);
     // Reset waits for the sign-in lock that owns the real final reply.
@@ -679,15 +672,7 @@ test("Sign-out waits for a real in-flight account reply and leaves no guest resu
   await openQueue(page);
   await startQueue(page);
   const release = queueGate();
-  let accepted = false;
-  await context.route(queueApiUrl("/v1/runs"), async (route) => {
-    if (!queueSubmission(route.request())) return route.continue();
-    const response = await route.fetch();
-    expect(response.status()).toBe(201);
-    accepted = true;
-    await release.promise;
-    await route.fulfill({ response });
-  });
+  const reply = await holdQueueReply(context, release.promise, "stage");
   const settings = await context.newPage();
   try {
     await settings.goto(queueUrl("/settings"));
@@ -695,7 +680,7 @@ test("Sign-out waits for a real in-flight account reply and leaves no guest resu
     await testQueue(page, true);
     // The next board also needs the lock held by the pending account reply.
     await page.getByRole("button", { name: messages["challenge.nextStage"], exact: true }).click();
-    await expect.poll(() => accepted).toBe(true);
+    await reply.accepted;
     await settings
       .locator("#account")
       .getByRole("button", { name: "Sign out", exact: true })

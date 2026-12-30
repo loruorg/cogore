@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type APIResponse,
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
@@ -338,6 +339,29 @@ export function queueSubmission(request: Request): QueueSubmission | null {
     contentVersion: headers["content-version"] ?? "",
     body,
   };
+}
+
+/** Wait for the server to accept the run, then hold the reply while the other tab acts. */
+export async function holdQueueReply(
+  context: BrowserContext,
+  release: Promise<void>,
+  kind: "stage" | "final",
+) {
+  let accept: (response: APIResponse) => void;
+  const accepted = new Promise<APIResponse>((resolve) => {
+    accept = resolve;
+  });
+  await context.route(queueApiUrl("/v1/runs"), async (route) => {
+    const submission = queueSubmission(route.request());
+    if (!submission || (kind === "final" && !submission.body.levelRef.endsWith(":burn-in")))
+      return route.continue();
+    const response = await route.fetch();
+    expect(response.status()).toBe(201);
+    accept(response);
+    await release;
+    await route.fulfill({ response });
+  });
+  return { accepted };
 }
 
 export function watchQueueSubmissions(context: BrowserContext) {
