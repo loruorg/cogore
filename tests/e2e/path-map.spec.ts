@@ -55,14 +55,15 @@ async function seedPasses(page: Page, levels: readonly string[]) {
   }, levels);
 }
 
-test("the map opens all five checked Path levels through the level popover", async ({ page }) => {
-  test.setTimeout(60_000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/map");
-  // Levels open one by one as the player passes them. The player can open them all.
-  await page.getByRole("button", { name: "Open all levels", exact: true }).click();
-  for (const id of ids) {
+for (const id of ids) {
+  test(`the map opens ${id} through the level popover`, async ({ page }) => {
+    test.setTimeout(60_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/map");
+    await mapReady(page);
+    // Levels open one by one as the player passes them. The player can open them all.
+    await page.getByRole("button", { name: "Open all levels", exact: true }).click();
     // A link to /map#<id> opens the chapter or world of that level.
     await page.goto(`/map#${id}`);
     await mapReady(page);
@@ -86,9 +87,9 @@ test("the map opens all five checked Path levels through the level popover", asy
         exact: true,
       }),
     ).toBeVisible();
-  }
-  expect(errors).toEqual([]);
-});
+    expect(errors).toEqual([]);
+  });
+}
 
 test("the map lists all five Path levels in both themes with JavaScript off", async ({
   browser,

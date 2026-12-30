@@ -270,11 +270,15 @@ export async function playIdle(page: Page) {
 }
 
 /** Let the panel finish its slide before a pointer press stops its animation. */
-export async function closeReport(page: Page) {
-  const report = page.locator(".play-report");
+export async function waitForReportMotion(report: Locator) {
   await report.evaluate(async (panel) => {
     await Promise.allSettled(panel.getAnimations().map((motion) => motion.finished));
   });
+}
+
+export async function closeReport(page: Page) {
+  const report = page.locator(".play-report");
+  await waitForReportMotion(report);
   await report.getByRole("button", { name: "Close report", exact: true }).click();
   await expect(report).toHaveCount(0);
 }

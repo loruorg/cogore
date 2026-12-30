@@ -685,7 +685,12 @@ try {
         0,
       );
       await settings.close();
+      await page.bringToFront();
+      const refreshed = page.waitForResponse(
+        (response) => response.url() === profileApi && response.request().method() === "GET",
+      );
       await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      assert.equal((await refreshed).status(), 404);
       await expect(page.locator("#profile-initial")).toBeHidden();
       for (const url of [profileUrl, created.ogUrl, `${api}/v1/shares/${created.id}`]) {
         const response = await page.request.get(url);
