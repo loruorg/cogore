@@ -38,6 +38,8 @@ Compare the numbers. When two groups differ by 10 times, let both explain. It is
 
 Each group builds its design on the board and runs the test. The rule: before each run, one person says what will fail. The report shows the latency, the errors and the bill, so the group can check that prediction.
 
+![The level Hit ratio: the cache reaches 79.3 percent and the goal is 90 percent, with the monthly bill beside it.](/guides/hit-ratio-level.webp)
+
 Stop after 20 minutes and show the cheapest and the fastest design on the projector.
 
 ## 4. Break it (20 minutes)

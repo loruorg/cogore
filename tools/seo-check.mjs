@@ -362,7 +362,8 @@ export function checkSeo(pages) {
           !schemaTypes.has(data["@type"]) &&
           !(blogPage && blogTypes.has(data["@type"])) &&
           !(guidePage && guideTypes.has(data["@type"])) &&
-          !(toolPage && toolTypes.has(data["@type"]))
+          !(toolPage && toolTypes.has(data["@type"])) &&
+          !((learnPage || vsPage) && data["@type"] === "FAQPage")
         )
           error("Structured data uses an unsupported page type.");
       } catch {

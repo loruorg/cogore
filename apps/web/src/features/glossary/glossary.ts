@@ -8,6 +8,31 @@ const concepts: Readonly<Record<string, string | undefined>> = source.concepts;
 /** The one-sentence definition of a concept whose own text starts with an example. */
 export const conceptDefinition = (id: string): string | undefined => concepts[id];
 
+export interface Question {
+  question: string;
+  answer: string;
+}
+const questions: Readonly<Record<string, readonly Question[] | undefined>> = source.questions;
+
+/** The questions that people search for on a concept or comparison page, by its path. */
+export const questionsOf = (path: string): readonly Question[] => questions[path] ?? [];
+
+/** The FAQPage record of a page, or nothing when the page has no questions. */
+export const questionSchema = (items: readonly Question[]): Record<string, unknown>[] =>
+  items.length
+    ? [
+        {
+          "@context": "https://schema.org",
+          "@type": "FAQPage",
+          mainEntity: items.map(({ question, answer }) => ({
+            "@type": "Question",
+            name: question,
+            acceptedAnswer: { "@type": "Answer", text: answer },
+          })),
+        },
+      ]
+    : [];
+
 export interface Entry {
   term: string;
   text: string;
@@ -24,6 +49,11 @@ export function glossary(): Entry[] {
   const { lesson } = studyContent();
   for (const id of Object.keys(concepts))
     if (!core.concepts[id]) throw new Error(`Glossary: "${id}" is not a concept.`);
+  for (const path of Object.keys(questions)) {
+    const [, kind, id = ""] = path.split("/");
+    if (!(kind === "vs" ? core.comparisons : core.concepts)[id])
+      throw new Error(`Glossary: no page has the path ${path}.`);
+  }
   entries = [
     ...Object.keys(core.concepts).flatMap((id) => {
       const words = text.concepts[id];
