@@ -1,5 +1,6 @@
 import { problemPath } from "../../features/code/problem";
 import { readProblems } from "../../features/code/problems";
+import { changedOn } from "../changed-on";
 import type { RouteSource } from "../routes-shared";
 
 /**
@@ -12,5 +13,6 @@ export const routes: RouteSource = () => {
     locale: "en" as const,
     type: "code" as const,
     indexPolicy: "index" as const,
+    ...changedOn(`packages/content/code/${problem.id}.json`),
   }));
 };

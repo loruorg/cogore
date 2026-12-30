@@ -63,6 +63,8 @@ const schemaTypes = new Set([
   "ItemList",
   "Course",
   "EducationalOccupationalProgram",
+  "WebApplication",
+  "FAQPage",
 ]);
 const blogTypes = new Set(["Blog", "BlogPosting", "FAQPage"]);
 const guideTypes = new Set(["TechArticle", "CollectionPage"]);
@@ -93,7 +95,7 @@ function expectedPolicy(route) {
   )
     return "noindex";
   if (
-    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|numbers|about|open-source|privacy|terms|press)(?:\/|$)/.test(
+    /^\/(?:map|challenges|c|l|learn|lessons|labs|run|train|estimate|drills|interview|workshops|code|vs|tools|glossary|numbers|about|open-source|privacy|terms|press)(?:\/|$)/.test(
       route,
     ) ||
     route === "/"

@@ -36,7 +36,7 @@ import type { Drill } from "./drill.ts";
 
 export { type Grade, gradeAnswer, readAnswer } from "./answer.ts";
 export type { Draw, Drill, Given } from "./drill.ts";
-export { amount, num } from "./number.ts";
+export { amount, bytes, num } from "./number.ts";
 export { type Tried, weakSpots } from "./weak.ts";
 
 /** Every drill, in the order of the training stack. */

@@ -270,6 +270,8 @@ export function footerGroups(): FooterGroup[] {
         ...when("/interview", { label: "nav.interview", href: "/interview" }),
         ...when("/workshops", { label: "nav.workshops", href: "/workshops" }),
         ...when("/code", { label: "footer.code", href: "/code" }),
+        ...when("/tools", { label: "footer.tools", href: "/tools" }),
+        ...when("/glossary", { label: "footer.glossary", href: "/glossary" }),
       ],
     },
     {
@@ -283,6 +285,7 @@ export function footerGroups(): FooterGroup[] {
         ...when("/ranks", { label: "nav.ranks", href: "/ranks" }),
         { label: "nav.sandbox", href: "/sandbox" },
         ...when("/learn", { label: "footer.concepts", href: "/learn" }),
+        ...when("/vs", { label: "footer.comparisons", href: "/vs" }),
         ...when("/numbers", { label: "footer.numbers", href: "/numbers" }),
       ],
     },

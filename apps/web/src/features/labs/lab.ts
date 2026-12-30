@@ -11,6 +11,8 @@
  */
 export interface LabMeta {
   id: string;
+  /** The subject in the words of a search, at most 45 characters: "Speculative decoding". */
+  topic: string;
   /** What the learner does, at most 48 characters: "Move the cutoff". */
   title: string;
   /** One sentence: what to look for. At most 150 characters. */
