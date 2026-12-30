@@ -73,9 +73,23 @@ export async function buildEndToEnd({
   );
   if (v1Code !== 0) throw Error("The fixed V1 native E2E build failed.");
   const v1Module = await prepareV1Module({ root, output, env: buildEnv, run });
+  // Each isolated account server validates every pack at startup. Optimize the
+  // validators once and keep the rest of the local API in the development profile.
   const apiCode = await run(
     "cargo",
-    [...toolchain, "build", "--locked", "-p", "cogore-api", "--bin", "cogore-api"],
+    [
+      ...toolchain,
+      "build",
+      "--locked",
+      "--config",
+      "profile.dev.package.cogore-content.opt-level=2",
+      "--config",
+      "profile.dev.package.cogore-sim.opt-level=2",
+      "-p",
+      "cogore-api",
+      "--bin",
+      "cogore-api",
+    ],
     { cwd: root, env: buildEnv },
   );
   if (apiCode !== 0) throw Error("The current E2E API build failed.");
