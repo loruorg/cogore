@@ -197,7 +197,8 @@ if (!failed) failed = !(await runSelectedQueueGates(apiBinary));
 // These proofs own real API, worker, clock and SMTP hosts. Run them in order
 // after Playwright has closed the account servers that use the same API port.
 for (const batch of proofs) {
-  if (group && group !== batch.name) continue;
+  const profile = group?.startsWith(`${batch.name}-`) ? group.slice(batch.name.length + 1) : "";
+  if (group && group !== batch.name && !profile) continue;
   if (failed) break;
   console.log(`Browser batch: ${batch.name}`);
   const code = await execute(process.execPath, [`tests/e2e/${batch.name}.mjs`], {
@@ -207,7 +208,7 @@ for (const batch of proofs) {
         process.env.CONTENT_PACK_PATH ??
         "apps/web/public/packs/manifest.json",
     ),
-    [batch.profile]: "",
+    [batch.profile]: profile,
     [batch.output]: path.resolve(`test-results/${batch.name}`),
     ...(batch.name === "duel-rewards" ? { DUEL_REWARD_BINARY: undefined } : {}),
     ...(batch.name === "notices" ? { NOTICES_BINARY: undefined, NOTICES_GROUP: "" } : {}),

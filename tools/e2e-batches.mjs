@@ -28,7 +28,9 @@ export const browserBatches = [
   "routing",
   ...queueSuites.flatMap((suite) => projects.map((project) => `${suite}-${project}`)),
   ...projects,
-  ...proofs.map(({ name }) => name),
+  ...proofs.flatMap(({ name }) =>
+    name === "notices" ? projects.map((project) => `notices-${project}`) : [name],
+  ),
 ];
 
 export function selectBrowserBatch(options) {

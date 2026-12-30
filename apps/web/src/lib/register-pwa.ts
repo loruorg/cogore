@@ -36,9 +36,10 @@ async function register(): Promise<void> {
   // After the open page and the shell are saved: clean up, then fetch ahead on a free line.
   void navigator.serviceWorker.ready.then(async (ready) => {
     ready.active?.postMessage({ type: "PRUNE" });
-    const { fetchAhead } = await import("../features/pwa/background");
-    // A failed step is tried again on the next page.
-    await fetchAhead().catch(() => undefined);
+    if (!navigator.onLine) return;
+    // Navigation can cancel the module itself. A later visit resumes the saved pages.
+    const background = await import("../features/pwa/background").catch(() => undefined);
+    await background?.fetchAhead().catch(() => undefined);
   });
   navigator.serviceWorker.addEventListener("message", (event) => {
     if (event.data?.type === "OUTBOX_CHANGED")
