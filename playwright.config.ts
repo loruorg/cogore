@@ -22,7 +22,6 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 3 : 2,
-  timeout: 60_000,
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
     baseURL: origins.primary,
@@ -33,6 +32,8 @@ export default defineConfig({
     { name: "mobile-chromium", use: { ...devices["Pixel 7"] } },
     {
       name: "mobile-webkit",
+      // WebKit needs more time for repeated panel changes on a phone.
+      timeout: 60_000,
       use: { ...devices["iPhone 15"], viewport: { width: 390, height: 844 } },
     },
     {

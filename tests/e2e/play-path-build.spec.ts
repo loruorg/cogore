@@ -1,9 +1,8 @@
 import { expect, type Page, test } from "@playwright/test";
+import { openLevelSettings } from "./support/path-core";
 
 // These fixtures intercept requests that the service worker can otherwise answer.
 test.use({ serviceWorkers: "block" });
-
-import { openLevelSettings } from "./support/path-core";
 
 /*
  * Path Build choices, Fix edit count, Survive wave boards and the Profile control.

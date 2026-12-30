@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { browserBatches, selectBrowserBatch } from "../../tools/e2e-batches.mjs";
 import { triage } from "./triage.mjs";
 
 const workflow = (name) =>
@@ -113,4 +114,31 @@ test("only the intended suites may be skipped", () => {
   const result = check(false, { web: "failure" });
   assert.equal(result.status, 1);
   assert.match(result.stderr.toString(), /pnpm build/);
+});
+
+test("each browser batch runs once and all page shards use the same build", () => {
+  const job = workflow("check").split("\n  e2e:\n")[1].split("\n  security:\n")[0];
+  const count = Number(job.match(/--shard="[^"]+\/(\d+)"/)?.[1]);
+  assert.ok(count > 0);
+  const jobs = [...job.matchAll(/^          - ([a-z0-9-]+)$/gm)].map((match) => match[1]);
+  const expected = [
+    ...browserBatches.filter((name) => name !== "pages"),
+    ...Array.from({ length: count }, (_, index) => `pages-${index + 1}`),
+    "work-queue-history",
+    "work-queue-v2",
+  ];
+  assert.deepEqual(jobs.sort(), expected.sort());
+  const archive = workflow("check").split("tar --zstd -cf browser.tar.zst")[1].split("\n      -")[0];
+  assert.ok(archive.includes(".local/bundle-sizes.json"));
+  for (let index = 1; index <= count; index++) {
+    const shard = `--shard=${index}/${count}`;
+    assert.deepEqual(selectBrowserBatch(["--batch=pages", shard]), { group: "pages", shard });
+  }
+  for (const batch of browserBatches) {
+    assert.equal(selectBrowserBatch([`--batch=${batch}`]).group, batch);
+    if (batch !== "pages")
+      assert.throws(() => selectBrowserBatch([`--batch=${batch}`, "--shard=1/2"]));
+  }
+  assert.throws(() => selectBrowserBatch(["--batch=pages", "--accounts-only"]));
+  assert.throws(() => selectBrowserBatch(["--batch=unknown"]));
 });

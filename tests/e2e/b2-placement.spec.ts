@@ -4,9 +4,13 @@ import { playAction } from "./support/c-board";
 import { cacheTile, openFirstLevel } from "./support/first-level";
 
 /** Drag the cache tile from the tray. `offset` moves the drop away from the API to database trace. */
-async function dragCache(page: Page, offset = 0, outside = false) {
+async function dragCache(page: Page, { offset = 0, outside = false, guided = true } = {}) {
   await openFirstLevel(page);
   const board = page.getByRole("application", { name: "System board", exact: true });
+  if (!guided) {
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await expect(page.locator(".coach-card")).toHaveCount(0);
+  }
   await playAction(page, "Fit");
   const rects = await firstLevelRects(page);
   const camera = await fittedCamera(page, Object.values(rects));
@@ -51,7 +55,7 @@ const links = (mirror: ReturnType<Page["getByRole"]>, name: string) =>
 test("a tray drag near the trace inserts the cache and wins with one undo step", async ({
   page,
 }) => {
-  const mirror = await dragCache(page, 8);
+  const mirror = await dragCache(page, { offset: 8 });
   await expect(mirror.getByRole("treeitem", { name: /^Redis cache,/ })).toHaveCount(1);
   // The cache takes the place of the API to database link: three links, none from API to database.
   await expect(mirror).toHaveAttribute("data-connections", "3");
@@ -79,10 +83,16 @@ test("a tray drag near the trace inserts the cache and wins with one undo step",
   await expect(report).toContainText("Passed", { timeout: 15_000 });
 });
 
+test("the guide inserts the cache even when the drop misses the trace", async ({ page }) => {
+  const mirror = await dragCache(page, { offset: 32 });
+  await expect(mirror).toHaveAttribute("data-connections", "3");
+  await expect(links(mirror, "API server")).toHaveText(["http2, Users", /, Redis cache$/]);
+});
+
 test("a tray drop away from a trace places a free part and keeps existing connections", async ({
   page,
 }) => {
-  const mirror = await dragCache(page, 108);
+  const mirror = await dragCache(page, { offset: 32, guided: false });
   await expect(mirror.getByRole("treeitem", { name: /^Redis cache,.*0 connections/ })).toHaveCount(
     1,
   );
@@ -91,7 +101,7 @@ test("a tray drop away from a trace places a free part and keeps existing connec
 });
 
 test("a tray drop outside the board cancels without adding a part", async ({ page }) => {
-  const mirror = await dragCache(page, 0, true);
+  const mirror = await dragCache(page, { outside: true });
   await expect(mirror.getByRole("treeitem", { name: /^Redis cache,/ })).toHaveCount(0);
   await expect(mirror).toHaveAttribute("data-parts", "3");
   await expect(mirror).toHaveAttribute("data-connections", "2");

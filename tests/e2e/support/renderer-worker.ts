@@ -110,7 +110,7 @@ function gpuProbe(channel: ProbeChannel) {
     prototype.fillText = function (...args) {
       // Link labels read "SQL · 2,000/s".
       if (/ · [0-9.,]+\/s$/u.test(args[0])) stats.rateLabels++;
-      if (/^Cache \d+ x/u.test(args[0]) && !stats.paintedNames.includes(args[0]))
+      if (/^C\d{4}/u.test(args[0]) && !stats.paintedNames.includes(args[0]))
         stats.paintedNames.push(args[0]);
       report();
       return text.apply(this, args);

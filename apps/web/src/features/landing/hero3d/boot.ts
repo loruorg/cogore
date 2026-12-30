@@ -107,5 +107,12 @@ export function bootHero3d(root: HTMLElement) {
       if (event.persisted && !reducedMotion()) start(root, stage);
     });
   };
-  afterFirstPaint(() => whenVisible(() => void boot()));
+  // The game is below the lessons. Leave its poster in place until it is in view.
+  const visible = new IntersectionObserver((entries) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return;
+    visible.disconnect();
+    afterFirstPaint(() => whenVisible(() => void boot()));
+  });
+  visible.observe(stage);
+  document.addEventListener("astro:before-swap", () => visible.disconnect(), { once: true });
 }

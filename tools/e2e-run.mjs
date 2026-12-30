@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
+import { projects, proofs, selectBrowserBatch } from "./e2e-batches.mjs";
 import { queueRunEnvironment } from "./e2e-queue-inputs.mjs";
 import {
   queueGatePreflight,
@@ -30,52 +31,13 @@ const accountSpecs = [
   "boards-closed.spec.ts",
 ];
 const workQueueAccountSpecs = ["work-queue-account.spec.ts", "work-queue-account-fixtures.spec.ts"];
-const projects = ["mobile-chromium", "mobile-webkit", "desktop-chromium", "desktop-firefox"];
-const proofs = [
-  { name: "reminders", label: "reminder", profile: "REMINDER_PROFILE", output: "REMINDER_OUTPUT" },
-  { name: "daily", label: "Daily", profile: "DAILY_PROFILE", output: "DAILY_OUTPUT" },
-  { name: "reports", label: "report", profile: "REPORT_PROFILE", output: "REPORT_OUTPUT" },
-  { name: "profiles", label: "profile", profile: "PROFILE_PROFILE", output: "PROFILE_OUTPUT" },
-  { name: "friends", label: "friend", profile: "FRIEND_PROFILE", output: "FRIEND_OUTPUT" },
-  {
-    name: "duel-rewards",
-    label: "duel reward",
-    profile: "DUEL_REWARD_PROFILE",
-    output: "DUEL_REWARD_OUTPUT",
-  },
-  { name: "notices", label: "notice", profile: "NOTICES_PROFILE", output: "NOTICES_OUTPUT" },
-];
 const options = process.argv.slice(2);
-const group = options.find((option) => option.startsWith("--batch="))?.slice(8);
-const shard = options.find((option) => option.startsWith("--shard="));
-const groups = new Set([
-  "pages",
-  "offline",
-  "routing",
-  "queue",
-  ...projects,
-  ...proofs.map(({ name }) => name),
-]);
-if (
-  group !== undefined &&
-  (!groups.has(group) ||
-    options.some((option) => !option.startsWith("--batch=") && option !== shard))
-)
-  throw Error("Use a known E2E batch on its own.");
-if (shard && group !== "pages") throw Error("Only the pages batch can share servers.");
-for (const option of options) {
-  if (
-    !["--accounts-only", "--work-queue-v2", "--work-queue-history"].includes(option) &&
-    !option.startsWith("--config=") &&
-    option !== shard &&
-    option !== `--batch=${group}`
-  )
-    throw new Error(`Unknown E2E runner option: ${option}`);
-}
+const { group, shard } = selectBrowserBatch(options);
 const config = options.find((option) => option.startsWith("--config="));
 const pnpm = process.env.npm_execpath;
 if (!pnpm) throw new Error("Run this task through pnpm test:e2e.");
-const queueSelection = queueGateSelection(group ? ["--accounts-only"] : options);
+// The two dedicated queue jobs invoke their own controllers.
+const queueSelection = queueGateSelection(options, { grouped: Boolean(group) });
 Object.assign(process.env, await queueRunEnvironment(process.env, process.cwd(), queueSelection));
 await queueGatePreflight(queueSelection, process.env);
 const files = (await readdir("tests/e2e")).filter((file) => file.endsWith(".spec.ts"));
@@ -185,7 +147,7 @@ for (const batch of batches) {
   );
   if (code !== 0) {
     failed = true;
-    break;
+    if (!group) break;
   }
 }
 // Offline cases own their exact page and pack origins in serial batches.
