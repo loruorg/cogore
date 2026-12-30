@@ -2,11 +2,13 @@
 /**
  * Post-deploy smoke tests (docs/deploy.md). They read public URLs only.
  *
- *   node tools/release-smoke.mjs api  --api URL --revision SHA [--wait SECONDS]
+ *   node tools/release-smoke.mjs api  --api URL --revision SHA [--wait SECONDS] [--down SECONDS]
  *   node tools/release-smoke.mjs site --site URL --revision SHA [--api URL] [--wait SECONDS]
  *
  * `--wait` repeats the checks until they pass or the time ends, because Dokploy and
- * Cloudflare finish a deploy some seconds after the deploy call returns.
+ * Cloudflare finish a deploy some time after the deploy call returns. Dokploy starts one deploy
+ * at a time, so ours can wait for another project while the old API answers. `--down` ends the
+ * wait early when the API gives no healthy answer for that long.
  */
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -79,14 +81,26 @@ export async function checkSite({ site, api, revision, fetcher = fetch }) {
   return failures;
 }
 
+/** An old revision counts too: the players still have a working API. */
+async function answers({ api, fetcher = fetch }) {
+  try {
+    return (await get(fetcher, `${api}/healthz`)).status === 200;
+  } catch {
+    return false;
+  }
+}
+
 export async function smoke({
   mode,
   wait = 0,
+  down = Number.POSITIVE_INFINITY,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = Date.now,
   ...options
 }) {
   const check = mode === "api" ? checkApi : checkSite;
-  const end = Date.now() + wait * 1000;
+  const end = now() + wait * 1000;
+  let answered = now();
   for (;;) {
     let failures;
     try {
@@ -94,7 +108,10 @@ export async function smoke({
     } catch (error) {
       failures = [`request failed: ${error.message}`];
     }
-    if (!failures.length || Date.now() >= end) return failures;
+    if (!failures.length || now() >= end) return failures;
+    if (mode === "api" && (await answers(options))) answered = now();
+    else if (now() - answered >= down * 1000)
+      return [...failures, `the API gave no healthy answer for ${down} seconds`];
     await sleep(10_000);
   }
 }
@@ -110,6 +127,7 @@ function parseArguments(argv) {
     else if (flag === "--site") options.site = new URL(value).origin;
     else if (flag === "--revision") options.revision = value;
     else if (flag === "--wait") options.wait = Number(value);
+    else if (flag === "--down") options.down = Number(value);
     else throw new Error(`Unknown option: ${flag}`);
   }
   if (!/^[0-9a-f]{40}$/.test(options.revision ?? ""))

@@ -71,8 +71,9 @@ GitHub-hosted runners, and the images are public. The server does not build.
    | `backup` | service | WAL upload every minute, base backup every 7 days, nightly dump, expiry after 30 days, alert emails. |
    | `release-done` | one-shot | Waits for a healthy `api` and a healthy `worker`. |
 
-5. `live` waits until `https://api.cogore.com/healthz` reports the new revision (at most 7
-   minutes). If it does not, `live` points `latest` at the previous image and deploys again. Then `infra/cloudflare/site-deploy.mjs` runs `wrangler deploy` for the Worker
+5. `live` waits until `https://api.cogore.com/healthz` reports the new revision. Dokploy starts one deploy
+   at a time for all projects, so the wait can be 30 minutes while the old API answers. When the API
+   gives no healthy answer for 3 minutes, or the time ends, `live` points `latest` at the previous image and deploys again. Then `infra/cloudflare/site-deploy.mjs` runs `wrangler deploy` for the Worker
    `cogore-site` and for the email Worker `cogore-email`. The smoke tests end the job.
 
 A failed step stops the deploy, and the workflow run fails. Compose stops the old `api` and
@@ -504,7 +505,7 @@ There is no staging stack now. To add one later:
 
 `deploy.yml` runs them after each deploy. By hand, or from a monitor:
 `node tools/release-smoke.mjs api --api https://api.cogore.com --revision <sha>` waits
-until `/healthz` reports the revision, then checks `/readyz`, the API security headers
+(with `--wait`) until `/healthz` reports the revision, then checks `/readyz`, the API security headers
 and a 404. `node tools/release-smoke.mjs site --site https://cogore.com --api https://api.cogore.com --revision <sha>`
 waits until `/release.json` reports the revision, then checks the home page (CSP with
 hashes, HSTS, no local host), the content version, a 404, a trailing

@@ -346,6 +346,52 @@ test("the smoke tests accept a good deploy and name each failure", async () => {
   assert.match((await checkSite({ site, api, revision: other, fetcher })).join(), /release\.json/);
 });
 
+test("the API wait outlasts a busy deploy queue and ends early in an outage", async () => {
+  const { smoke } = await import("./release-smoke.mjs");
+  const run = async (answer) => {
+    let time = 0;
+    const failures = await smoke({
+      mode: "api",
+      api: "https://api.cogore.com",
+      revision: sha,
+      wait: 1800,
+      down: 180,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      },
+      fetcher: async (url) => answer(String(url), time / 1000),
+    });
+    return { failures, seconds: time / 1000 };
+  };
+  const headers = {
+    "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    "x-robots-tag": "noindex",
+    "x-content-type-options": "nosniff",
+    "strict-transport-security": "max-age=63072000",
+  };
+  const reply = (url, revision) =>
+    url.includes("no-such-route")
+      ? new Response("{}", { status: 404, headers })
+      : new Response(JSON.stringify({ revision }), { headers });
+  // The queue is busy for 12 minutes, then the API restarts for 40 seconds.
+  const late = await run((url, second) => {
+    if (second >= 720 && second < 760) throw new Error("connect refused");
+    return reply(url, second < 720 ? "d".repeat(40) : sha);
+  });
+  assert.deepEqual(late.failures, []);
+  assert.equal(late.seconds, 760);
+  const outage = await run((url, second) => {
+    if (second >= 60) return new Response("", { status: 502 });
+    return reply(url, "d".repeat(40));
+  });
+  assert.match(outage.failures.join(), /no healthy answer for 180 seconds/);
+  assert.ok(outage.seconds <= 250);
+  const never = await run((url) => reply(url, "d".repeat(40)));
+  assert.match(never.failures.join(), /revision/);
+  assert.equal(never.seconds, 1800);
+});
+
 test("workflows pin actions and refuse pull_request_target", async () => {
   const { checkWorkflow, checkWorkflows } = await import("./workflow-check.mjs");
   assert.deepEqual(checkWorkflows(), []);
