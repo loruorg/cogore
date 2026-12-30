@@ -25,6 +25,16 @@ Found a mistake? [Report it](https://github.com/loruorg/cogore/issues/new/choose
 
 Accounts, daily boards, sharing, profiles and challenges are on at cogore.com and off in the default build (see "Release switches").
 
+## Integrations
+
+- [Python workshops in VS Code](https://cogore.com/guides/python-workshops-in-vs-code), with the checks in the Test Explorer ([loruorg/cogore-vscode](https://github.com/loruorg/cogore-vscode))
+- [Notebooks for Google Colab, Kaggle and Jupyter](notebooks/README.md)
+- [30 Anki decks](https://cogore.com/decks) and an add-on that updates them ([loruorg/cogore-anki](https://github.com/loruorg/cogore-anki))
+- [Live labs and lesson cards in Obsidian](https://cogore.com/guides/live-labs-in-obsidian) ([loruorg/cogore-obsidian](https://github.com/loruorg/cogore-obsidian))
+- [Labs and boards in WordPress and other sites](https://cogore.com/guides/embed-a-lab), with an iframe or oEmbed
+
+They read `/workshops.json`, `/decks.json`, `/labs.json` and the files under `/study/` and `/decks/`. Add fields to these files, and never rename one. After a change of a workshop, run `node tools/notebooks.mjs`.
+
 ## Study content
 
 The content is in `packages/content/study`: `lessons`, `courses`, `paths`, `cases` and `workshops`. The formats are in `packages/study/src`. Check a change with:
