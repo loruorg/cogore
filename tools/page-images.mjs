@@ -67,14 +67,14 @@ const cards = [
     title: "Learning paths",
     page: "/",
     show: ".landing-paths",
-    css: ".landing-paths{inline-size:620px!important;grid-template-columns:repeat(4,1fr)!important;gap:44px 36px!important}.landing-paths a>span{display:none!important}.landing-paths a{display:block!important;padding:0!important}.landing-paths svg{inline-size:100%!important;block-size:auto!important}",
+    css: ".landing-paths{inline-size:620px!important;grid-template-columns:repeat(4,1fr)!important;gap:44px 36px!important}.landing-paths li{grid-area:auto!important}.landing-paths li:nth-child(n+9),.landing-paths a>span{display:none!important}.landing-paths a{display:block!important;padding:0!important;min-block-size:0!important;background:none!important;box-shadow:none!important}.landing-paths svg{inline-size:100%!important;block-size:auto!important;margin:0!important}",
   },
   {
     id: "lessons",
     title: "Every stage of a model's life",
     page: "/",
     show: ".stages",
-    css: ".stages{inline-size:760px!important;grid-template-columns:repeat(2,1fr)!important;gap:30px 60px!important}.stage{display:block!important}.stage>div{display:none!important}.stage-art{inline-size:100%!important}",
+    css: ".stages{display:grid!important;inline-size:900px!important;grid-template-columns:repeat(2,1fr)!important;gap:28px!important}.stage{display:block!important;min-block-size:0!important;margin:0!important;padding:0!important}.stage:nth-child(n+7),.stage-text{display:none!important}.stage *{position:static!important}",
   },
   {
     id: "labs",
@@ -94,7 +94,7 @@ const cards = [
     title: "Courses",
     page: "/courses",
     show: ".paths",
-    css: ".paths{inline-size:620px!important;grid-template-columns:repeat(4,1fr)!important;gap:36px!important}.paths article:nth-of-type(n+9),.paths-copy,.paths-action{display:none!important}.paths-path{display:block!important}",
+    css: ".paths{inline-size:620px!important;grid-template-columns:repeat(4,1fr)!important;gap:36px!important;margin:0!important}.paths article{display:block!important;grid-area:auto!important;margin:0!important}.paths article:nth-of-type(n+9),.paths-copy,.paths-action{display:none!important}.paths-path{display:block!important}.paths .path-emblem{inline-size:100%!important;block-size:auto!important;margin:0!important}",
   },
   ...[...curricula("path"), ...curricula("course")].map(({ kind, id, title }) => ({
     id: `${kind}-${id}`,
