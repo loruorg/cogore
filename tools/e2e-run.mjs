@@ -53,6 +53,7 @@ for (const file of [...accountSpecs, ...workQueueAccountSpecs, ...specializedQue
 // Concurrent software draws distort frame intervals and stall the WebKit board editor.
 const renderer = [
   "b2-governor.spec.ts",
+  "b2-resize-wait.spec.ts",
   "b2-traffic.spec.ts",
   "b3-span-timing.spec.ts",
   "home-live.spec.ts",
