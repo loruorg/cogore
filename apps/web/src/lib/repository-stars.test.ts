@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildStars, compactStars, readStars, starLabel } from "./repository-stars";
+import {
+  buildStars,
+  compactStars,
+  readStars,
+  scheduleStarUpdate,
+  starLabel,
+} from "./repository-stars";
 
 const endpoint = "https://api.cogore.com/v1/github/stars";
 
@@ -38,6 +44,23 @@ describe("repository stars", () => {
         redirect: "error",
       }),
     );
+  });
+
+  it.each(["idle", "timer"])("skips the %s refresh when navigation starts", (mode) => {
+    for (const event of ["beforeunload", "pagehide", null]) {
+      const schedule = vi.fn<(run: () => void) => void>();
+      const page = Object.assign(new EventTarget(), {
+        requestIdleCallback: mode === "idle" ? schedule : undefined,
+        setTimeout: mode === "timer" ? schedule : undefined,
+      });
+      vi.stubGlobal("window", page);
+      const update = vi.fn();
+      scheduleStarUpdate(update);
+      if (event) page.dispatchEvent(new Event(event));
+      expect(schedule).toHaveBeenCalledOnce();
+      schedule.mock.calls[0]?.[0]();
+      expect(update).toHaveBeenCalledTimes(event ? 0 : 1);
+    }
   });
 
   it("never substitutes zero for a missing count or a failed read", async () => {

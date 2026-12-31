@@ -37,6 +37,24 @@ export async function readStars(endpoint: string): Promise<number | null> {
   }
 }
 
+export function scheduleStarUpdate(update: () => void): void {
+  // WebKit can run the callback after navigation starts but before the page is hidden.
+  let leaving = false;
+  const leave = () => {
+    leaving = true;
+  };
+  window.addEventListener("beforeunload", leave);
+  window.addEventListener("pagehide", leave);
+  const run = () => {
+    window.removeEventListener("beforeunload", leave);
+    window.removeEventListener("pagehide", leave);
+    if (!leaving) update();
+  };
+  if (typeof window.requestIdleCallback === "function")
+    window.requestIdleCallback(run, { timeout: 4000 });
+  else window.setTimeout(run, 1000);
+}
+
 // All pages and links in a static build share one snapshot, including a failed read.
 let snapshot: Promise<number | null> | undefined;
 export function buildStars(endpoint: string): Promise<number | null> {
