@@ -72,8 +72,18 @@ export default function LessonQuiz({
       setBusy(false);
     }
   };
+  const answered = next ? next.index : index;
   return (
     <div ref={root} tabIndex={-1}>
+      <span className="place" aria-hidden="true">
+        {questions.map((item, at) => (
+          <span
+            key={item.id}
+            data-lit={at < answered ? "" : undefined}
+            data-now={at === index ? "" : undefined}
+          />
+        ))}
+      </span>
       {questions.map((item, at) => (
         <div
           key={item.id}

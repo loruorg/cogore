@@ -1,5 +1,6 @@
 import { copyText } from "../../../lib/clipboard";
 import { feedback } from "../../../lib/feedback";
+import { reducedMotion } from "../../../state/motion";
 import {
   finishLesson,
   type LessonStatus,
@@ -9,7 +10,10 @@ import {
   subscribeStudy,
 } from "../../../state/study";
 import { currentPath } from "../path/current";
+import { startCards } from "./cards";
 import { type Onward, pickNext } from "./next";
+import { startPlace } from "./place";
+import { startScrollers } from "./scrollers";
 
 /** The parts of a lesson page that need the browser: state, the next step, copy and the rail. */
 export function startLesson(root: HTMLElement) {
@@ -65,22 +69,34 @@ export function startLesson(root: HTMLElement) {
   void loadStudy().then(draw);
   subscribeStudy(() => void loadStudy().then(draw));
 
+  const end = root.querySelector("[data-end]");
+  let leaving = false;
+  // Back brings the page from the cache as it was left.
+  addEventListener("pageshow", () => {
+    leaving = false;
+  });
   link?.addEventListener("click", async (event) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) {
       void finishLesson(id);
       return;
     }
-    // The write must end before the page goes away.
+    // The write must end before the page goes away, and the learner sees the stone light up.
     event.preventDefault();
+    if (leaving) return;
+    leaving = true;
     feedback("done");
-    await finishLesson(id).catch(() => {});
+    end?.setAttribute("data-lit", "");
+    await Promise.all([
+      finishLesson(id).catch(() => {}),
+      reducedMotion.value ? undefined : new Promise((resolve) => setTimeout(resolve, 520)),
+    ]);
     location.assign(link.href);
   });
 
   for (const button of root.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
     const label = button.textContent;
     button.addEventListener("click", async () => {
-      const text = button.parentElement?.querySelector("pre")?.textContent ?? "";
+      const text = button.closest("[data-code]")?.querySelector("pre")?.textContent ?? "";
       try {
         await copyText(text);
       } catch {
@@ -93,24 +109,21 @@ export function startLesson(root: HTMLElement) {
     });
   }
 
-  // The rail marks the part that is under the header.
-  const rails = new Map(
-    [...root.querySelectorAll<HTMLAnchorElement>("[data-rail]")].map((item) => [
-      item.dataset.rail,
-      item,
-    ]),
-  );
-  const seen = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const name = entry.target.querySelector("h2")?.id;
-        for (const [part, item] of rails)
-          if (part === name) item.setAttribute("aria-current", "true");
-          else item.removeAttribute("aria-current");
-      }
-    },
-    { rootMargin: "-20% 0px -75% 0px" },
-  );
-  for (const section of root.querySelectorAll("article > section")) seen.observe(section);
+  // A step that opens can push the key of the next one under the edge of the screen.
+  for (const step of root.querySelectorAll<HTMLDetailsElement>(".lesson-steps > details"))
+    step.addEventListener("toggle", () => {
+      const next = step.nextElementSibling?.querySelector("summary");
+      if (!step.open || !next) return;
+      const room = next.getBoundingClientRect().bottom - step.getBoundingClientRect().top;
+      if (room < innerHeight - 120)
+        next.scrollIntoView({
+          block: "nearest",
+          behavior: reducedMotion.value ? "auto" : "smooth",
+        });
+    });
+  const deck = root.querySelector<HTMLElement>("[data-deck]");
+  const bar = root.querySelector<HTMLElement>("[data-deck-bar]");
+  if (deck && bar) startCards(deck, bar);
+  startPlace(root);
+  startScrollers(root);
 }

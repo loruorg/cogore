@@ -7,19 +7,24 @@ import { fitTitle } from "../../../components/seo/metadata";
 import Root from "../../../layouts/Root.astro";
 import { messagesFor } from "../../../lib/i18n";
 import { labImage, pageImage } from "../../../lib/page-images";
+import Explain from "../../explain/Explain.astro";
+import { explainerFor } from "../../explain/explain";
 import Lab from "../../labs/Lab.astro";
 import GetCards from "../../review/GetCards.astro";
 import { studyContent } from "../content";
-import { studyHtml, studyInline } from "../markup";
+import { studyInline } from "../markup";
 import { crumbs, describe, isoTime, provider, site } from "../seo";
 import CodeBlock from "./CodeBlock.astro";
 import { onward, pickNext } from "./next";
+import { lessonHtml } from "./prose";
 import Quiz from "./Quiz.astro";
 import { nearbyLinks, relatedLinks } from "./related";
 import SourceLinks from "./SourceLinks.astro";
 import "../math.css";
 import "../study.css";
 import "./lesson.css";
+import "./work.css";
+import "./cards.css";
 
 /** One lesson (`/lessons/{id}`): text, labs, a worked problem, an exercise, the quiz, the cards. */
 interface Props {
@@ -59,6 +64,18 @@ const description = describe(lesson.summary, [
   t("lessons.fact3"),
   t("lessons.fact4"),
 ]);
+/** The text of each section, cut where its motion graphic goes. */
+const sections = lesson.sections.map((section) => {
+  const explainer = explainerFor(lesson.id, section.title);
+  const blocks = section.text.split(/\n\s*\n/u);
+  const cut = explainer?.after ?? blocks.length;
+  return {
+    ...section,
+    explainer,
+    before: blocks.slice(0, cut).join("\n\n"),
+    rest: blocks.slice(cut).join("\n\n"),
+  };
+});
 const json = JSON.stringify(options).replace(/</g, "\\u003c");
 const firstLab = lesson.sections.find((section) => section.lab)?.lab;
 ---
@@ -88,15 +105,18 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
         {parts.map((part) => <li><a href={`#${part.id}`} data-rail={part.id} set:html={studyInline(part.title)} /></li>)}
       </ul>
     </nav>
+    <div class="lesson-progress" aria-hidden="true"><span></span></div>
     <article class="lesson-body">
       <header class="lesson-head">
         <h1>{lesson.title}</h1>
         <p class="study-lead" set:html={studyInline(lesson.summary)} />
         <p class="lesson-facts">{t("lessons.facts", { minutes: lesson.minutes, track: track?.title ?? "", depth: t(`lessons.depth.${lesson.depth}`) })}</p>
-        <h2 class="lesson-after">{t("lessons.after")}</h2>
-        <ul class="lesson-outcomes">
-          {lesson.outcomes.map((outcome) => <li set:html={studyInline(outcome)} />)}
-        </ul>
+        <div class="lesson-outcomes">
+          <h2 class="lesson-after">{t("lessons.after")}</h2>
+          <ul>
+            {lesson.outcomes.map((outcome) => <li set:html={studyInline(outcome)} />)}
+          </ul>
+        </div>
         {needs.length > 0 && (
           <p class="lesson-needs">{t("lessons.needs")} {needs.map((item, index) => <>{index > 0 && ", "}<a href={`/lessons/${item.id}`} data-step={`lesson:${item.id}`}>{item.title}</a></>)}</p>
         )}
@@ -108,10 +128,12 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
         )}
       </header>
 
-      {lesson.sections.map((section, index) => (
+      {sections.map((section, index) => (
         <section aria-labelledby={`part-${index + 1}`}>
           <h2 id={`part-${index + 1}`} set:html={studyInline(section.title)} />
-          <Fragment set:html={studyHtml(section.text)} />
+          <Fragment set:html={lessonHtml(section.before)} />
+          {section.explainer && <Explain item={section.explainer} />}
+          {section.rest && <Fragment set:html={lessonHtml(section.rest)} />}
           {section.code && <CodeBlock code={section.code} />}
           {section.lab && <div class="lesson-lab"><Lab id={section.lab} level={3} /></div>}
         </section>
@@ -119,32 +141,32 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
 
       <section aria-labelledby="worked">
         <h2 id="worked">{t("lessons.worked")}</h2>
-        <Fragment set:html={studyHtml(lesson.worked.problem)} />
-        <div class="lesson-steps lesson-worked">
+        <div class="lesson-prompt" set:html={lessonHtml(lesson.worked.problem)} />
+        <div class="lesson-steps">
           {lesson.worked.steps.map((step, index) => (
             <details class="study-reveal">
               <summary>{t("lessons.step", { number: index + 1, count: lesson.worked.steps.length })}</summary>
-              <div set:html={studyHtml(step)} />
+              <div set:html={lessonHtml(step)} />
             </details>
           ))}
-          <details class="study-reveal">
+          <details class="study-reveal" data-answer>
             <summary>{t("lessons.answer")}</summary>
-            <div set:html={studyHtml(lesson.worked.answer)} />
+            <div set:html={lessonHtml(lesson.worked.answer)} />
           </details>
         </div>
       </section>
 
       <section aria-labelledby="exercise">
         <h2 id="exercise">{t("lessons.exercise")}</h2>
-        <Fragment set:html={studyHtml(lesson.exercise.prompt)} />
-        <div class="lesson-steps">
+        <div class="lesson-prompt" set:html={lessonHtml(lesson.exercise.prompt)} />
+        <div class="lesson-ways">
           <details class="study-reveal">
             <summary>{t("lessons.hint")}</summary>
-            <div set:html={studyHtml(lesson.exercise.hint)} />
+            <div set:html={lessonHtml(lesson.exercise.hint)} />
           </details>
           <details class="study-reveal">
             <summary>{t("lessons.solution")}</summary>
-            <div><Fragment set:html={studyHtml(lesson.exercise.solution)} />{lesson.exercise.code && <CodeBlock code={lesson.exercise.code} />}</div>
+            <div><Fragment set:html={lessonHtml(lesson.exercise.solution)} />{lesson.exercise.code && <CodeBlock code={lesson.exercise.code} />}</div>
           </details>
         </div>
       </section>
@@ -157,17 +179,21 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
       <section aria-labelledby="cards">
         <h2 id="cards">{t("lessons.cards")}</h2>
         <p>{t("lessons.cardsLead", { count: lesson.cards.length })}</p>
-        <GetCards lesson={lesson.id} />
-        <ul class="lesson-cards">
+        <ul class="lesson-cards" data-deck>
           {lesson.cards.map((card) => (
             <li>
               <details class="lesson-card">
                 <summary><span set:html={card.kind === "cloze" ? blank(studyInline(cloze(card.front, false))) : studyInline(card.front)} /></summary>
-                <div set:html={card.kind === "cloze" ? `<p>${studyInline(cloze(card.front, true))}</p>${card.note ? studyHtml(card.note) : ""}` : studyHtml(card.back)} />
+                <div set:html={card.kind === "cloze" ? `<p>${studyInline(cloze(card.front, true))}</p>${card.note ? lessonHtml(card.note) : ""}` : lessonHtml(card.back)} />
               </details>
             </li>
           ))}
         </ul>
+        <div class="lesson-deck" data-deck-bar data-no-copy hidden>
+          <span class="place" aria-hidden="true">{lesson.cards.map(() => <span></span>)}</span>
+          <button class="btn btn-secondary" type="button" aria-label={t("study.next")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg></button>
+        </div>
+        <GetCards lesson={lesson.id} />
       </section>
 
       <section aria-labelledby="interview">
@@ -175,7 +201,7 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
         <p>{t("lessons.interviewLead")}</p>
         {lesson.interview.map((ask) => (
           <div class="lesson-ask">
-            <div class="lesson-ask-prompt" set:html={studyHtml(ask.prompt)} />
+            <div class="lesson-prompt" set:html={lessonHtml(ask.prompt)} />
             <details class="study-reveal">
               <summary>{t("lessons.compare")}</summary>
               <div class="lesson-marks">
@@ -201,6 +227,12 @@ const firstLab = lesson.sections.find((section) => section.lab)?.lab;
       )}
 
       <footer class="lesson-end" data-no-copy data-end data-finish={t("lessons.finish")}>
+        <svg class="lesson-stones" viewBox="0 0 232 84" aria-hidden="true">
+          <path class="stones-way" d="M100 40H160" />
+          <path class="stones-way stones-lit" d="M100 40H160" />
+          <g class="stones-first"><circle class="stones-edge" cx="40" cy="44" r="40" /><circle class="stones-face" cx="40" cy="40" r="40" /><path class="stones-check" d="M23 41l12 12 23-25" /></g>
+          <circle class="stones-edge" cx="204" cy="44" r="28" /><circle class="stones-next" cx="204" cy="40" r="28" />
+        </svg>
         {next ? (
           <>
             <p class="lesson-next">{t("lessons.next")}<strong data-next-title>{next.title}</strong></p>

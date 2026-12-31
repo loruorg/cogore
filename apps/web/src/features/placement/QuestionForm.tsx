@@ -246,14 +246,12 @@ export function QuestionForm({
             <Html html={q.prompt} />
           )}
         </div>
-        {(!done || order) && (
-          <p className="question-help" id={`${id}-help`}>
-            {t(done ? "practice.correctOrder" : task)}
-            {!done && q.kind === "number" && q.tolerance > 0 && (
-              <> {t("practice.tolerance", { percent: number(q.tolerance * 100) })}</>
-            )}
-          </p>
-        )}
+        <p className="question-help" id={`${id}-help`}>
+          {t(done && order ? "practice.correctOrder" : task)}
+          {q.kind === "number" && q.tolerance > 0 && (
+            <> {t("practice.tolerance", { percent: number(q.tolerance * 100) })}</>
+          )}
+        </p>
         {!!options.length && (
           <fieldset
             className="question-options"
@@ -296,7 +294,7 @@ export function QuestionForm({
             )}
           </fieldset>
         )}
-        {order && !done && (
+        {order && (
           <div className="question-sequence" aria-live="polite" aria-atomic="true">
             <span>{t("practice.sequence")}</span>
             {options.map((item, index) => {
@@ -324,15 +322,17 @@ export function QuestionForm({
         )}
         {(q.kind === "number" || q.kind === "gap") && (
           <>
-            {meter && q.kind === "number" && !done && (
-              <AnswerMeter
-                figure={meter}
-                unit={q.unit}
-                typed={typed}
-                change={change}
-                labelledBy={id}
-                t={t}
-              />
+            {meter && q.kind === "number" && (!done || mode === "lesson") && (
+              <div inert={done}>
+                <AnswerMeter
+                  figure={meter}
+                  unit={q.unit}
+                  typed={typed}
+                  change={change}
+                  labelledBy={id}
+                  t={t}
+                />
+              </div>
             )}
             {estimate && q.kind === "number" && !done && (
               <Slider {...q} typed={typed} change={change} t={t} />
