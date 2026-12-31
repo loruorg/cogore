@@ -21,7 +21,7 @@ tags:
   - redis
   - cache stampede
 title: "System design hot key problem solution: Fixes"
-updatedDate: "2026-12-28"
+updatedDate: "2026-12-31"
 ---
 
 **The system design hot key problem solution depends on the access pattern: copy reads (local or near caches, replicas, suffixed copies, request coalescing) and split writes (sharded counters, batching, queue buffering). Size either fix as hot-key req/s divided by safe per-node req/s. Adding nodes or consistent hashing won't spread one key, because it lives on one node.**
@@ -173,7 +173,7 @@ Each defense has a price:
 - Jittered TTL: add a random offset to each copy's expiry so replicated or suffixed copies don't expire together. A single entry still expires once, so jitter doesn't protect it.
 - Early refresh: refresh shortly before expiry so the entry never goes cold. It costs extra backend reads and needs a plan for a failed refresh, such as serving the old value for a bounded time and retrying.
 
-Facebook's ["Scaling Memcache at Facebook" (NSDI 2013)](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf) documents a lease for this. In the paper's words, "a memcached instance gives a lease to a client to set data back into the cache when that client experiences a cache miss." The paper uses leases against two problems, stale sets and thundering herds, because only the client holding the token refills the key.
+Facebook's ["Scaling Memcache at Facebook" (NSDI 2013)](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf) documents a lease for this. In the paper's words, "a memcached instance gives a lease to a client to set data back into the cache when that client experiences a cache miss." The paper uses leases against two problems, stale sets and [thundering herds](https://cogore.com/blog/thundering-herd-problem), because only the client holding the token refills the key.
 
 ## Which system design hot key problem solution fits your access pattern?
 

@@ -21,7 +21,7 @@ tags:
   - load shedding
   - idempotency
 title: "System design retry storm prevention: 5 fixes"
-updatedDate: "2026-12-27"
+updatedDate: "2026-12-31"
 ---
 
 **System design retry storm prevention starts with a cap on total retries. Retry at one layer only, tie a retry budget to successful calls, add exponential backoff with jitter, retry only idempotent requests, and let the server shed load and signal overload. The cheapest fix that returns offered load below the failing part's capacity wins.**
@@ -184,7 +184,7 @@ A rejection is cheap, so the part keeps answering at capacity. Without shedding,
 
 A rejection needs a clear label: a 503 with a Retry-After header. Clients that honor it back off. Clients that ignore it retry the rejections, which is the main way shedding fails.
 
-Budgets and jitter need every client to behave. Shedding and backpressure protect the dependency even when clients don't.
+Budgets and jitter need every client to behave. [Shedding and backpressure protect the dependency](https://cogore.com/blog/backpressure-vs-load-shedding) even when clients don't.
 
 A circuit breaker runs inside each caller, so it only helps for callers that have one. It also stops good calls while it's open.
 

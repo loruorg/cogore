@@ -19,7 +19,7 @@ tags:
   - retry budgets
   - load shedding
 title: What is tail latency amplification, and 4 fixes
-updatedDate: "2026-12-27"
+updatedDate: "2026-12-31"
 ---
 
 **Tail latency amplification is when a request waiting on N parallel calls is as slow as its slowest call, so the chance it hits a slow tail is 1 - (1 - p)^N. With p = 1% and N = 100, that chance is about 63%, as [ClickHouse's tail latency guide](https://clickhouse.com/resources/engineering/tail-latency) works out: a rare per-service event becomes a common user-facing one. The fixes are to cut fan-out, hedge requests, budget retries and shed load.**
@@ -110,7 +110,7 @@ Timeouts need retry budgets. Set the timeout from a latency percentile of the do
 
 Load shedding rejects excess work early so accepted work stays fast. [Google's SRE guidance](https://sre.google/sre-book/addressing-cascading-failures/) says it "drops some proportion of load by dropping traffic as the server nears overload conditions." Shed too late or too broadly and good requests are dropped.
 
-The cheapest design that meets the p99 target wins, and fan-out reduction costs no extra load. To compare, build a design in the [sandbox](https://cogore.com/sandbox) with more or fewer parts per request and run both.
+The [cheapest design that meets the p99 target](https://cogore.com/blog/system-design-latency-optimization) wins, and fan-out reduction costs no extra load. To compare, build a design in the [sandbox](https://cogore.com/sandbox) with more or fewer parts per request and run both.
 
 ## Frequently asked questions
 

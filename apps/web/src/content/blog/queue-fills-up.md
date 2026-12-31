@@ -19,7 +19,7 @@ tags:
   - latency
   - bounded queue
 title: What happens when a queue fills up, with the math
-updatedDate: "2026-12-27"
+updatedDate: "2026-12-31"
 ---
 
 **What happens when a queue fills up is set by its configuration. When arrivals beat the service rate for long enough, the queue between producer and consumer fills, and the system must drop work (data loss), reject it with an error (caller retries), block the producer (a stalled sender) or grow memory (memory exhaustion).**
@@ -141,7 +141,7 @@ The same sizing rule applies to request and message queues. Network device buffe
 
 ### Is a dead-letter queue the same as a full queue?
 
-No. A dead-letter queue is a separate queue that receives messages the main queue could not process or hold. It moves failing messages aside so they stop blocking others, and it does not stop the main queue from filling. In [Amazon SQS's dead-letter queue guide](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html), a message moves there after it exceeds the configured maximum number of receives.
+No. A [dead-letter queue](https://cogore.com/blog/queue-dead-letter-handling) is a separate queue that receives messages the main queue could not process or hold. It moves failing messages aside so they stop blocking others, and it does not stop the main queue from filling. In [Amazon SQS's dead-letter queue guide](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html), a message moves there after it exceeds the configured maximum number of receives.
 
 ### Is tail drop still the recommended way to handle a full network queue?
 
