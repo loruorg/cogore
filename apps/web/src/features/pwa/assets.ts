@@ -24,12 +24,10 @@ export function namedAssets(text: string): string[] {
   return [...new Set([...found].map((match) => match[1] ?? ""))].filter(savedInAdvance);
 }
 
-const STATIC_IMPORT = new RegExp(`\\b(?:from|import)\\s*["'\`]\\./(${FILE})["'\`]`, "gu");
-const URL_IMPORT = new RegExp(`["'\`]/_astro/(${FILE})["'\`]`, "gu");
-const LAZY_IMPORT = new RegExp(
-  `(?:["'\`]([^"'\`\\s]+)["'\`]:\\(\\)=>[\\w$]*\\(?(?:\\(\\)=>)?)?import\\(\\s*["'\`]\\./(${FILE})["'\`]\\s*\\)(?:,__vite__mapDeps\\(\\[([\\d,]*)\\]\\))?`,
-  "gu",
-);
+const BUILD_FILE = new RegExp(`^${FILE}$`, "u");
+
+const LOADER = /^:\(\)=>[\w$]*\(?(?:\(\)=>)?import\($/u;
+const DEPENDENCIES = /^\),__vite__mapDeps\(\[([\d,]*)\]\)/u;
 
 /** The items that a page shows: the one of its address, and the labs inside it. */
 export function pageItems(path: string, html: string): ReadonlySet<string> {
@@ -52,20 +50,43 @@ export function scriptAssets(
     savedInAdvance(name) ||
     (simulator && /^(?:path-play-builds|cogore_sim_(?:ext|labs)_wasm)[.-].+\.js$/u.test(name));
   const found = new Set<string>();
+  const urls = new Set<string>();
+  const lazy = new Set<string>();
   const list = /m\.f=\[([^\]]*)\]/u.exec(code)?.[1] ?? "";
   const bundle = [...list.matchAll(/["'`]([^"'`]+)["'`]/gu)].map(
     (match) => match[1]?.split("/").at(-1) ?? "",
   );
-  for (const [, name = ""] of code.matchAll(STATIC_IMPORT)) found.add(name);
-  for (const [, name = ""] of code.matchAll(URL_IMPORT)) found.add(name);
-  for (const [, key, name = "", needs] of code.matchAll(LAZY_IMPORT)) {
+  // A whole-bundle import expression can exhaust the Firefox worker stack. Match only the
+  // file and its adjacent tokens. A keyed loader names the lab in the preceding string.
+  const parts = code.split(/["'`]/u);
+  for (let i = 1; i < parts.length - 1; i++) {
+    const path = parts[i] ?? "";
+    if (path.startsWith(ASSET_FOLDER)) {
+      const file = path.slice(ASSET_FOLDER.length);
+      if (BUILD_FILE.test(file)) urls.add(file);
+      continue;
+    }
+    if (!path.startsWith("./")) continue;
+    const name = path.slice(2);
+    if (!BUILD_FILE.test(name)) continue;
+    const before = (parts[i - 1] ?? "").trimEnd();
+    if (/\b(?:from|import)$/u.test(before.slice(-7))) {
+      found.add(name);
+      continue;
+    }
+    if (!before.endsWith("import(") || !keep(name)) continue;
+    const after = (parts[i + 1] ?? "").trimStart();
+    if (!after.startsWith(")")) continue;
+    const key = LOADER.test(before) ? parts[i - 2] : undefined;
     if (key && !key.split("/").some((part) => items.has(part))) continue;
-    if (!keep(name)) continue;
-    found.add(name);
-    for (const index of needs?.split(",") ?? []) if (index) found.add(bundle[Number(index)] ?? "");
+    lazy.add(name);
+    const needs = DEPENDENCIES.exec(after)?.[1];
+    for (const index of needs?.split(",") ?? []) {
+      const file = bundle[Number(index)];
+      if (index && file) lazy.add(file);
+    }
   }
-  found.delete("");
-  return [...found].filter(keep);
+  return [...new Set([...found, ...urls, ...lazy])].filter(keep);
 }
 
 /** The build files that one built file needs. */

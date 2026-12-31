@@ -72,10 +72,13 @@ async function register(): Promise<void> {
       document.dispatchEvent(new CustomEvent("cogore:update-ready"));
     }
   };
-  notify();
-  registration.addEventListener("updatefound", () => {
+  // A navigation can start the update before this page subscribes to updatefound.
+  const watchUpdate = () => {
     registration.installing?.addEventListener("statechange", notify);
-  });
+    notify();
+  };
+  registration.addEventListener("updatefound", watchUpdate);
+  watchUpdate();
   // A full navigation can apply a waiting build. Never change an active run. Activate the
   // new worker first and navigate after it takes control: if the next page loaded while
   // the workers change, its style and script requests could fail.

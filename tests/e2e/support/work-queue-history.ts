@@ -407,40 +407,51 @@ export async function replaceWorker(
   await waitForControl(page);
   const { registryVersion } = await control(f, action);
   if (action !== "switch-v2-without-history") expect(registryVersion).toBe(f.registryVersion);
-  await page.evaluate(async () => {
+  // Observe the same registration throughout the update. Both builds can share a registry.
+  const update = await page.evaluateHandle(async () => {
     const registration = await navigator.serviceWorker.ready;
+    const previous = navigator.serviceWorker.controller;
+    if (!previous || previous !== registration.active)
+      throw new Error("The current worker does not control the page.");
     await registration.update();
-  });
-  // Firefox can report a state change before registration.waiting is set.
-  // Both builds can share a registry. Check which worker took control before reloading.
-  await expect
-    .poll(
-      () =>
-        page.evaluate(
-          async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state,
-        ),
-      { timeout: 30_000 },
-    )
-    .toBe("installed");
-  const replacement = await page.evaluateHandle(async () => {
-    const worker = (await navigator.serviceWorker.ready).waiting;
-    if (!worker) throw new Error("Missing installed update.");
-    worker.postMessage({ type: "ACTIVATE_UPDATE" });
-    return worker;
+    return { registration, previous };
   });
   try {
+    // Firefox can report a state change before registration.waiting is set.
     await expect
       .poll(
         () =>
-          replacement.evaluate(
-            (worker) =>
-              worker.state === "activated" && worker === navigator.serviceWorker.controller,
-          ),
+          update.evaluate(({ registration, previous }) => ({
+            current:
+              registration.active === previous && navigator.serviceWorker.controller === previous,
+            waiting: registration.waiting?.state,
+            installing: registration.installing?.state,
+          })),
         { timeout: 30_000 },
       )
-      .toBe(true);
+      .toEqual({ current: true, waiting: "installed", installing: undefined });
+    const replacement = await update.evaluateHandle(({ registration }) => {
+      const worker = registration.waiting;
+      if (worker?.state !== "installed") throw new Error("Missing installed update.");
+      worker.postMessage({ type: "ACTIVATE_UPDATE" });
+      return worker;
+    });
+    try {
+      await expect
+        .poll(
+          () =>
+            replacement.evaluate(
+              (worker) =>
+                worker.state === "activated" && worker === navigator.serviceWorker.controller,
+            ),
+          { timeout: 30_000 },
+        )
+        .toBe(true);
+    } finally {
+      await replacement.dispose();
+    }
   } finally {
-    await replacement.dispose();
+    await update.dispose();
   }
   await expect
     .poll(

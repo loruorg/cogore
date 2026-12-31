@@ -76,6 +76,19 @@ it("reads the files of a built script and leaves out what only some pages need",
   expect(scriptAssets(code, new Set(["beam"]))).not.toContain("live.a.js");
 });
 
+it("finds static imports around a large inline module without matching other strings", () => {
+  const code = [
+    'import"./first.js";',
+    `const text = "${"x".repeat(300_000)}";`,
+    'const path = "./unused.js";',
+    'export { last } from\n  "./last.js";',
+    "import './side.css';",
+    'const noise = `transformfrom"./false.js"`;',
+    'import("./lazy.js");',
+  ].join("");
+  expect(scriptAssets(code, new Set())).toEqual(["first.js", "last.js", "side.css", "lazy.js"]);
+});
+
 it("saves simulator loaders on opened levels and leaves the WASM to the worker", async () => {
   const files: Record<string, string> = {
     "worker.js": 'import("./path-play-builds.a.js");import("./cogore_sim_ext_wasm-b.js")',
