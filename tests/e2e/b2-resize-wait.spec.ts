@@ -192,6 +192,8 @@ test("a busy GPU preserves the old image and controls until the latest resize is
       ),
     )
     .toBeLessThanOrEqual(1);
+  // Canvas dimensions can reach the page before the worker reports its final draw.
+  await renderProbeCommand(page, "resizeProbe", {});
   const result = await page.evaluate(async () => {
     // A completed worker resize can still have one coalesced frame in flight.
     let prior = window.resizeProbe.draws,
@@ -213,6 +215,7 @@ test("a busy GPU preserves the old image and controls until the latest resize is
   await page.evaluate(async () => {
     for (let i = 0; i < 12; i++) await new Promise(requestAnimationFrame);
   });
+  await renderProbeCommand(page, "resizeProbe", {});
   expect(await page.evaluate(() => window.resizeProbe.draws)).toBe(draws);
   expect(errors).toEqual([]);
 });

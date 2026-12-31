@@ -1,6 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import { addBoardPart, boardFileAction, boardParts } from "./support/boards";
-import { playAction } from "./support/c-board";
+import { closeReport, playAction } from "./support/c-board";
 import { cacheTile, FIRST_LEVEL, openFirstLevel, solveFirstLevel } from "./support/first-level";
 import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
@@ -27,7 +27,7 @@ test("the real WASM test changes from failure to pass after a cache is added", a
   expect(p99).toBeGreaterThan(0);
   expect(p99).toBeLessThan(200);
   expect(assets.some((url) => url.includes(".wasm"))).toBe(true);
-  await page.getByRole("button", { name: "Close report" }).click();
+  await closeReport(page);
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "fail", {
     timeout: 30_000,

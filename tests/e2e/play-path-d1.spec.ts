@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
 import type { BoardSnapshot } from "../../packages/schema/src/index";
-import { scoredRun } from "./support/c-board";
+import { closeReport, scoredRun } from "./support/c-board";
 import { openLevelSettings } from "./support/path-core";
 import {
   importStageBoard,
@@ -156,7 +156,7 @@ test.describe("micro-batches (fabric-05)", () => {
     const field = page.locator(".path-control .path-number");
     await expect(field).toHaveValue("4");
     await scoredRun(page, false);
-    await page.getByRole("button", { name: "Close report", exact: true }).click();
+    await closeReport(page);
     await field.fill("32");
     await scoredRun(page, true);
   });

@@ -1,6 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import { firstLevelRects, fittedCamera, zoomLevel } from "./support/a1-play";
-import { playAction } from "./support/c-board";
+import { closeReport, playAction } from "./support/c-board";
 import { cacheTile, openFirstLevel } from "./support/first-level";
 
 /** Drag the cache tile from the tray. `offset` moves the drop away from the API to database trace. */
@@ -66,7 +66,7 @@ test("a tray drag near the trace inserts the cache and wins with one undo step",
   await run.click();
   const report = page.locator(".play-report");
   await expect(report).toContainText("Passed", { timeout: 15_000 });
-  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await closeReport(page);
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(mirror.getByRole("treeitem", { name: /^Redis cache,/ })).toHaveCount(0);
   await expect(mirror).toHaveAttribute("data-connections", "2");
@@ -77,7 +77,7 @@ test("a tray drag near the trace inserts the cache and wins with one undo step",
   await run.click();
   await expect(report).toContainText("Passed", { timeout: 15_000 });
   // A scored run on purpose gives the same pass.
-  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await closeReport(page);
   await page.getByRole("application", { name: "System board", exact: true }).focus();
   await page.keyboard.press("Control+Enter");
   await expect(report).toContainText("Passed", { timeout: 15_000 });

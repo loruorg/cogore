@@ -395,16 +395,19 @@ test("a ranked pass shows the rank line and the run numbers in tabular figures (
   await expect(page.locator(".daily-run").first()).toHaveText(
     "Score 812 · 16 USD/mo · p99 68 ms · 3 parts",
   );
-  expect(
-    await page
-      .locator(".daily-run")
-      .first()
-      .evaluate((element) => {
-        // WebKit reports the value in the font-variant shorthand.
-        const style = getComputedStyle(element);
-        return style.fontVariantNumeric || style.fontVariant;
-      }),
-  ).toContain("tabular-nums");
+  // The app replaces the score row when the account reply arrives.
+  await expect
+    .poll(() =>
+      page
+        .locator(".daily-run")
+        .first()
+        .evaluate((element) => {
+          // WebKit reports the value in the font-variant shorthand.
+          const style = getComputedStyle(element);
+          return style.fontVariantNumeric || style.fontVariant;
+        }),
+    )
+    .toContain("tabular-nums");
   // The pinned own row joins the table; its columns line up with the others.
   const rows = page.locator(".daily-table tbody tr");
   await expect(rows).toHaveCount(2);
