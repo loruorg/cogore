@@ -2,7 +2,9 @@ import { localeFromPath, localeTags, message } from "@cogore/i18n";
 import { checkedPreview, formatShareText, type ShareTextMessages } from "@cogore/share";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, type ApiTypes, api, apiOrigin, mutation, result } from "../../lib/api";
+import { copyText } from "../../lib/clipboard";
 import { dailyDate } from "../../lib/daily-number";
+import { feedback } from "../../lib/feedback";
 import { useMessages } from "../../lib/i18n";
 import { usePlayer } from "../../state/player";
 import { Turnstile } from "../auth/Turnstile";
@@ -164,9 +166,10 @@ export default function ShareSheet({
             await navigator.share(data);
           }
         } else await navigator.share(data);
+        feedback("copy");
         setNotice(t("share.sheet.shared"));
       } else {
-        await navigator.clipboard.writeText(text);
+        await copyText(text);
         setNotice(t("share.sheet.textCopied"));
       }
     } catch (cause) {
@@ -188,7 +191,7 @@ export default function ShareSheet({
   };
   const copy = async (value: string) => {
     try {
-      await navigator.clipboard.writeText(value);
+      await copyText(value);
       setNotice(t("share.sheet.linkCopied"));
       setError("");
     } catch {

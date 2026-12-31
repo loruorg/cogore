@@ -94,6 +94,9 @@ export function defaultLink(
   };
 }
 
+/** What the player did, for sound and vibration. */
+export type BoardAction = "lift" | "pick" | "land" | "connect" | "cut" | "off" | "undo";
+
 export class BoardModel {
   readonly scene: SceneIndex;
   readonly selection = signal<ReadonlySet<string>>(new Set());
@@ -122,7 +125,7 @@ export class BoardModel {
     readonly doc: Y.Doc,
     readonly catalog: Catalog,
     level?: TuneLevel,
-    private readonly onAction?: (action: "land" | "connect" | "cut") => void,
+    private readonly onAction?: (action: BoardAction) => void,
   ) {
     this.levelPolicy = level ? structuredClone(level) : undefined;
     this.data = roots(doc);
@@ -758,6 +761,7 @@ export class BoardModel {
     });
     this.select([]);
     if (disconnected) this.onAction?.("cut");
+    else if (deleted.size) this.onAction?.("off");
   }
 
   duplicate(ids: Iterable<string>, offset: Point = { x: 24, y: 24 }): string[] {
@@ -876,11 +880,17 @@ export class BoardModel {
     if (changed) this.onAction?.(cut ? "cut" : "connect");
   }
 
+  /** Reports the start of a gesture: a part goes up from the board, or the player picks it. */
+  gesture(action: "lift" | "pick"): void {
+    this.onAction?.(action);
+  }
   undo(): void {
-    if (!this.readOnly.peek() && this.editingEnabled.peek()) this.undoManager.undo();
+    if (this.readOnly.peek() || !this.editingEnabled.peek()) return;
+    if (this.undoManager.undo()) this.onAction?.("undo");
   }
   redo(): void {
-    if (!this.readOnly.peek() && this.editingEnabled.peek()) this.undoManager.redo();
+    if (this.readOnly.peek() || !this.editingEnabled.peek()) return;
+    if (this.undoManager.redo()) this.onAction?.("undo");
   }
   destroy(): void {
     this.doc.off("afterTransaction", this.repairListener);

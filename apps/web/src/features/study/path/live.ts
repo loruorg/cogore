@@ -7,7 +7,6 @@ import {
   stepOf,
   stepParts,
 } from "@cogore/study";
-import { feedback } from "../../../lib/feedback";
 import { fill } from "../../../lib/fill";
 import {
   loadStudy,
@@ -321,8 +320,7 @@ export function startPath(root: HTMLElement) {
 
   root.addEventListener("click", (event) => {
     const target = (event.target as Element).closest<HTMLElement>("summary, button, a");
-    if (!target || target.hasAttribute("data-sound-switch")) return;
-    feedback(target.matches("summary") ? "pick" : "tap");
+    if (!target) return;
     if (target.matches("a[href^='#']")) directory.open = false;
     else if (target.dataset.parent) choosePath(target.dataset.parent);
     else if (target.matches("a[href]") && !parents.includes(currentPath() ?? "")) choosePath(id);

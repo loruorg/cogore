@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { feedback } from "../../lib/feedback";
 import type { Translate } from "../../lib/i18n";
 import type { Voice } from "./voice";
 
@@ -28,6 +29,7 @@ export function useRecorder(voice: Voice) {
     if (recorder) {
       if (recorder.state !== "inactive") recorder.stop();
       release(recorder.stream);
+      feedback("stop");
     }
     setMicState("idle");
   }, []);
@@ -64,6 +66,7 @@ export function useRecorder(voice: Voice) {
     }
     const token = ++request.current;
     const round = generation.current;
+    feedback("record");
     setMicState("waiting");
     let stream: MediaStream | undefined;
     try {

@@ -9,6 +9,8 @@ import {
 } from "react";
 import { Icon } from "../../components/Icon";
 import { ApiError } from "../../lib/api";
+import { copyText } from "../../lib/clipboard";
+import { feedback } from "../../lib/feedback";
 import { type Translate, useMessages } from "../../lib/i18n";
 import {
   createSession,
@@ -83,7 +85,7 @@ function Command({ label, text, t }: { label: string; text: string; t: Translate
   }, [copied]);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       setCopied(true);
     } catch {
       // No clipboard access: select the command so the player can copy it.
@@ -169,7 +171,11 @@ export default function PracticeApp({ problem, rubric, selfReview, levels }: Pra
       const same =
         next.kind === now.kind &&
         (next.kind !== "upload" || (now.kind === "upload" && now.received === next.received));
-      if (!same) move(next);
+      if (same) return;
+      if (next.kind === "feedback") feedback("finish");
+      else if (next.kind === "stopped") feedback("wrong");
+      else feedback("message");
+      move(next);
     };
     const tick = async () => {
       clearTimeout(timer);

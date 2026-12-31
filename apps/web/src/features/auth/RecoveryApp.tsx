@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type ApiTypes, api, errorText, mutation, result } from "../../lib/api";
+import { copyText } from "../../lib/clipboard";
 import { useMessages } from "../../lib/i18n";
 import { dateText, withNodes } from "../../lib/i18n-rich";
 import { finishSignIn, holdSignInCompletion } from "../../state/player";
@@ -173,7 +174,7 @@ export default function RecoveryApp() {
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
-                        await navigator.clipboard.writeText(location.href);
+                        await copyText(location.href);
                         setCopied(true);
                       })
                     }

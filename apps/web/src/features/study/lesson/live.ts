@@ -1,3 +1,5 @@
+import { copyText } from "../../../lib/clipboard";
+import { feedback } from "../../../lib/feedback";
 import {
   finishLesson,
   type LessonStatus,
@@ -70,6 +72,7 @@ export function startLesson(root: HTMLElement) {
     }
     // The write must end before the page goes away.
     event.preventDefault();
+    feedback("done");
     await finishLesson(id).catch(() => {});
     location.assign(link.href);
   });
@@ -79,7 +82,7 @@ export function startLesson(root: HTMLElement) {
     button.addEventListener("click", async () => {
       const text = button.parentElement?.querySelector("pre")?.textContent ?? "";
       try {
-        await navigator.clipboard.writeText(text);
+        await copyText(text);
       } catch {
         return;
       }

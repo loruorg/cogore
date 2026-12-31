@@ -2,6 +2,7 @@ import { amount } from "@cogore/study/drill";
 import { outcome, type Question } from "@cogore/study/estimate";
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { copyText } from "../../lib/clipboard";
 import type { Translate } from "../../lib/i18n";
 import { hint, shareText } from "./hints";
 
@@ -48,7 +49,7 @@ function Share({ text, t }: { text: string; t: Translate }) {
       }
     }
     try {
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       setState("copied");
     } catch {
       setState("manual");
