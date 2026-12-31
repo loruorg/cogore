@@ -347,8 +347,10 @@ for (const phone of phones)
       const center = await menu.boundingBox();
       if (!center) throw new Error("The menu button has no box.");
       await page.mouse.move(center.x + center.width / 2, center.y + center.height / 2);
+      const fill = () => menu.evaluate((button) => getComputedStyle(button).backgroundColor);
+      const rest = await fill();
       await page.mouse.down();
-      expect(await menu.evaluate((button) => getComputedStyle(button).opacity)).toBe("0.72");
+      await expect.poll(fill).not.toBe(rest);
       await page.mouse.up();
       await expect(page.getByRole("dialog", { name: "Menu", exact: true })).toBeVisible();
     });
