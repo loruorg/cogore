@@ -259,7 +259,8 @@ registerRoute(
     (event as ExtendableEvent).waitUntil(
       copy
         .then(async (response) => {
-          if (!response) return;
+          // Chromium waits for the old worker's pending events before it activates an update.
+          if (!response || self.registration.waiting) return;
           await saveOpenPage(path, response);
           await trim(name);
         })
@@ -288,11 +289,13 @@ setCatchHandler(async ({ request, url }) =>
  * the per-build Path caches of old workers.
  */
 async function pruneRuntimeCaches() {
-  if (typeof __COGORE_RUNTIME_ASSETS__ === "undefined") return;
+  if (typeof __COGORE_RUNTIME_ASSETS__ === "undefined" || self.registration.waiting) return;
   for (const name of await caches.keys())
     if (name === LEGACY_READ_CACHE || name.startsWith(LEGACY_PATH_CACHE)) await caches.delete(name);
   // A page that an older worker saved can miss its code. The offline page is better.
-  const { needed, broken } = await checkSavedPages();
+  const checked = await checkSavedPages(self.registration);
+  if (!checked || self.registration.waiting) return;
+  const { needed, broken } = checked;
   for (const name of [RUNTIME_CACHE.read, RUNTIME_CACHE.pages]) {
     const cache = await caches.open(name);
     await Promise.all(broken.map((url) => cache.delete(url, { ignoreVary: true })));

@@ -30,7 +30,9 @@ function allowed() {
 }
 
 /** Save the main pages one at a time, while the visitor does nothing else. */
-export async function fetchAhead(): Promise<void> {
+export async function fetchAhead(
+  registration: Pick<ServiceWorkerRegistration, "waiting">,
+): Promise<void> {
   const opened = location.pathname;
   let act = performance.now();
   const listening = new AbortController();
@@ -44,8 +46,11 @@ export async function fetchAhead(): Promise<void> {
     );
   const work = async () => {
     for (const step of await laterSteps()) {
-      while (document.hidden || performance.now() - act < QUIET_MS) await wait(PAUSE_MS);
-      if (!allowed()) return;
+      while (document.hidden || performance.now() - act < QUIET_MS) {
+        if (registration.waiting) return;
+        await wait(PAUSE_MS);
+      }
+      if (registration.waiting || !allowed()) return;
       await step();
       await wait(PAUSE_MS);
     }
@@ -54,7 +59,7 @@ export async function fetchAhead(): Promise<void> {
     // Give the navigation its first chance to save the open page. This page is
     // needed on every connection, even when the browser cannot fetch ahead.
     await wait(START_MS);
-    if (!navigator.onLine || location.pathname !== opened) return;
+    if (registration.waiting || !navigator.onLine || location.pathname !== opened) return;
     await completeOpenPage(opened);
     if (!allowed()) return;
     // One tab does the work for all.

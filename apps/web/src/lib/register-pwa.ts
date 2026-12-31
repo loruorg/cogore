@@ -56,11 +56,12 @@ async function register(): Promise<void> {
   }
   // After the open page and the shell are saved: clean up, then fetch ahead on a free line.
   void navigator.serviceWorker.ready.then(async (ready) => {
+    if (ready.waiting) return;
     ready.active?.postMessage({ type: "PRUNE" });
     if (!navigator.onLine) return;
     // Navigation can cancel the module itself. A later visit resumes the saved pages.
     const background = await import("../features/pwa/background").catch(() => undefined);
-    await background?.fetchAhead().catch(() => undefined);
+    await background?.fetchAhead(ready).catch(() => undefined);
   });
   navigator.serviceWorker.addEventListener("message", (event) => {
     if (event.data?.type === "OUTBOX_CHANGED")
@@ -79,9 +80,22 @@ async function register(): Promise<void> {
   };
   registration.addEventListener("updatefound", watchUpdate);
   watchUpdate();
-  // A full navigation can apply a waiting build. Never change an active run. Activate the
-  // new worker first and navigate after it takes control: if the next page loaded while
-  // the workers change, its style and script requests could fail.
+  // Wait for the new worker to serve the next page. An old worker can still be busy
+  // with a slow request, so navigation must also work without a controller change.
+  let activating = false;
+  const activate = (worker: ServiceWorker, navigate: () => void) => {
+    if (activating) return;
+    activating = true;
+    const go = () => {
+      clearTimeout(limit);
+      navigator.serviceWorker.removeEventListener("controllerchange", go);
+      activating = false;
+      navigate();
+    };
+    const limit = setTimeout(go, 1500);
+    navigator.serviceWorker.addEventListener("controllerchange", go);
+    worker.postMessage({ type: "ACTIVATE_UPDATE" });
+  };
   document.addEventListener(
     "click",
     (event) => {
@@ -106,24 +120,11 @@ async function register(): Promise<void> {
         return;
       event.preventDefault();
       const href = link.href;
-      let gone = false;
-      const go = () => {
-        if (gone) return;
-        gone = true;
-        location.assign(href);
-      };
-      navigator.serviceWorker.addEventListener("controllerchange", go, { once: true });
-      // The worker activates in well under a second; never hold the click longer.
-      setTimeout(go, 1500);
-      waiting.postMessage({ type: "ACTIVATE_UPDATE" });
+      activate(waiting, () => location.assign(href));
     },
     { capture: false },
   );
   document.addEventListener("cogore:activate-update", () => {
-    if (!registration.waiting) return;
-    navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), {
-      once: true,
-    });
-    registration.waiting.postMessage({ type: "ACTIVATE_UPDATE" });
+    if (registration.waiting) activate(registration.waiting, () => location.reload());
   });
 }

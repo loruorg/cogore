@@ -21,6 +21,7 @@ function setup(states: ServiceWorkerState[], active = false) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -78,4 +79,40 @@ it("keeps the current worker and announces an update already installing on page 
   next.dispatchEvent(new Event("statechange"));
   expect(ready).toHaveBeenCalledTimes(2);
   expect(navigator.serviceWorker.controller).toBe(replacement);
+});
+
+async function pressUpdate() {
+  vi.useFakeTimers();
+  const register = setup(["installing"], true);
+  const reload = vi.fn();
+  vi.stubGlobal("location", { reload });
+  const { registerOffline } = await import("./register-pwa");
+  await registerOffline();
+  const registration = await register.mock.results[0]?.value;
+  if (!registration) throw new Error("Expected a service worker registration.");
+  const postMessage = vi.fn();
+  Object.assign(registration, { installing: null, waiting: { postMessage } });
+  document.dispatchEvent(new Event("cogore:activate-update"));
+  document.dispatchEvent(new Event("cogore:activate-update"));
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: "ACTIVATE_UPDATE" });
+  expect(reload).not.toHaveBeenCalled();
+  return reload;
+}
+
+it("reloads once when the update takes control before the limit", async () => {
+  const reload = await pressUpdate();
+  navigator.serviceWorker.dispatchEvent(new Event("controllerchange"));
+  expect(reload).toHaveBeenCalledOnce();
+  vi.advanceTimersByTime(1500);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+it("reloads at the limit if the worker has not taken control and ignores late activation", async () => {
+  const reload = await pressUpdate();
+  vi.advanceTimersByTime(1499);
+  expect(reload).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(reload).toHaveBeenCalledOnce();
+  navigator.serviceWorker.dispatchEvent(new Event("controllerchange"));
+  expect(reload).toHaveBeenCalledOnce();
 });

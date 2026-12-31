@@ -284,7 +284,9 @@ export async function pathSaved(id: string): Promise<PathProgress | undefined> {
 }
 
 /** The files that saved pages still need, and saved pages that lost a file. */
-export async function checkSavedPages(): Promise<{ needed: Set<string>; broken: string[] }> {
+export async function checkSavedPages(
+  registration: Pick<ServiceWorkerRegistration, "waiting">,
+): Promise<{ needed: Set<string>; broken: string[] } | undefined> {
   const assets = await caches.open(RUNTIME_CACHE.assets);
   const held = new Set((await assets.keys()).map((key) => new URL(key.url).pathname));
   const needed = new Set<string>();
@@ -292,6 +294,8 @@ export async function checkSavedPages(): Promise<{ needed: Set<string>; broken: 
   for (const name of [RUNTIME_CACHE.kept, RUNTIME_CACHE.read, RUNTIME_CACHE.pages]) {
     const cache = await caches.open(name);
     for (const key of await cache.keys()) {
+      // A partial list must never remove files that the new worker has saved.
+      if (registration.waiting) return;
       const page = await cache.match(key, { ignoreVary: true });
       if (!page) continue;
       const path = pageKey(new URL(key.url).pathname);

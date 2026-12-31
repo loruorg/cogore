@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RUNTIME_CACHE } from "../../sw-routes";
 import { pageClosure, pageItems, scriptAssets } from "./assets";
-import { mayFetchAhead } from "./background";
+import { fetchAhead, mayFetchAhead } from "./background";
 import {
   checkSavedPages,
   completeOpenPage,
@@ -245,9 +245,40 @@ it("never saves an error page or a live page", async () => {
 it("finds saved pages that lost their code", async () => {
   await store(RUNTIME_CACHE.read).put("/about", new Response(page("about", "gone.js")));
   await savePage("/", { kept: true });
-  const { needed, broken } = await checkSavedPages();
-  expect(broken).toEqual([`${origin}/about`]);
-  expect(needed.has("/_astro/lazy.js")).toBe(true);
+  const checked = await checkSavedPages({ waiting: null });
+  expect(checked?.broken).toEqual([`${origin}/about`]);
+  expect(checked?.needed.has("/_astro/lazy.js")).toBe(true);
+});
+
+it("discards a partial cache scan when a new worker starts waiting", async () => {
+  const cache = store(RUNTIME_CACHE.read);
+  await cache.put("/about", new Response(page("about")));
+  await cache.put("/map", new Response(page("map")));
+  const registration = { waiting: null };
+  const match = cache.match;
+  const read = vi.spyOn(cache, "match").mockImplementation(async (key) => {
+    Object.assign(registration, { waiting: new EventTarget() });
+    return match(key);
+  });
+  expect(await checkSavedPages(registration)).toBeUndefined();
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it("leaves background page saves to the waiting update", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("location", { pathname: "/" });
+  vi.stubGlobal("navigator", { onLine: true });
+  vi.stubGlobal("addEventListener", vi.fn());
+  const registration = { waiting: null };
+  try {
+    const started = fetchAhead(registration);
+    Object.assign(registration, { waiting: new EventTarget() });
+    await vi.advanceTimersByTimeAsync(5000);
+    await started;
+    expect(asked).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("fetches ahead in small steps and skips what a build does not have", async () => {
