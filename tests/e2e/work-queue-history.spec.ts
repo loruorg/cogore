@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import { houseThemes } from "../../packages/ui/src/themes";
+import { enterCode, startEmail } from "./support/auth";
 import {
   activate,
   armFinal,
@@ -10,7 +12,6 @@ import {
   earnV1,
   type Fixture,
   historyFixture,
-  holdSignInConsent,
   installHistory,
   installProbe,
   openHistory,
@@ -220,6 +221,7 @@ test("V1 history drops a real delayed reply when another tab changes the account
     await signOut(peer, f);
     const other = await signIn(peer, f);
     expect(other).not.toBe(owner);
+    await page.bringToFront();
     await releaseReplies(page);
     await expect(page.locator(".history-replay")).toHaveCount(0);
     await expect(page.locator(".history-record")).toHaveCount(0);
@@ -361,6 +363,12 @@ test("V1 guest history stops while real sign-in consent is held", async ({
   const original = savedProgress(await stores(page), null, f.archive.identity);
   await toV2(page, f);
   await startCurrentGuestAttempt(page, f);
+  // WebKit can suspend the replay worker if a new tab opens while its reply is held.
+  // Request the code first. Only verification starts the durable consent hold.
+  const peer = await context.newPage();
+  await peer.goto(f.url("/settings"));
+  const { code } = await startEmail(peer, `history-held-${randomUUID()}@example.test`);
+  await page.bringToFront();
   await openHistory(page, f, info);
   await installHistory(page, f);
   await armHistory(page);
@@ -370,19 +378,21 @@ test("V1 guest history stops while real sign-in consent is held", async ({
     .getByRole("button", { name: f.words()("history.replay"), exact: true })
     .click();
   await expect.poll(async () => (await probeSnapshot(page)).held).toBeGreaterThan(0);
-  const peer = await context.newPage();
   const consentKey = (rows: Stores) =>
     rows["cogore-local/boardState"]?.find((row) => row.key === "signin-completion")?.value;
-  const choice = await holdSignInConsent(peer, f);
+  expect(consentKey(await stores(page))).toBeUndefined();
+  await enterCode(peer, code);
+  const choice = peer.getByRole("dialog", { name: "Keep your progress", exact: true });
+  await expect(choice).toBeVisible();
   const held = consentKey(await stores(peer));
   expect(held).toBeTruthy();
-  await expect(choice).toBeVisible();
-  // WebKit can suspend the replay tab while a modal is open in another tab.
-  // Close the sign-in tab without answering. The pending choice belongs to the device.
-  await peer.close();
   await releaseReplies(page);
   await expect(page.locator(".history-replay")).toHaveCount(0);
   await expect(page.locator(".history-record")).toHaveCount(0);
+  await expect(page.locator(".challenge-history")).toContainText(f.words()("history.loading"));
+  await expect(choice).toBeVisible();
+  // Closing the sign-in tab must leave the same choice pending on this device.
+  await peer.close();
   const pending = await stores(page);
   expect(consentKey(pending)).toEqual(held);
   expect(savedProgress(pending, null, f.archive.identity)).toEqual(original);

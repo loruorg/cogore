@@ -13,7 +13,7 @@ import {
   type TestInfo,
   webkit,
 } from "@playwright/test";
-import { enterCode, finishEmailSignIn, startEmail } from "./auth";
+import { finishEmailSignIn, startEmail } from "./auth";
 import { waitForControl } from "./offline-origin";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -312,14 +312,6 @@ export async function signIn(page: Page, f: Fixture) {
   const user = (await me.json()) as { id: string };
   expect(user.id).toMatch(/^[0-9a-f-]{36}$/);
   return user.id;
-}
-export async function holdSignInConsent(page: Page, f: Fixture) {
-  await page.goto(f.url("/settings"));
-  const result = await startEmail(page, `history-held-${randomUUID()}@example.test`);
-  await enterCode(page, result.code);
-  const choice = page.getByRole("dialog", { name: "Keep your progress", exact: true });
-  await expect(choice).toBeVisible();
-  return choice;
 }
 export async function signOut(page: Page, f: Fixture) {
   await page.goto(f.url("/settings"));
@@ -625,8 +617,6 @@ export const armFinal = (page: Page, seed: string) =>
 export const armHistory = (page: Page) =>
   page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.armHistory());
 export async function releaseReplies(page: Page) {
-  // WebKit can suspend the replay tab while the account dialog is in front.
-  await page.bringToFront();
   await expect(page.locator(".history-record")).toHaveCount(0);
   const delivered = await page.evaluate(() =>
     (globalThis as unknown as { historyE2E: Probe }).historyE2E.release(),
