@@ -9,6 +9,7 @@ import {
 import type { WorkQueueReply } from "../../packages/sim/src/api";
 import { houseThemes } from "../../packages/ui/src/themes";
 import { addBoardPart, partsCatalog } from "./support/boards";
+import { waitForControl } from "./support/offline-origin";
 import {
   activate,
   exportQueueBoard,
@@ -37,6 +38,12 @@ const locales = ["en", "fr", "de", "zh", "ja", "es", "pt", "ko", "it", "ru", "tr
 function required<T>(value: T | undefined | null, label: string): T {
   if (value == null) throw new Error(`Missing ${label}. Check the V2 queue fixture.`);
   return value;
+}
+async function reloadQueue(page: Page) {
+  // Firefox can cancel a reload when the first service worker takes control.
+  await waitForControl(page);
+  await page.reload();
+  await startQueue(page);
 }
 async function savedQueue(page: Page) {
   return required((await progressRows(page))[0], "saved queue progress").value;
@@ -300,8 +307,7 @@ test("V2 imported source metadata cannot replace the trusted workload or result 
   expect(actual).toEqual(expected);
   expect((await progressRows(page))[0]?.value.stages).toHaveLength(0);
   expect(JSON.stringify(actual)).not.toContain("caller-job");
-  await page.reload();
-  await startQueue(page);
+  await reloadQueue(page);
   expect(await finishQueueView(page)).toEqual(expected);
   expect((await progressRows(page))[0]?.value.stages).toHaveLength(0);
   await importQueueFile(page, valid);
@@ -359,8 +365,7 @@ for (const [name, reference] of [
     await testQueue(page, true, "en", "pointer", true);
     const saved = await savedQueue(page);
     expect(saved.burnIn?.board).toEqual(required(saved.stages[5], "last stage").board);
-    await page.reload();
-    await startQueue(page);
+    await reloadQueue(page);
     await page
       .getByRole("button", { name: messages["challenge.replay"], exact: true })
       .first()
@@ -722,8 +727,7 @@ test("V2 route cut and repair, graph undo and redo survive a real draft reload",
   await expect(page.locator(".queue-witnesses")).toContainText(
     messages["lab.workQueueV2.witness.unrouted"],
   );
-  await page.reload();
-  await startQueue(page);
+  await reloadQueue(page);
   expect((await exportQueueBoard(page)).snapshot.links[route.id]?.cut).toBe(true);
   panel = await inspectRoute(page, route.id);
   await panel
@@ -748,8 +752,7 @@ test("V2 route cut and repair, graph undo and redo survive a real draft reload",
   expect((await exportQueueBoard(page)).snapshot.links[route.id]).toBeUndefined();
   await page.getByRole("button", { name: messages["board.undo"], exact: true }).click();
   await testQueue(page, true);
-  await page.reload();
-  await startQueue(page);
+  await reloadQueue(page);
   expect((await exportQueueBoard(page)).snapshot.links).toEqual(repaired.snapshot.links);
   await testQueue(page, true);
 });
@@ -831,8 +834,7 @@ test("V2 capacity two passes six stages but fails the frozen final; a new capaci
     const saved = (await progressRows(page))[0]?.value;
     expect(saved?.burnIn?.board).toEqual(before.stages[5]?.board);
     expect(saved?.burnIn?.result?.report.pass).toBe(capacity === 3);
-    await page.reload();
-    await startQueue(page);
+    await reloadQueue(page);
     expect((await progressRows(page))[0]?.value).toEqual(saved);
     const panel = await inspectQueueV2Part(page, inbox);
     await expect(
@@ -1092,8 +1094,7 @@ test("V2 attempt, timeout and retry settings survive reload and control all carr
     await closeInspector(panel);
   }
   const changed = await exportQueueBoard(page);
-  await page.reload();
-  await startQueue(page);
+  await reloadQueue(page);
   expect((await exportQueueBoard(page)).snapshot).toEqual(changed.snapshot);
   for (let index = 1; index <= 6; index++) {
     const board = await exportQueueBoard(page);
