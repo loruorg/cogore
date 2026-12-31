@@ -258,6 +258,9 @@ for (const item of study.cases) {
 }
 for (const item of study.workshops) {
   const file = fileOf.workshop(item.id);
+  // The VS Code extension lists the checks of a workshop from these two forms.
+  if (!/^(?:@check\("| {4}def test_\w+\(self\))/mu.test(item.starter))
+    fail(file, 'starter.py needs @check("name") functions or unittest methods');
   words(file, item);
   for (const id of item.lessons) if (!known.lessons.has(id)) fail(file, `unknown lesson ${id}`);
 }
