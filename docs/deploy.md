@@ -72,7 +72,7 @@ GitHub-hosted runners, and the images are public. The server does not build.
    | `release-done` | one-shot | Waits for a healthy `api` and a healthy `worker`. |
 
 5. `live` waits until `https://api.cogore.com/healthz` reports the new revision. Dokploy starts one deploy
-   at a time for all projects, so the wait can be 30 minutes while the old API answers. When the API
+   at a time for all projects, so the wait can be 90 minutes while the old API answers. When the API
    gives no healthy answer for 3 minutes, or the time ends, `live` points `latest` at the previous image and deploys again. Then `infra/cloudflare/site-deploy.mjs` runs `wrangler deploy` for the Worker
    `cogore-site` and for the email Worker `cogore-email`. The smoke tests end the job.
 
