@@ -22,6 +22,7 @@ import {
 import { studyDb } from "../../../state/study-db";
 import type { CardRow } from "../../../state/study-review";
 import { choosePath, currentPath } from "./current";
+import { arrive, closeDetails, lightTrail, linkMeter } from "./trail";
 
 interface Words {
   hours: string;
@@ -139,7 +140,7 @@ export function startPath(root: HTMLElement) {
   });
   for (const end of root.querySelectorAll(".module-end")) chests.observe(end);
   const places = root.querySelectorAll<HTMLElement>("[data-place]");
-  const meters = root.querySelectorAll<HTMLElement>(".path-meter > span > span");
+  const bars = linkMeter(root, sections);
   const titles = new Map<string, string>();
   const minutes = new Map<Step, number>();
   const modules = sections.map((section) => {
@@ -157,6 +158,7 @@ export function startPath(root: HTMLElement) {
     id,
     modules: modules.map(({ id, rows }) => ({ id, steps: rows.map((item) => item.step) })),
   };
+  const trail = modules.flatMap(({ rows }) => rows.map(({ row }) => row));
   const total = get(root, "[data-total]");
   const initial = total.textContent;
   const directory = get<HTMLDetailsElement>(root, ".path-directory");
@@ -182,6 +184,7 @@ export function startPath(root: HTMLElement) {
   };
 
   let first = true;
+  let present: HTMLElement | undefined;
   let revision = 0;
   const draw = async (study: StudySnapshot) => {
     const version = ++revision;
@@ -208,6 +211,7 @@ export function startPath(root: HTMLElement) {
     get(root, "[data-percent]").textContent = started ? `${percent}%` : "";
     get(root, ".path-review").hidden = !!progress.next;
     let current: HTMLElement | undefined;
+    let fresh: HTMLElement | undefined;
     for (const [index, { section, rows, id }] of modules.entries()) {
       const module = progress.modules[index];
       if (!module) continue;
@@ -222,6 +226,8 @@ export function startPath(root: HTMLElement) {
       const here = progress.next?.module === id;
       section.dataset.status = module.status;
       section.toggleAttribute("data-earned", earned);
+      // The chest that was opened last is the one right before the present step.
+      if (!current && !here) fresh = earned ? section : undefined;
       section.toggleAttribute("data-here", here);
       get(section, "[data-count]").textContent = fill(words.steps, {
         done: completed,
@@ -232,7 +238,7 @@ export function startPath(root: HTMLElement) {
         place.textContent = `${completed}/${module.total}`;
         place.closest("a")?.toggleAttribute("data-here", here);
       }
-      meters[index]?.style.setProperty("width", `${(100 * completed) / module.total}%`);
+      bars[index]?.style.setProperty("--share", `${(100 * completed) / module.total}%`);
       get(section, "[data-restore]").hidden = !module.skipped;
       const test = section.querySelector<HTMLElement>("[data-test]");
       if (test) test.hidden = clear;
@@ -257,8 +263,8 @@ export function startPath(root: HTMLElement) {
         row.toggleAttribute("data-proved", !!depth?.proved);
         if (next) row.setAttribute("aria-current", "step");
         else row.removeAttribute("aria-current");
-        link.classList.toggle("btn", next);
         link.classList.toggle("btn-primary", next);
+        link.classList.toggle("btn-secondary", !next);
         link.toggleAttribute("data-go", next);
         get(link, ".sr-only").textContent = next
           ? fill(started ? words.continue : words.start, { title })
@@ -293,6 +299,8 @@ export function startPath(root: HTMLElement) {
         }
       }
     }
+    for (const { section } of modules) section.toggleAttribute("data-fresh", section === fresh);
+    lightTrail(trail, current);
     track(current);
     if (
       first &&
@@ -303,6 +311,9 @@ export function startPath(root: HTMLElement) {
       current.getBoundingClientRect().bottom > innerHeight
     )
       current.scrollIntoView({ block: "center" });
+    if (started && current !== present) arrive(trail, current);
+    present = current;
+    if (first) requestAnimationFrame(() => root.setAttribute("data-live", ""));
     first = false;
   };
   const update = () =>
@@ -329,15 +340,5 @@ export function startPath(root: HTMLElement) {
       if (section) void restore(target, section);
     }
   });
-  document.addEventListener("click", (event) => {
-    if (!directory.contains(event.target as Node)) directory.open = false;
-  });
-  root.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    const details = (event.target as Element).closest("details");
-    if (details) {
-      details.open = false;
-      get(details, "summary").focus();
-    }
-  });
+  closeDetails(root);
 }

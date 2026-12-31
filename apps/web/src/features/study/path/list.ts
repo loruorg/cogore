@@ -40,17 +40,21 @@ export function startPathList(list: HTMLElement) {
       href: start?.href,
     };
   });
-  const draw = (study: StudySnapshot) => {
+  /** The path that the learner chose leads the list. */
+  const lead = () => {
+    if (list.hasAttribute("data-secondary")) return;
     const chosen = currentPath();
-    const featured = list.hasAttribute("data-secondary")
-      ? undefined
-      : (rows.find(({ shape }) => shape.id === chosen) ?? rows[0]);
+    const featured = rows.find(({ shape }) => shape.id === chosen) ?? rows[0];
     if (featured && list.querySelector("[data-path-row]") !== featured.row)
       list.prepend(featured.row);
+    for (const { row } of rows) row.toggleAttribute("data-featured", row === featured?.row);
+    return featured;
+  };
+  const draw = (study: StudySnapshot) => {
+    const featured = lead();
     for (const item of rows) {
       const { row, shape, minutes, total, initial, start, href } = item;
       const progress = progressOf(shape, (step) => minutes.get(step) ?? 0, study);
-      row.toggleAttribute("data-featured", item === featured);
       const count = progress.done + progress.skipped;
       const done = !progress.next;
       const percent = Math.floor((count * 100) / progress.total);
@@ -84,6 +88,8 @@ export function startPathList(list: HTMLElement) {
         const error = list.querySelector<HTMLElement>("[data-error]");
         if (error) error.hidden = false;
       });
+  // Before the progress loads, so the list does not jump under the pointer.
+  lead();
   update();
   subscribeStudy(update);
   window.addEventListener("pageshow", (event) => {
