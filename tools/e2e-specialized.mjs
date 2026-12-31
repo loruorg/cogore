@@ -31,7 +31,7 @@ const localUrl = (value, protocols, name) => {
     throw Error(`${name} must use a local service.`);
 };
 
-export function queueGateSelection(options) {
+export function queueGateSelection(options, { grouped = false } = {}) {
   const v2 = options.includes("--work-queue-v2"),
     history = options.includes("--work-queue-history");
   const focused = v2 || history;
@@ -39,10 +39,11 @@ export function queueGateSelection(options) {
     throw Error("Queue flags cannot be combined with --accounts-only.");
   if (focused && options.some((value) => value.startsWith("--config=")))
     throw Error("Queue controllers use their own fixed test configuration.");
+  const all = !grouped && !focused && !options.includes("--accounts-only");
   return {
     focused,
-    v2: v2 || (!focused && !options.includes("--accounts-only")),
-    history: history || (!focused && !options.includes("--accounts-only")),
+    v2: v2 || all,
+    history: history || all,
   };
 }
 

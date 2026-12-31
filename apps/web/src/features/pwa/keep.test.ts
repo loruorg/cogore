@@ -4,6 +4,7 @@ import { pageClosure, pageItems, scriptAssets } from "./assets";
 import { mayFetchAhead } from "./background";
 import {
   checkSavedPages,
+  completeOpenPage,
   laterSteps,
   levelsAhead,
   linkedPages,
@@ -75,6 +76,22 @@ it("reads the files of a built script and leaves out what only some pages need",
   expect(scriptAssets(code, new Set(["beam"]))).not.toContain("live.a.js");
 });
 
+it("saves simulator loaders on opened levels and leaves the WASM to the worker", async () => {
+  const files: Record<string, string> = {
+    "worker.js": 'import("./path-play-builds.a.js");import("./cogore_sim_ext_wasm-b.js")',
+    "cogore_sim_ext_wasm-b.js": 'new URL("/_astro/cogore_sim_ext_wasm_bg-a.wasm",import.meta.url)',
+  };
+  const assets = (path: string) =>
+    pageClosure('<script src="/_astro/worker.js"></script>', path, async (file) => files[file]);
+  expect(await assets("/")).toEqual(["worker.js"]);
+  for (const path of ["/play/light-01", "/fr/c/work-queue"])
+    expect((await assets(path)).sort()).toEqual([
+      "cogore_sim_ext_wasm-b.js",
+      "path-play-builds.a.js",
+      "worker.js",
+    ]);
+});
+
 it("includes the labs inside a page", () => {
   expect([...pageItems("/lessons/adamw", '<div data-lab="loss-curve"></div>')]).toEqual([
     "adamw",
@@ -97,6 +114,22 @@ it("follows styles and scripts to the end, and survives a cycle", async () => {
   expect(found.sort()).toEqual(["a.css", "a.js", "b.js", "geist-latin.x.woff2"]);
 });
 
+it("bounds parallel script reads without dropping imports", async () => {
+  const files = Array.from({ length: 18 }, (_, index) => `bundle-${index}.js`);
+  const html = files.map((file) => page("", file)).join("");
+  let peak = 0;
+  let active = 0;
+  const found = await pageClosure(html, "/", async (file) => {
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return file === "shared.js" ? "" : 'import"./shared.js"';
+  });
+  expect(found).toEqual([...files, "shared.js"]);
+  expect(peak).toBeLessThanOrEqual(6);
+  expect(peak).toBeGreaterThan(1);
+});
+
 it("saves a page with its code and its security headers", async () => {
   await savePage("/", { kept: true });
   const saved = await savedPage("/");
@@ -107,6 +140,57 @@ it("saves a page with its code and its security headers", async () => {
     "/_astro/lazy.js",
     "/_astro/part.js",
   ]);
+});
+
+it("retries only the interrupted build file before publishing the page", async () => {
+  const cache = store(RUNTIME_CACHE.assets);
+  const put = cache.put;
+  let interrupted = false;
+  cache.put = async (key, response) => {
+    if (key === "/_astro/part.js" && !interrupted) {
+      interrupted = true;
+      throw new DOMException("Connection closed", "NetworkError");
+    }
+    await put(key, response);
+  };
+  await savePage("/");
+  expect(asked.filter((file) => file === "/_astro/part.js")).toHaveLength(2);
+  expect(asked.filter((file) => file === "/_astro/app.js")).toHaveLength(1);
+  expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");
+});
+
+it("fills a missed navigation once and never stores a private or live page", async () => {
+  site.set("/map", page("map"));
+  await completeOpenPage("/map/");
+  expect(await (await savedPage("/map"))?.text()).toContain("map");
+  const before = [...asked];
+  await completeOpenPage("/map");
+  await completeOpenPage("/u/private");
+  await completeOpenPage("/daily");
+  expect(asked).toEqual(before);
+});
+
+it("never serves a first visit that failed to save its scripts", async () => {
+  site.set("/_astro/part.js", "down");
+  await expect(savePage("/")).rejects.toThrow("Failed to fetch");
+  expect(await savedPage("/")).toBeUndefined();
+  expect(asked.filter((file) => file === "/_astro/part.js")).toHaveLength(2);
+  site.set("/_astro/part.js", "restored");
+  await savePage("/");
+  expect((await savedPage("/"))?.headers.get("x-cogore-complete")).toBe("1");
+});
+
+it("downloads each file once and checks each cached file once on refresh", async () => {
+  site.set("/", `${page("home")}<link href="/_astro/theme.css">`);
+  site.set("/_astro/theme.css", 'url("/_astro/font.woff2")');
+  site.set("/_astro/font.woff2", "font");
+  await savePage("/", { kept: true });
+  expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
+  const match = vi.spyOn(store(RUNTIME_CACHE.assets), "match");
+  await savePage("/", { kept: true });
+  expect(match).toHaveBeenCalledTimes(5);
+  expect(paths(RUNTIME_CACHE.assets)).toHaveLength(5);
+  expect(asked.filter((path) => path.startsWith("/_astro/"))).toHaveLength(5);
 });
 
 it("keeps the old page when a file of the new one fails", async () => {

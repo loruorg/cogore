@@ -1,6 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import { partsCatalog } from "./support/boards";
-import { playAction } from "./support/c-board";
+import { closeReport, playAction } from "./support/c-board";
 import { openFirstLevel } from "./support/first-level";
 
 const boardOf = (page: Page) =>
@@ -73,7 +73,8 @@ test("board keys keep native button and field actions on /play/signal-01", async
   await page.locator(".play-run").click();
   const report = page.locator(".play-report");
   await expect(report).toContainText("Passed", { timeout: 15_000 });
-  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(page.locator(".play-run")).toBeEnabled();
+  await closeReport(page);
   await playAction(page, "Board parts");
   await page
     .getByRole("complementary", { name: "Board parts" })

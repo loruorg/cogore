@@ -12,6 +12,7 @@ export async function physicsDocumentOrigin() {
     resolve("node_modules/.bin/vite"),
     [
       "build",
+      "--bypass-lock",
       "--config",
       "tests/e2e/fixtures/physics-document/vite.config.mjs",
       "--outDir",

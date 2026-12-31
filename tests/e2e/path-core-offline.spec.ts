@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import {
   checkPathResult,
   openPathCore,
@@ -13,17 +13,6 @@ import { pathPackOrigin } from "./support/path-pack-origin";
 
 type GradeWindow = Window & { pathGradeReplies?: string[] };
 const PATH_IDS = ["metal-01", "fabric-03", "light-01", "light-02", "light-07"] as const;
-async function waitForControl(page: Page) {
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller)
-      await new Promise<void>((resolve) =>
-        navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-          once: true,
-        }),
-      );
-  });
-}
 for (const id of PATH_IDS) {
   test(`${id} keeps the exact worker grade after the fixed origin stops`, async ({
     page,
@@ -87,9 +76,7 @@ for (const id of PATH_IDS) {
       expect(expected.report.stars).toBe(3);
       await waitForControl(page);
       // The worker saves the page that installed it.
-      await expect
-        .poll(() => page.evaluate(async () => Boolean(await caches.match(location.href))))
-        .toBe(true);
+      await waitForSavedPage(page);
       await origin.stop();
       await packs?.stop();
       await expect(fetch(origin.url)).rejects.toThrow();
@@ -114,8 +101,6 @@ for (const id of PATH_IDS) {
         ),
       });
     } finally {
-      await context.setOffline(false);
-      await page.close();
       await origin.stop();
       await packs?.stop();
     }
@@ -193,25 +178,27 @@ for (const id of PATH_IDS) {
       page.on("pageerror", (error) => errors.push(error.message));
       // Path packs load on first use: the first visit installs the worker, then the level
       // is played once online.
-      await page.goto("/");
-      await waitForControl(page);
+      const start = await context.newPage();
+      await start.goto("/");
+      await waitForControl(start);
+      await start.close();
       await openPathCore(page, id);
       await playWrongThenRight(page, id);
+      await waitForSavedPage(page);
       await origin.stop();
       await packs?.stop();
       await expect(fetch(origin.url)).rejects.toThrow();
       if (packs) await expect(fetch(packs.url)).rejects.toThrow();
       if (browserName !== "webkit") await context.setOffline(true);
-      const home = await page.goto("/");
-      expect(home?.fromServiceWorker()).toBe(true);
+      const home = await context.newPage();
+      expect((await home.goto("/"))?.fromServiceWorker()).toBe(true);
+      await home.close();
       const response = await page.goto(`/play/${id}`);
       expect(response?.fromServiceWorker()).toBe(true);
       await expect(page.getByRole("region", { name: "Play level", exact: true })).toBeVisible();
       await playWrongThenRight(page, id);
       expect(errors).toEqual([]);
     } finally {
-      await context.setOffline(false);
-      await page.close();
       await origin.stop();
       await packs?.stop();
     }

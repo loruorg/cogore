@@ -32,8 +32,6 @@ export function usePlayKeys({
         event.repeat ||
         event.isComposing ||
         event.keyCode === 229 ||
-        event.ctrlKey ||
-        event.metaKey ||
         event.shiftKey ||
         event.altKey ||
         document.querySelector("dialog:modal, :popover-open")
@@ -41,6 +39,20 @@ export function usePlayKeys({
         return;
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
+      // Placing the last part can disable the focused tile and move focus to the body.
+      if (event.ctrlKey || event.metaKey) {
+        if (
+          event.key === "Enter" &&
+          target === document.body &&
+          !reportShown &&
+          !blocked &&
+          submitOnEnter
+        ) {
+          event.preventDefault();
+          submitButton.current?.click();
+        }
+        return;
+      }
       if (reportShown) {
         if (event.key === "Enter" && target.id === "play-report-title") {
           event.preventDefault();

@@ -150,79 +150,86 @@ test("a guest sees one line and a sign-in action", async ({ page, context }) => 
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
 });
 
-test("a player queues, cancels, plays a match and reads the result", async ({ page, context }) => {
-  const calls = await mock(context, true);
-  const sockets = await duelSocket(context);
-  await page.goto("/duel");
-  await expect(page.getByText("Rating 1,514")).toBeVisible();
-  await expect(page.getByRole("link", { name: /mira/ })).toBeVisible();
-  // Queue, then cancel.
-  await page.getByRole("button", { name: "Find a duel" }).click();
-  await expect(page.getByText("Looking within ±200")).toBeVisible();
-  await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByRole("button", { name: "Find a duel" })).toBeVisible();
-  await expect.poll(() => calls.includes("DELETE /v1/duels/queue")).toBe(true);
-  // Queue again and get a match.
-  await page.getByRole("button", { name: "Find a duel" }).click();
-  await expect(page.getByText("Looking within ±200")).toBeVisible();
-  await expect.poll(() => sockets.length).toBe(2);
-  const socket = sockets[1] as WebSocketRoute;
-  const building = duel({
-    status: "building",
-    phase: "building",
-    winnerId: null,
-    endsAt: new Date(Date.now() + 20_000).toISOString(),
-    players: duel().players.map((player) => ({ ...player, ratingAfter: null, score: null })),
+for (const colorScheme of ["dark", "light"] as const) {
+  test.describe(colorScheme, () => {
+    test.use({ colorScheme });
+    test("a player queues, cancels, plays a match and reads the result", async ({
+      page,
+      context,
+    }) => {
+      const calls = await mock(context, true);
+      const sockets = await duelSocket(context);
+      await page.goto("/duel");
+      await expect(page.getByText("Rating 1,514")).toBeVisible();
+      await expect(page.getByRole("link", { name: /mira/ })).toBeVisible();
+      // Queue, then cancel.
+      await page.getByRole("button", { name: "Find a duel" }).click();
+      await expect(page.getByText("Looking within ±200")).toBeVisible();
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await expect(page.getByRole("button", { name: "Find a duel" })).toBeVisible();
+      await expect.poll(() => calls.includes("DELETE /v1/duels/queue")).toBe(true);
+      // Queue again and get a match.
+      await page.getByRole("button", { name: "Find a duel" }).click();
+      await expect(page.getByText("Looking within ±200")).toBeVisible();
+      await expect.poll(() => sockets.length).toBe(2);
+      const socket = sockets[1] as WebSocketRoute;
+      const building = duel({
+        status: "building",
+        phase: "building",
+        winnerId: null,
+        endsAt: new Date(Date.now() + 20_000).toISOString(),
+        players: duel().players.map((player) => ({ ...player, ratingAfter: null, score: null })),
+      });
+      socket.send(JSON.stringify({ type: "matched", data: building }));
+      socket.send(
+        JSON.stringify({
+          type: "meters",
+          data: { playerId: rival, partCount: 6, sloPasses: { p99: true } },
+        }),
+      );
+      const status = page.getByRole("region", { name: "Duel status" });
+      await expect(status).toContainText("You");
+      await expect(status).toContainText("mira");
+      await expect(status).toContainText("Parts: 6");
+      // The last 30 seconds change the timer tone (no flashing).
+      await expect(status.locator(".duel-timer")).toHaveClass(/duel-timer-late/);
+      await noSideScroll(page);
+      // The server finishes the duel.
+      socket.send(JSON.stringify({ type: "finished", data: duel() }));
+      await expect(page.getByRole("heading", { name: "You won" })).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`id=${duelId}`));
+      await expect(page.getByText("Rating 1,500 to 1,514 (+14)")).toBeVisible();
+      const sides = page.locator(".duel-side");
+      await expect(sides).toHaveCount(2);
+      await expect(page.getByRole("img", { name: "Final board of mira" })).toBeVisible();
+      // One shared grid: on wide screens the rows line up across both columns.
+      // The two cards enter one after the other (a short rise), so read the rows after it ends.
+      await sides.evaluateAll((nodes) =>
+        Promise.all(
+          nodes.flatMap((node) => node.getAnimations()).map((motion) => motion.finished),
+        ).then(() => true),
+      );
+      const rows = await sides.evaluateAll((nodes) =>
+        nodes.map((node) =>
+          [...node.querySelectorAll(".duel-side-row")].map((row) =>
+            Math.round(row.getBoundingClientRect().top),
+          ),
+        ),
+      );
+      const wide = (page.viewportSize()?.width ?? 0) >= 640;
+      if (wide) expect(rows[0]).toEqual(rows[1]);
+      await noSideScroll(page);
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        colorScheme === "dark" ? "oxblood" : "white-mask",
+      );
+      const analysis = await new AxeBuilder({ page }).analyze();
+      expect(
+        analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
+      ).toEqual([]);
+    });
   });
-  socket.send(JSON.stringify({ type: "matched", data: building }));
-  socket.send(
-    JSON.stringify({
-      type: "meters",
-      data: { playerId: rival, partCount: 6, sloPasses: { p99: true } },
-    }),
-  );
-  const status = page.getByRole("region", { name: "Duel status" });
-  await expect(status).toContainText("You");
-  await expect(status).toContainText("mira");
-  await expect(status).toContainText("Parts: 6");
-  // The last 30 seconds change the timer tone (no flashing).
-  await expect(status.locator(".duel-timer")).toHaveClass(/duel-timer-late/);
-  await noSideScroll(page);
-  // The server finishes the duel.
-  socket.send(JSON.stringify({ type: "finished", data: duel() }));
-  await expect(page.getByRole("heading", { name: "You won" })).toBeVisible();
-  await expect(page).toHaveURL(new RegExp(`id=${duelId}`));
-  await expect(page.getByText("Rating 1,500 to 1,514 (+14)")).toBeVisible();
-  const sides = page.locator(".duel-side");
-  await expect(sides).toHaveCount(2);
-  await expect(page.getByRole("img", { name: "Final board of mira" })).toBeVisible();
-  // One shared grid: on wide screens the rows line up across both columns.
-  // The two cards enter one after the other (a short rise), so read the rows after it ends.
-  await sides.evaluateAll((nodes) =>
-    Promise.all(
-      nodes.flatMap((node) => node.getAnimations()).map((motion) => motion.finished),
-    ).then(() => true),
-  );
-  const rows = await sides.evaluateAll((nodes) =>
-    nodes.map((node) =>
-      [...node.querySelectorAll(".duel-side-row")].map((row) =>
-        Math.round(row.getBoundingClientRect().top),
-      ),
-    ),
-  );
-  const wide = (page.viewportSize()?.width ?? 0) >= 640;
-  if (wide) expect(rows[0]).toEqual(rows[1]);
-  await noSideScroll(page);
-  for (const scheme of ["dark", "light"] as const) {
-    await page.emulateMedia({ colorScheme: scheme });
-    // Let the theme color transitions end before the contrast check.
-    await page.waitForTimeout(500);
-    const analysis = await new AxeBuilder({ page }).analyze();
-    expect(
-      analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
-    ).toEqual([]);
-  }
-});
+}
 
 test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false });

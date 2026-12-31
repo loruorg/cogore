@@ -1,8 +1,8 @@
 import { expect, type Page, test } from "@playwright/test";
 import { addBoardPart, boardFileAction, boardParts } from "./support/boards";
-import { playAction } from "./support/c-board";
+import { closeReport, playAction } from "./support/c-board";
 import { cacheTile, FIRST_LEVEL, openFirstLevel, solveFirstLevel } from "./support/first-level";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 const goal = (page: Page, name: string) => page.locator(".goals li", { hasText: name });
@@ -27,7 +27,7 @@ test("the real WASM test changes from failure to pass after a cache is added", a
   expect(p99).toBeGreaterThan(0);
   expect(p99).toBeLessThan(200);
   expect(assets.some((url) => url.includes(".wasm"))).toBe(true);
-  await page.getByRole("button", { name: "Close report" }).click();
+  await closeReport(page);
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "fail", {
     timeout: 30_000,
@@ -54,14 +54,14 @@ test("a player can win with the keyboard and keep the solved board after reload"
   });
   await page.keyboard.press("Control+Enter");
   await expect(page.locator(".play-report")).toContainText("Passed", { timeout: 15_000 });
-  expect(await localAttempts(page)).toBe(1);
+  await expect.poll(() => localAttempts(page)).toBe(1);
   const cost = await goalValue(page, "Monthly cost").innerText();
   await page.reload();
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "pass", {
     timeout: 30_000,
   });
   await expect(goalValue(page, "Monthly cost")).toHaveText(cost, { useInnerText: true });
-  expect(await localAttempts(page)).toBe(1);
+  await expect.poll(() => localAttempts(page)).toBe(1);
   await playAction(page, "Start over");
   await expect(goal(page, "p99 latency")).toHaveAttribute("data-state", "fail", {
     timeout: 30_000,
@@ -98,23 +98,24 @@ test("Canvas fallback can play the same level when WebGL is unavailable", async 
   ).toBe(true);
 });
 
-test("a cached first visit can play and open saved boards with the network off", {
+test("opened levels and saved boards work with the network off", {
   tag: "@fixed-origin",
 }, async ({ page, context, browserName }) => {
   const origin = await offlineOrigin();
   const level = new URL(FIRST_LEVEL, origin.url).href;
   try {
-    await page.goto(origin.url);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    // Each tab shares the worker. Let Firefox finish activation before the next navigation.
+    const home = await context.newPage();
+    await home.goto(origin.url);
+    await waitForControl(home);
+    await home.close();
+    const sandbox = await context.newPage();
+    await sandbox.goto(new URL("/sandbox", origin.url).href);
+    await expect(sandbox.getByRole("application", { name: "System board" })).toBeVisible();
+    await waitForSavedPage(sandbox);
+    await sandbox.close();
     await openFirstLevel(page, level);
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     // Playwright #42775: WebKit offline emulation blocks service worker responses.

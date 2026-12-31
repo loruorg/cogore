@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import { addBoardPart, boardFileAction, boardParts, renameBoard } from "./support/boards";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 
 test("guest boards can be created, named, found, reopened, and deleted", async ({
   page,
@@ -91,15 +91,12 @@ test("local board links and the board list work after the origin stops", {
     await addBoardPart(page, "Redis cache");
     await boardFileAction(page, "Save");
     await expect(page.getByRole("status", { name: "Board status" })).toHaveText("Board saved.");
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    await waitForControl(page);
+    await waitForSavedPage(page);
+    const list = await page.context().newPage();
+    await list.goto(`${origin.url}/boards`);
+    await waitForSavedPage(list);
+    await list.close();
     await origin.stop();
     await page.getByRole("link", { name: "My boards" }).click();
     await page.getByRole("link", { name: "Offline board On this device" }).click();

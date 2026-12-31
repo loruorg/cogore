@@ -1,5 +1,6 @@
 // biome-ignore-all lint/suspicious/noUndeclaredEnvVars: Local test host configuration.
 // Real browser transport and services. This does not test the missing /duel product UI.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,6 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { chromium, devices, firefox, webkit } from "@playwright/test";
+import { testStorage } from "../../tools/e2e-origins.mjs";
 
 const root = path.resolve(".");
 const output = path.resolve(process.env.DUEL_REWARD_OUTPUT ?? ".local/duel-reward-browser");
@@ -97,6 +99,7 @@ async function startHost(fault) {
     cwd: root,
     env: {
       ...process.env,
+      ...testStorage(process.env),
       TEST_SITE_URL: site,
       TEST_API_URL: api,
       TEST_CONTENT_MANIFEST: packPath,

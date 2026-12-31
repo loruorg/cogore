@@ -158,6 +158,21 @@ export async function dragTrayPart(page: Page, name: string, beyond: readonly [s
   // Start from the fitted view, so an earlier pan or zoom cannot hide the free spot.
   await playAction(page, "Fit");
   let point = await spotBeyond(page, ...beyond);
+  if (!point.clear) {
+    // On a portrait board the next shard can be behind the tray even at minimum zoom.
+    await page.locator(".board-surface").evaluate((host, target) => {
+      const rect = host.getBoundingClientRect();
+      host.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaX: target.x - rect.left - rect.width / 2,
+          deltaY: target.y - rect.top - rect.height / 2,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, point);
+    point = await spotBeyond(page, ...beyond);
+  }
   for (let step = 0; !point.clear && step < 8; step++) {
     // Touch screens show no zoom buttons. The board takes the minus key.
     await page.getByRole("application", { name: "System board", exact: true }).focus();
@@ -254,16 +269,26 @@ export async function playIdle(page: Page) {
   await expect(play.locator(".goals[data-testing]")).toHaveCount(0, { timeout: 30_000 });
 }
 
+/** Let the panel finish its slide before a pointer press stops its animation. */
+export async function waitForReportMotion(report: Locator) {
+  await report.evaluate(async (panel) => {
+    await Promise.allSettled(panel.getAnimations().map((motion) => motion.finished));
+  });
+}
+
+export async function closeReport(page: Page) {
+  const report = page.locator(".play-report");
+  await waitForReportMotion(report);
+  await report.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(report).toHaveCount(0);
+}
+
 /** Close an open report and wait until the play page is idle with no report. */
 export async function closeOpenReport(page: Page) {
   const report = page.locator(".play-report");
-  for (let attempt = 0; attempt < 4; attempt++) {
-    await playIdle(page);
-    if (!(await report.isVisible())) return;
-    await report.getByRole("button", { name: "Close report", exact: true }).click();
-    await expect(report).toHaveCount(0);
-    await page.waitForTimeout(150);
-  }
+  await playIdle(page);
+  if (!(await report.isVisible())) return;
+  await closeReport(page);
   await playIdle(page);
 }
 
@@ -286,6 +311,18 @@ export async function scoredRun(page: Page, pass: boolean) {
   await expect(report.locator(".report-verdict")).toHaveText(verdict(pass), { timeout: 30_000 });
   if (await run.count()) await expect(run).toBeEnabled();
   return report;
+}
+
+/** Failures earn no stars. Only a pass shows a row of stars. */
+export async function expectReportStars(report: Locator, stars: number) {
+  await expect(report).toHaveAttribute("data-stars", String(stars));
+  if (stars === 0) {
+    await expect(report).toHaveAttribute("data-pass", "false");
+    await expect(report.locator(".report-pads")).toHaveCount(0);
+  } else {
+    await expect(reportStars(report, stars)).toBeVisible();
+    await expect(report.locator('.report-pads [data-on="true"]')).toHaveCount(stars);
+  }
 }
 
 /** The star count the report shows. */

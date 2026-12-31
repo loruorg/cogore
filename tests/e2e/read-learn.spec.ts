@@ -15,7 +15,7 @@ test("concept pages are complete with JavaScript off and link to levels and Play
     const response = await page.goto("/learn/caching");
     expect(response?.status()).toBe(200);
     await expect(page.locator("h1")).toHaveText("Caching");
-    await expect(page).toHaveTitle("Caching, explained by play | Cogore");
+    await expect(page).toHaveTitle("Caching: what it is and how it works | Cogore");
     await expect(page.locator('head link[rel="canonical"]')).toHaveAttribute(
       "href",
       "https://cogore.com/learn/caching",

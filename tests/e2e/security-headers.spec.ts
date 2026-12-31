@@ -201,7 +201,7 @@ test("the built headers are strict and hash every inline script", async () => {
   };
   const security = {
     "content-security-policy":
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://api.micaforge.com https://challenges.cloudflare.com <hashes>; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn.cogore.com https://avatars.githubusercontent.com; connect-src 'self' <api> <api-socket> https://cdn.cogore.com https://api.micaforge.com; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; upgrade-insecure-requests",
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://api.micaforge.com https://challenges.cloudflare.com <hashes>; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn.cogore.com https://avatars.githubusercontent.com; media-src 'self' blob: https://cdn.cogore.com; connect-src 'self' <api> <api-socket> https://cdn.cogore.com https://api.micaforge.com; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; upgrade-insecure-requests",
     "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
     "cross-origin-opener-policy": "same-origin-allow-popups",
     "cross-origin-resource-policy": "same-site",
@@ -214,6 +214,8 @@ test("the built headers are strict and hash every inline script", async () => {
   expect(snapshot("/privacy")).toEqual(security);
   expect(snapshot("/_astro/app.js")).toEqual({
     ...security,
+    "access-control-allow-origin": "*",
+    "cross-origin-resource-policy": "cross-origin",
     "cache-control": "public, max-age=31536000, immutable",
   });
   expect(snapshot("/packs/core.json")).toEqual({
@@ -222,8 +224,8 @@ test("the built headers are strict and hash every inline script", async () => {
     "access-control-allow-methods": "GET, HEAD",
   });
   expect(snapshot("/og/board/a.png")["cross-origin-resource-policy"]).toBe("cross-origin");
-  // Embeds may sit in any page; every other route refuses frames.
-  const embed = snapshot("/embed/abc");
+  // The static site serves lab embeds. The API checks the frame policy of shared boards.
+  const embed = snapshot("/embed/labs/next-token-loss");
   expect(embed["cross-origin-resource-policy"]).toBe("cross-origin");
   expect(embed["content-security-policy"]).not.toContain("frame-ancestors");
   expect(embed["content-security-policy"]).not.toContain("'unsafe-eval'");
@@ -280,13 +282,27 @@ async function watch(page: Page) {
 test("pages load and the board runs with no CSP violation", async ({ page }) => {
   test.setTimeout(120_000);
   const problems = await watch(page);
-  for (const route of ["/", "/map", "/about", "/privacy", "/terms", "/press", "/open-source"]) {
-    const response = await page.goto(site.origin + route);
+  for (const route of [
+    "/",
+    "/map",
+    "/about",
+    "/privacy",
+    "/terms",
+    "/press",
+    "/open-source",
+    "/pricing",
+    "/integrations",
+  ]) {
+    // Closing a document during a lazy import can report its rejection on the next route.
+    const current = await page.context().newPage();
+    const routeProblems = await watch(current);
+    const response = await current.goto(site.origin + route);
     expect(response?.status(), route).toBe(200);
     expect(response?.headers()["content-security-policy"], route).toContain("script-src");
-    await expect(page.locator("main")).toBeVisible();
-    await page.waitForLoadState("networkidle");
-    expect(problems, route).toEqual([]);
+    await expect(current.locator("main")).toBeVisible();
+    await current.waitForLoadState("networkidle");
+    await current.close();
+    expect(routeProblems, route).toEqual([]);
   }
   // The first level: the board renders, the simulator (WASM in a worker) runs and passes.
   await openFirstLevel(page, `${site.origin}/play/signal-01`);

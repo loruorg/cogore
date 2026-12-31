@@ -8,29 +8,32 @@ import {
   queueStage,
   queueUrl,
   queueWords,
+  readQueueHints,
   startQueue,
   testQueue,
 } from "./support/work-queue";
 import {
   beginQueueSignIn,
   chooseQueueConsent,
+  holdQueueReply,
   holdQueueWorkerReplies,
   newQueueAccountDevice,
   queueAccountRows,
   queueApiUrl,
   queueCampaignSnapshot,
   queueGate,
-  queueSubmission,
   serverQueueProgress,
   serverQueueReplay,
   signInQueueWithoutGuestWork,
   signOutQueueAccount,
   waitQueueSynced,
   watchQueueSubmissions,
+  withoutQueueServiceWorker,
 } from "./support/work-queue-account";
 import { importQueueV2, passAccountQueueV2Stages } from "./support/work-queue-v2";
 
 test.use({ serviceWorkers: "block" });
+test.beforeEach(async ({ context }) => withoutQueueServiceWorker(context));
 const messages = queueMessages();
 
 test("V2 Challenge-only guest work requires consent, syncs six real stages, and restores on a new device", async ({
@@ -42,8 +45,7 @@ test("V2 Challenge-only guest work requires consent, syncs six real stages, and 
   await openQueue(page);
   await startQueue(page);
   await importQueueV2(page, queueReference);
-  for (let tier = 0; tier < 3; tier++)
-    await page.getByRole("button", { name: messages["play.hint"], exact: true }).click();
+  await readQueueHints(page, "s1", 3);
   await testQueue(page, true);
   await nextQueueStage(page);
   const guest = (await progressRows(page))[0];
@@ -59,6 +61,8 @@ test("V2 Challenge-only guest work requires consent, syncs six real stages, and 
     await expect(signIn.choice).toBeVisible();
     expect(traffic.submissions).toEqual([]);
     const owner = await chooseQueueConsent(page, true, signIn.email);
+    // Finish sign-in returns from the link page before the settings assets finish loading.
+    await page.waitForURL(queueUrl("/settings"), { waitUntil: "load" });
     const campaign = await queueCampaignSnapshot(context);
     expect(campaign.entries).toEqual([]);
     await openQueue(page);
@@ -177,7 +181,6 @@ test("V2 Two tabs accept one stage and one final, and an old final reply cannot 
   await testQueue(page, true);
   const peer = await context.newPage();
   const release = queueGate();
-  let finalAccepted = "";
   try {
     await openQueue(peer);
     await startQueue(peer);
@@ -197,20 +200,13 @@ test("V2 Two tabs accept one stage and one final, and an old final reply cannot 
     await waitQueueSynced(page, 6);
     await peer.reload();
     await startQueue(peer);
-    await context.route(queueApiUrl("/v1/runs"), async (route) => {
-      const request = queueSubmission(route.request());
-      if (!request?.body.levelRef.endsWith(":burn-in")) return route.continue();
-      const response = await route.fetch();
-      expect(response.status()).toBe(201);
-      finalAccepted = ((await response.json()) as { id: string }).id;
-      await release.promise;
-      await route.fulfill({ response });
-    });
+    const reply = await holdQueueReply(context, release.promise, "final");
     await Promise.all([
       page.getByRole("button", { name: messages["challenge.burnIn"], exact: true }).click(),
       peer.getByRole("button", { name: messages["challenge.burnIn"], exact: true }).click(),
     ]);
-    await expect.poll(() => finalAccepted).not.toBe("");
+    const { id: finalAccepted } = (await (await reply.accepted).json()) as { id: string };
+    expect(finalAccepted).toMatch(/\S/);
     const finalRows = await queueAccountRows(page);
     expect(finalRows.accountAttempts[0]?.progress.burnIn?.result?.report.pass).toBe(true);
     // Reset waits for the sign-in lock that owns the real final reply.
@@ -298,15 +294,7 @@ test("V2 Sign-out waits for a real in-flight account reply and leaves no guest r
   await openQueue(page);
   await startQueue(page);
   const release = queueGate();
-  let accepted = false;
-  await context.route(queueApiUrl("/v1/runs"), async (route) => {
-    if (!queueSubmission(route.request())) return route.continue();
-    const response = await route.fetch();
-    expect(response.status()).toBe(201);
-    accepted = true;
-    await release.promise;
-    await route.fulfill({ response });
-  });
+  const reply = await holdQueueReply(context, release.promise, "stage");
   const settings = await context.newPage();
   try {
     await settings.goto(queueUrl("/settings"));
@@ -314,7 +302,7 @@ test("V2 Sign-out waits for a real in-flight account reply and leaves no guest r
     await testQueue(page, true);
     // The next board also needs the lock held by the pending account reply.
     await page.getByRole("button", { name: messages["challenge.nextStage"], exact: true }).click();
-    await expect.poll(() => accepted).toBe(true);
+    await reply.accepted;
     await settings
       .locator("#account")
       .getByRole("button", { name: "Sign out", exact: true })
@@ -352,7 +340,8 @@ test("V2 device-only consent keeps the guest graph and prevents its upload", asy
   await testQueue(page, true);
   await nextQueueStage(page);
   const guest = (await progressRows(page))[0];
-  expect(guest?.value.stages).toHaveLength(1);
+  if (!guest) throw new Error("The real guest stage is missing.");
+  expect(guest.value.stages).toHaveLength(1);
   const traffic = watchQueueSubmissions(context);
   try {
     const signIn = await beginQueueSignIn(page);
@@ -367,14 +356,14 @@ test("V2 device-only consent keeps the guest graph and prevents its upload", asy
     await page.reload();
     await startQueue(page);
     expect(traffic.submissions).toEqual([]);
-    expect((await progressRows(page)).find((row) => row.key === guest!.key)).toEqual(guest);
+    expect((await progressRows(page)).find((row) => row.key === guest.key)).toEqual(guest);
     await signOutQueueAccount(page);
     await openQueue(page);
     await startQueue(page);
     await expect(page.locator(".challenge-stage h2")).toHaveText(
       queueStage(queueWords(), "s2").title,
     );
-    expect((await progressRows(page)).find((row) => row.key === guest!.key)).toEqual(guest);
+    expect((await progressRows(page)).find((row) => row.key === guest.key)).toEqual(guest);
   } finally {
     traffic.dispose();
   }

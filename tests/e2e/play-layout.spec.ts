@@ -51,7 +51,11 @@ function measure(page: Page) {
       // The part of the screen height where the board shows with no panel over it.
       boardShare: board ? (board.height - covered("top") - covered("bottom")) / innerHeight : 0,
       barControls: bar ? [...bar.querySelectorAll("button")].filter(shown).length : 0,
-      filled: controls.filter((element) => element.matches(".btn-primary:not(:disabled)")).length,
+      filled: controls.filter((element) =>
+        element.matches(
+          ".btn-primary:not(:disabled), .game[data-guided=place] .tray-part:not(:disabled)",
+        ),
+      ).length,
       statuses: document.querySelectorAll('[role="status"]').length,
       small: controls
         .filter((element) => {

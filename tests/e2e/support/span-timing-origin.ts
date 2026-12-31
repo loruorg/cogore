@@ -10,7 +10,14 @@ export async function spanTimingOrigin() {
   const directory = await mkdtemp(resolve(".local/span-timing-"));
   await promisify(execFile)(
     resolve("node_modules/.bin/vite"),
-    ["build", "--config", "tests/e2e/fixtures/span-timing/vite.config.mjs", "--outDir", directory],
+    [
+      "build",
+      "--bypass-lock",
+      "--config",
+      "tests/e2e/fixtures/span-timing/vite.config.mjs",
+      "--outDir",
+      directory,
+    ],
     { timeout: 120_000 },
   );
   const mime: Record<string, string> = {

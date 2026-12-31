@@ -2,6 +2,38 @@ import { readFile, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, resolve, sep } from "node:path";
 
+import { expect, type Page } from "@playwright/test";
+
+export async function waitForControl(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.getRegistration();
+          return (
+            registration?.active?.state === "activated" &&
+            Boolean(navigator.serviceWorker.controller)
+          );
+        }),
+      { timeout: 30_000, message: "The active service worker must control the open page." },
+    )
+    .toBe(true);
+}
+
+/** The worker marks a page complete only after it saves the code and the HTML. */
+export async function waitForSavedPage(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const saved = await caches.match(location.pathname, { ignoreVary: true });
+          return saved?.headers.has("x-cogore-complete") ?? false;
+        }),
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+}
+
 /** A separate real origin can be stopped without affecting parallel browser tests. */
 export async function offlineOrigin(origin = process.env.TEST_OFFLINE_SITE_URL) {
   const requested = origin ? new URL(origin) : undefined;

@@ -354,7 +354,8 @@ for (const theme of ["dark", "light"] as const) {
       await expect(board).toHaveAttribute("data-traffic", "reduced");
       await expect(board).toHaveAttribute("data-stream-count", "0");
       await present(page);
-      const reduced = await board.screenshot();
+      // The worker can still present the paused frame after the DOM has changed.
+      const reduced = await nextImage(board, frozen);
       await page.waitForTimeout(200);
       expect(Buffer.compare(reduced, await board.screenshot())).toBe(0);
       if (!canvas) expect(await page.evaluate(() => window.spanGpu.errors)).toEqual([]);

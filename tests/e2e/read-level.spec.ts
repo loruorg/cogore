@@ -95,48 +95,57 @@ test("the play screen is noindex with its own canonical, and the level page is i
   await expect(page).toHaveTitle("Overloaded database: system design level | Cogore");
 });
 
-test("player results load only near the screen and draw three histograms", async ({ page }) => {
-  await page.goto("/l/signal-01");
-  const section = page.locator("[data-level-stats]");
-  test.skip((await section.count()) === 0, "Player results need the accounts build.");
-  let requests = 0;
-  await page.route("**/v1/levels/signal-01/histograms", async (route) => {
-    requests++;
-    await route.fulfill({
-      json: {
-        levelRef: "signal-01",
-        updatedAt: "2026-10-12T00:00:00Z",
-        cost: [
-          { lower: 8, upper: 16, count: 3 },
-          { lower: 16, upper: 32, count: 9 },
-        ],
-        p99: [
-          { lower: 64, upper: 128, count: 7 },
-          { lower: 128, upper: 256, count: 5 },
-        ],
-        parts: [
-          { lower: 4, upper: 5, count: 10 },
-          { lower: 5, upper: 6, count: 2 },
-        ],
-      },
+test.describe("player results", () => {
+  // The mock must handle the cross-origin request before a service worker can answer it.
+  test.use({ serviceWorkers: "block" });
+  test("results load only near the screen and draw three histograms", async ({ page }) => {
+    let requests = 0;
+    await page.context().route("**/v1/levels/signal-01/histograms", async (route) => {
+      const headers = {
+        "access-control-allow-origin": new URL(page.url()).origin,
+        "access-control-allow-credentials": "true",
+        "access-control-allow-headers": "content-type,x-cogore-csrf",
+      };
+      if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+      requests++;
+      await route.fulfill({
+        headers,
+        json: {
+          levelRef: "signal-01",
+          updatedAt: "2026-10-12T00:00:00Z",
+          cost: [
+            { lower: 8, upper: 16, count: 3 },
+            { lower: 16, upper: 32, count: 9 },
+          ],
+          p99: [
+            { lower: 64, upper: 128, count: 7 },
+            { lower: 128, upper: 256, count: 5 },
+          ],
+          parts: [
+            { lower: 4, upper: 5, count: 10 },
+            { lower: 5, upper: 6, count: 2 },
+          ],
+        },
+      });
     });
+    await page.goto("/l/signal-01");
+    const section = page.locator("[data-level-stats]");
+    test.skip((await section.count()) === 0, "Player results need the accounts build.");
+    const below = await section.evaluate(
+      (element) => element.getBoundingClientRect().top > innerHeight + 200,
+    );
+    if (below) {
+      await page.waitForTimeout(300);
+      expect(requests).toBe(0);
+    }
+    await section.scrollIntoViewIfNeeded();
+    await expect(section.locator("figure.level-stat")).toHaveCount(3);
+    expect(requests).toBe(1);
+    await expect(section.locator("figure.level-stat").first()).toContainText("Monthly cost");
+    await expect(section.locator('figure[data-metric="p99"] svg')).toHaveAttribute(
+      "aria-label",
+      "p99 latency: most runs from 64 ms to 128 ms.",
+    );
+    await expect(section.locator("[data-stats-note]")).toBeHidden();
   });
-  // Load the page again with the route in place, scrolled to the top.
-  await page.goto("/l/signal-01");
-  const below = await section.evaluate(
-    (element) => element.getBoundingClientRect().top > innerHeight + 200,
-  );
-  if (below) {
-    await page.waitForTimeout(300);
-    expect(requests).toBe(0);
-  }
-  await section.scrollIntoViewIfNeeded();
-  await expect(section.locator("figure.level-stat")).toHaveCount(3);
-  expect(requests).toBe(1);
-  await expect(section.locator("figure.level-stat").first()).toContainText("Monthly cost");
-  await expect(section.locator('figure[data-metric="p99"] svg')).toHaveAttribute(
-    "aria-label",
-    "p99 latency: most runs from 64 ms to 128 ms.",
-  );
-  await expect(section.locator("[data-stats-note]")).toBeHidden();
 });

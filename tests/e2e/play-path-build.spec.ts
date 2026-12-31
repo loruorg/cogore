@@ -1,6 +1,9 @@
 import { expect, type Page, test } from "@playwright/test";
 import { openLevelSettings } from "./support/path-core";
 
+// These fixtures intercept requests that the service worker can otherwise answer.
+test.use({ serviceWorkers: "block" });
+
 /*
  * Path Build choices, Fix edit count, Survive wave boards and the Profile control.
  * No authored level uses these features yet, so each test turns a real Path level into a
@@ -222,13 +225,16 @@ test("phones open the command palette from the play menu", async ({ page, isMobi
   ).toBeVisible();
 });
 
-test("phones open the command palette from the sandbox menu", async ({ page, isMobile }) => {
-  test.skip(!isMobile, "Wide screens use the keyboard shortcut.");
-  test.setTimeout(120_000);
-  await page.goto("/sandbox");
-  await page.getByText("Board file", { exact: true }).first().click();
-  await page.getByRole("button", { name: "Commands", exact: true }).click();
-  await expect(
-    page.getByRole("combobox", { name: "Search commands and parts", exact: true }),
-  ).toBeVisible();
+test.describe("sandbox", () => {
+  test.use({ serviceWorkers: "allow" });
+  test("phones open the command palette from the sandbox menu", async ({ page, isMobile }) => {
+    test.skip(!isMobile, "Wide screens use the keyboard shortcut.");
+    test.setTimeout(120_000);
+    await page.goto("/sandbox");
+    await page.getByText("Board file", { exact: true }).first().click();
+    await page.getByRole("button", { name: "Commands", exact: true }).click();
+    await expect(
+      page.getByRole("combobox", { name: "Search commands and parts", exact: true }),
+    ).toBeVisible();
+  });
 });

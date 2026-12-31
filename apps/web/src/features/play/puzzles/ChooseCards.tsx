@@ -186,6 +186,7 @@ export function ChooseCards({
               <input
                 className="pz-option-input"
                 type="radio"
+                autoComplete="off"
                 name={`${id}-design`}
                 value={item}
                 checked={option === item}

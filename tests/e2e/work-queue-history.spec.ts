@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import { houseThemes } from "../../packages/ui/src/themes";
+import { enterCode, startEmail } from "./support/auth";
 import {
   activate,
   armFinal,
@@ -10,7 +12,6 @@ import {
   earnV1,
   type Fixture,
   historyFixture,
-  holdSignInConsent,
   installHistory,
   installProbe,
   openHistory,
@@ -20,6 +21,7 @@ import {
   releaseReplies,
   replaceWorker,
   replay,
+  type Stores,
   savedProgress,
   signIn,
   signOut,
@@ -50,12 +52,23 @@ test.afterEach(async () => {
   if (process.env.WORK_QUEUE_HISTORY_METADATA) await control(historyFixture(), "origin-connect");
 });
 
+async function expectEmptyHistory(page: Page, f: Fixture) {
+  // An empty list before the owner check finishes says nothing about the saved rows.
+  const details = page.locator(".challenge-history");
+  await expect(details.locator(".history-actions > button").first()).toBeEnabled();
+  await details.locator("summary").click();
+  await expect(details.getByText(f.words()("history.empty"), { exact: true })).toBeVisible();
+  await expect(details.locator(".history-attempts > li")).toHaveCount(0);
+}
+
 async function toV2(page: Page, f: Fixture) {
-  await control(f, "switch-v2");
-  // Both builds can have the same history registry. Wait for the new worker
-  // before navigation can activate it through the existing pagehide handler.
-  await replaceWorker(page, f, true);
-  await expect(page.locator(".challenge-history")).toBeVisible();
+  await replaceWorker(page, f, "switch-v2");
+  // Wait for the account check on the new build before taking the replay baseline.
+  const history = page.locator(".challenge-history");
+  await expect(history).toBeVisible();
+  await expect(history.locator(".history-actions > button").first()).toBeEnabled({
+    timeout: 30_000,
+  });
 }
 
 test("V1 guest history replays six earned stages and its final without current progress writes", async ({
@@ -176,13 +189,11 @@ test("V1 account history keeps its owner and server evidence after V2 replay and
   expect(serverAfter.current).toBe(false);
   await signOut(page, f);
   await page.goto(f.url());
-  await page.locator(".challenge-history > summary").click();
-  await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+  await expectEmptyHistory(page, f);
   const other = await signIn(page, f);
   expect(other).not.toBe(owner);
   await page.goto(f.url());
-  await page.locator(".challenge-history > summary").click();
-  await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+  await expectEmptyHistory(page, f);
   expect(savedProgress(await stores(page), owner, f.archive.identity)).toEqual(original);
 });
 
@@ -210,13 +221,15 @@ test("V1 history drops a real delayed reply when another tab changes the account
     await signOut(peer, f);
     const other = await signIn(peer, f);
     expect(other).not.toBe(owner);
+    await page.bringToFront();
     await releaseReplies(page);
     await expect(page.locator(".history-replay")).toHaveCount(0);
     await expect(page.locator(".history-record")).toHaveCount(0);
+    await peer.bringToFront();
     expect(savedProgress(await stores(peer), owner, f.archive.identity)).toEqual(original);
+    await page.bringToFront();
     await page.reload();
-    await page.locator(".challenge-history > summary").click();
-    await expect(page.locator(".history-attempts > li")).toHaveCount(0);
+    await expectEmptyHistory(page, f);
   } finally {
     await peer.close();
   }
@@ -272,10 +285,8 @@ test("V1 history without a registered archive shows saved evidence and has no re
   const f = historyFixture();
   await earnV1(page, f, 1);
   const original = savedProgress(await stores(page), null, f.archive.identity);
-  const missing = await control(f, "switch-v2-without-history");
-  await page.goto(f.url());
-  // This shell has an empty compiled registry; it is a separate explicit build input.
-  await replaceWorker(page, f, false, missing.registryVersion);
+  // This shell has an empty compiled registry.
+  await replaceWorker(page, f, "switch-v2-without-history");
   const before = await stores(page),
     writes = recordMutations(context);
   const history = await openHistory(page, f, info);
@@ -301,20 +312,26 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
   const writes = recordMutations(context),
     before = await stores(page);
   for (const locale of ["en", "fr", "de", "zh", "ja", "es", "pt", "ko", "it", "ru", "tr"]) {
-    await page.goto(f.url(`${locale === "en" ? "" : `/${locale}`}/c/work-queue`));
+    // Keep one live tab per origin. WebKit can suspend an inactive tab that holds
+    // the owner lock, and a second navigation can cancel a worker load in Firefox.
+    const tab = locale === "en" ? page : await context.newPage();
+    if (locale !== "en") await tab.goto(f.url(`/${locale}/c/work-queue`));
     const w = f.words(locale),
-      history = await openHistory(page, f, info, locale);
+      history = await openHistory(tab, f, info, locale);
     await expect(history.locator("summary").first()).toHaveText(w("history.title"));
-    await installHistory(page, f, locale);
+    await installHistory(tab, f, locale);
     const first = original.stages[0];
     if (!first) throw new Error("The earned stage is absent.");
-    await replay(page, f, info, first.inputHash, 1, locale);
+    await replay(tab, f, info, first.inputHash, 1, locale);
     await expect(
       history.getByRole("button", { name: w("history.next"), exact: true }),
     ).toBeVisible();
     await expect(
       history.getByRole("button", { name: w("history.close"), exact: true }),
     ).toBeVisible();
+    expect(await stores(tab)).toEqual(before);
+    const url = tab.url();
+    await tab.close();
     const noScript = await browser.newContext({
       javaScriptEnabled: false,
       viewport: info.project.name.startsWith("mobile")
@@ -323,7 +340,7 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
     });
     try {
       const staticPage = await noScript.newPage();
-      await staticPage.goto(page.url());
+      await staticPage.goto(url);
       await staticPage.locator(".challenge-history > summary").click();
       await expect(staticPage.locator(".challenge-history")).toContainText(w("history.readOnly"));
       const unavailable = staticPage.locator(".challenge-history noscript p");
@@ -333,7 +350,6 @@ test("V1 history uses all eleven locale labels and its real saved result stays u
       await noScript.close();
     }
   }
-  expect(await stores(page)).toEqual(before);
   expect(writes.requests).toEqual([]);
   writes.stop();
 });
@@ -347,6 +363,12 @@ test("V1 guest history stops while real sign-in consent is held", async ({
   const original = savedProgress(await stores(page), null, f.archive.identity);
   await toV2(page, f);
   await startCurrentGuestAttempt(page, f);
+  // WebKit can suspend the replay worker if a new tab opens while its reply is held.
+  // Request the code first. Only verification starts the durable consent hold.
+  const peer = await context.newPage();
+  await peer.goto(f.url("/settings"));
+  const { code } = await startEmail(peer, `history-held-${randomUUID()}@example.test`);
+  await page.bringToFront();
   await openHistory(page, f, info);
   await installHistory(page, f);
   await armHistory(page);
@@ -356,28 +378,37 @@ test("V1 guest history stops while real sign-in consent is held", async ({
     .getByRole("button", { name: f.words()("history.replay"), exact: true })
     .click();
   await expect.poll(async () => (await probeSnapshot(page)).held).toBeGreaterThan(0);
-  const peer = await context.newPage();
-  try {
-    const choice = await holdSignInConsent(peer, f);
-    const held = await stores(peer);
-    expect(
-      held["cogore-local/boardState"]?.some(
-        (row) => row.key === "signin-completion" && !!row.value,
-      ),
-    ).toBe(true);
-    await releaseReplies(page);
-    await expect(page.locator(".history-replay")).toHaveCount(0);
-    await expect(page.locator(".history-record")).toHaveCount(0);
-    expect(savedProgress(await stores(peer), null, f.archive.identity)).toEqual(original);
-    await expect(choice).toBeVisible();
-    await choice.getByRole("button", { name: "Keep this device only", exact: true }).click();
-    await expect(choice).not.toBeVisible();
-    expect(savedProgress(await stores(peer), null, f.archive.identity)).toEqual(original);
-    expect((await stores(peer))["cogore-challenges/accountAttempts"] ?? []).toEqual([]);
-    expect((await stores(peer))["cogore-challenges/envelopes"] ?? []).toEqual([]);
-  } finally {
-    await peer.close();
-  }
+  const consentKey = (rows: Stores) =>
+    rows["cogore-local/boardState"]?.find((row) => row.key === "signin-completion")?.value;
+  expect(consentKey(await stores(page))).toBeUndefined();
+  await enterCode(peer, code);
+  const choice = peer.getByRole("dialog", { name: "Keep your progress", exact: true });
+  await expect(choice).toBeVisible();
+  const held = consentKey(await stores(peer));
+  expect(held).toBeTruthy();
+  await releaseReplies(page);
+  await expect(page.locator(".history-replay")).toHaveCount(0);
+  await expect(page.locator(".history-record")).toHaveCount(0);
+  await expect(page.locator(".challenge-history")).toContainText(f.words()("history.loading"));
+  await expect(choice).toBeVisible();
+  // Closing the sign-in tab must leave the same choice pending on this device.
+  await peer.close();
+  const pending = await stores(page);
+  expect(consentKey(pending)).toEqual(held);
+  expect(savedProgress(pending, null, f.archive.identity)).toEqual(original);
+
+  await page.goto(f.url("/settings"));
+  await page.getByRole("button", { name: "Finish sign-in", exact: true }).click();
+  const resumed = page.getByRole("dialog", { name: "Keep your progress", exact: true });
+  await expect(resumed).toBeVisible();
+  await resumed.getByRole("button", { name: "Keep this device only", exact: true }).click();
+  await expect(resumed).not.toBeVisible();
+  await page.waitForURL(f.url("/settings"));
+  const after = await stores(page);
+  expect(consentKey(after)).toBeUndefined();
+  expect(savedProgress(after, null, f.archive.identity)).toEqual(original);
+  expect(after["cogore-challenges/accountAttempts"] ?? []).toEqual([]);
+  expect(after["cogore-challenges/envelopes"] ?? []).toEqual([]);
 });
 
 async function coldHistory(info: TestInfo, account: boolean) {
@@ -395,8 +426,7 @@ async function coldHistory(info: TestInfo, account: boolean) {
     await openHistory(page, f, info);
     await installHistory(page, f);
     const warm = await replay(page, f, info, original.burnIn.result.inputHash, 7);
-    await control(f, "bump-v2-sw");
-    await replaceWorker(page, f, true);
+    await replaceWorker(page, f, "bump-v2-sw");
     await openHistory(page, f, info);
     await installHistory(page, f);
     const afterUpdate = await replay(page, f, info, original.burnIn.result.inputHash, 7);

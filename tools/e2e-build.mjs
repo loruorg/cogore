@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { packBuildFlags } from "./e2e-batches.mjs";
 import { e2eOriginEnvironment, probeE2EOrigins, resolveE2EOrigins } from "./e2e-origins.mjs";
 import { prepareQueueInputs } from "./e2e-queue-inputs.mjs";
 import { prepareV1Wasm } from "./e2e-v1-module.mjs";
@@ -22,6 +23,7 @@ export async function buildEndToEnd({
   root = process.cwd(),
   env = process.env,
   run = execute,
+  buildFromPacks,
   prepareInputs = prepareQueueInputs,
   prepareV1Module = prepareV1Wasm,
   probeOrigins = probeE2EOrigins,
@@ -50,35 +52,55 @@ export async function buildEndToEnd({
     PUBLIC_ACCOUNTS: "on",
     PUBLIC_CHALLENGES: "on",
   };
-  const main = await run("pnpm", ["build"], { cwd: root, env: buildEnv });
-  if (main !== 0) throw Error("The main E2E build failed.");
+  const buildSite = async () => {
+    const code = await run("pnpm", buildFromPacks ?? ["build"], { cwd: root, env: buildEnv });
+    if (code !== 0) throw Error("The main E2E build failed.");
+  };
+  // The local build creates the simulator used by the queue fixtures. In CI the
+  // packs job already supplied it, so Astro can run while Cargo builds the API.
+  if (!buildFromPacks) await buildSite();
   await mkdir(local, { recursive: true });
   const output = await mkdtemp(path.join(local, "e2e-work-queue-build-"));
   const native = path.join(output, "v1-native");
   const toolchain = env.COGORE_TEST_TOOLCHAIN ? [`+${env.COGORE_TEST_TOOLCHAIN}`] : [];
-  const v1Code = await run(
-    "cargo",
-    [
-      ...toolchain,
-      "run",
-      "--locked",
-      "-p",
-      "cogore-cli",
-      "--example",
-      "work_queue_v1_test_pack",
-      "--",
-      native,
-    ],
-    { cwd: root, env: buildEnv },
-  );
-  if (v1Code !== 0) throw Error("The fixed V1 native E2E build failed.");
-  const v1Module = await prepareV1Module({ root, output, env: buildEnv, run });
-  const apiCode = await run(
-    "cargo",
-    [...toolchain, "build", "--locked", "-p", "cogore-api", "--bin", "cogore-api"],
-    { cwd: root, env: buildEnv },
-  );
-  if (apiCode !== 0) throw Error("The current E2E API build failed.");
+  const buildNative = async () => {
+    const v1Code = await run(
+      "cargo",
+      [
+        ...toolchain,
+        "run",
+        "--locked",
+        "-p",
+        "cogore-cli",
+        "--example",
+        "work_queue_v1_test_pack",
+        "--",
+        native,
+      ],
+      { cwd: root, env: buildEnv },
+    );
+    if (v1Code !== 0) throw Error("The fixed V1 native E2E build failed.");
+    const v1Module = await prepareV1Module({ root, output, env: buildEnv, run });
+    // Each isolated account server validates every pack at startup. Optimize the
+    // validators once and keep the rest of the local API in the development profile.
+    const apiCode = await run(
+      "cargo",
+      [
+        ...toolchain,
+        "build",
+        "--locked",
+        ...packBuildFlags,
+        "-p",
+        "cogore-api",
+        "--bin",
+        "cogore-api",
+      ],
+      { cwd: root, env: buildEnv },
+    );
+    if (apiCode !== 0) throw Error("The current E2E API build failed.");
+    return v1Module;
+  };
+  const [v1Module] = await Promise.all([buildNative(), buildFromPacks && buildSite()]);
   const binaryName = process.platform === "win32" ? "cogore-api.exe" : "cogore-api";
   const apiBinary = path.join(output, binaryName);
   await copyFile(

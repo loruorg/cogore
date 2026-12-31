@@ -27,12 +27,14 @@ import {
   syncQueueAccount,
   waitQueueSynced,
   watchQueueSubmissions,
+  withoutQueueServiceWorker,
 } from "./support/work-queue-account";
 
 // These tests require explicit local test packs. They make no production-pack claim.
 const fixture = process.env.COGORE_WORK_QUEUE_FIXTURE;
 const messages = queueMessages();
 test.use({ serviceWorkers: "block" });
+test.beforeEach(async ({ context }) => withoutQueueServiceWorker(context));
 
 async function historyPack(action: "reset" | "switch") {
   const requested = process.env.COGORE_WORK_QUEUE_HISTORY_CONTROL;

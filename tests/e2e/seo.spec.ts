@@ -15,12 +15,14 @@ test("indexed pages expose complete metadata and decodable preview images withou
     // Level pages (/l/{id}) are indexable learning pages. The level list itself is in the
     // level sitemap (see crawl.spec.ts), so the map page carries only its breadcrumb.
     for (const [route, expectedSchemas] of [
-      ["/", ["WebSite", "VideoGame"]],
+      ["/", ["ItemList", "VideoGame", "WebApplication", "FAQPage"]],
       ["/map", ["BreadcrumbList"]],
       ["/l/signal-01", ["LearningResource", "BreadcrumbList"]],
       ["/numbers", ["LearningResource", "BreadcrumbList"]],
       ["/about", ["BreadcrumbList"]],
       ["/open-source", ["BreadcrumbList"]],
+      ["/pricing", ["WebApplication", "BreadcrumbList"]],
+      ["/integrations", ["ItemList", "BreadcrumbList"]],
       ["/privacy", ["BreadcrumbList"]],
       ["/terms", ["BreadcrumbList"]],
       ["/press", ["BreadcrumbList"]],
@@ -45,7 +47,8 @@ test("indexed pages expose complete metadata and decodable preview images withou
       expect([...description].length).toBeLessThanOrEqual(155);
       expect(descriptions.has(description)).toBe(false);
       descriptions.add(description);
-      if (route === "/") expect(description.split(".")[0]).toContain("AI pretraining");
+      if (route === "/")
+        expect(description.split(".")[0]).toContain("train a language model on many GPUs");
       expect(await meta("robots")).toBe("index, follow");
       const canonical = `https://cogore.com${route}`;
       await expect(page.locator('head link[rel="canonical"]')).toHaveAttribute("href", canonical);
@@ -56,7 +59,7 @@ test("indexed pages expose complete metadata and decodable preview images withou
       expect(await meta("og:type")).toBe("website");
       expect(await meta("twitter:card")).toBe("summary_large_image");
       const image = await meta("og:image");
-      expect(image).toMatch(/^https:\/\/cogore\.com\/og\/board\/[a-f0-9]{64}\.png$/);
+      expect(image).toMatch(/^https:\/\/cogore\.com\/og\/pages\/[a-f0-9]{64}\.png$/);
       expect(await meta("og:image:width")).toBe("1200");
       expect(await meta("og:image:height")).toBe("630");
       expect(await meta("og:image:alt")).not.toBe("");
@@ -91,7 +94,18 @@ test("indexed pages expose complete metadata and decodable preview images withou
         .locator('head script[type="application/ld+json"]')
         .allTextContents();
       const data = schemas.map((json) => JSON.parse(json) as Record<string, unknown>);
-      expect(data.map((entry) => entry["@type"]).sort()).toEqual([...expectedSchemas].sort());
+      expect(data.map((entry) => entry["@type"]).sort()).toEqual(
+        ["Organization", "WebSite", ...expectedSchemas].sort(),
+      );
+      expect(data.find((entry) => entry["@type"] === "Organization")).toMatchObject({
+        "@id": "https://cogore.com/#organization",
+        name: "Cogore",
+        url: "https://cogore.com/",
+      });
+      expect(data.find((entry) => entry["@type"] === "WebSite")).toMatchObject({
+        "@id": "https://cogore.com/#website",
+        name: "Cogore",
+      });
       for (const entry of data) expect(entry["@context"]).toBe("https://schema.org");
       // A breadcrumb ends at the page itself, and each step is a page of the site.
       const crumbs = data.find((entry) => entry["@type"] === "BreadcrumbList");
@@ -100,6 +114,25 @@ test("indexed pages expose complete metadata and decodable preview images withou
         expect(items.map((item) => item.position)).toEqual(items.map((_, index) => index + 1));
         expect(items.at(-1)?.item).toBe(canonical);
         expect(items[0]?.item).toBe("https://cogore.com/");
+      }
+      if (route === "/" || route === "/pricing") {
+        expect(data.find((entry) => entry["@type"] === "WebApplication")).toMatchObject({
+          name: "Cogore",
+          isAccessibleForFree: true,
+          offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+        });
+      }
+      if (route === "/") {
+        const list = data.find((entry) => entry["@type"] === "ItemList");
+        const paths = list?.itemListElement as { position: number; url: string }[];
+        expect(paths.length).toBeGreaterThan(0);
+        for (const [index, item] of paths.entries()) {
+          expect(item.position).toBe(index + 1);
+          expect(item.url).toMatch(/^https:\/\/cogore\.com\/paths\/[a-z0-9-]+$/);
+          await expect(
+            page.locator(`main a[href="${new URL(item.url).pathname}"]`).first(),
+          ).toBeVisible();
+        }
       }
       const lesson = data.find((entry) => entry["@type"] === "LearningResource");
       if (lesson) {

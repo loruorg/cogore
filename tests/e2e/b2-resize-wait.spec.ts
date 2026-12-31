@@ -192,6 +192,8 @@ test("a busy GPU preserves the old image and controls until the latest resize is
       ),
     )
     .toBeLessThanOrEqual(1);
+  // Canvas dimensions can reach the page before the worker reports its final draw.
+  await renderProbeCommand(page, "resizeProbe", {});
   const result = await page.evaluate(async () => {
     // A completed worker resize can still have one coalesced frame in flight.
     let prior = window.resizeProbe.draws,
@@ -213,6 +215,7 @@ test("a busy GPU preserves the old image and controls until the latest resize is
   await page.evaluate(async () => {
     for (let i = 0; i < 12; i++) await new Promise(requestAnimationFrame);
   });
+  await renderProbeCommand(page, "resizeProbe", {});
   expect(await page.evaluate(() => window.resizeProbe.draws)).toBe(draws);
   expect(errors).toEqual([]);
 });
@@ -247,18 +250,12 @@ test("two board edits during a GPU wait update the retained scene when the resiz
   const board = await sandboxWithPart(page);
   await expect(board).toHaveAttribute("data-renderer", "webgl");
   await board.focus();
-  // Setup can upload geometry for some time (fit and label steps). Block only an idle board,
-  // so each upload that this test counts comes from the edits during the wait.
-  await expect
-    .poll(async () => {
-      const uploads = await page.evaluate(() => window.resizeProbe.geometryUploads);
-      await page.waitForTimeout(500);
-      return (await page.evaluate(() => window.resizeProbe.geometryUploads)) === uploads;
-    })
-    .toBe(true);
-  await renderProbeCommand(page, "resizeProbe", { block: true, geometryUploads: 0 });
+  // Count only uploads from the edits. The board can still upload its initial labels
+  // until the resize actually waits on the fence.
+  await renderProbeCommand(page, "resizeProbe", { block: true, waits: 0 });
   await page.setViewportSize({ width: 710, height: 920 });
   await expect.poll(() => page.evaluate(() => window.resizeProbe.waits)).toBeGreaterThan(2);
+  await renderProbeCommand(page, "resizeProbe", { geometryUploads: 0 });
   const modifier = await page.evaluate(() =>
     /Mac|iPhone|iPad/.test(navigator.platform) ? "Meta" : "Control",
   );

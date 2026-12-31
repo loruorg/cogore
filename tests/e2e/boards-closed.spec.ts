@@ -2,15 +2,9 @@ import { randomUUID } from "node:crypto";
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 import { enterCode, startEmail } from "./support/auth";
 import { addBoardPart, boardMenu, boardParts, renameBoard } from "./support/boards";
+import { closeServiceNotice } from "./support/service-notice";
 
 test.use({ serviceWorkers: "block" });
-// With service workers blocked, offline play cannot start and the page shows its service
-// notice. On phones that notice covers board controls: close it when it is in the way.
-async function closeServiceNotice(page: Page) {
-  await page.addLocatorHandler(page.locator("[data-service-notice]:not([hidden])"), (notice) =>
-    notice.getByRole("button", { name: "Close notice", exact: true }).click(),
-  );
-}
 test.beforeEach(async ({ page }) => closeServiceNotice(page));
 const api = "http://localhost:8081";
 const apiPath = `${api}/**`;

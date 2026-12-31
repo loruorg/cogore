@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noUndeclaredEnvVars: Standalone local service proof.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, firefox, request, webkit } from "@playwright/test";
+import { testStorage } from "../../tools/e2e-origins.mjs";
 import { answerAge } from "./support/age.mjs";
 import { assertLocalApiBuild } from "./support/local-api-build.mjs";
 import { motionDone } from "./support/motion-done.mjs";
@@ -46,14 +48,14 @@ const apiBuild = await assertLocalApiBuild({
 });
 const remoteRequests = [];
 async function localOnly(context) {
-  await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+  await context.route(
+    (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+    (route) => {
+      const url = new URL(route.request().url());
       remoteRequests.push(url.origin + url.pathname);
       return route.abort("blockedbyclient");
-    }
-    return route.continue();
-  });
+    },
+  );
 }
 const profiles = [
   ["desktop-chromium", chromium, devices["Desktop Chrome"]],
@@ -104,6 +106,7 @@ async function startHost(fault) {
     cwd: root,
     env: {
       ...process.env,
+      ...testStorage(process.env),
       TEST_SITE_URL: site,
       TEST_API_URL: api,
       TEST_CONTENT_MANIFEST: manifest,
@@ -458,7 +461,9 @@ try {
           })
           .click();
         assert.equal((await saved).status(), 200);
+        await expect(page.locator(".settings-status")).toHaveText("Settings saved and synced.");
         await page.reload();
+        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
         const profileLink = page.getByRole("link", { name: "Public profile", exact: true });
         await expect(profileLink).toHaveAttribute("href", `/u/${a.user.handle}`);
         assert.ok((await profileLink.boundingBox()).height >= 44);
@@ -664,13 +669,19 @@ try {
         }),
         [],
       );
-      const settings = await context.newPage();
+      // Keep the public document controlled by the service worker open while
+      // the owner changes the setting. The earlier tab has already gone offline.
+      await expect(cachePage.locator("#profile-initial")).toBeVisible();
+      const settings = await cacheContext.newPage();
       await openSignedInSettings(settings, `${site}/settings`);
       const optedOut = settings.waitForResponse(
         (response) => response.url() === `${api}/v1/me` && response.request().method() === "PATCH",
       );
-      await settings.getByRole("checkbox", { name: "Public profile", exact: true }).uncheck();
+      const privacy = settings.getByRole("checkbox", { name: "Public profile", exact: true });
+      await expect(privacy).toBeChecked();
+      await privacy.click();
       assert.equal((await optedOut).status(), 200);
+      await expect(privacy).not.toBeChecked();
       await expect(settings.getByRole("link", { name: "Public profile", exact: true })).toHaveCount(
         0,
       );
@@ -682,8 +693,16 @@ try {
         0,
       );
       await settings.close();
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      await expect(page.locator("#profile-initial")).toBeHidden();
+      await cachePage.bringToFront();
+      const refreshed = cachePage.waitForResponse(
+        (response) => response.url() === profileApi && response.request().method() === "GET",
+      );
+      await cachePage.evaluate(() => window.dispatchEvent(new Event("online")));
+      assert.equal((await refreshed).status(), 404);
+      await expect(cachePage.locator("#profile-initial")).toBeHidden();
+      await expect(
+        cachePage.getByRole("button", { name: "Share profile", exact: true }),
+      ).toHaveCount(0);
       for (const url of [profileUrl, created.ogUrl, `${api}/v1/shares/${created.id}`]) {
         const response = await page.request.get(url);
         assert.equal(response.status(), 404);

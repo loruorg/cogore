@@ -57,21 +57,40 @@ export function newestPage(
 const isComplete = (page: Response | undefined): page is Response =>
   page?.headers.has(COMPLETE) === true;
 
-/** Save one immutable build file. False: this build has no such file. */
-async function saveAsset(file: string): Promise<boolean> {
-  const url = ASSET_FOLDER + file;
+/** Save each build file once. Resolve imports from the cached bytes. */
+async function saveAssets(html: string, path: string) {
   const cache = await caches.open(RUNTIME_CACHE.assets);
-  if (await cache.match(url, { ignoreVary: true })) return true;
-  const response = await fetch(url, later);
-  if (response.status === 404) return false;
-  if (!response.ok) throw new Error(`Could not save ${url}: ${response.status}`);
-  await cache.put(url, response);
-  return true;
-}
-async function readAsset(file: string): Promise<string | undefined> {
-  if (!(await saveAsset(file))) return undefined;
-  const cache = await caches.open(RUNTIME_CACHE.assets);
-  return (await cache.match(ASSET_FOLDER + file, { ignoreVary: true }))?.text();
+  const saved = new Set<string>();
+  const load = async (file: string, read: boolean) => {
+    const url = ASSET_FOLDER + file;
+    const existing = await cache.match(url, { ignoreVary: true });
+    if (existing) return read ? existing.text() : undefined;
+    const response = await fetch(url, later);
+    if (response.status === 404) return undefined;
+    if (!response.ok) throw new Error(`Could not save ${url}: ${response.status}`);
+    await cache.put(url, response);
+    if (!read) return undefined;
+    const stored = await cache.match(url, { ignoreVary: true });
+    if (!stored) throw new Error(`Could not read the saved asset ${url}. Retry the save.`);
+    return stored.text();
+  };
+  const save = async (file: string, read = false) => {
+    saved.add(file);
+    try {
+      return await load(file, read);
+    } catch (error) {
+      // A connection can close during the fetch or while the cache reads the body.
+      // Retry only the interrupted file. HTTP and storage errors still fail the save.
+      if (
+        !(error instanceof TypeError) &&
+        !(error instanceof DOMException && ["AbortError", "NetworkError"].includes(error.name))
+      )
+        throw error;
+      return load(file, read);
+    }
+  };
+  const files = await pageClosure(html, path, (file) => save(file, true));
+  for (const file of files) if (!saved.has(file)) await save(file);
 }
 /** Save the page with its files. `response` is a copy of the answer that the visitor gets. */
 export async function savePage(
@@ -88,20 +107,15 @@ export async function savePage(
   const name = options.kept || inKept ? RUNTIME_CACHE.kept : pageCache(path);
   if (!name) throw new Error(`The page ${path} is never saved.`);
   const before = await savedPage(path);
-  const put = async (complete: boolean) => {
-    // Keep the security headers of the page. The body is not compressed any more.
-    const headers = new Headers(response.headers);
-    for (const header of ["content-encoding", "content-length", COMPLETE]) headers.delete(header);
-    headers.set(SAVED_AT, String(Date.now()));
-    if (complete) headers.set(COMPLETE, "1");
-    await (await caches.open(name)).put(path, new Response(html, { headers }));
-  };
-  // The first copy goes in at once: the browser loads the same files now. A later copy
-  // replaces a complete one only when its own files are saved.
-  if (!before) await put(false);
-  if (!isComplete(before) || (await before.clone().text()) !== html || options.kept)
-    for (const file of await pageClosure(html, path, readAsset)) await saveAsset(file);
-  await put(true);
+  // Publish the HTML last. A concurrent cleanup can remove a partial page as broken.
+  if (!isComplete(before) || (await before.text()) !== html || options.kept)
+    await saveAssets(html, path);
+  // Keep the security headers. The body is no longer compressed.
+  const headers = new Headers(response.headers);
+  for (const header of ["content-encoding", "content-length"]) headers.delete(header);
+  headers.set(SAVED_AT, String(Date.now()));
+  headers.set(COMPLETE, "1");
+  await (await caches.open(name)).put(path, new Response(html, { headers }));
   return html;
 }
 
@@ -109,6 +123,12 @@ export async function savePage(
 export async function saveOpenPage(path: string, response?: Response): Promise<void> {
   await savePage(path, response ? { response } : {});
   for (const file of openedFiles(path)) await saveFile(file, RUNTIME_CACHE.content);
+}
+
+/** A tab can open during installation, after the worker listed the open pages. */
+export async function completeOpenPage(pathname: string): Promise<void> {
+  const path = pageKey(pathname);
+  if (pageCache(path) && !isComplete(await savedPage(path))) await saveOpenPage(path);
 }
 
 /** Is a complete copy saved, and is it recent? */

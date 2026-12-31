@@ -150,6 +150,11 @@ async function mock(
   origin: string,
   account?: { streak: Streak; ranked?: boolean },
 ) {
+  // A blocked registration looks like a failed install. Model an unsupported browser
+  // so that the offline warning cannot cover the mocked Daily.
+  await context.addInitScript(() => {
+    Reflect.deleteProperty(Object.getPrototypeOf(navigator), "serviceWorker");
+  });
   await context.route(`${cdn}/**`, (route) => {
     const file = new URL(route.request().url()).pathname.split("/").pop() ?? "";
     const body = file.endsWith(".svg")
@@ -390,16 +395,19 @@ test("a ranked pass shows the rank line and the run numbers in tabular figures (
   await expect(page.locator(".daily-run").first()).toHaveText(
     "Score 812 · 16 USD/mo · p99 68 ms · 3 parts",
   );
-  expect(
-    await page
-      .locator(".daily-run")
-      .first()
-      .evaluate((element) => {
-        // WebKit reports the value in the font-variant shorthand.
-        const style = getComputedStyle(element);
-        return style.fontVariantNumeric || style.fontVariant;
-      }),
-  ).toContain("tabular-nums");
+  // The app replaces the score row when the account reply arrives.
+  await expect
+    .poll(() =>
+      page
+        .locator(".daily-run")
+        .first()
+        .evaluate((element) => {
+          // WebKit reports the value in the font-variant shorthand.
+          const style = getComputedStyle(element);
+          return style.fontVariantNumeric || style.fontVariant;
+        }),
+    )
+    .toContain("tabular-nums");
   // The pinned own row joins the table; its columns line up with the others.
   const rows = page.locator(".daily-table tbody tr");
   await expect(rows).toHaveCount(2);
@@ -419,7 +427,7 @@ test("the Daily fits phones with 44 px targets and one filled button", async ({
   context,
   baseURL,
   isMobile,
-}) => {
+}, info) => {
   test.skip(!isMobile, "Touch layout.");
   await mock(context, new URL(baseURL ?? "").origin);
   await openDaily(page);
@@ -441,4 +449,21 @@ test("the Daily fits phones with 44 px targets and one filled button", async ({
     };
   });
   expect(result).toEqual({ sideways: false, small: [], filled: 1 });
+  if (info.project.name !== "mobile-chromium") return;
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    for (const colorScheme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        colorScheme === "dark" ? "oxblood" : "white-mask",
+      );
+      await page.locator(".daily-about a").scrollIntoViewIfNeeded();
+      await expect(page.locator("[data-service-notice]")).toBeHidden();
+      await page.screenshot({
+        scale: "css",
+        path: info.outputPath(`daily-${width}-${colorScheme}.png`),
+      });
+    }
+  }
 });

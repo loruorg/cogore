@@ -10,17 +10,11 @@ import {
   clearBoardSelection,
   renameBoard,
 } from "./support/boards";
+import { closeServiceNotice } from "./support/service-notice";
 
 // The failure tests must intercept API requests in each browser. A service worker
 // can bypass Playwright request routes. Separate origin-stop tests cover the PWA.
 test.use({ serviceWorkers: "block" });
-// With service workers blocked, offline play cannot start and the page shows its service
-// notice. On phones that notice covers board controls: close it when it is in the way.
-async function closeServiceNotice(page: Page) {
-  await page.addLocatorHandler(page.locator("[data-service-notice]:not([hidden])"), (notice) =>
-    notice.getByRole("button", { name: "Close notice", exact: true }).click(),
-  );
-}
 test.beforeEach(async ({ page }) => closeServiceNotice(page));
 
 async function captureState(page: Page, info: TestInfo, name: string) {

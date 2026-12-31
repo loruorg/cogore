@@ -7,13 +7,18 @@ test.describe("without JavaScript", () => {
   test("the static shell is readable", async ({ page }) => {
     await page.goto("/");
     await expect(
-      page.getByRole("heading", { name: "Learn system design by playing", exact: true }),
+      page.getByRole("heading", { name: "Learn to pretrain language models", exact: true }),
     ).toBeVisible();
-    await expect(page.locator(".landing-lead")).toContainText("fix live systems");
+    await expect(page.locator(".landing-lead")).toContainText(
+      "train on many GPUs and evaluate the result",
+    );
     // The static poster of the hero board (landing.boardAlt).
     await expect(page.getByRole("img", { name: /^A circuit board in 3D\./ })).toBeVisible();
     await expect(
-      page.locator(".landing-hero").getByRole("link", { name: "Play level 1" }),
+      page.locator(".landing-hero").getByRole("link", { name: "Start with pretraining" }),
+    ).toHaveAttribute("href", /^\/paths\//);
+    await expect(
+      page.locator(".landing-game").getByRole("link", { name: "Play level 1" }),
     ).toHaveAttribute("href", "/play/signal-01");
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
   });

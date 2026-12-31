@@ -4,6 +4,7 @@
 import { readFile, stat } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { createHandler } from "../../../infra/cloudflare/worker.mjs";
 
 const root = path.resolve(process.env.WEB_DIST_PATH ?? "apps/web/dist");
 const port = Number(process.env.TEST_SHARE_PORT ?? 4345);
@@ -37,6 +38,14 @@ const types = {
   ".txt": "text/plain; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
 };
+// Use the same public response and fallback as the site, without API response headers.
+let starCache;
+const site = createHandler(fetch, {
+  match: () => starCache?.clone(),
+  put: (_key, response) => {
+    starCache = response;
+  },
+});
 const server = http
   .createServer(async (request, response) => {
     try {
@@ -65,6 +74,14 @@ const server = http
           "cache-control": "no-store",
         });
         response.end(data);
+        return;
+      }
+      if (url.pathname === "/stars.json") {
+        const result = await site.fetch(new Request(url, { method: request.method }), {
+          API_ORIGIN: upstream.origin,
+        });
+        response.writeHead(result.status, Object.fromEntries(result.headers));
+        response.end(Buffer.from(await result.arrayBuffer()));
         return;
       }
       if (

@@ -28,10 +28,15 @@ async function requestRecovery(page: Page, withFactor = false) {
   await page.getByRole("button", { name: "Use a passkey", exact: true }).click();
   await page.getByRole("link", { name: "Recover account", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Recover account", exact: true })).toBeVisible();
+  // The email input is server-rendered. Wait for the challenge before typing into it.
+  const send = page.getByRole("button", { name: "Send code", exact: true });
+  await expect(send).toBeEnabled();
   await page.getByRole("textbox", { name: "Email", exact: true }).fill(email);
   const after = Date.now();
-  await page.getByRole("button", { name: "Send code", exact: true }).click();
-  await page.getByRole("textbox", { name: "Six-digit code" }).fill(await emailCode(email, after));
+  await send.click();
+  const code = page.getByRole("textbox", { name: "Six-digit code" });
+  await expect(code).toBeVisible();
+  await code.fill(await emailCode(email, after));
   const verified = page.waitForResponse((response) =>
     response.url().endsWith("/v1/auth/recovery/verify"),
   );

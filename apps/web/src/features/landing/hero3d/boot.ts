@@ -1,4 +1,5 @@
 import { fastGraphics } from "@cogore/board/graphics-speed";
+import { boardRenderer } from "../../../lib/features";
 import { hardwareContext } from "../pace";
 
 /**
@@ -94,12 +95,24 @@ export function bootHero3d(root: HTMLElement) {
   const stage = root.querySelector<HTMLElement>("[data-hero-stage]");
   if (!stage) return;
   const boot = async () => {
-    if (reducedMotion() || !(await hasHardwareWebGL().catch(() => false))) return;
+    // The browser suite exercises the real scene on a software renderer.
+    if (
+      reducedMotion() ||
+      (boardRenderer !== "webgl" && !(await hasHardwareWebGL().catch(() => false)))
+    )
+      return;
     start(root, stage);
     // A page restored from the back-forward cache starts a new scene.
     addEventListener("pageshow", (event: PageTransitionEvent) => {
       if (event.persisted && !reducedMotion()) start(root, stage);
     });
   };
-  afterFirstPaint(() => whenVisible(() => void boot()));
+  // The game is below the lessons. Leave its poster in place until it is in view.
+  const visible = new IntersectionObserver((entries) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return;
+    visible.disconnect();
+    afterFirstPaint(() => whenVisible(() => void boot()));
+  });
+  visible.observe(stage);
+  document.addEventListener("astro:before-swap", () => visible.disconnect(), { once: true });
 }

@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 import { enterCode, finishEmailSignIn, startEmail, totp, verifyEmailChange } from "./support/auth";
 import { accountProgress, expectSavedFirstLevelPass, winFirstLevel } from "./support/d-account";
 import { openFirstLevel, solveFirstLevel } from "./support/first-level";
+import { waitForControl } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 test("the sign-in sheet has three actions, uses theme tokens, and defers the bot check", async ({
@@ -190,6 +191,7 @@ test("email sign-in, account settings, TOTP, recovery, export, and session revoc
   const privacy = page.getByRole("checkbox", { name: "Public profile", exact: true });
   await privacy.setChecked(true);
   await expect(page.getByRole("status", { name: "Settings status" })).toHaveText("Privacy saved.");
+  await waitForControl(page);
   await page.reload();
   await expect(page.locator("#account")).toContainText(email);
   await expect(privacy).toBeChecked();
@@ -294,6 +296,16 @@ test("guest appearance settings persist and the sign-in sheet restores keyboard 
     await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
       "Settings saved on this device.",
     );
+    const themeId = theme === "Night" ? "oxblood" : "white-mask";
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeId);
+    // Verify the theme on the next page before measuring all sections, including those off screen.
+    await waitForControl(page);
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeId);
+    await expect(page.getByRole("button", { name: theme, exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     const analysis = await new AxeBuilder({ page }).analyze();
     expect(
       analysis.violations.filter((issue) => ["serious", "critical"].includes(issue.impact ?? "")),
@@ -325,9 +337,15 @@ test("guest appearance settings persist and the sign-in sheet restores keyboard 
     "direct",
   );
   const open = page.getByRole("button", { name: "Sign in", exact: true });
-  await open.click();
-  await expect(page.getByRole("dialog", { name: "Sign in", exact: true })).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(open).toBeFocused();
+  const sheet = page.getByRole("dialog", { name: "Sign in", exact: true });
+  for (const method of ["pointer", "keyboard"]) {
+    if (method === "pointer") await open.click();
+    else await open.press("Enter");
+    await expect(sheet).toBeVisible();
+    await expect(sheet.locator(".auth-signin-options")).toHaveAttribute("aria-busy", "false");
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden();
+    await expect(open).toBeFocused();
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

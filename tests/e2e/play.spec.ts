@@ -2,15 +2,16 @@ import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import {
+  closeReport,
   closeSettings,
-  reportStars,
+  expectReportStars,
   scoredRun,
   selectOnBoard,
   setSetting,
 } from "./support/c-board";
 import { fillNumber } from "./support/fields";
 import { cacheTile } from "./support/first-level";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 async function openLevel(page: Page, id: string) {
@@ -21,9 +22,6 @@ async function openLevel(page: Page, id: string) {
 }
 /** A scored run: "Check answer" or "Run" when the level has it, else Control+Enter. */
 const submit = scoredRun;
-async function closeReport(page: Page) {
-  await page.getByRole("button", { name: "Close report", exact: true }).click();
-}
 const estimate = (page: Page) =>
   page.getByRole("spinbutton", { name: "Your estimate (hosts)", exact: true });
 
@@ -36,7 +34,7 @@ test("Estimate grades the answer, shows the calculation, and saves the result on
   await closeReport(page);
   await fillNumber(estimate(page), "3");
   const report = await submit(page, true);
-  await expect(reportStars(report, 3)).toBeVisible();
+  await expectReportStars(report, 3);
   await report.getByText("Why it works", { exact: true }).click();
   // The worked terms are chips, so the text has no spaces between them.
   await expect(report.getByText(/^7,200\s*×\s*0\.5\s*=\s*3,600\s*ms\/s$/)).toBeVisible();
@@ -51,6 +49,35 @@ test("Estimate grades the answer, shows the calculation, and saves the result on
   await expect(
     page.locator('[data-level="signal-05"]').getByRole("img", { name: "3 of 3 stars" }),
   ).toBeVisible();
+});
+
+test("A full database still lets the player read the scored report", async ({ page }) => {
+  await openLevel(page, "signal-05");
+  await fillNumber(estimate(page), "3");
+  const blocked = await page.evaluateHandle(() => {
+    const writes: string[] = [];
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      const [names, mode] = args;
+      const board = this.name.startsWith("cogore:board:level:signal-05");
+      const progress =
+        this.name === "cogore-local" && Array.isArray(names) && names.includes("progress");
+      const target = board ? "board" : progress ? "progress" : null;
+      if (mode === "readwrite" && target && !writes.includes(target)) {
+        writes.push(target);
+        throw new DOMException("Device storage full", "QuotaExceededError");
+      }
+      return transaction.apply(this, args);
+    };
+    return writes;
+  });
+  const report = await submit(page, true);
+  await expectReportStars(report, 3);
+  expect(await blocked.jsonValue()).toEqual(expect.arrayContaining(["board", "progress"]));
+  await closeReport(page);
+  await expect(page.locator(".play-status[data-error=true]")).toHaveText(
+    "The run could not be queued. Run the test again to sync it.",
+  );
 });
 
 test("Order supports a keyboard swap and step moves and applies the hint cost", async ({
@@ -93,7 +120,7 @@ test("Order supports a keyboard swap and step moves and applies the hint cost", 
   }
   await expect(order.locator(".order-label")).toHaveText(desired);
   const report = await submit(page, true);
-  await expect(reportStars(report, 2)).toBeVisible();
+  await expectReportStars(report, 2);
   await page.reload();
   await expect(
     page.getByRole("region", { name: "Order answer" }).locator(".order-label"),
@@ -129,35 +156,32 @@ test("Tune changes a worker pool while the topology stays fixed", async ({ page 
   await submit(page, false);
 });
 
-test("Fix changes a trace protocol and Tune changes its connection pool", async ({ page }) => {
-  for (const [id, link] of [
-    ["wire-04", "users-assets"],
-    ["wire-12", "users-api"],
-  ] as const) {
-    await openLevel(page, id);
-    await submit(page, false);
-    await closeReport(page);
-    const trace = await selectOnBoard(page, { trace: link });
-    if (id === "wire-04")
-      await trace.getByRole("combobox", { name: "Protocol", exact: true }).selectOption("http2");
-    else {
-      await expect(
-        trace.getByRole("spinbutton", { name: "Bandwidth", exact: true }),
-      ).toBeDisabled();
-      await expect(
-        trace.getByRole("checkbox", { name: "Automatic bandwidth", exact: true }),
-      ).toBeDisabled();
-      await setSetting(page, "maxConnections", 6);
-      await setSetting(page, "idleTimeoutMs", 60000);
-    }
-    await closeSettings(page);
-    if (id === "wire-12") {
-      await selectOnBoard(page, { part: "api" });
-      await setSetting(page, "compressionLevel", 4);
-      await closeSettings(page);
-    }
-    await submit(page, true);
-  }
+test("Fix changes a trace protocol", async ({ page }) => {
+  await openLevel(page, "wire-04");
+  await submit(page, false);
+  await closeReport(page);
+  const trace = await selectOnBoard(page, { trace: "users-assets" });
+  await trace.getByRole("combobox", { name: "Protocol", exact: true }).selectOption("http2");
+  await closeSettings(page);
+  await submit(page, true);
+});
+
+test("Tune changes the connection pool and compression level", async ({ page }) => {
+  await openLevel(page, "wire-12");
+  await submit(page, false);
+  await closeReport(page);
+  const trace = await selectOnBoard(page, { trace: "users-api" });
+  await expect(trace.getByRole("spinbutton", { name: "Bandwidth", exact: true })).toBeDisabled();
+  await expect(
+    trace.getByRole("checkbox", { name: "Automatic bandwidth", exact: true }),
+  ).toBeDisabled();
+  await setSetting(page, "maxConnections", 6);
+  await setSetting(page, "idleTimeoutMs", 60000);
+  await closeSettings(page);
+  await selectOnBoard(page, { part: "api" });
+  await setSetting(page, "compressionLevel", 4);
+  await closeSettings(page);
+  await submit(page, true);
 });
 
 test("Build inserts a cache into a trace and saves the solved board", async ({ page }) => {
@@ -234,7 +258,7 @@ test("Estimate applies each tolerance band and rejects a missing number", async 
     await fillNumber(estimate(page), value);
     const report = await submit(page, stars > 0);
     // The verdict text can match the previous answer first (WebKit); wait for the new stars.
-    await expect(reportStars(report, stars)).toBeVisible({ timeout: 15_000 });
+    await expectReportStars(report, stars);
     await closeReport(page);
   }
 });
@@ -278,7 +302,7 @@ test("The map finds levels by concept and opens a selected level", async ({ page
   await expect(page.getByRole("radio", { name: "Three small servers", exact: true })).toBeVisible();
 });
 
-test("A first visit caches the map and an unvisited level for offline play", {
+test("An opened level and the map work offline and an unsaved level explains how to connect", {
   tag: "@fixed-origin",
 }, async ({ page, context, browserName }) => {
   const origin = await offlineOrigin();
@@ -323,18 +347,18 @@ test("A first visit caches the map and an unvisited level for offline play", {
     expect(new Set(levels).size).toBe(levels.length);
     const expectedRoutes = levels.map((id) => `/play/${id}`).sort();
     expect(expectedRoutes).toContain("/play/signal-05");
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    await waitForControl(page);
+    await page.goto(`${origin.url}/map`);
+    await waitForSavedPage(page);
+    await page.goto(`${origin.url}/play/signal-05`);
+    await expect(estimate(page)).toBeVisible();
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     if (browserName !== "webkit") await context.setOffline(true);
+    const missing = await page.goto(`${origin.url}/play/light-07`);
+    expect(missing?.fromServiceWorker()).toBe(true);
+    await expect(page.getByRole("heading", { name: "Connect to continue." })).toBeVisible();
     const response = await page.goto(`${origin.url}/play/signal-05`);
     expect(response?.fromServiceWorker()).toBe(true);
     await fillNumber(estimate(page), "3");
@@ -343,11 +367,24 @@ test("A first visit caches the map and an unvisited level for offline play", {
     await page.getByRole("link", { name: "Back to levels", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Levels", exact: true })).toBeVisible();
     // Each level has one anchored row. With all levels open, every row is a link.
+    await expect(page.locator("astro-island:not([ssr]) .map")).toBeVisible();
     await expect(page.locator(".map-row[data-level]")).toHaveCount(expectedRoutes.length);
-    await page.getByRole("button", { name: "Open all levels", exact: true }).click();
-    const hrefs = await page
-      .locator("a.map-row-body")
-      .evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
+    // The static rows appear before the map reads the player's progress and binds controls.
+    await expect(
+      page.locator('[data-level="signal-05"]').getByRole("img", { name: "3 of 3 stars" }),
+    ).toBeVisible();
+    // The hash link scrolls to the saved row. Keyboard activation follows focus
+    // while the button moves. The map tests also open all levels by pointer.
+    const openAll = page.getByRole("button", { name: "Open all levels", exact: true });
+    await openAll.focus();
+    await expect(openAll).toBeFocused();
+    await openAll.press("Enter");
+    await expect(page.locator(".map-open-all")).toHaveAttribute("aria-pressed", "true");
+    const rows = page.locator("a.map-row-body");
+    await expect(rows).toHaveCount(expectedRoutes.length);
+    const hrefs = await rows.evaluateAll((links) =>
+      links.map((link) => link.getAttribute("href") ?? ""),
+    );
     expect([...new Set(hrefs)].sort()).toEqual(expectedRoutes);
   } finally {
     await origin.stop();

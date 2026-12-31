@@ -26,8 +26,11 @@ for (const colorScheme of ["dark", "light"] as const) {
         );
         // One static error body is reused for any missing URL. It has no canonical to a different page.
         await expect(page.locator('link[rel="canonical"]')).toHaveCount(0);
-        const back = page.getByRole("link", { name: "Back to the game", exact: true });
+        const back = page.getByRole("link", { name: "Back to Cogore", exact: true });
         await expect(back).toBeVisible();
+        await expect(
+          page.getByRole("link", { name: "See all levels", exact: true }),
+        ).toHaveAttribute("href", "/map");
         const bounds = await back.boundingBox();
         expect(bounds).not.toBeNull();
         expect(bounds?.height).toBeGreaterThanOrEqual(44);
@@ -62,7 +65,7 @@ for (const colorScheme of ["dark", "light"] as const) {
         await page.keyboard.press("Enter");
         await expect(page).toHaveURL(/\/$/);
         await expect(
-          page.getByRole("heading", { name: "Learn system design by playing", exact: true }),
+          page.getByRole("heading", { name: "Learn to pretrain language models", exact: true }),
         ).toBeVisible();
       });
     });
@@ -79,10 +82,11 @@ test("the missing page remains complete with JavaScript disabled", async ({ brow
     await expect(
       page.getByRole("heading", { name: "This trace goes nowhere.", exact: true }),
     ).toBeVisible();
-    await page.getByRole("link", { name: "Back to the game", exact: true }).click();
+    await expect(page.locator(".broken-board [data-figure]")).toBeVisible();
+    await page.getByRole("link", { name: "Back to Cogore", exact: true }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(
-      page.getByRole("heading", { name: "Learn system design by playing", exact: true }),
+      page.getByRole("heading", { name: "Learn to pretrain language models", exact: true }),
     ).toBeVisible();
   } finally {
     await context.close();

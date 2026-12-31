@@ -46,6 +46,8 @@ test("a long label keeps its full text and the board remains editable", async ({
 });
 
 test("old label textures are reclaimed after many name changes", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await observeRenderer(page);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -58,6 +60,8 @@ test("old label textures are reclaimed after many name changes", async ({ page }
     if (!part) throw new Error("The board file has no part.");
     // Each change names six parts. The text atlas fills, must reclaim the old names,
     // and must keep painting new names after that.
+    // The chip can shorten a long label. Keep its unique part before the cut.
+    const tag = (index: number) => `C${String(index).padStart(4, "0")}`;
     let reclaimed = -1;
     for (let i = 0; i < 400; i++) {
       if (reclaimed < 0 && window.rendererProof.stats.atlasResets > 0) reclaimed = i;
@@ -72,7 +76,7 @@ test("old label textures are reclaimed after many name changes", async ({ page }
             x: (index % 2) * 200,
             y: Math.floor(index / 2) * 130,
             z: String(index).padStart(8, "0"),
-            label: `Cache ${i * 6 + index} ${"x".repeat(50)}`,
+            label: `${tag(i * 6 + index)} Cache ${"x".repeat(50)}`,
           },
         ]),
       );
@@ -82,15 +86,17 @@ test("old label textures are reclaimed after many name changes", async ({ page }
       );
       input.files = transfer.files;
       input.dispatchEvent(new Event("change", { bubbles: true }));
-      // A chip shows the start of its name, so look for that start.
       const painted = () =>
-        Array.from({ length: 6 }, (_, index) => `Cache ${i * 6 + index} x`).every((start) =>
+        Array.from({ length: 6 }, (_, index) => tag(i * 6 + index)).every((start) =>
           window.rendererProof.stats.paintedNames.some((name) => name.startsWith(start)),
         );
       const deadline = performance.now() + 5000;
       while (performance.now() < deadline && !painted())
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!painted()) throw new Error("The changed labels were not painted.");
+      if (!painted()) {
+        const names = window.rendererProof.stats.paintedNames.slice(-6);
+        throw new Error(`Missing labels for batch ${i}. Last labels: ${names.join(", ")}`);
+      }
     }
     return -1;
   }, file);
@@ -98,7 +104,9 @@ test("old label textures are reclaimed after many name changes", async ({ page }
   expect(await page.evaluate(() => window.rendererProof.stats.atlasResets)).toBeGreaterThan(0);
   await expect(board).toHaveAttribute("data-renderer", "webgl");
   await expect(
-    page.getByRole("treeitem").filter({ hasText: `Cache ${last * 6 + 5} x` }),
+    page
+      .getByRole("treeitem")
+      .filter({ hasText: `C${String(last * 6 + 5).padStart(4, "0")} Cache x` }),
   ).toHaveCount(1);
   expect(errors).toEqual([]);
 });

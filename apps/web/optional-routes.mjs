@@ -78,12 +78,12 @@ export function builtRoutePatterns(env = process.env, pages = pagesRoot, optiona
   return [...patterns].sort();
 }
 
-export function optionalRoutes(env = process.env) {
+export function optionalRoutes(env = process.env, routes = optionalRouteList(env)) {
   return {
     name: "cogore-optional-routes",
     hooks: {
       "astro:config:setup": ({ injectRoute, updateConfig }) => {
-        for (const [pattern, file] of optionalRouteList(env))
+        for (const [pattern, file] of routes)
           injectRoute({
             pattern,
             entrypoint: new URL(file, optionalRoot),

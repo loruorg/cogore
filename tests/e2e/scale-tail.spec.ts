@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { reportStars } from "./support/c-board";
+import { expectReportStars } from "./support/c-board";
 import { closeCoreReport, openCoreLevel, submitCoreLevel } from "./support/core-levels";
 import { tailEstimates, tailLevel } from "./support/scale-tail";
 
@@ -15,7 +15,7 @@ test("Scale tail probability requires a number, grades all bands", async ({ page
   for (const [value, stars] of tailEstimates()) {
     await answer.fill(String(value));
     const report = await submitCoreLevel(page, stars > 0);
-    await expect(reportStars(report, stars)).toBeVisible();
+    await expectReportStars(report, stars);
     await closeCoreReport(page);
   }
   await page.reload();

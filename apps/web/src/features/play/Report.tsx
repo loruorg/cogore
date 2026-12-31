@@ -311,6 +311,7 @@ export function Report({
     <section
       className="play-report"
       data-pass={report.pass ? "true" : "false"}
+      data-stars={report.stars}
       data-settled={settled || undefined}
       aria-labelledby="play-report-title"
     >

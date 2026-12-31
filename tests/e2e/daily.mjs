@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noUndeclaredEnvVars: Standalone local service proof.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, firefox, webkit } from "@playwright/test";
+import { testStorage } from "../../tools/e2e-origins.mjs";
 import { answerAge } from "./support/age.mjs";
 import { assertLocalApiBuild } from "./support/local-api-build.mjs";
 import { motionDone } from "./support/motion-done.mjs";
@@ -114,13 +116,11 @@ async function startHost(fault) {
     cwd: root,
     env: {
       ...process.env,
+      ...testStorage(process.env),
       TEST_SITE_URL: site,
       TEST_API_URL: api,
       TEST_CONTENT_MANIFEST: manifest,
       WEB_DIST_PATH: path.resolve("apps/web/dist"),
-      TEST_S3_ENDPOINT: process.env.TEST_S3_ENDPOINT ?? "http://127.0.0.1:59000",
-      TEST_S3_ACCESS_KEY_ID: process.env.TEST_S3_ACCESS_KEY_ID ?? "cogore-local",
-      TEST_S3_SECRET_ACCESS_KEY: process.env.TEST_S3_SECRET_ACCESS_KEY ?? "local-development-only",
     },
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -233,11 +233,9 @@ async function stopFront() {
 startFront();
 const results = [];
 const startupCleanup = { timeout: false, invalidJson: false };
-// Control+Enter makes a scored run on purpose, also a failing one. Only a run grades a
-// board: a passing live check shows "All goals met. Press Run." and records nothing.
+// A passing live check records nothing until the player starts a scored run.
 async function submit(page, pass) {
-  await page.getByRole("button", { name: "Hint", exact: true }).focus();
-  await page.keyboard.press("Control+Enter");
+  await page.getByRole("button", { name: "Run", exact: true }).click();
   await expectReport(page, pass);
 }
 async function expectReport(page, pass) {
@@ -245,8 +243,14 @@ async function expectReport(page, pass) {
     timeout: 30_000,
   });
 }
-async function back(page) {
+async function closeReport(page) {
+  // A pointer press ends the entrance animation. The button must be in its final position.
+  await motionDone(page);
   await page.getByRole("button", { name: "Close report", exact: true }).click();
+  await expect(page.locator(".play-report")).toBeHidden();
+}
+async function back(page) {
+  await closeReport(page);
   await page.getByRole("button", { name: "Back to Daily", exact: true }).click();
   await expect(page.locator(".daily-intro")).toBeVisible();
 }
@@ -457,13 +461,10 @@ try {
       await expect(
         page.getByRole("navigation", { name: "Past boards" }).getByRole("link"),
       ).toHaveCount(36);
-      await page.getByRole("button", { name: "Friends", exact: true }).click();
-      await expect(page.getByText("Sign in to see friends.", { exact: true })).toBeVisible();
-      await page.getByRole("button", { name: "My country", exact: true }).click();
       await expect(
-        page.getByText("Add a country in Settings to use this filter.", { exact: true }),
+        page.getByText("No one has ranked yet. Be the first.", { exact: true }),
       ).toBeVisible();
-      await page.getByRole("button", { name: "Global", exact: true }).click();
+      await expect(page.locator(".daily-filters")).toHaveCount(0);
       for (const theme of ["oxblood", "white-mask"]) {
         await page.emulateMedia({ colorScheme: theme === "oxblood" ? "dark" : "light" });
         await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
@@ -496,10 +497,10 @@ try {
         );
         await page.screenshot({ path: path.join(output, `${name}-${theme}.png`), fullPage: true });
       }
-      console.log(`${name}: metadata, archive, filters and both theme checks passed.`);
+      console.log(`${name}: metadata, archive, empty ranks and both theme checks passed.`);
       await play(page);
       await submit(page, false);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       await solve(page);
       await page.getByRole("button", { name: "Share", exact: true }).click();
       const shareSheet = page.getByRole("dialog", { name: "Share your system", exact: true });
@@ -567,7 +568,7 @@ try {
       assert.equal(failedRun.levelRef, `daily:${day}`);
       assert.equal((await host.send({ type: "inspect" })).ranked, 0);
       assert.equal((await account(context)).xp, initialAccount.xp);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       // Undo brings the cache back; Run records the passing run.
       await page.getByRole("button", { name: "Undo", exact: true }).click();
       await expect(page.getByText("All goals met. Press Run.", { exact: true })).toBeVisible({
@@ -577,7 +578,7 @@ try {
       await expectReport(page, true);
       await expect.poll(async () => (await host.send({ type: "inspect" })).ranked).toBe(1);
       await expect.poll(async () => (await account(context)).xp).toBe(initialAccount.xp + 100);
-      await page.getByRole("button", { name: "Close report", exact: true }).click();
+      await closeReport(page);
       await submit(page, true);
       await expect.poll(async () => (await host.send({ type: "inspect" })).runs.length).toBe(3);
       const checked = await host.send({ type: "inspect" });
@@ -669,10 +670,13 @@ try {
       } finally {
         await formContext.close();
       }
-      await page.goto(`${site}/settings`);
+      await openSignedInSettings(page, `${site}/settings`);
       const country = page.getByRole("textbox", { name: "Country code (optional)", exact: true });
       await expect(country).toHaveValue("FR");
-      await page.getByRole("checkbox", { name: "Show me on ranks", exact: true }).uncheck();
+      const ranks = page.getByRole("checkbox", { name: "Show me on ranks", exact: true });
+      await expect(ranks).toBeChecked();
+      await ranks.click();
+      await expect(ranks).not.toBeChecked();
       await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
         "Privacy saved.",
       );
@@ -680,7 +684,9 @@ try {
       await expect(rankedLine(page)).toBeVisible();
       await expect(page.locator('tr[data-current="true"]')).toHaveCount(0);
       await openSignedInSettings(page, `${site}/settings`);
-      await page.getByRole("checkbox", { name: "Show me on ranks", exact: true }).check();
+      await expect(ranks).not.toBeChecked();
+      await ranks.click();
+      await expect(ranks).toBeChecked();
       await expect(page.getByRole("status", { name: "Settings status" })).toHaveText(
         "Privacy saved.",
       );
@@ -697,6 +703,9 @@ try {
       await expect(page.getByRole("status").filter({ hasText: "Country saved." })).toBeVisible();
       assert.equal((await (await context.request.get(`${api}/v1/me`)).json()).country, null);
       await page.reload();
+      // The empty country field can appear before the reloaded account finishes loading.
+      await expect(ranks).toBeChecked();
+      await expect(page.locator("#notifications fieldset")).toHaveAttribute("aria-busy", "false");
       await expect(country).toHaveValue("");
       await page.goto(`${site}/daily/${day}`);
       await expect(page.locator(".daily-intro h1")).toBeVisible();
@@ -706,6 +715,18 @@ try {
         const strangerPage = await stranger.newPage();
         await strangerPage.goto(`${site}/daily/${day}`);
         await expect(strangerPage.locator(".daily-intro h1")).toBeVisible();
+        // The leaderboard shows its filters after the first public ranked pass.
+        await expect(strangerPage.locator(".daily-table tbody tr")).toHaveCount(1);
+        await strangerPage.getByRole("button", { name: "Friends", exact: true }).click();
+        await expect(
+          strangerPage.getByText("Sign in to see friends.", { exact: true }),
+        ).toBeVisible();
+        await strangerPage.getByRole("button", { name: "My country", exact: true }).click();
+        await expect(
+          strangerPage.getByText("Add a country in Settings to use this filter.", { exact: true }),
+        ).toBeVisible();
+        await strangerPage.getByRole("button", { name: "Global", exact: true }).click();
+        await expect(strangerPage.locator(".daily-table tbody tr")).toHaveCount(1);
         const denied = await stranger.request.get(`${api}/v1/me/daily/${day}`);
         assert.equal(denied.status(), 401);
         await signIn(strangerPage, host, false);
@@ -944,7 +965,7 @@ try {
           await streakContext.request.get(`${api}/v1/me/progression`)
         ).json();
         assert.ok(progression.marks.some((mark) => mark.id === "thirty-day-streak"));
-        await streakPage.getByRole("button", { name: "Close report", exact: true }).click();
+        await closeReport(streakPage);
         await submit(streakPage, true);
         assert.equal((await account(streakContext)).xp, 1350);
         await back(streakPage);

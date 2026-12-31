@@ -1,6 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import { FIRST_LEVEL, openFirstLevel, solveFirstLevel } from "./support/first-level";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl } from "./support/offline-origin";
 import { localAttempts } from "./support/progress";
 
 const waiting = (page: Page) =>
@@ -15,15 +15,7 @@ test("an update waits for the player, leaves local anchors alone, and keeps the 
   const level = new URL(FIRST_LEVEL, origin.url).href;
   try {
     await openFirstLevel(page, level);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    await waitForControl(page);
     await solveFirstLevel(page);
     await expect(
       page.getByRole("button", { name: "Install Cogore", exact: true }),

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { expect, type Page } from "@playwright/test";
-import { reportStars } from "./c-board";
+import { expectReportStars } from "./c-board";
 import { closeCoreReport, openCoreLevel, submitCoreLevel } from "./core-levels";
 import { fillNumber } from "./fields";
 
@@ -61,7 +61,7 @@ export async function setPathOrder(page: Page, steps: readonly string[]) {
 }
 export async function checkPathResult(page: Page, pass: boolean, stars?: number) {
   const report = await submitCoreLevel(page, pass);
-  if (stars !== undefined) await expect(reportStars(report, stars)).toBeVisible();
+  if (stars !== undefined) await expectReportStars(report, stars);
   await closeCoreReport(page);
 }
 /**

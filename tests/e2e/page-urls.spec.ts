@@ -1,11 +1,11 @@
 import { expect, test } from "@playwright/test";
-import { offlineOrigin } from "./support/offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./support/offline-origin";
 
 test("static page URLs load without redirects and final slashes keep the query", async ({
-  page,
+  context,
   request,
 }) => {
-  for (const route of [
+  const routes = [
     "/",
     "/settings",
     "/map",
@@ -17,7 +17,9 @@ test("static page URLs load without redirects and final slashes keep the query",
     "/privacy",
     "/terms",
     "/press",
-  ]) {
+  ];
+  for (const route of routes) {
+    const page = await context.newPage();
     const response = await page.goto(`${route}?source=url-test`, { waitUntil: "domcontentloaded" });
     expect(response?.status()).toBe(200);
     expect(response?.request().redirectedFrom()).toBeNull();
@@ -31,16 +33,20 @@ test("static page URLs load without redirects and final slashes keep the query",
       const path = new URL(href, "https://cogore.com").pathname;
       expect(path === "/" || !path.endsWith("/"), href).toBe(true);
     }
-    if (route === "/") continue;
-    for (const method of ["GET", "HEAD"]) {
-      const redirect = await request.fetch(`${route}/?next=%2Fmap&value=a%2Bb`, {
-        method,
-        maxRedirects: 0,
-      });
-      expect(redirect.status()).toBe(308);
-      expect(redirect.headers().location).toBe(`${route}?next=%2Fmap&value=a%2Bb`);
-    }
+    await page.close();
   }
+  await Promise.all(
+    routes.slice(1).flatMap((route) =>
+      ["GET", "HEAD"].map(async (method) => {
+        const redirect = await request.fetch(`${route}/?next=%2Fmap&value=a%2Bb`, {
+          method,
+          maxRedirects: 0,
+        });
+        expect(redirect.status()).toBe(308);
+        expect(redirect.headers().location).toBe(`${route}?next=%2Fmap&value=a%2Bb`);
+      }),
+    ),
+  );
 });
 
 test("offline page navigation resolves HTML files and excludes live Daily and profile shells", {
@@ -49,28 +55,16 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
   const origin = await offlineOrigin();
   try {
     await page.goto(origin.url);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller) {
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-      }
-    });
-    // Each page that is opened is saved with its code.
+    await waitForControl(page);
+    // Visit the pages in one tab and use their saved copies in another.
+    const tab = await page.context().newPage();
     for (const route of ["/settings", "/map", "/play/signal-01"]) {
-      await page.goto(origin.url + route, { waitUntil: "networkidle" });
-      await expect
-        .poll(() =>
-          page.evaluate(async () => {
-            const saved = await caches.match(location.pathname, { ignoreVary: true });
-            return saved?.headers.has("x-cogore-complete") ?? false;
-          }),
-        )
-        .toBe(true);
+      const response = await tab.goto(origin.url + route);
+      expect(response?.fromServiceWorker()).toBe(true);
+      await waitForControl(tab);
+      await waitForSavedPage(tab);
     }
+    await tab.close();
     const cached = await page.evaluate(async () => {
       const urls: string[] = [];
       for (const name of await caches.keys()) {
@@ -99,9 +93,13 @@ test("offline page navigation resolves HTML files and excludes live Daily and pr
       expect(response?.status()).toBe(200);
       expect(new URL(page.url()).pathname).toBe(route);
       await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
-      await page.goto(`${origin.url}${route}/`);
-      expect(new URL(page.url()).pathname).toBe(route);
-      await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      // Firefox can cancel a same-document redirect while the first page still loads.
+      const alias = await page.context().newPage();
+      const redirected = await alias.goto(`${origin.url}${route}/`);
+      expect(redirected?.status()).toBe(200);
+      expect(new URL(alias.url()).pathname).toBe(route);
+      await expect(alias.getByRole("heading", { name: title, exact: true })).toBeVisible();
+      await alias.close();
     }
   } finally {
     await origin.stop();

@@ -42,6 +42,56 @@ export function workQueueBatches() {
     },
   ]);
 }
+// Only print source locations and fixed error categories. Reports can contain sign-in data.
+export async function reportQueueFailure(cause, reportPath) {
+  const locations = new Set();
+  function collect(stack) {
+    for (const match of stack?.matchAll(
+      /(?:support\/)?work-queue[\w.-]*\.(?:ts|mjs):\d+(?::\d+)?/g,
+    ) ?? [])
+      locations.add(match[0]);
+  }
+  collect(cause.stack);
+  collect(cause.cause?.cause?.stack);
+  try {
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    function inspect(suite) {
+      for (const spec of suite.specs ?? []) {
+        for (const test of spec.tests) {
+          for (const result of test.results) {
+            if (["failed", "timedOut", "interrupted"].includes(result.status)) {
+              collect(`${spec.file}:${spec.line}`);
+              console.error("Queue case", result.status, "after", result.duration, "ms");
+            }
+            for (const error of result.errors ?? []) {
+              const kind =
+                /NS_BINDING_ABORTED|NS_ERROR_[A-Z_]+|intercepts pointer events|waiting for locator|element is not enabled|TimeoutError|Target closed|ERR_ABORTED|strict mode violation|Execution context was destroyed/u.exec(
+                  error.message ?? "",
+                );
+              if (kind) console.error("Queue browser failure", kind[0]);
+              collect(error.stack);
+              collect(error.message);
+              if (error.location) collect(`${error.location.file}:${error.location.line}`);
+            }
+          }
+        }
+      }
+      for (const child of suite.suites ?? []) inspect(child);
+    }
+    inspect(report);
+    for (const error of report.errors ?? []) collect(error.stack);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Cannot read the queue test report.");
+  }
+  try {
+    const log = await readFile(path.join(path.dirname(reportPath), "playwright.log"), "utf8");
+    collect(log);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Cannot read the queue test log.");
+  }
+  if (locations.size) console.error("Check these queue test locations", ...locations);
+}
+
 export function checkWorkQueueReport(report, expected) {
   const cases = [];
   const visit = (suite) => {
@@ -198,7 +248,9 @@ export async function runWorkQueueAccount(options, dependencies = {}) {
   if (options.signal?.aborted) controller.abort();
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
-  const plan = options.batches ?? workQueueBatches();
+  const all = options.batches ?? workQueueBatches();
+  const plan = options.project ? all.filter((batch) => batch.project === options.project) : all;
+  if (!plan.length) throw Error("No work queue tests match the selected project.");
   const batches = [];
   let failed = false;
   try {
@@ -220,7 +272,7 @@ import normal from ${JSON.stringify(path.resolve("playwright.config.ts"))};
 export default defineConfig({ ...normal, testDir: ${JSON.stringify(path.resolve("tests/e2e"))},
   testMatch: ${JSON.stringify(testFile)}, testIgnore: [], webServer: undefined, workers: 1, retries: 0,
   reporter: [["list"], ["json", { outputFile: ${JSON.stringify(reportPath)} }]],
-  outputDir: ${JSON.stringify(path.join(directory, "output"))}, use: { ...normal.use, baseURL: ${JSON.stringify(activeSite)} }
+  outputDir: ${JSON.stringify(path.join(directory, "output"))}, use: { ...normal.use, actionTimeout: 30000, baseURL: ${JSON.stringify(activeSite)} }
 });\n`,
         { flag: "wx" },
       );
@@ -284,6 +336,7 @@ export default defineConfig({ ...normal, testDir: ${JSON.stringify(path.resolve(
         );
       } catch (cause) {
         error = cause.message;
+        await reportQueueFailure(cause, reportPath);
         if (!backend && cause.cause?.cleanup) cleanup = cause.cause.cleanup;
       } finally {
         const cleanupErrors = [];

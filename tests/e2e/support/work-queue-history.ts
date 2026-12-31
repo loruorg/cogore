@@ -13,7 +13,8 @@ import {
   type TestInfo,
   webkit,
 } from "@playwright/test";
-import { enterCode, finishEmailSignIn, startEmail } from "./auth";
+import { finishEmailSignIn, startEmail } from "./auth";
+import { waitForControl } from "./offline-origin";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Words = (key: string) => string;
@@ -72,7 +73,7 @@ export interface HistoryReply {
 type Probe = {
   armHistory(): void;
   armFinal(seed: string): void;
-  release(): void;
+  release(): number;
   snapshot(): {
     held: number;
     calls: Array<{ type: string; input: Json }>;
@@ -312,14 +313,6 @@ export async function signIn(page: Page, f: Fixture) {
   expect(user.id).toMatch(/^[0-9a-f-]{36}$/);
   return user.id;
 }
-export async function holdSignInConsent(page: Page, f: Fixture) {
-  await page.goto(f.url("/settings"));
-  const result = await startEmail(page, `history-held-${randomUUID()}@example.test`);
-  await enterCode(page, result.code);
-  const choice = page.getByRole("dialog", { name: "Keep your progress", exact: true });
-  await expect(choice).toBeVisible();
-  return choice;
-}
 export async function signOut(page: Page, f: Fixture) {
   await page.goto(f.url("/settings"));
   await page.locator("#account").getByRole("button", { name: "Sign out", exact: true }).click();
@@ -373,7 +366,8 @@ export async function earnV1(page: Page, f: Fixture, count: number, final = fals
 }
 /** Open a real current draft. It has no invented pass or report. */
 export async function startCurrentGuestAttempt(page: Page, f: Fixture) {
-  await page.goto(f.url());
+  // The worker switch already reloaded this page with the current challenge.
+  await expect(page).toHaveURL(f.url());
   await expect(page.locator(".challenge-overview > button")).toBeEnabled({ timeout: 30_000 });
   await page.locator(".challenge-overview > button").click();
   await expect(page.getByRole("application")).toBeVisible({ timeout: 30_000 });
@@ -407,35 +401,47 @@ export async function waitSynced(page: Page, ownerId: string, count: number) {
 export async function replaceWorker(
   page: Page,
   f: Fixture,
-  requireChange = false,
-  registryVersion = f.registryVersion,
+  action: "switch-v2" | "switch-v2-without-history" | "bump-v2-sw",
 ) {
-  await page.evaluate(async (requireChange) => {
+  // Finish the first install before the server starts serving a different shell.
+  await waitForControl(page);
+  const { registryVersion } = await control(f, action);
+  if (action !== "switch-v2-without-history") expect(registryVersion).toBe(f.registryVersion);
+  await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.ready;
-    const changed = requireChange
-      ? new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(
-            () => reject(new Error("The replacement worker did not take control.")),
-            30_000,
-          );
-          navigator.serviceWorker.addEventListener(
-            "controllerchange",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        })
-      : Promise.resolve();
     await registration.update();
-    if (registration.waiting) registration.waiting.postMessage({ type: "ACTIVATE_UPDATE" });
-    if (registration.installing)
-      registration.installing.addEventListener("statechange", () => {
-        registration.waiting?.postMessage({ type: "ACTIVATE_UPDATE" });
-      });
-    await changed;
-  }, requireChange);
+  });
+  // Firefox can report a state change before registration.waiting is set.
+  // Both builds can share a registry. Check which worker took control before reloading.
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state,
+        ),
+      { timeout: 30_000 },
+    )
+    .toBe("installed");
+  const replacement = await page.evaluateHandle(async () => {
+    const worker = (await navigator.serviceWorker.ready).waiting;
+    if (!worker) throw new Error("Missing installed update.");
+    worker.postMessage({ type: "ACTIVATE_UPDATE" });
+    return worker;
+  });
+  try {
+    await expect
+      .poll(
+        () =>
+          replacement.evaluate(
+            (worker) =>
+              worker.state === "activated" && worker === navigator.serviceWorker.controller,
+          ),
+        { timeout: 30_000 },
+      )
+      .toBe(true);
+  } finally {
+    await replacement.dispose();
+  }
   await expect
     .poll(
       () =>
@@ -547,7 +553,9 @@ export async function installProbe(context: BrowserContext) {
         release: () => {
           holdHistory = false;
           finalSeed = null;
-          for (const send of pending.splice(0)) send();
+          const heldReplies = pending.splice(0);
+          for (const send of heldReplies) send();
+          return heldReplies.length;
         },
         snapshot: () => ({ held, calls, replies, seeds }),
       } satisfies Probe,
@@ -565,9 +573,12 @@ export async function installProbe(context: BrowserContext) {
           if (shouldHold) {
             event.stopImmediatePropagation();
             held++;
-            pending.push(() =>
-              this.dispatchEvent(new MessageEvent("message", { data: event.data })),
-            );
+            // An account change terminates the worker. Keep the reply and its original
+            // handler alive so WebKit need not dispatch an event on a terminated worker.
+            const reply = new MessageEvent("message", { data: structuredClone(event.data) });
+            const handler = this.onmessage;
+            if (historical && handler) pending.push(() => handler.call(this, reply));
+            else pending.push(() => this.dispatchEvent(reply));
           }
         });
       }
@@ -605,8 +616,13 @@ export const armFinal = (page: Page, seed: string) =>
   );
 export const armHistory = (page: Page) =>
   page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.armHistory());
-export const releaseReplies = (page: Page) =>
-  page.evaluate(() => (globalThis as unknown as { historyE2E: Probe }).historyE2E.release());
+export async function releaseReplies(page: Page) {
+  await expect(page.locator(".history-record")).toHaveCount(0);
+  const delivered = await page.evaluate(() =>
+    (globalThis as unknown as { historyE2E: Probe }).historyE2E.release(),
+  );
+  expect(delivered).toBeGreaterThan(0);
+}
 
 export function recordMutations(context: BrowserContext) {
   const requests: string[] = [];

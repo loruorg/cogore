@@ -208,9 +208,14 @@ async function saveOpenPages(): Promise<void> {
     const path = pageKey(url.pathname);
     if (url.origin === self.location.origin && pageCache(path)) open.add(path);
   }
+  // The home page can also be the open page. Save it once. Each shell page
+  // reuses scripts saved by the previous one instead of racing its cache writes.
+  for (const path of SHELL_PAGES) {
+    open.delete(path);
+    await savePage(path, { kept: true });
+  }
   // A page that cannot be saved must not stop the install. Its next visit saves it.
   await Promise.allSettled([...open].map((path) => saveOpenPage(path)));
-  await Promise.all(SHELL_PAGES.map((path) => savePage(path, { kept: true })));
 }
 self.addEventListener("install", (event) => {
   event.waitUntil(

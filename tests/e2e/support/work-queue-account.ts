@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type APIResponse,
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
@@ -285,6 +286,14 @@ export function queueAccountEvidence(rows: Awaited<ReturnType<typeof queueAccoun
   };
 }
 
+// Playwright blocks registration for these request interception tests. Expose the
+// browser's unsupported state so registration cannot raise a false failure behind a modal.
+export async function withoutQueueServiceWorker(context: BrowserContext) {
+  await context.addInitScript(() => {
+    Reflect.deleteProperty(Object.getPrototypeOf(navigator), "serviceWorker");
+  });
+}
+
 export async function newQueueAccountDevice(
   browser: Browser,
   info: TestInfo,
@@ -307,7 +316,9 @@ export async function newQueueAccountDevice(
     const value = info.project.use[key];
     if (value !== undefined) Object.assign(options, { [key]: value });
   }
-  return browser.newContext(options);
+  const device = await browser.newContext(options);
+  await withoutQueueServiceWorker(device);
+  return device;
 }
 
 export interface QueueSubmission {
@@ -328,6 +339,29 @@ export function queueSubmission(request: Request): QueueSubmission | null {
     contentVersion: headers["content-version"] ?? "",
     body,
   };
+}
+
+/** Wait for the server to accept the run, then hold the reply while the other tab acts. */
+export async function holdQueueReply(
+  context: BrowserContext,
+  release: Promise<void>,
+  kind: "stage" | "final",
+) {
+  let accept: (response: APIResponse) => void;
+  const accepted = new Promise<APIResponse>((resolve) => {
+    accept = resolve;
+  });
+  await context.route(queueApiUrl("/v1/runs"), async (route) => {
+    const submission = queueSubmission(route.request());
+    if (!submission || (kind === "final" && !submission.body.levelRef.endsWith(":burn-in")))
+      return route.continue();
+    const response = await route.fetch();
+    expect(response.status()).toBe(201);
+    accept(response);
+    await release;
+    await route.fulfill({ response });
+  });
+  return { accepted };
 }
 
 export function watchQueueSubmissions(context: BrowserContext) {

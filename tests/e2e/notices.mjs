@@ -9,6 +9,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, firefox, webkit } from "@playwright/test";
+import { packBuildFlags } from "../../tools/e2e-batches.mjs";
 import { checkE2EOrigins, resolveE2EOrigins } from "../../tools/e2e-origins.mjs";
 import { answerAge } from "./support/age.mjs";
 import { assertLocalApiBuild } from "./support/local-api-build.mjs";
@@ -119,10 +120,13 @@ export async function noticeSourceHashes() {
     "tests/e2e/support/notice-locales.mjs",
     "tests/e2e/support/local-api-build.mjs",
     "tests/e2e/support/share-frontdoor.mjs",
+    "infra/cloudflare/worker.mjs",
+    "infra/cloudflare/pages.mjs",
     "tools/notice-host.test.mjs",
     "tools/notice-browser.test.mjs",
     "tools/notice-locales.test.mjs",
     "tools/e2e-origins.mjs",
+    "tools/e2e-batches.mjs",
   ];
   for (const crate of await readdir("crates", { withFileTypes: true })) {
     if (!crate.isDirectory()) continue;
@@ -270,6 +274,21 @@ async function refresh(page) {
   await button.click();
   await settled(page);
 }
+async function checkNoticeWorker(page, site) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const worker = (await navigator.serviceWorker.getRegistration())?.active;
+          return worker?.state === "activated" && worker === navigator.serviceWorker.controller
+            ? worker.scriptURL
+            : null;
+        }),
+      { timeout: 30_000 },
+    )
+    .toBe(`${site}/sw.js`);
+}
+
 async function signin(
   page,
   host,
@@ -552,7 +571,6 @@ async function failingPlay(h, actor, changed = false) {
   ]);
   assert.equal((await checked(identity)).id, actor.user.id);
   await actor.page.waitForFunction(() => window.noticePlayerLoaded);
-  // Build levels have no run button. Control+Enter makes the scored run on purpose.
   await expect(actor.page.locator(".tray-part").first()).toBeEnabled({ timeout: 30_000 });
   if (changed) {
     // The play page opens the board parts list from its bar or its More actions menu.
@@ -585,10 +603,7 @@ async function failingPlay(h, actor, changed = false) {
       (response) => response.url() === `${api}/v1/runs` && response.request().method() === "POST",
       { timeout: 30_000 },
     ),
-    (async () => {
-      await actor.page.getByRole("button", { name: "Hint", exact: true }).focus();
-      await actor.page.keyboard.press("Control+Enter");
-    })(),
+    actor.page.getByRole("button", { name: "Run", exact: true }).click(),
   ]);
   const body = response.request().postDataJSON();
   assert.equal(body.levelRef, "signal-01");
@@ -1555,6 +1570,7 @@ export async function runNotices(env = process.env) {
         ...(env.COGORE_TEST_TOOLCHAIN ? [`+${env.COGORE_TEST_TOOLCHAIN}`] : []),
         "build",
         "--locked",
+        ...packBuildFlags,
         "-p",
         "cogore-api",
         "--features",
@@ -1690,12 +1706,9 @@ export async function runNotices(env = process.env) {
                 if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url()).hostname))
                   remote.push(request.url());
               });
-              await context.route("**/*", (route) =>
-                ["localhost", "127.0.0.1", "[::1]"].includes(
-                  new URL(route.request().url()).hostname,
-                )
-                  ? route.continue()
-                  : route.abort("blockedbyclient"),
+              await context.route(
+                (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+                (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
               return context.newPage();
@@ -1722,51 +1735,34 @@ export async function runNotices(env = process.env) {
                 if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(request.url()).hostname))
                   remote.push(request.url());
               });
-              await context.route("**/*", (route) =>
-                ["localhost", "127.0.0.1", "[::1]"].includes(
-                  new URL(route.request().url()).hostname,
-                )
-                  ? route.continue()
-                  : route.abort("blockedbyclient"),
+              await context.route(
+                (url) => !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+                (route) => route.abort("blockedbyclient"),
               );
               await context.tracing.start({ screenshots: true, snapshots: true });
               const page = await context.newPage();
               // LAND-08: a guest with no signed-in marker sends no GET /v1/me.
               const guestMe = [];
-              page.on("request", (request) => {
+              context.on("request", (request) => {
                 if (request.url() === `${api}/v1/me` && request.method() === "GET")
                   guestMe.push(request.url());
               });
               await page.goto(`${front.url}/settings`);
               await page.waitForLoadState("networkidle");
-              if (evidence.serviceWorkerMode === "allow") {
-                await expect
-                  .poll(
-                    () =>
-                      page.evaluate(
-                        async () => (await navigator.serviceWorker.getRegistrations()).length,
-                      ),
-                    { timeout: 15_000 },
-                  )
-                  .toBeGreaterThan(0);
-                await page.evaluate(async () => {
-                  await navigator.serviceWorker.ready;
-                });
-                await page.reload();
-                await page.waitForLoadState("networkidle");
-                await expect
-                  .poll(
-                    () => page.evaluate(() => navigator.serviceWorker.controller?.scriptURL ?? ""),
-                    { timeout: 10_000 },
-                  )
-                  .toContain("/sw.js");
-                evidence.serviceWorkerControlled = true;
-              }
+              // clients.claim() takes over the guest page. Keep that client through
+              // sign-in so a new navigation cannot bypass its worker.
+              const controlled = evidence.serviceWorkerMode === "allow";
+              if (controlled) await checkNoticeWorker(page, front.url);
               await expect(
                 page.getByRole("region", { name: "Your notices", exact: true }),
               ).toHaveCount(0);
               assert.deepEqual(guestMe, []);
-              return { page, user: await signin(page, host, front.url, suffix) };
+              const user = await signin(page, host, front.url, suffix);
+              if (controlled) {
+                await checkNoticeWorker(page, front.url);
+                evidence.serviceWorkerControlled = true;
+              }
+              return { page, user };
             },
           };
           await runGroup(group, h);

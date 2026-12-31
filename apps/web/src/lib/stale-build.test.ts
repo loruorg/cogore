@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { reopenStalePage } from "./stale-build";
+import { reopenStalePage, watchStaleBuilds } from "./stale-build";
 
 const store = new Map<string, string>();
 beforeEach(() => {
@@ -37,4 +37,16 @@ it("stays when there is no connection or no storage", () => {
   vi.stubGlobal("sessionStorage", undefined);
   reopenStalePage(failure(), reload);
   expect(reload).not.toHaveBeenCalled();
+});
+
+it("does not interrupt navigation when a module load stops on the old page", () => {
+  const page = Object.assign(new EventTarget(), {
+    document: { querySelector: vi.fn(() => null) },
+    requestAnimationFrame: vi.fn(() => 42),
+    cancelAnimationFrame: vi.fn(),
+  });
+  watchStaleBuilds(page as unknown as Window);
+  page.dispatchEvent(failure());
+  page.dispatchEvent(new Event("pagehide"));
+  expect(page.cancelAnimationFrame).toHaveBeenCalledWith(42);
 });

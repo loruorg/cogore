@@ -13,9 +13,9 @@ test("the numbers page is complete with JavaScript off", async ({ browser, baseU
     await expect(page.locator("h1")).toHaveText("Latency, throughput and prices");
     const steps = page.locator("[data-ladder] tr[data-step]");
     expect(await steps.count()).toBeGreaterThanOrEqual(20);
-    await expect(steps.first().locator("th")).toHaveText("L1 cache read");
+    await expect(steps.first().locator("th .numbers-step")).toHaveText("L1 cache read");
     await expect(steps.first().locator("td").first()).toContainText("1 ns");
-    await expect(steps.last().locator("th")).toHaveText("Start a new server");
+    await expect(steps.last().locator("th .numbers-step")).toHaveText("Start a new server");
     // Every step from ns to s, fastest first.
     const times = await steps.evaluateAll((rows) =>
       rows.map((row) => Number((row as HTMLElement).dataset.ms)),
@@ -78,15 +78,19 @@ test("tap two steps to compare them", async ({ page }) => {
     expect(Math.round((await button.boundingBox())?.height ?? 0)).toBeGreaterThanOrEqual(44);
 });
 
-test("read pages never scroll sideways, from 320 px up", async ({ page }) => {
-  for (const width of [320, 390, 768, 1024, 1440]) {
-    await page.setViewportSize({ width, height: 900 });
-    for (const path of ["/numbers", "/l/signal-01", "/l/cache-05", "/l/light-07"]) {
-      await page.goto(path);
+test("read pages never scroll sideways, from 320 px up", async ({ context }) => {
+  for (const path of ["/numbers", "/l/signal-01", "/l/cache-05", "/l/light-07"]) {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 320, height: 900 });
+    await page.goto(path);
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
         `${path} at ${width}`,
       ).toBeLessThanOrEqual(0);
     }
+    await page.close();
   }
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Page, test } from "@playwright/test";
 import { finishEmailSignIn, startEmail } from "./support/auth";
-import { openBoardParts } from "./support/c-board";
+import { openBoardParts, selectOnBoard } from "./support/c-board";
 import {
   addCacheNode,
   cacheLevel,
@@ -83,11 +83,7 @@ test("signed-in puzzle answers and trace changes are verified by the real API", 
     await expect(field).toHaveValue(value);
   }
   await page.getByRole("button", { name: "Close settings" }).click();
-  await openBoardParts(page);
-  await page
-    .getByRole("complementary", { name: "Board parts" })
-    .getByRole("button", { name: /^API server \d connections$/ })
-    .click();
+  await selectOnBoard(page, { part: "api" });
   // The inspector shows the knobs of this level first, with no "More settings" step.
   const api = page.getByRole("region", { name: "API server settings" });
   const compression = api.getByRole("spinbutton", { name: "Compression level", exact: true });

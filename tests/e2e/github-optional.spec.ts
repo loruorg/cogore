@@ -1,5 +1,8 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 
+// These fixtures intercept requests that the service worker can otherwise answer.
+test.use({ serviceWorkers: "block" });
+
 // GitHub sign-in is optional. The local API has it on. For the "off" cases the real
 // answer of GET /v1/auth/methods keeps its status and headers, and only its body says
 // that GitHub is off. The API side of "off" is tested in crates/api/tests/auth_http.rs.
@@ -82,8 +85,10 @@ test("a GitHub age link is not valid when GitHub is off", async ({ page, isMobil
   const answers = await githubOff(page);
   await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1440, height: 900 });
   await page.goto("/signin/link#age=github");
-  await expect(page.getByRole("alert")).toHaveText("This sign-in link is not valid.");
-  await expect(page.getByText("GitHub")).toHaveCount(0);
+  const main = page.getByRole("main");
+  await expect(main.getByRole("alert")).toHaveText("This sign-in link is not valid.");
+  await expect(main.getByText("GitHub")).toHaveCount(0);
+  await expect(main.locator('a[href*="/auth/github/"]')).toHaveCount(0);
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await page.getByRole("button", { name: "Start sign-in again", exact: true }).click();
   const sheet = page.getByRole("dialog", { name: "Sign in", exact: true });

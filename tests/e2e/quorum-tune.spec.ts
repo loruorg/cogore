@@ -4,6 +4,7 @@ import { propertyName } from "../../apps/web/src/lib/property-labels";
 import { cachedTuneBypass } from "../../packages/board/src/model/tune-controls.fixture";
 import type { BoardSnapshot } from "../../packages/schema/src/index";
 import {
+  closeReport,
   closeSettings,
   playAction,
   reportStars,
@@ -27,8 +28,6 @@ async function openLevel(page: Page) {
   });
 }
 const inspectDatabase = (page: Page) => selectOnBoard(page, { part: "db" });
-const closeReport = (page: Page) =>
-  page.getByRole("button", { name: "Close report", exact: true }).click();
 
 test("Quorum Tune exposes only authored controls and keeps the safe design on reload", async ({
   page,

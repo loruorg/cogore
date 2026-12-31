@@ -1,6 +1,6 @@
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 import { closeCoreReport, submitCoreLevel } from "./core-levels";
-import { offlineOrigin } from "./offline-origin";
+import { offlineOrigin, waitForControl, waitForSavedPage } from "./offline-origin";
 
 export async function checkCoreOffline(
   context: BrowserContext,
@@ -18,15 +18,8 @@ export async function checkCoreOffline(
     await prepare(page);
     await submitCoreLevel(page, true);
     await closeCoreReport(page);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready;
-      if (!navigator.serviceWorker.controller)
-        await new Promise<void>((resolve) =>
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), {
-            once: true,
-          }),
-        );
-    });
+    await waitForControl(page);
+    await waitForSavedPage(page);
     await origin.stop();
     await expect(fetch(origin.url)).rejects.toThrow();
     if (browserName !== "webkit") await context.setOffline(true);
@@ -53,8 +46,6 @@ export async function checkCoreOffline(
     });
     expect(errors.filter((error) => !expected.includes(error))).toEqual([]);
   } finally {
-    await context.setOffline(false);
-    await page.close();
     await origin.stop();
   }
 }

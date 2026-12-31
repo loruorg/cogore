@@ -27,6 +27,7 @@ import {
   replaceProgress,
   startQueue,
   testQueue,
+  waitForSavedQueue,
 } from "./support/work-queue";
 
 const words = queueWords(),
@@ -227,16 +228,7 @@ test("A visited queue challenge restores and carries real progress while its ori
     await openQueue(page, `${origin.url}/c/work-queue`);
     await startQueue(page);
     await passQueueStages(page, 1);
-    await expect
-      .poll(
-        async () =>
-          page.evaluate(async () => {
-            const registration = await navigator.serviceWorker.getRegistration();
-            return Boolean(registration?.active && navigator.serviceWorker.controller);
-          }),
-        { timeout: 30_000, message: "The visited challenge must have an active service worker." },
-      )
-      .toBe(true);
+    await waitForSavedQueue(page);
     await origin.stop();
     await expect(fetch(`${origin.url}/c/work-queue`)).rejects.toThrow();
     context.on("request", record);

@@ -111,6 +111,4 @@ export async function submitCoreLevel(page: Page, pass: boolean) {
   return scoredRun(page, pass);
 }
 
-export async function closeCoreReport(page: Page) {
-  await page.getByRole("button", { name: "Close report", exact: true }).click();
-}
+export { closeReport as closeCoreReport } from "./c-board";

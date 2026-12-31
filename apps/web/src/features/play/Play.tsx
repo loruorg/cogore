@@ -591,6 +591,16 @@ function PlaySession({
       prepared.current = false;
       const result = await sim.api.run(options());
       if (!active.current) return;
+      // The player can reload as soon as the verdict appears.
+      const storageFailed = () => {
+        if (active.current) setError(t("play.queueFailed"));
+      };
+      try {
+        await save();
+      } catch {
+        storageFailed();
+      }
+      if (!active.current) return;
       const before = await localDB()
         .then((db) => db.get("progress", levelRef))
         .catch(() => undefined);
@@ -599,6 +609,23 @@ function PlaySession({
       expectReward(result.report.pass && !before?.firstPassAt);
       setBest(personalBest(before, result.report));
       setSolveSeconds(Math.max(0, (Date.now() - startedAt.current) / 1000));
+      const hash = result.hash.join(":");
+      await recordProgress(levelRef, result.report, hash).catch(storageFailed);
+      const body: ApiTypes["RunRequest"] = {
+        levelRef,
+        board: currentBoard.current,
+        seed: level.spec.seed,
+        mode: daily ? "daily" : "ranked",
+        clientReport: result.report,
+        durationMs: Math.max(0, Date.now() - startedAt.current),
+        hintTier,
+        answer,
+        ...(pathSource ? pathFields() : { checkpoints: options().checkpoints ?? [] }),
+      };
+      // A guest can leave the report at once to sign in and claim the win.
+      if (accountsEnabled && !signedIn && !daily && result.report.pass)
+        await keepGuestRun(hash, body).catch(storageFailed);
+      if (!active.current) return;
       setOutput(result);
       setReportOpen(true);
       hideBrief();
@@ -618,31 +645,14 @@ function PlaySession({
             ),
           ),
         );
-      const hash = result.hash.join(":");
-      await recordProgress(levelRef, result.report, hash);
       daily?.onResult(result.report);
-      const body: ApiTypes["RunRequest"] = {
-        levelRef,
-        board: currentBoard.current,
-        seed: level.spec.seed,
-        mode: daily ? "daily" : "ranked",
-        clientReport: result.report,
-        durationMs: Math.max(0, Date.now() - startedAt.current),
-        hintTier,
-        answer,
-        ...(pathSource ? pathFields() : { checkpoints: options().checkpoints ?? [] }),
-      };
       if (accountsEnabled) {
-        // A guest keeps the newest win, so a later sign-in can check it for the account.
-        if (!signedIn && !daily && result.report.pass)
-          await keepGuestRun(hash, body).catch(() => {});
         await upload(body, daily ? crypto.randomUUID() : hash)
           .then((id) => {
             if (active.current) setUploadId(id);
           })
           .catch(() => setError(t("play.queueFailed")));
       }
-      await save();
     });
   const runTakesOver = useRef(false);
   // The live preview: after every change the board runs by itself and the goal chips update.

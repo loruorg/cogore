@@ -5,9 +5,10 @@ import { createWriteStream } from "node:fs";
 import { mkdtemp, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { queueProject } from "../../tools/e2e-batches.mjs";
 import { startHistoryController } from "./support/work-queue-history-controller.mjs";
 import { createWorkQueueAdmin } from "./support/work-queue-services.mjs";
-import { checkWorkQueueReport } from "./work-queue-account.mjs";
+import { checkWorkQueueReport, reportQueueFailure } from "./work-queue-account.mjs";
 
 const message = (error) => (error instanceof Error ? error.message : String(error));
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -155,6 +156,7 @@ export async function runWorkQueueHistory(options, dependencies = {}) {
   if (options.signal?.aborted) interrupt();
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
+  const expected = options.project ? 10 : 40;
   let controller, result, cleanup, error, sourceSha256;
   const testFile = path.resolve(options.testFile ?? "tests/e2e/work-queue-history.spec.ts");
   try {
@@ -175,6 +177,7 @@ export async function runWorkQueueHistory(options, dependencies = {}) {
       "test",
       "--config",
       config,
+      ...(options.project ? ["--project", options.project] : []),
       "--workers",
       "1",
       "--max-failures",
@@ -193,12 +196,13 @@ export async function runWorkQueueHistory(options, dependencies = {}) {
       signal: abort.signal,
     });
     if (abort.signal.aborted) throw Error("History runner was interrupted.");
-    result = checkWorkQueueReport(JSON.parse(await readFile(report, "utf8")), 40);
+    result = checkWorkQueueReport(JSON.parse(await readFile(report, "utf8")), expected);
     await controller.verify();
     if (JSON.stringify(sourceSha256) !== JSON.stringify(await snapshotSources(testFile)))
       throw Error("History test source changed during the run.");
   } catch (cause) {
     error = message(cause);
+    await reportQueueFailure(cause, path.join(folder, "results.json"));
   } finally {
     try {
       if (controller) cleanup = await controller.close();
@@ -212,11 +216,10 @@ export async function runWorkQueueHistory(options, dependencies = {}) {
   const exit = error || !cleanup?.closed || cleanup.failures?.length ? 1 : 0;
   const proof = {
     schema: 1,
-    scope:
-      "40 real product history cases. The controller resets private services before each case.",
+    scope: `${expected} real product history cases. The controller resets private services before each case.`,
     folder,
     sourceSha256,
-    expected: 40,
+    expected,
     passed: result?.passed ?? 0,
     exit,
     error,
@@ -249,7 +252,10 @@ export async function historyOptions(env = process.env) {
   };
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = await runWorkQueueHistory(await historyOptions());
+  const result = await runWorkQueueHistory({
+    ...(await historyOptions()),
+    project: queueProject(process.argv.slice(2)),
+  });
   console.log(
     JSON.stringify({
       folder: result.folder,
