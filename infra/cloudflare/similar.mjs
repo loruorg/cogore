@@ -200,6 +200,19 @@ const ASKING = new Set(
     .map(single),
 );
 
+/** Other names of a subject, and the words that its pages use. */
+const OTHER_NAMES = new Map(
+  Object.entries({
+    backprop: "backpropagation",
+    cot: "reasoning",
+    dedup: "duplicate",
+    deduplicate: "duplicate",
+    deduplication: "duplicate",
+    moe: "mixture experts",
+    rag: "retrieval augmented generation",
+  }).map(([name, words]) => [single(name), wordsOf(words)]),
+);
+
 /** The part that the forms of a word share: "deduplicate" and "deduplication". */
 const stem = (word) =>
   /^[a-z]{6,}$/.test(word)
@@ -208,7 +221,8 @@ const stem = (word) =>
 /** The words of the index with the stem of a word, or the closest ones when it is misspelled. */
 function forms(texts, word) {
   const base = stem(word);
-  if (base.length < 4) return spelled(texts, word);
+  // One other letter makes another word of a short one: "cot" is not "cost".
+  if (base.length < 4) return Object.hasOwn(texts, word) ? [word] : [];
   const same = Object.keys(texts).filter((known) => known.startsWith(base) && stem(known) === base);
   return same.length ? same : spelled(texts, word);
 }
@@ -222,7 +236,8 @@ function forms(texts, word) {
  * @param {(path: string) => boolean} wanted
  */
 export function searchPages(index, texts, query, limit, wanted = () => true) {
-  const words = [...new Set(wordsOf(query.slice(0, 400)))];
+  const said = wordsOf(query.slice(0, 400));
+  const words = [...new Set(said.flatMap((word) => OTHER_NAMES.get(word) ?? [word]))];
   const useful = words.filter((word) => !ASKING.has(word));
   const hits = new Map();
   let total = 0;

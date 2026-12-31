@@ -17,6 +17,7 @@ const pages = [
   page("/lessons/job-scheduling", "Job scheduling", "preemption ".repeat(3)),
   page("/lessons/near-duplicates", "Near duplicates", "## Deduplicate the text"),
   page("/lessons/tokenizer-design", "Design a tokenizer", "It names preemption once."),
+  page("/lessons/mixture-of-experts", "Mixture of experts"),
   page("/labs/kv-sharing", "Grouped-query attention and KV cache"),
   page("/learn/caching", "Caching"),
   page("/pricing", "Pricing"),
@@ -31,7 +32,10 @@ test("the search puts a title before a text and knows the forms of a word", () =
   assert.deepEqual(find("KV cache", (path) => path.startsWith("/labs/")), ["/labs/kv-sharing"]);
   // The text repeats the word. One mention in a text is not enough.
   assert.deepEqual(find("preemption"), ["/lessons/job-scheduling"]);
-  assert.deepEqual(find("deduplication"), ["/lessons/near-duplicates"]);
+  assert.deepEqual(find("deduplicated"), ["/lessons/near-duplicates"]);
+  // Another name of the subject. A short word is never taken for a misspelled one.
+  assert.deepEqual(find("MoE"), ["/lessons/mixture-of-experts"]);
+  assert.deepEqual(find("jab"), []);
   assert.deepEqual(find("tokenizr"), ["/lessons/tokenizer-design"]);
   // A page with no Markdown copy cannot be read, so the search leaves it out.
   assert.deepEqual(find("sandbox"), []);
