@@ -332,6 +332,13 @@ test("the smoke tests accept a good deploy and name each failure", async () => {
     "https://cogore.com/": [200, page, siteHeaders],
     "https://cogore.com/packs/manifest.json": [200, JSON.stringify({ contentVersion: "c1" }), {}],
     "https://cogore.com/sandbox/": [308, "", {}],
+    "https://cogore.com/mcp": [
+      200,
+      JSON.stringify({
+        result: { structuredContent: { results: [{ title: "KV cache memory" }] } },
+      }),
+      {},
+    ],
   };
   const fetcher = async (url) => {
     const [status, body, headers] = routes[String(url)] ?? [404, "missing", {}];

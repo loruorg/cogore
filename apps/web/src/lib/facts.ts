@@ -77,9 +77,9 @@ export function facts(counts: SiteCounts): readonly Fact[] {
     },
     {
       id: "assistants",
-      question: "Can my AI assistant read it?",
+      question: "Can my AI assistant use it?",
       answer:
-        "Yes. Add .md to the address of a page to get it as Markdown, for example [/lessons/kv-cache-memory.md](/lessons/kv-cache-memory.md). The main pages are in [llms.txt](/llms.txt).",
+        "Yes. [Connect it to Cogore](/guides/cogore-in-your-ai-assistant), and it can search the lessons, read them and give you number drills. You can also add .md to the address of a page to get it as Markdown, for example [/lessons/kv-cache-memory.md](/lessons/kv-cache-memory.md). The main pages are in [llms.txt](/llms.txt).",
     },
   ];
 }

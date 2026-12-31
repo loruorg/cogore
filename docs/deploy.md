@@ -161,7 +161,8 @@ then also stops compressing the pages and scripts.
 
 `apps/web/markdown-pages.mjs` runs after the build. It writes a Markdown copy of each page that
 search engines may list (`/lessons/adamw` has `/lessons/adamw.md`, the home page `/index.md`) and
-`page-index.json`, the words of all pages. The build fails when a page has no H1 or a copy above
+`page-index.json`, the words of all pages. `search-index.json` has the words of their texts, for
+the MCP server. The build fails when a page has no H1 or a copy above
 50 KB. `data-no-copy` on an element leaves a live part of a page out of its copy.
 
 The Worker (`infra/cloudflare/pages.mjs`) sends the copy to a client with `Accept: text/markdown`.
@@ -174,6 +175,20 @@ For an address with no page it does one of these:
 
 Each month, take the most frequent 404 paths of agents from Micaforge (site 58) and add those with
 a clear page to `ALIASES`.
+
+### MCP server
+
+`https://cogore.com/mcp` is an MCP server for AI assistants: read-only, with no key and no state. The
+site Worker answers it (`packages/study/src/mcp`), so it deploys with the site. It finds pages with
+`page-index.json` and `search-index.json` of the build, reads the Markdown copies and draws drills
+from `packages/study/src/drill`. The site smoke test calls it after each deploy.
+
+The Worker imports these two folders of `packages/study`. `site-deploy.mjs` copies them for Wrangler
+(`SOURCES`). Add a folder there when the Worker imports from another one.
+
+The names of the tools and of their arguments are public. Add new ones, and never rename one. The
+plugin for coding agents is in
+[loruorg/cogore-agent-plugin](https://github.com/loruorg/cogore-agent-plugin).
 
 ### Response headers on Workers static assets
 

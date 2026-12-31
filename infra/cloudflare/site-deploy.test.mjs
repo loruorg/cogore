@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -126,6 +127,10 @@ test("the first failed Wrangler call stops the deploy with a non-zero code", asy
     const passing = (command, args, options) => {
       calls.push([command, args]);
       assert.equal(options.env.WRANGLER_SEND_METRICS, "false");
+      // The copy has each file that the Worker imports.
+      const worker = path.join(path.dirname(args[args.indexOf("--config") + 1]), "worker.mjs");
+      const loaded = spawnSync(process.execPath, [worker], { encoding: "utf8" });
+      assert.equal(loaded.status, 0, loaded.stderr);
       return { status: 0 };
     };
     calls.length = 0;

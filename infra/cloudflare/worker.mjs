@@ -1,3 +1,5 @@
+import { serveMcp } from "../../packages/study/src/mcp/index.ts";
+import { siteLibrary } from "./library.mjs";
 import { copyPath, lookup, missingPage, wantsMarkdown } from "./pages.mjs";
 
 /**
@@ -7,6 +9,7 @@ import { copyPath, lookup, missingPage, wantsMarkdown } from "./pages.mjs";
  *   serves the one room page file.
  * - A client that asks for Markdown gets the .md copy of a page. An address with no page gets
  *   the closest real pages (pages.mjs).
+ * - /mcp is the MCP server for AI assistants (packages/study/src/mcp).
  * - A request of a crawler or an AI agent is counted.
  * `run_worker_first` in wrangler.jsonc sends every address here, except the files that pages load.
  *
@@ -224,6 +227,7 @@ export function createHandler(fetcher = (...args) => fetch(...args), cache) {
         url.pathname = trimmed;
         return Response.redirect(url.toString(), 308);
       }
+      if (trimmed === "/mcp") return serveMcp(request, siteLibrary(env));
       if (isRoomPage(url.pathname))
         return env.ASSETS.fetch(new Request(new URL("/room", url), request));
       // "off" or empty: a static-only release (release.yml passes --var API_ORIGIN:off).

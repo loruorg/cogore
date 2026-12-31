@@ -27,6 +27,7 @@ Accounts, daily boards, sharing, profiles and challenges are on at cogore.com an
 
 ## Integrations
 
+- [An MCP server for AI assistants](https://cogore.com/guides/cogore-in-your-ai-assistant) at `https://cogore.com/mcp`, and a plugin with a study skill ([loruorg/cogore-agent-plugin](https://github.com/loruorg/cogore-agent-plugin))
 - [Python workshops in VS Code](https://cogore.com/guides/python-workshops-in-vs-code), with the checks in the Test Explorer ([loruorg/cogore-vscode](https://github.com/loruorg/cogore-vscode))
 - [Notebooks for Google Colab, Kaggle and Jupyter](notebooks/README.md)
 - [30 Anki decks](https://cogore.com/decks) and an add-on that updates them ([loruorg/cogore-anki](https://github.com/loruorg/cogore-anki))

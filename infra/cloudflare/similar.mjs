@@ -69,6 +69,50 @@ export function pageIndex(pages) {
   return { pages: pages.map(({ path, title, line, copy }) => [path, title, line, copy]), names, words };
 }
 
+/** The text of a page names a word this often when the page is about it. */
+const OFTEN = 3;
+/**
+ * The words that a page is about and that its address and title do not have: a word of its
+ * description or of a heading, or one that the text repeats. The site build writes the answer to
+ * /search-index.json, and only `searchPages` reads it.
+ *
+ * @param {{ path: string, title: string, line: string, text: string }[]} pages in the order of
+ * `pageIndex`. `text`: the Markdown copy, or nothing.
+ * @returns a word to its weight (rare words count more) and its pages. A word that a fifth of the
+ * pages has keeps its weight and no pages.
+ */
+export function textIndex(pages) {
+  const places = new Map();
+  pages.forEach(({ path, title, line, text }, index) => {
+    const headings = [...text.matchAll(/^#{2,6} (.*)$/gm)].map(([, heading]) => heading).join(" ");
+    const named = new Set([...wordsOf(path), ...wordsOf(title)]);
+    const about = new Set([...named, ...wordsOf(`${line} ${headings}`)]);
+    // The forms of a word are counted before `single`, which is slow for a whole text.
+    const forms = new Map();
+    for (const form of text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+      forms.set(form, (forms.get(form) ?? 0) + 1);
+    const counts = new Map();
+    for (const [form, count] of forms) {
+      const word = single(form);
+      counts.set(word, (counts.get(word) ?? 0) + count);
+    }
+    for (const [word, count] of counts) if (count >= OFTEN) about.add(word);
+    for (const word of about) {
+      if (FILLER.has(word)) continue;
+      if (!places.has(word)) places.set(word, { all: 0, text: [] });
+      const place = places.get(word);
+      place.all += 1;
+      if (!named.has(word)) place.text.push(index);
+    }
+  });
+  return Object.fromEntries(
+    [...places].map(([word, { all, text }]) => [
+      word,
+      [Math.round(100 * Math.log(1 + pages.length / all)), all > pages.length / 5 ? [] : text],
+    ]),
+  );
+}
+
 const pageAt = ({ pages }, index) => {
   const [path, title, line, copy] = pages[index];
   return { path, title, line, copy };
@@ -147,4 +191,57 @@ export function similarPages(index, pathname, limit = 10) {
       .slice(0, limit)
       .map(([page]) => pageAt(index, page))
   );
+}
+
+/** Words of a question that say nothing about its subject. */
+const ASKING = new Set(
+  "about are be by can could do does explain from how i it me much my on should tell that this use we when where which why with work would you"
+    .split(" ")
+    .map(single),
+);
+
+/** The part that the forms of a word share: "deduplicate" and "deduplication". */
+const stem = (word) =>
+  /^[a-z]{6,}$/.test(word)
+    ? word.replace(/(?:ications?|ations?|ions?|icat|izat|at|ing|ed|er|ment|al|y|i)$/, "")
+    : word;
+/** The words of the index with the stem of a word, or the closest ones when it is misspelled. */
+function forms(texts, word) {
+  const base = stem(word);
+  if (base.length < 4) return spelled(texts, word);
+  const same = Object.keys(texts).filter((known) => known.startsWith(base) && stem(known) === base);
+  return same.length ? same : spelled(texts, word);
+}
+
+/**
+ * The pages with a Markdown copy that a question is about, the best first. A word in the address
+ * or the title counts more than one in the text.
+ *
+ * @param index the answer of `pageIndex`
+ * @param texts the answer of `textIndex`
+ * @param {(path: string) => boolean} wanted
+ */
+export function searchPages(index, texts, query, limit, wanted = () => true) {
+  const words = [...new Set(wordsOf(query.slice(0, 400)))];
+  const useful = words.filter((word) => !ASKING.has(word));
+  const hits = new Map();
+  let total = 0;
+  for (const word of (useful.length ? useful : words).slice(0, 16)) {
+    const known = forms(texts, word);
+    if (!known.length) continue;
+    const weight = Math.min(...known.map((name) => texts[name][0]));
+    total += weight;
+    const own = new Map();
+    for (const name of known) {
+      const [, address = [], title = []] = Object.hasOwn(index.words, name) ? index.words[name] : [];
+      for (const page of texts[name][1]) if (!own.has(page)) own.set(page, weight * 0.45);
+      for (const page of [...address, ...title]) own.set(page, weight);
+    }
+    for (const [page, hit] of own) hits.set(page, (hits.get(page) ?? 0) + hit);
+  }
+  return [...hits]
+    .filter(([page, hit]) => hit >= total * 0.3 && index.pages[page][3] && wanted(index.pages[page][0]))
+    .sort(([a, x], [b, y]) => y - x || index.pages[a][1].length - index.pages[b][1].length || a - b)
+    .slice(0, limit)
+    .map(([page]) => pageAt(index, page));
 }

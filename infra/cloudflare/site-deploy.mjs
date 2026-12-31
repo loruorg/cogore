@@ -19,6 +19,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "../..");
+/** What the Workers are made of. The site Worker imports the MCP server and its drills. */
+const SOURCES = ["infra/cloudflare", "packages/study/src/mcp", "packages/study/src/drill"];
 const ENVIRONMENTS = Object.freeze({ prod: "production", staging: "staging" });
 /** Dokploy pulls the images, makes a dump and migrates before the new API answers. */
 const API_WAIT_SECONDS = 900;
@@ -185,12 +188,14 @@ export async function siteDeploy({
   const announce = !settings.dryRun && release.environment === "production";
   const before = announce ? await optional(() => readSitemap(fetcher)) : undefined;
   // Wrangler writes build files next to its config, so it works on a copy in a temporary folder.
-  const work = mkdtempSync(path.join(tmpdir(), "cogore-site-deploy-"));
+  const copy = mkdtempSync(path.join(tmpdir(), "cogore-site-deploy-"));
+  const work = path.join(copy, "infra/cloudflare");
   try {
-    cpSync(HERE, work, {
-      recursive: true,
-      filter: (source) => !/\.test\.mjs$|site-deploy\.mjs$/.test(source),
-    });
+    for (const folder of SOURCES)
+      cpSync(path.join(ROOT, folder), path.join(copy, folder), {
+        recursive: true,
+        filter: (source) => !/\.test\.(?:mjs|ts)$|site-deploy\.mjs$/.test(source),
+      });
     const childEnv = { ...env, WRANGLER_SEND_METRICS: "false" };
     for (const args of wranglerCommands({ ...settings, ...release, work })) {
       console.log(`[site-deploy] wrangler ${args[0]} ${path.relative(work, args[2])}`);
@@ -211,7 +216,7 @@ export async function siteDeploy({
       }
     }
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(copy, { recursive: true, force: true });
   }
   if (before) await optional(() => submitChanges(before, fetcher));
   console.log(`[site-deploy] done: ${release.revision.slice(0, 12)}`);

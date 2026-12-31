@@ -72,6 +72,18 @@ export async function checkSite({ site, api, revision, fetcher = fetch }) {
   if (missing.status !== 404) failures.push(`a missing page answered ${missing.status}`);
   const slash = await get(fetcher, `${site}/sandbox/`);
   if (![301, 307, 308].includes(slash.status)) failures.push(`/sandbox/ answered ${slash.status}`);
+  const tools = await get(fetcher, `${site}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "search", arguments: { query: "KV cache memory" } },
+    }),
+  });
+  if (!json(tools.text)?.result?.structuredContent?.results?.length)
+    failures.push(`/mcp found no lesson (status ${tools.status})`);
   if (release.accounts && api) {
     const daily = await get(fetcher, `${site}/daily`);
     if (daily.status !== 200) failures.push(`/daily through the Worker answered ${daily.status}`);

@@ -6,6 +6,7 @@ All notable changes to Cogore. The version policy is in `docs/release.md`.
 
 ### Added
 
+- MCP server at `https://cogore.com/mcp`: an AI assistant searches the site, reads a lesson, gets a drill with new numbers and checks an answer.
 - Teach Jay to write (`/train`): trains a small language model in the browser, with a score and a link for each run.
 - Keep the run alive (`/run`): 14 days on call for 1,024 simulated GPUs, with a postmortem.
 - Daily estimate (`/estimate`): one question on the numbers of AI systems each day.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { ALIASES, copyPath, wantsMarkdown } from "./pages.mjs";
 import { namedPage, pageIndex, similarPages, wordsOf } from "./similar.mjs";
@@ -192,7 +192,8 @@ test("an alias goes to a page of the site", () => {
     ...["/learn", "/guides", "/ranks", "/settings", "/llms.txt", "/sitemap.xml"],
   ]);
   for (const [from, to] of ALIASES) {
-    assert.ok(known.has(to.split("#")[0]), `${from} to ${to}`);
+    const guide = new URL(`../../apps/web/src/content${to}.md`, import.meta.url);
+    assert.ok(known.has(to.split("#")[0]) || existsSync(guide), `${from} to ${to}`);
     assert.ok(!known.has(from), from);
     assert.equal(from, from.toLowerCase());
   }

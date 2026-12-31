@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "ultrahtml";
 import { copyPath } from "../../infra/cloudflare/pages.mjs";
-import { pageIndex } from "../../infra/cloudflare/similar.mjs";
+import { pageIndex, textIndex } from "../../infra/cloudflare/similar.mjs";
 
 /**
  * Markdown copies of the built pages for assistants and coding agents: the content of <main>
@@ -526,7 +526,7 @@ const SHELLS = {
   "/daily": { title: "Daily board", line: "A new system design level each day (UTC), with ranks." },
 };
 
-/** Writes the copies and the index of the pages for the 404 answers. */
+/** Writes the copies, the index of the pages for the 404 answers and the one for the search. */
 export async function writeMarkdown(root) {
   const pages = [];
   for (const file of await htmlFiles(root)) {
@@ -537,6 +537,7 @@ export async function writeMarkdown(root) {
   }
   const copies = new Set(pages.filter(({ copy }) => copy).map(({ page }) => page));
   const failures = [];
+  const texts = new Map();
   for (const { page, html, copy } of pages) {
     if (!copy) continue;
     const text = page === "/map" ? levelList(html, pages) : markdownOf(html, page, copies);
@@ -545,17 +546,18 @@ export async function writeMarkdown(root) {
     const file = path.join(root, copyPath(page));
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, text);
+    texts.set(page, text);
   }
   if (failures.length)
     throw new Error(`A Markdown copy must have ${LIMIT} bytes or fewer: ${failures.join(", ")}`);
-  const index = pageIndex(
-    pages.map(({ page, html, copy }) => ({
-      path: page,
-      ...(SHELLS[page] ?? { title: headingOf(html), line: metaOf(html, "description") }),
-      copy,
-    })),
-  );
-  await writeFile(path.join(root, "page-index.json"), JSON.stringify(index));
+  const rows = pages.map(({ page, html, copy }) => ({
+    path: page,
+    ...(SHELLS[page] ?? { title: headingOf(html), line: metaOf(html, "description") }),
+    copy,
+    text: texts.get(page) ?? "",
+  }));
+  await writeFile(path.join(root, "page-index.json"), JSON.stringify(pageIndex(rows)));
+  await writeFile(path.join(root, "search-index.json"), JSON.stringify(textIndex(rows)));
   return copies.size;
 }
 
@@ -565,7 +567,7 @@ export function markdownPages() {
     hooks: {
       "astro:build:done": async ({ dir, logger }) => {
         const count = await writeMarkdown(fileURLToPath(dir));
-        logger.info(`Wrote ${count} Markdown copies and page-index.json.`);
+        logger.info(`Wrote ${count} Markdown copies, page-index.json and search-index.json.`);
       },
     },
   };

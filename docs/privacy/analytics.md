@@ -65,6 +65,10 @@ sees every address: the pages, the blog, the Markdown copies, `robots.txt`, `llm
 addresses with no page (status 404). It does not see the files that a page loads (scripts, fonts,
 images, packs), and it does not report `/embed/labs/*`.
 
+A request to the MCP server `/mcp` is reported in the same way: the address and the status, never the
+body. The search words, the page and the drill answers that an assistant sends are in the body. The
+Worker reads them to answer and does not store or log them.
+
 The report is signed with the Worker secret `MICAFORGE_INGEST_KEY`. The API has the same key in the
 Environment tab of Dokploy. Set the Worker secret without showing it:
 

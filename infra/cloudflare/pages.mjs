@@ -25,7 +25,11 @@ export const ALIASES = new Map([
   ),
   ...["/.well-known/llms.txt", "/docs/llms.txt"].map((from) => [from, "/llms.txt"]),
   // llms.txt says which of these exist.
-  ...["/api", "/docs/api", "/openapi.json", "/cli", "/mcp", "/sdk"].map((from) => [from, "/llms.txt"]),
+  ...["/api", "/docs/api", "/openapi.json", "/cli", "/sdk"].map((from) => [from, "/llms.txt"]),
+  ...["/docs/mcp", "/integrations/mcp", "/mcp-server"].map((from) => [
+    from,
+    "/guides/cogore-in-your-ai-assistant",
+  ]),
   ...["/sitemap-index.xml", "/sitemap_index.xml", "/sitemap-0.xml"].map((from) => [
     from,
     "/sitemap.xml",

@@ -48,6 +48,8 @@ describe("the facts of the site", () => {
       "/lessons/kv-cache-memory.md":
         "packages/content/study/lessons/inference/kv-cache-memory.yaml",
       "/paths": "apps/web/src/pages/paths/index.astro",
+      "/guides/cogore-in-your-ai-assistant":
+        "apps/web/src/content/guides/cogore-in-your-ai-assistant.md",
       "/open-source": "apps/web/src/pages/open-source.astro",
       "/llms.txt": "apps/web/src/pages/llms.txt.ts",
     };
