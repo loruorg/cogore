@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 import { finishEmailSignIn, startEmail } from "./support/auth";
 import { closeCoreReport, submitCoreLevel } from "./support/core-levels";
+import { waitForControl } from "./support/offline-origin";
 import {
   openPathCore,
   type PathCoreLevel,
@@ -15,9 +16,12 @@ import {
 type SubmittedRun = Record<string, unknown>;
 async function signIn(page: Page) {
   await page.goto("/settings");
-  const signIn = await startEmail(page, `path-${randomUUID()}@example.test`);
+  const email = `path-${randomUUID()}@example.test`;
+  const signIn = await startEmail(page, email);
   await finishEmailSignIn(page, signIn.code);
   await expect(signIn.sheet).not.toBeVisible();
+  await expect(page.locator("#account")).toContainText(email);
+  await waitForControl(page);
   const response = await page.context().request.get("http://localhost:8081/v1/me/progression");
   expect(response.status()).toBe(200);
   const initial = await response.json();
