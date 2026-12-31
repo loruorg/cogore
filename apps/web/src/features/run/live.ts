@@ -277,7 +277,7 @@ export function mountRun(root: HTMLElement) {
     show("[data-useful]", `${percent(point.share)}%`);
     show("[data-tokens]", t("run.billions", { n: number(point.tokens / 1e9) }));
     show("[data-waste]", dollars(t, point.wasted));
-    picture.show(run.plan, current?.evidence.node ?? 0, paused ? 0 : point.speed, true);
+    picture.show(run.plan, current?.evidence.node ?? 0, paused ? 0 : point.speed);
     if (current) {
       const left = windowMinutes - delay;
       show("[data-time]", paused ? t("run.paused") : t("run.slow", { n: left }));

@@ -3,13 +3,36 @@ import en from "@cogore/i18n/messages/en";
 import Mark from "../../components/Mark.astro";
 import { translator } from "../../lib/i18n-core";
 import example from "./example.json";
-import { type Point, par, scoreText } from "./game";
+import { defaults, type Point, par, plan, scoreText } from "./game";
 import { line } from "./graph";
+import type { Frame } from "./replay";
 import "./stage.css";
 
-/** The training game in the page top: one button, the default settings, the same score. */
+/**
+ * The training game in the page top: one button, the default settings, the same score. At rest it
+ * plays the recording of that run (replay.ts). The markup holds the result of the recording.
+ */
 const t = translator(en);
-// The texts that session.ts and home.ts write.
+const curve = example.curve as Point[];
+const { steps } = plan(defaults);
+const frames: Frame[] = [
+  { at: 0, count: 0, text: example.initial, matches: [] },
+  ...example.frames.map(({ step, count, text, matches }) => ({
+    at: step / steps,
+    count,
+    text,
+    matches: matches as Frame["matches"],
+  })),
+];
+const last = frames.at(-1) as Frame;
+/** The text in pieces: every second piece is a word from the training text. */
+const pieces = [0, ...last.matches.flat(), last.text.length];
+const spoken = pieces.slice(1).map((end, i) => ({
+  text: last.text.slice(pieces[i], end),
+  known: i % 2 === 1,
+}));
+const end = curve.at(-1)?.[1] ?? 0;
+// The texts that session.ts, home.ts and replay.ts write.
 const words = Object.fromEntries(
   (
     [
@@ -35,28 +58,32 @@ const words = Object.fromEntries(
   ).map((key) => [key, en[key]]),
 );
 ---
-<div class="trainer train-home" data-no-copy data-home-train data-phase="ready" data-words={JSON.stringify(words)}>
+<div class="trainer train-home" data-no-copy data-home-train data-phase="ready" data-words={JSON.stringify(words)} data-frames={JSON.stringify(frames)}>
   <div class="train-stage">
     <div class="train-voice">
       <div data-bird aria-hidden="true"><Mark size={160} /></div>
       <div class="train-speech">
-        <div class="train-bubble"><p data-sample aria-label={t("train.jaySample")}>{example.initial}</p></div>
-        <p data-count title={t("train.countHelp")}>{t("train.knows", { count: 0 })}</p>
+        <div class="train-bubble"><p data-sample aria-label={t("train.jaySample")}>{spoken.map(({ text, known }) => (known ? <strong>{text}</strong> : text))}</p></div>
+        <p data-count title={t("train.countHelp")}>{t("train.knows", { count: last.count })}</p>
       </div>
     </div>
     <div class="train-readout">
-      <strong data-value></strong>
+      <strong data-value>{scoreText(end)}</strong>
       <span data-label>{t("train.loss")}</span>
       <span data-reference>{t("train.reference")}</span>
     </div>
     <div class="train-plot">
       <span data-max>4</span>
       <div data-mark style="top:85%"><span>{t("train.par", { par: scoreText(par) })}</span></div>
-      <svg data-chart viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label={t("train.graph")}>
-        <path data-guide d={line(example.curve as Point[])}></path>
-        <path data-past></path>
-        <path data-curve></path>
-      </svg>
+      <svg data-trace viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true"><path d={line(curve)}></path></svg>
+      <div data-view><div data-ink>
+        <svg data-chart viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label={t("train.graph")}>
+          <path data-guide d={line(curve)}></path>
+          <path data-past></path>
+          <path data-curve></path>
+        </svg>
+      </div></div>
+      <span data-pen style={`transform:translate(100%, ${((100 * (4 - end)) / 3).toFixed(2)}%)`} aria-hidden="true"></span>
     </div>
     <p role="status" data-status>{t("train.ready")}</p>
     <div class="train-actions">
@@ -68,18 +95,24 @@ const words = Object.fromEntries(
   </div>
 </div>
 <script>
+  import { startReplay } from "./replay";
+
   const root = document.querySelector<HTMLElement>("[data-home-train]");
   const start = root?.querySelector<HTMLButtonElement>("[data-start]");
   if (root && start) {
+    const recording = startReplay(root);
     // The trainer loads on the first sign of interest, so the page stays light.
     let loaded: Promise<void> | undefined;
     const load = () => {
-      loaded ??= import("./home").then(({ mountHome }) => mountHome(root));
+      loaded ??= import("./home").then(({ mountHome }) => mountHome(root, recording.jay));
       return loaded;
     };
-    const first = async () => {
+    const first = async (event: Event) => {
+      // The trainer can be ready already. This press starts it once, below.
+      event.stopImmediatePropagation();
       start.removeEventListener("click", first);
       start.disabled = true;
+      recording.stop();
       try {
         await load();
         start.disabled = false;
