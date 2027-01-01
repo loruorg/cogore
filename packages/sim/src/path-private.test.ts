@@ -220,7 +220,7 @@ describe("private Path resource loader", () => {
       (f: ReturnType<typeof fixture>) => {
         f.rebind();
         const text = new TextDecoder().decode(f.files.get("path.json"));
-        f.files.set("path.json", bytes(text.replace("{", '{"schema":1,')));
+        f.files.set("path.json", bytes(`{"schema":1,${text.slice(1)}`));
         const m = JSON.parse(new TextDecoder().decode(f.files.get("manifest.json")));
         m.path = f.asset("path.json");
         f.files.set("manifest.json", encode(m));
