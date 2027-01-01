@@ -47,8 +47,8 @@ from 2026-12-29. After a change to a lesson, a lab or the estimate calendar, run
 
 ## Server
 
-Welcome, rules, announcements and the daily question are read only. Members talk in `general`,
-`show-your-run`, `study-groups` (a forum), `feedback` and three help channels. `Study room` is the
-voice channel. `moderators` is private and gets the AutoMod alerts. New members choose path roles and
-the ping for the daily question in the onboarding. AutoMod blocks spam, more than 5 mentions, slurs,
-sexual content, server invites and short links.
+Welcome, rules, announcements and the daily question are read only. Members talk in `general` and
+`show-your-run`, and in three forums: `study-groups`, `help` and `feedback`. `Study room` is the voice
+channel. `moderators` and `mod-log` are private and get the AutoMod alerts and the log. New members
+choose path roles and the ping for the daily question in the onboarding. AutoMod blocks spam, more than
+5 mentions, slurs, sexual content, scams, server invites and short links.
