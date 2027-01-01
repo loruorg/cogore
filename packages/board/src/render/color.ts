@@ -33,7 +33,7 @@ export function boardColor(input: string): Rgba {
       alpha = fields[1]?.trim();
     }
     const number = (text: string, scale: number) => {
-      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/.test(text)) return Number.NaN;
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?%?$/.test(text)) return Number.NaN;
       return Number.parseFloat(text) * (text.endsWith("%") ? scale / 100 : 1);
     };
     if (channels.length === 3) {

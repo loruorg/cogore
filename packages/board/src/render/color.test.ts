@@ -48,3 +48,10 @@ it("rejects unresolved and malformed colors without a drawing fallback", () => {
   ])
     expect(() => boardColor(css), css).toThrow("resolved sRGB");
 });
+
+it("rejects a very long channel in linear time", () => {
+  const css = `rgb(${"0".repeat(200_000)}x 0 0)`;
+  const start = performance.now();
+  expect(() => boardColor(css)).toThrow("resolved sRGB");
+  expect(performance.now() - start).toBeLessThan(1_000);
+});

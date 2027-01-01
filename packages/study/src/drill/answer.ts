@@ -75,7 +75,7 @@ function unitOf(name: string, dimension?: Dimension): Unit | undefined {
 function digits(source: string): number {
   const grouped = /^\d{1,3}(?:[,_ ]\d{3})+(?:\.\d+)?$/u.test(source);
   const clean = grouped ? source.replace(/[,_ ]/gu, "") : source.replace(",", ".");
-  return /^(?:\d+\.?\d*|\.\d+)$/u.test(clean) ? Number(clean) : Number.NaN;
+  return /^(?:\d+(?:\.\d*)?|\.\d+)$/u.test(clean) ? Number(clean) : Number.NaN;
 }
 const part = String.raw`(?:\d[\d,_ ]*(?:\.\d+)?|\.\d+)`;
 const shape = new RegExp(

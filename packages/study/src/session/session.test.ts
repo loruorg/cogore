@@ -109,6 +109,7 @@ describe("practice", () => {
     expect(grade(pairs, [2, 0, 1])).toBe("right");
     expect(grade({ kind: "gap", answer: "8 bytes" }, " 8  BYTES ")).toBe("right");
     expect(grade({ kind: "gap", answer: "0.5" }, "1/2")).toBe("right");
+    expect(grade({ kind: "gap", answer: "8." }, "8")).toBe("right");
     expect(grade({ kind: "recall" }, "")).toBe("unread");
     expect(grade({ kind: "recall" }, "good")).toBe("right");
     expect(grade({ kind: "recall" }, "again")).toBe("wrong");

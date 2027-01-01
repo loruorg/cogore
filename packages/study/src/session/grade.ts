@@ -52,7 +52,7 @@ export function grade(key: Key, given: Given): Verdict {
       s.trim().normalize("NFKC").replace(/\s+/gu, " ").replaceAll("−", "-");
     const answer = clean(key.answer);
     const typed = clean(given);
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(answer))
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(answer))
       return readAnswer(typed, "") === Number(answer) ? "right" : "wrong";
     return typed.toLowerCase() === answer.toLowerCase() ? "right" : "wrong";
   }
