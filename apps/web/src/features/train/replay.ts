@@ -94,7 +94,9 @@ export function startReplay(root: HTMLElement) {
       { duration: loop, iterations: Number.POSITIVE_INFINITY },
     );
   /** The window is larger than the chart by its frame at the left and at the top (stage.css). */
-  const left = (share: number) => `calc((100% - var(--frame)) * ${(share - 1).toFixed(5)})`;
+  const back = (share: number) => `(100% - var(--frame)) * ${(share - 1).toFixed(5)}`;
+  /** The thick line goes a little below the pen. The dot covers what this shows too early. */
+  const below = "8px";
   let motions: Animation[] = [];
   let timer = 0;
   let visible = false;
@@ -133,8 +135,8 @@ export function startReplay(root: HTMLElement) {
     else {
       root.dataset.recording = "";
       motions = [
-        play(view, (x, y) => `translate(${left(x)}, ${left(y)})`),
-        play(ink, (x, y) => `translate(${percent(1 - x)}, ${percent(1 - y)})`),
+        play(view, (x, y) => `translate(calc(${back(x)}), calc(${back(y)} + ${below}))`),
+        play(ink, (x, y) => `translate(${percent(1 - x)}, calc(${percent(1 - y)} - ${below}))`),
         play(pen, (x, y) => `translate(${percent(x)}, ${percent(y)})`),
       ];
       // The visitor sees the result of the page first, then the recording from its start.
