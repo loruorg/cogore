@@ -98,3 +98,25 @@ test("a workshop serves its file", async ({ page, request }) => {
   expect(file.status()).toBe(200);
   expect(await file.text()).toContain("def ");
 });
+
+// The build once wrote these timelines in a form that browsers reject, so this needs built CSS.
+test("scrolling shows the header panel and the place in the lesson", async ({ page, isMobile }) => {
+  await page.goto("/lessons/continuous-batching");
+  const supported = await page.evaluate(() => CSS.supports("animation-timeline: scroll()"));
+  test.skip(!supported, "This browser has no scroll timelines.");
+  const panel = () =>
+    page
+      .locator(".site-strip")
+      .evaluate((strip) => Number(getComputedStyle(strip, "::before").opacity));
+  const read = () =>
+    page
+      .locator(".lesson-progress > span")
+      .evaluate((line) => new DOMMatrix(getComputedStyle(line).transform).a);
+  expect(await panel()).toBe(0);
+  await page.evaluate(() => scrollTo({ top: document.body.scrollHeight / 2, behavior: "instant" }));
+  await expect.poll(panel).toBe(1);
+  // A wide screen has the rail in place of the line.
+  if (!isMobile) return;
+  await expect.poll(read).toBeGreaterThan(0.1);
+  expect(await read()).toBeLessThan(0.95);
+});
