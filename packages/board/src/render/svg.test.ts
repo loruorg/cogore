@@ -27,6 +27,17 @@ it("exports fitted chip geometry without changing the live camera or document", 
   model.destroy();
 });
 
+it("refuses a size or a camera that is not finite", () => {
+  const model = new BoardModel(createDocument(), new Map([[api.id, api as PartSpec]]));
+  const camera = { x: 0, y: 0, zoom: 1 };
+  expect(() => boardSvg(model, Number.NaN, 300)).toThrow(RangeError);
+  for (const key of ["x", "y", "zoom"] as const)
+    expect(() => boardSvg(model, 400, 300, { camera: { ...camera, [key]: Number.NaN } })).toThrow(
+      "camera",
+    );
+  model.destroy();
+});
+
 it("escapes player labels and accessible names as data", () => {
   const model = new BoardModel(createDocument(), new Map([[api.id, api as PartSpec]]));
   const id = model.addPart(api.id, { x: 0, y: 0 });

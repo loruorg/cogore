@@ -116,6 +116,8 @@ export function boardSvg(
     throw new RangeError("SVG dimensions must be positive.");
   const camera =
     options.camera ?? frameBounds(model.scene.bounds(), width, height, options.padding ?? 32);
+  if (![camera.x, camera.y, camera.zoom].every(Number.isFinite))
+    throw new RangeError("The SVG camera must be finite.");
   const colors = options.colors ?? cssBoardColors;
   const motion = options.motion ?? new BoardMotion(model.scene, 0);
   if (options.metrics && !options.motion) motion.gauges(options.metrics, 0, true);
