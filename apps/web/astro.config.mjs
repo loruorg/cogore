@@ -16,6 +16,7 @@ import {
   verifyPublishedHistory,
 } from "../../tools/work-queue-history-verify.mjs";
 import { clientMessages } from "./client-messages.mjs";
+import { inlineScripts } from "./inline-scripts.mjs";
 import { markdownPages } from "./markdown-pages.mjs";
 import { optionalRoutes } from "./optional-routes.mjs";
 import { precachePlan, runtimeAssetList } from "./pwa-precache.mjs";
@@ -121,18 +122,10 @@ export async function inlineScriptHashes(directory) {
       if (entry.isDirectory()) await visit(path);
       else if (entry.name.endsWith(".html")) {
         const html = await readFile(path, "utf8");
-        for (const [, attributes, body] of html.matchAll(
-          /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,
-        )) {
-          if (/\ssrc\s*=/i.test(attributes)) continue;
-          const type = attributes.match(/\stype\s*=\s*["']?([^"'\s>]+)/i)?.[1]?.toLowerCase();
-          const runs =
-            !type ||
-            ["module", "importmap", "text/javascript", "application/javascript"].includes(type);
-          if (runs) hashes.add(`'sha256-${createHash("sha256").update(body).digest("base64")}'`);
-        }
-        if (/<[a-z][^>]*\son[a-z]+\s*=/i.test(html.replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")))
-          failures.push(entry.name);
+        const { scripts, handler } = inlineScripts(html);
+        for (const body of scripts)
+          hashes.add(`'sha256-${createHash("sha256").update(body).digest("base64")}'`);
+        if (handler) failures.push(entry.name);
       }
     }
   }

@@ -137,7 +137,7 @@ async function inlineScriptHashes() {
       if (entry.isDirectory()) await visit(full);
       else if (entry.name.endsWith(".html"))
         for (const [, attributes = "", body = ""] of (await readFile(full, "utf8")).matchAll(
-          /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,
+          /<script\b([^>]*)>([\s\S]*?)<\/script\b[^>]*>/gi,
         )) {
           if (/\ssrc\s*=/i.test(attributes)) continue;
           const type = attributes.match(/\stype\s*=\s*["']?([^"'\s>]+)/i)?.[1]?.toLowerCase();

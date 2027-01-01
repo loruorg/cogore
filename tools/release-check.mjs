@@ -52,7 +52,7 @@ function walk(directory, base = directory, files = []) {
 /** Attribute values and inline scripts of a page. Visible text can show a local URL as an example. */
 function htmlCode(html) {
   const parts = [];
-  for (const [, body] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi))
+  for (const [, body] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi))
     parts.push(body);
   for (const [, value] of html.matchAll(/\s[\w:-]+\s*=\s*("[^"]*"|'[^']*')/g)) parts.push(value);
   return parts.join("\n");

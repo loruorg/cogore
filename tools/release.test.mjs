@@ -240,6 +240,16 @@ test("the release check finds local hosts, maps, test sign-in, and dev packs", (
   }
 });
 
+test("the release check reads a script up to each end tag that a browser accepts", () => {
+  const script = '<script>fetch("http://localhost:4321/")</script\n x>';
+  const dist = site({ ...good, "map.html": page.replace("<main>", `${script}<main>`) });
+  try {
+    assert.match(checkRelease({ dist }).join("\n"), /local host: map\.html/);
+  } finally {
+    rmSync(dist, { recursive: true, force: true });
+  }
+});
+
 test("a missing folder fails with the next step", () => {
   assert.match(checkRelease({ dist: "/nonexistent/cogore" })[0], /pnpm build:release/);
 });
