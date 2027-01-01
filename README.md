@@ -1,5 +1,7 @@
 # Cogore
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-loruorg-cogore-81d7f95d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-loruorg-cogore-81d7f95d)
+
 Learn to pretrain, tune, evaluate and serve language models and design the systems that run them. Use [cogore.com](https://cogore.com) in your browser without an account.
 
 Cogore is free. It has no paid plan, no trial that ends and no ads, and it never asks for a card. You test what you read. Each lab calculates its result from your inputs, and a simulator runs traffic through the systems that you design.
